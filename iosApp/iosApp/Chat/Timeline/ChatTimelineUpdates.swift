@@ -10,14 +10,18 @@ final class ChatTimelineUpdates {
     /// Monotonic epoch bumped whenever any part metadata is mutated in place on an existing
     /// `UIMessage`. While unchanged during plain-text streaming deltas, `canUpdateOnlyTail`
     /// skips O(N_loaded × parts) KMP metadata bridging across historical messages in O(1).
-    private(set) static var partMetadataMutationEpoch: UInt64 = 0
+    static var partMetadataMutationEpoch: UInt64 {
+        ChatPartMetadataEpoch.current()
+    }
 
     static func notePartMetadataMutated() {
-        partMetadataMutationEpoch &+= 1
+        ChatPartMetadataEpoch.bump()
+        NativeTimelineToolFactsCache.clearMemoryCache()
     }
 
     let signals = PassthroughSubject<ChatMessageUpdateSignal, Never>()
     let inlineApprovalRequestIDs = CurrentValueSubject<Set<String>, Never>([])
+    let placedDelegatedApprovalIDs = CurrentValueSubject<Set<String>, Never>([])
     let projectionCache = NativeTimelineProjectionCache()
     var hasOlderProvider: (() -> Bool)?
     var loadOlderPageHandler: (() async -> Int)?
@@ -27,14 +31,23 @@ final class ChatTimelineUpdates {
     private weak var trackedSourceState: ChatConversationRunState?
     private var trackedSourceRevision: UInt64?
     private var loadedIdentitiesByObjectID: [ObjectIdentifier: ChatMessageContentIdentity] = [:]
-    private var verifiedMetadataEpoch: UInt64 = ChatTimelineUpdates.partMetadataMutationEpoch
+    private var verifiedMetadataEpoch: UInt64 = ChatPartMetadataEpoch.current()
     private var lastTailIdentity: ChatMessageContentIdentity?
+    private var lastStructuralTailID: String?
+    private var lastStructuralEvent: ChatEvent?
     private var canBypassNextStreamDelta = false
     private var tailHasBodyText = false
     private var consumerOwner: UUID?
     private var consume: ((UIMessage, ChatMessageUpdateSignal) -> Bool)?
 
-    func attach(owner: UUID, consume: @escaping (UIMessage, ChatMessageUpdateSignal) -> Bool) {
+    private(set) var onComposerFocus: (() -> Void)?
+
+    func attach(
+        owner: UUID,
+        onComposerFocus: (() -> Void)? = nil,
+        consume: @escaping (UIMessage, ChatMessageUpdateSignal) -> Bool
+    ) {
+        self.onComposerFocus = onComposerFocus
         consumerOwner = owner
         self.consume = consume
     }
@@ -42,8 +55,15 @@ final class ChatTimelineUpdates {
     func detach(owner: UUID) {
         guard consumerOwner == owner else { return }
         setInlineApprovalRequestIDs([], owner: owner)
+        setPlacedDelegatedApprovalIDs([], owner: owner)
         consumerOwner = nil
         consume = nil
+        onComposerFocus = nil
+    }
+
+    func setPlacedDelegatedApprovalIDs(_ ids: Set<String>, owner: UUID) {
+        guard consumerOwner == owner, placedDelegatedApprovalIDs.value != ids else { return }
+        placedDelegatedApprovalIDs.send(ids)
     }
 
     func setInlineApprovalRequestIDs(_ ids: Set<String>, owner: UUID) {
@@ -103,7 +123,9 @@ final class ChatTimelineUpdates {
                 let nextTailIdentity = ChatMessageContentIdentity(
                     tail,
                     index: messages.count - 1,
-                    bridgedParts: tailParts
+                    bridgedParts: tailParts,
+                    reusingFrom: previousTailIdentity,
+                    knownMessageId: previousTailIdentity.messageId
                 )
                 ChatPreparedMessageIdentityCache.shared.evict(objectID: previousTailIdentity.messageObjectID)
                 ChatPreparedMessageIdentityCache.shared.store(nextTailIdentity)
@@ -132,7 +154,13 @@ final class ChatTimelineUpdates {
             tailHasBodyText = Self.hasBodyText(parts: latestTailParts)
             canBypassNextStreamDelta = Self.canPrepareStreamBypass(for: tail, parts: latestTailParts)
             lastTailIdentity = canBypassNextStreamDelta ? loadedIdentitiesByObjectID[ObjectIdentifier(tail)] : nil
+            lastStructuralTailID = ChatMessageProjector.messageId(for: tail)
+            lastStructuralEvent = signal.event
             return true
+        }
+        if (signal.event == .toolResultAppended || signal.event == .toolCallStarted),
+           tryBypassNonStructuralToolUpdate(messages: messages) {
+            return false
         }
         let resetsWindow: Bool
         switch signal.event {
@@ -157,7 +185,12 @@ final class ChatTimelineUpdates {
         }
         structuralMessages = messages
         let tail = messages.last
-        let resolvedTailParts = tail.map { projectionCache.preparedIdentity(for: $0)?.cachedParts ?? $0.parts }
+        let resolvedTailIdentity = tail.flatMap {
+            projectionCache.preparedIdentity(for: $0, trustingMetadataEpoch: true)
+        }
+        let resolvedTailParts = resolvedTailIdentity?.cachedParts ?? tail?.parts
+        lastStructuralTailID = tail.map { resolvedTailIdentity?.messageId ?? ChatMessageProjector.messageId(for: $0) }
+        lastStructuralEvent = signal.event
         if let tail,
            let tailParts = resolvedTailParts,
            Self.canPrepareStreamBypass(for: tail, parts: tailParts) {
@@ -173,6 +206,183 @@ final class ChatTimelineUpdates {
             tailHasBodyText = resolvedTailParts.map { Self.hasBodyText(parts: $0) } ?? false
             canBypassNextStreamDelta = false
         }
+        return true
+    }
+
+    /// O(1) bypass for tool updates that leave the structural timeline visually identical:
+    /// 1. Pure status-only assistant tool updates (`isGlobalStatusOnly == true` before and after,
+    ///    zero media/text/phone/screenshot/card/approval-pending changes) — live status is driven
+    ///    by the activity channel (`signals.send`), so the timeline skips full projection.
+    /// 2. Composing assistant tail tool-output updates whose visible text & `displayTexts` are
+    ///    unchanged and all non-media/non-phone/non-screenshot tool metadata/identities match
+    ///    (exact `ChatTimelineChunkView.sameVisibleToolTurn` invariant lifted ahead of SwiftUI).
+    private func tryBypassNonStructuralToolUpdate(messages: [UIMessage]) -> Bool {
+        guard consumerOwner != nil,
+              !messages.isEmpty,
+              trackedMessages.count == messages.count,
+              structuralMessages.count == messages.count,
+              verifiedMetadataEpoch == Self.partMetadataMutationEpoch else {
+            return false
+        }
+
+        // Single-pass pointer scan: require exactly one replaced message.
+        var changedIndex: Int?
+        let exactSingleChange = trackedMessages.withUnsafeBufferPointer { oldBuf in
+            messages.withUnsafeBufferPointer { newBuf in
+                for idx in 0 ..< oldBuf.count where oldBuf[idx] !== newBuf[idx] {
+                    if changedIndex != nil { return false }
+                    changedIndex = idx
+                }
+                return changedIndex != nil
+            }
+        }
+        guard exactSingleChange, let index = changedIndex else { return false }
+
+        let previous = trackedMessages[index]
+        let current = messages[index]
+        guard previous.role == MessageRole.assistant,
+              current.role == MessageRole.assistant,
+              previous.finishedAt == nil,
+              current.finishedAt == nil,
+              previous.annotations.isEmpty,
+              current.annotations.isEmpty else {
+            return false
+        }
+        guard previous.id == current.id else { return false }
+
+        guard let previousFacts = projectionCache.existingPreparedFacts(
+            for: previous,
+            trustingMetadataEpoch: true
+        ) else {
+            return false
+        }
+        let currentID = previousFacts.messageId
+
+        // Reject if either snapshot involves cards, phone groups, or automation screenshot batches.
+        guard previousFacts.isVisibleInTimeline,
+              previousFacts.phoneMembership == .breaking,
+              previousFacts.voiceCallCard == nil,
+              previousFacts.crossDeviceCard == nil,
+              previousFacts.executionCard == nil,
+              previousFacts.botRelayCard == nil else {
+            return false
+        }
+        if case .screenshots = previousFacts.automationScreenshotMembership {
+            return false
+        }
+
+        let currentParts = current.parts
+        let nextIdentity = ChatMessageContentIdentity(
+            current,
+            index: index,
+            bridgedParts: currentParts,
+            reusingFrom: previousFacts.identity,
+            knownMessageId: currentID
+        )
+        let nextDisplayTexts = IOSSubAgentOutputProjection.displayTexts(
+            in: current,
+            cachedParts: currentParts,
+            hasTopLevelTextMetadata: nextIdentity.hasNonNilTopLevelTextMetadata
+        )
+        let nextFacts = NativeTimelineMessageFacts(
+            message: current,
+            identity: nextIdentity,
+            displayTexts: nextDisplayTexts,
+            reusingFrom: previousFacts,
+            computePartTokens: false
+        )
+
+        guard nextFacts.isVisibleInTimeline,
+              nextFacts.assistantSource == previousFacts.assistantSource,
+              nextFacts.phoneMembership == .breaking,
+              nextFacts.voiceCallCard == nil,
+              nextFacts.crossDeviceCard == nil,
+              nextFacts.executionCard == nil,
+              nextFacts.botRelayCard == nil,
+              nextFacts.contentObservesGenerationState == previousFacts.contentObservesGenerationState else {
+            return false
+        }
+        if case .screenshots = nextFacts.automationScreenshotMembership {
+            return false
+        }
+        guard previousFacts.automationScreenshotMembership.isBreaking
+            == nextFacts.automationScreenshotMembership.isBreaking else {
+            return false
+        }
+
+        let canBypass: Bool
+        if previousFacts.isGlobalStatusOnly && nextFacts.isGlobalStatusOnly {
+            // Predicate A: Pure status-only tool update (0-height anchor before & after).
+            // Never hide a changed anchor, a new approval request, or a replacement
+            // phone/screenshot tool just because both messages happen to be zero-height.
+            canBypass = previousFacts.turnToolParts.elementsEqual(nextFacts.turnToolParts) { lhs, rhs in
+                if lhs === rhs { return true }
+                let before = NativeTimelineToolFactsCache.facts(for: lhs)
+                let after = NativeTimelineToolFactsCache.facts(for: rhs)
+                return before.toolCallId == after.toolCallId && before.toolName == after.toolName &&
+                    !before.isPendingApproval && !after.isPendingApproval &&
+                    !before.isPhoneTool && !after.isPhoneTool &&
+                    !before.isAutomationScreenshotTool && !after.isAutomationScreenshotTool &&
+                    before.approvalAndMetadataSignature == after.approvalAndMetadataSignature
+            }
+        } else if index == messages.count - 1,
+                  !previousFacts.isGlobalStatusOnly,
+                  !nextFacts.isGlobalStatusOnly,
+                  lastStructuralTailID == currentID,
+                  (lastStructuralEvent == .toolCallStarted ||
+                   lastStructuralEvent == .toolResultAppended ||
+                   lastStructuralEvent == .assistantStreamDelta),
+                  previousFacts.trailingTurnSignal == .replyText,
+                  nextFacts.trailingTurnSignal == .replyText,
+                  !nextFacts.displayTexts.isEmpty,
+                  previousFacts.displayTexts == nextFacts.displayTexts,
+                  previousFacts.parts.count == nextFacts.parts.count {
+            // Predicate B: Composing assistant tail where visible prose is identical and
+            // only non-media/non-phone/non-screenshot tool payloads updated in place.
+            canBypass = zip(previousFacts.parts, nextFacts.parts).allSatisfy { left, right in
+                if left === right { return true }
+                switch (left, right) {
+                case let (x as UIMessagePart.Text, y as UIMessagePart.Text):
+                    return x.metadata == nil && y.metadata == nil && x.text == y.text
+                case let (x as UIMessagePart.Tool, y as UIMessagePart.Tool):
+                    let first = NativeTimelineToolFactsCache.facts(for: x)
+                    let last = NativeTimelineToolFactsCache.facts(for: y)
+                    return !first.isMediaBearing && !last.isMediaBearing &&
+                        !first.isPhoneTool && !last.isPhoneTool &&
+                        !first.isAutomationScreenshotTool && !last.isAutomationScreenshotTool &&
+                        first.toolCallId == last.toolCallId &&
+                        first.toolName == last.toolName &&
+                        first.outputIsEmpty == last.outputIsEmpty &&
+                        first.approvalAndMetadataSignature == last.approvalAndMetadataSignature
+                default:
+                    return false
+                }
+            }
+        } else {
+            canBypass = false
+        }
+
+        guard canBypass else { return false }
+
+        // A later environment/viewport refresh must read the same receipt as the activity channel.
+        structuralMessages[index] = current
+        projectionCache.replacePreparedFacts(
+            nextFacts,
+            replacing: previous,
+            at: index,
+            in: messages
+        )
+        trackedMessages[index] = current
+        loadedIdentitiesByObjectID.removeValue(forKey: previousFacts.identity.messageObjectID)
+        loadedIdentitiesByObjectID[nextIdentity.messageObjectID] = nextIdentity
+        if index == messages.count - 1 {
+            tailHasBodyText = Self.hasBodyText(parts: currentParts)
+            canBypassNextStreamDelta = Self.canPrepareStreamBypass(for: current, parts: currentParts)
+            lastTailIdentity = canBypassNextStreamDelta ? nextIdentity : nil
+        }
+        #if DEBUG
+        ChatRenderProbe.record("tool-status-fastpath:hit")
+        #endif
         return true
     }
 

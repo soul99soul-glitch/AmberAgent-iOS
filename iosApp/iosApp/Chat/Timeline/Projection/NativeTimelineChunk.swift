@@ -29,6 +29,13 @@ struct NativeTimelineChunk: Identifiable {
         floorDiv(messageIndex + originOffset, 10)
     }
 
+    private static func isIsolatedStreamingEntry(_ entry: NativeTimelineEntry) -> Bool {
+        entry.kind == .message
+            && entry.role == .assistant
+            && !entry.isGlobalStatusOnly
+            && (entry.isStreaming || entry.hasEverStreamed)
+    }
+
     static func group(
         _ entries: [NativeTimelineEntry],
         reusing previousChunks: [Self]? = nil,
@@ -36,15 +43,28 @@ struct NativeTimelineChunk: Identifiable {
     ) -> [Self] {
         var groups: [(id: String, blockIndex: Int?, entries: [NativeTimelineEntry])] = []
         var previousMessageBlock: (id: String, blockIndex: Int)?
+        var blockEnteredStreamTail: Set<Int> = []
         for entry in entries {
             let blockID: String
             let blockIndex: Int?
             if let index = entry.index {
                 let b = Self.blockIndex(for: index, originOffset: originOffset)
-                blockID = "chunk-\(b)"
                 blockIndex = b
-                previousMessageBlock = (blockID, b)
+                if Self.isIsolatedStreamingEntry(entry) || blockEnteredStreamTail.contains(b) {
+                    // Split a 10-message block at most once at its first streamed assistant
+                    // reply into `"chunk-\(b)"` (preceding settled/tool entries) and
+                    // `"stream-tail-\(b)"` (live tail). This isolates streaming invalidation
+                    // from sibling history/tool rows while preserving chunk identity across
+                    // completion/next-send and keeping `activeChunks` count O(1) across turns.
+                    blockEnteredStreamTail.insert(b)
+                    blockID = "stream-tail-\(b)"
+                    previousMessageBlock = (blockID, b)
+                } else {
+                    blockID = "chunk-\(b)"
+                    previousMessageBlock = (blockID, b)
+                }
             } else if entry.kind == .contextMarker, let previousMessageBlock,
+                      // A marker cannot split one stream-tail ID into two sibling groups.
                       groups.last?.id == previousMessageBlock.id {
                 blockID = previousMessageBlock.id
                 blockIndex = previousMessageBlock.blockIndex
@@ -86,6 +106,10 @@ struct NativeTimelineChunk: Identifiable {
                 if entry.crossDeviceCard?.kind == .result { hasResultCard = true }
                 hash.combine(entry.id); hash.combine(entry.renderDigest)
                 layoutHash.combine(entry.id); layoutHash.combine(entry.renderDigest?.layout)
+                if entry.assistantTurn != nil {
+                    hash.combine(entry.baseRenderDigest)
+                    layoutHash.combine(entry.baseRenderDigest?.layout)
+                }
                 hash.combine(entry.renderToken); hash.combine(String(describing: entry.kind))
                 layoutHash.combine(entry.renderToken); layoutHash.combine(String(describing: entry.kind))
                 if entry.isGenerating && entry.isLastMessage {
@@ -149,6 +173,7 @@ struct NativeTimelineChunk: Identifiable {
             let b = rhs[index]
             if a.id != b.id ||
                 a.renderDigest != b.renderDigest ||
+                a.baseRenderDigest != b.baseRenderDigest ||
                 a.renderToken != b.renderToken ||
                 a.kind != b.kind ||
                 a.isLastMessage != b.isLastMessage ||
@@ -181,18 +206,30 @@ struct NativeTimelineChunk: Identifiable {
 struct NativeTimelineDelegatedPlacement {
     var leading: [UnifiedDelegatedTimelineRow] = []
     var afterEntry: [String: [UnifiedDelegatedTimelineRow]] = [:]
+    private(set) var approvalIDs = Set<String>()
 
-    init(entries: [NativeTimelineEntry], sortedRows: [UnifiedDelegatedTimelineRow], after hiddenThrough: Date?) {
+    init(entries: [NativeTimelineEntry], sortedRows: [UnifiedDelegatedTimelineRow],
+         after hiddenThrough: Date?, startingAt pageStart: Date? = nil) {
         guard !sortedRows.isEmpty else { return }
-        var remaining = sortedRows[...]
-        if let hiddenThrough {
-            remaining = remaining.drop { ($0.date ?? .distantPast) <= hiddenThrough }
-        }
         var preceding: String?
         func place(_ rows: ArraySlice<UnifiedDelegatedTimelineRow>) {
             guard !rows.isEmpty else { return }
+            // Only turns actually placed on this page replace a standalone banner.
+            for case let .turn(run, _, _) in rows {
+                if let approval = run.pendingApproval { approvalIDs.insert(approval.id) }
+            }
             if let preceding { afterEntry[preceding, default: []].append(contentsOf: rows) }
             else { leading.append(contentsOf: rows) }
+        }
+        var remaining = sortedRows[...]
+        // The previous hidden message is exclusive. The first loaded message is inclusive.
+        if let boundary = hiddenThrough ?? pageStart {
+            while let row = remaining.first {
+                let date = row.date ?? .distantPast
+                guard date < boundary || (hiddenThrough != nil && date == boundary) else { break }
+                if row.date == nil && row.requiresLivePlacement { place(remaining.prefix(1)) }
+                remaining = remaining.dropFirst()
+            }
         }
         for entry in entries {
             if let message = entry.message {

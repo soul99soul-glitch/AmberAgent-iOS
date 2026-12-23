@@ -123,18 +123,51 @@ final class ChatConversationRunState {
     var toolExposureBridge: IosToolExposureBridge?
     var agentFocusRequest: Bool?
     @ObservationIgnored var queuedDraft: (runID: String, text: String)?
-    var inputText = "" {
-        didSet {
-            if oldValue != inputText { queuedDraft = nil }
-            let nextHasDraft = !inputText.isEmpty
-            if nextHasDraft != hasDraftText {
-                hasDraftText = nextHasDraft
-            }
+    @ObservationIgnored private var _inputText = ""
+    var inputText: String {
+        get {
+            access(keyPath: \.inputText)
+            return _inputText
         }
+        set {
+            applyInputText(newValue, isExternalWrite: true)
+        }
+    }
+    /// 无 `@Observable` 依赖登记的只读草稿入口，供编辑器同步与事件路径读取。
+    var untrackedInputText: String {
+        _inputText
     }
     /// Narrow boolean signal that only notifies observers on empty <-> non-empty transitions,
     /// avoiding per-keystroke invalidations in views that only care whether a draft exists.
     private(set) var hasDraftText = false
+    /// Narrow boolean signal that only notifies observers on blank/whitespace <-> non-blank transitions.
+    private(set) var hasTrimmedDraftText = false
+    /// Incremented only on programmatic / external writes to `inputText` (never on user editor keystrokes),
+    /// allowing `ComposerInputTextView` to stay synced without subscribing its container to every keystroke.
+    private(set) var externalDraftRevision: UInt64 = 0
+
+    func updateInputTextFromEditor(_ newValue: String) {
+        applyInputText(newValue, isExternalWrite: false)
+    }
+
+    private func applyInputText(_ newValue: String, isExternalWrite: Bool) {
+        guard _inputText != newValue else { return }
+        withMutation(keyPath: \.inputText) {
+            _inputText = newValue
+            queuedDraft = nil
+        }
+        let nextHasDraft = !newValue.isEmpty
+        if nextHasDraft != hasDraftText {
+            hasDraftText = nextHasDraft
+        }
+        let nextHasTrimmed = newValue.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil
+        if nextHasTrimmed != hasTrimmedDraftText {
+            hasTrimmedDraftText = nextHasTrimmed
+        }
+        if isExternalWrite {
+            externalDraftRevision &+= 1
+        }
+    }
     var generationConfiguration: (provider: ProviderSetting, params: TextGenerationParams, dynamicSnapshot: IOSDynamicToolCatalogSnapshot?)?
     @ObservationIgnored private var lastMemoryUsageRunId: String?
     @ObservationIgnored private var lastMarkedMemoryIds: Set<Int32> = []

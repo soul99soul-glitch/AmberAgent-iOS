@@ -282,4 +282,36 @@ final class ConversationActivityCenterTests: XCTestCase {
         }
         XCTAssertTrue(center.notices.isEmpty)
     }
+
+    func testSameConversationCurrentRevisionDoesNotRetriggerObservation() async throws {
+        let otherID = try await conversation("后台会话", messages: [IOSChatForegroundFixtures.assistantText("后台完成")])
+        let currentID = try XCTUnwrap(store.currentConversation?.id)
+        center.start()
+        try await Task.sleep(for: .milliseconds(50))
+
+        let baselineTriggers = center.storeObservationTriggerCountForTesting
+        // Switching to a different conversation must still notify the center.
+        await store.selectConversation(id: otherID)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertGreaterThan(center.storeObservationTriggerCountForTesting, baselineTriggers)
+
+        // Return to currentID and confirm backgroundContentRevision still triggers observation.
+        await store.selectConversation(id: currentID)
+        try await Task.sleep(for: .milliseconds(50))
+
+        await center.reconcile([event(otherID, "completed")])
+        XCTAssertEqual(center.notices.first?.conversationId, otherID.toHexDashString())
+
+        // Purely mutating currentRevision (same conversation without switching) must NOT fire
+        // observation when conversationSwitchedRevision/backgroundContentRevision/summariesRevision do not change.
+        let beforeCurrentBump = center.storeObservationTriggerCountForTesting
+        let revBefore = store.currentRevision
+        store.setCurrent(store.currentConversation)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertGreaterThan(store.currentRevision, revBefore)
+        XCTAssertEqual(center.storeObservationTriggerCountForTesting, beforeCurrentBump)
+        await store.selectConversation(id: otherID)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(center.notices.isEmpty)
+    }
 }

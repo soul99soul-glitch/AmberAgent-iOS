@@ -67,7 +67,11 @@ final class ConversationActivityCenter {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var needsRunRefresh = false
     @ObservationIgnored private var needsStoreRefresh = false
+    @ObservationIgnored private var lastObservedSwitchedRevision: Int?
     @ObservationIgnored private var started = false
+    #if DEBUG
+    @ObservationIgnored var storeObservationTriggerCountForTesting = 0
+    #endif
 
     init(
         conversationStore: IOSConversationStore,
@@ -93,16 +97,23 @@ final class ConversationActivityCenter {
     }
 
     private func observeConversationStore() {
-        conversationDidChange()
+        let switchedRevision = conversationStore.conversationSwitchedRevision
+        if lastObservedSwitchedRevision != switchedRevision {
+            lastObservedSwitchedRevision = switchedRevision
+            conversationDidChange()
+        }
         withObservationTracking {
             _ = conversationStore.conversationSwitchedRevision
-            _ = conversationStore.currentRevision
             _ = conversationStore.backgroundContentRevision
-            _ = conversationStore.allSummaries
+            _ = conversationStore.summariesRevision
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.observeConversationStore()
-                self?.requestStoreRefresh()
+                guard let self else { return }
+                #if DEBUG
+                self.storeObservationTriggerCountForTesting += 1
+                #endif
+                self.observeConversationStore()
+                self.requestStoreRefresh()
             }
         }
     }
@@ -148,6 +159,7 @@ final class ConversationActivityCenter {
     }
 
     private func requestStoreRefresh() {
+        guard !latestEventsByConversationId.isEmpty || !workingNotices.isEmpty else { return }
         needsStoreRefresh = true
         requestRecompute()
     }

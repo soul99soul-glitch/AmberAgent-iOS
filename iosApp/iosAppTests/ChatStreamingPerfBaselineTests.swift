@@ -120,6 +120,206 @@ final class ChatStreamingPerfBaselineTests: XCTestCase {
         XCTAssertLessThan(table24, 200)
     }
 
+    /// Track A 专项分层基准：
+    /// 1) 独立 `ChatStreamingBlockMarkdownView`（24KB 含 38 张表 + 60 轮尾块追加）
+    /// 2) 独立 `TableView` / `MarkdownTableUIView`（80 行大表逐行增至 120 行）
+    /// 3) `ChatStreamingMarkdownBlockParser.parseIncremental` vs 全量 `blocks(in:)`
+    func testPerf_trackA_tableAndBlockPrefixIsolation() throws {
+        // 1. Standalone ChatStreamingBlockMarkdownView (24KB with 38 tables + 60 tail deltas)
+        let base24KB = Self.longMarkdown(targetUTF16: 24_000)
+        let blockModel = StreamModel()
+        blockModel.markdown = base24KB
+        let config = SwiftStreamingMarkdown.MarkdownRenderConfig.default
+            .withShouldAnimateText(value: true)
+            .withCoalescesAdjacentTextBlocks(value: true)
+
+        struct BlockOnlyHarness: View {
+            @ObservedObject var model: StreamModel
+            let config: SwiftStreamingMarkdown.MarkdownRenderConfig
+            var body: some View {
+                ScrollView {
+                    ChatStreamingBlockMarkdownView(
+                        text: model.markdown,
+                        config: config,
+                        liveStreaming: true,
+                        renderCacheNamespace: "track-a-block-only"
+                    )
+                    .padding(.horizontal, 16)
+                }
+                .frame(width: 393, height: 852)
+            }
+        }
+
+        let blockHost = UIHostingController(rootView: BlockOnlyHarness(model: blockModel, config: config))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let blockWindow = UIWindow(windowScene: scene)
+        blockWindow.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        blockWindow.rootViewController = blockHost
+        blockWindow.makeKeyAndVisible()
+        blockWindow.layoutIfNeeded()
+        pump(seconds: 1.5)
+
+        MarkdownTablePerfProbe.reset()
+        ChatFrozenPrefixPerfProbe.reset()
+        let blockDeltas = 60
+        let blockStart = Self.mainThreadCPUNanos()
+        for _ in 0..<blockDeltas {
+            blockModel.markdown += "接着上一句继续补充:机制层的所有权在任一时刻只能有一个写入者,"
+            pump(seconds: 0.03)
+        }
+        pump(seconds: 0.4)
+        let blockElapsedMs = Double(Self.mainThreadCPUNanos() - blockStart) / 1_000_000
+        let blockPerDeltaMs = blockElapsedMs / Double(blockDeltas)
+        print(String(
+            format: "[PERF-TRACK-A] blockMarkdown24KB deltas=%d total=%.1fms per-delta=%.2fms | listBody=%d prefixBody=%d tableFull=%d",
+            blockDeltas, blockElapsedMs, blockPerDeltaMs,
+            ChatFrozenPrefixPerfProbe.listBodyCount,
+            ChatFrozenPrefixPerfProbe.prefixBodyCount,
+            MarkdownTablePerfProbe.fullApplyCount
+        ))
+        blockWindow.isHidden = true
+        blockWindow.rootViewController = nil
+
+        XCTAssertEqual(ChatFrozenPrefixPerfProbe.listBodyCount, 0, "尾块追加期间外层块列表容器必须 0 次重求值")
+        XCTAssertEqual(ChatFrozenPrefixPerfProbe.prefixBodyCount, 0, "冻结前缀块在尾块追加期间必须 0 次重求值")
+        XCTAssertEqual(MarkdownTablePerfProbe.fullApplyCount, 0, "历史 38 张表格在尾块追加期间必须 0 次重测")
+
+        // 1b. Tail-only baseline (0 frozen prefix blocks, identical 60 tail deltas) to isolate
+        // frozen-prefix overhead vs single trailing block cost.
+        let tailOnlyBase = """
+        ```swift
+        func follow(_ geometry: Geometry) {
+            guard mode == .followingBottom else { return }
+            anchor(.bottom)
+        }
+        ```
+
+        > 引用:读代码只产生嫌疑,运行时证据才能定罪。参数需要魔法数才收敛,说明坐标系已经错了。
+
+        """
+        let tailOnlyModel = StreamModel()
+        tailOnlyModel.markdown = tailOnlyBase
+        let tailHost = UIHostingController(rootView: BlockOnlyHarness(model: tailOnlyModel, config: config))
+        let tailWindow = UIWindow(windowScene: scene)
+        tailWindow.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        tailWindow.rootViewController = tailHost
+        tailWindow.makeKeyAndVisible()
+        tailWindow.layoutIfNeeded()
+        pump(seconds: 0.8)
+        let tailOnlyStart = Self.mainThreadCPUNanos()
+        for _ in 0..<blockDeltas {
+            tailOnlyModel.markdown += "接着上一句继续补充:机制层的所有权在任一时刻只能有一个写入者,"
+            pump(seconds: 0.03)
+        }
+        pump(seconds: 0.4)
+        let tailOnlyPerDeltaMs = Double(Self.mainThreadCPUNanos() - tailOnlyStart) / 1_000_000 / Double(blockDeltas)
+        let prefixOverheadPerDeltaMs = max(0, blockPerDeltaMs - tailOnlyPerDeltaMs)
+        print(String(
+            format: "[PERF-TRACK-A] tailOnly=%.2fms/delta vs with76FrozenBlocks=%.2fms/delta -> 76BlockPrefixOverhead=%.2fms/delta",
+            tailOnlyPerDeltaMs, blockPerDeltaMs, prefixOverheadPerDeltaMs
+        ))
+        tailWindow.isHidden = true
+        tailWindow.rootViewController = nil
+        XCTAssertLessThan(prefixOverheadPerDeltaMs, 10.0, "76 块冻结前缀（含 38 张表）对每 delta 的额外开销应保持低位")
+
+        // 2. Standalone 80 -> 120 row growing MarkdownTableUIView CPU cost per appended row
+        let tableStream = TableGrowthModel()
+        let headers = ["序号", "流式表格内容", "状态"].map {
+            NSMutableAttributedString(string: $0, attributes: [.font: config.tableStyle.textFonts.bold ?? config.tableStyle.textFonts.normal])
+        }
+        var initialRows: [[RowContent]] = []
+        initialRows.reserveCapacity(120)
+        for i in 0..<80 {
+            initialRows.append([
+                RowContent(NSMutableAttributedString(string: "\(i)", attributes: [.font: config.tableStyle.textFonts.normal])),
+                RowContent(NSMutableAttributedString(string: "已稳定的长表格内容，用于验证追加行时主线程的增量测量成本", attributes: [.font: config.tableStyle.textFonts.normal])),
+                RowContent(NSMutableAttributedString(string: "stable", attributes: [.font: config.tableStyle.textFonts.normal]))
+            ])
+        }
+        tableStream.headings = headers.map { AttributedString($0) }
+        tableStream.rows = initialRows
+
+        struct GrowingTableHarness: View {
+            @ObservedObject var model: TableGrowthModel
+            let config: SwiftStreamingMarkdown.MarkdownRenderConfig
+            var body: some View {
+                TableView(headings: model.headings, rows: model.rows)
+                    .environment(\.markdownConfig, config)
+                    .environment(\.markdownUsesLayerBackedTableAnimation, true)
+                    .frame(width: 361)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            }
+        }
+
+        let tableHost = UIHostingController(rootView: GrowingTableHarness(model: tableStream, config: config))
+        let tableWindow = UIWindow(windowScene: scene)
+        tableWindow.frame = CGRect(x: 0, y: 0, width: 393, height: 4000)
+        tableWindow.rootViewController = tableHost
+        tableWindow.makeKeyAndVisible()
+        tableWindow.layoutIfNeeded()
+        pump(seconds: 0.2)
+
+        let appendRows = 40
+        let tableStart = Self.mainThreadCPUNanos()
+        for i in 80..<(80 + appendRows) {
+            tableStream.rows.append([
+                RowContent(NSMutableAttributedString(string: "\(i)", attributes: [.font: config.tableStyle.textFonts.normal])),
+                RowContent(NSMutableAttributedString(string: "新追加的第 \(i) 行流式表格内容，保留完整行级扫光入场动画与网格线", attributes: [.font: config.tableStyle.textFonts.normal])),
+                RowContent(NSMutableAttributedString(string: "live", attributes: [.font: config.tableStyle.textFonts.normal]))
+            ])
+            tableHost.view.setNeedsLayout()
+            tableHost.view.layoutIfNeeded()
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.002))
+        }
+        let tableTotalMs = Double(Self.mainThreadCPUNanos() - tableStart) / 1_000_000
+        let tablePerRowMs = tableTotalMs / Double(appendRows)
+        print(String(
+            format: "[PERF-TRACK-A] growingTable80to120 appends=%d total=%.2fms per-row=%.3fms",
+            appendRows, tableTotalMs, tablePerRowMs
+        ))
+        tableWindow.isHidden = true
+        tableWindow.rootViewController = nil
+        XCTAssertLessThan(tablePerRowMs, 4.0, "80→120 行原生 UIKit 表格单行增量追加应低于 4ms/row")
+
+        // 3. Incremental vs full BlockParser on 24KB + growing 80-row trailing table
+        var growingTableDoc = base24KB + "\n| 序号 | 指标 | 状态 |\n| --- | --- | --- |\n"
+        var steps: [String] = []
+        steps.reserveCapacity(80)
+        for row in 0..<80 {
+            growingTableDoc += "| \(row) | 增量分块解析校验第 \(row) 行内容 | ok |\n"
+            steps.append(growingTableDoc)
+        }
+        let fullParseStart = Self.mainThreadCPUNanos()
+        var fullFinalBlocks: [ChatStreamingMarkdownBlock] = []
+        for step in steps {
+            fullFinalBlocks = ChatStreamingMarkdownBlockParser.blocks(
+                in: step,
+                includeTrailingPartialTableRow: false
+            )
+        }
+        let fullParseMs = Double(Self.mainThreadCPUNanos() - fullParseStart) / 1_000_000
+
+        let incParseStart = Self.mainThreadCPUNanos()
+        let incOutputs = ChatStreamingMarkdownBlockParserTestSupport.incrementalBlocksSequence(
+            steps: steps,
+            includeTrailingPartialTableRow: false
+        )
+        let incParseMs = Double(Self.mainThreadCPUNanos() - incParseStart) / 1_000_000
+        let parserSpeedup = fullParseMs / max(0.01, incParseMs)
+        print(String(
+            format: "[PERF-TRACK-A] blockParser80Rows full=%.2fms incremental=%.2fms speedup=%.1fx",
+            fullParseMs, incParseMs, parserSpeedup
+        ))
+        XCTAssertEqual(incOutputs.last, fullFinalBlocks, "增量分块解析最终输出必须与全量解析 100% 字节等价")
+        XCTAssertGreaterThan(parserSpeedup, 5.0, "80 行尾部增长表格增量分块解析应显著快于全量重扫")
+    }
+
+    private final class TableGrowthModel: ObservableObject {
+        @Published var headings: [AttributedString] = []
+        @Published var rows: [[RowContent]] = []
+    }
+
     // MARK: - Wave 5 轨 3：8,000 字 / 200 行分段与实时流式对比基准
 
     private static func eightThousandChar200LineMarkdown() -> String {
@@ -345,6 +545,8 @@ final class ChatStreamingPerfBaselineTests: XCTestCase {
         // 预热:让初始解析/布局完成,不计入测量。
         pump(seconds: 2.0)
 
+        MarkdownTablePerfProbe.reset()
+        ChatFrozenPrefixPerfProbe.reset()
         let deltas = 60
         let start = Self.mainThreadCPUNanos()
         for _ in 0..<deltas {
@@ -357,8 +559,14 @@ final class ChatStreamingPerfBaselineTests: XCTestCase {
 
         let perDeltaMs = Double(elapsed) / Double(deltas) / 1_000_000
         print(String(
-            format: "[PERF] endToEnd[tables24KB] deltas=%d mainThreadTotal=%.0fms per-delta=%.2fms",
-            deltas, Double(elapsed) / 1_000_000, perDeltaMs
+            format: "[PERF] endToEnd[tables24KB] deltas=%d mainThreadTotal=%.0fms per-delta=%.2fms | listBody=%d prefixBody=%d cacheHit=%d cacheMiss=%d tableFast=%d tableFull=%d",
+            deltas, Double(elapsed) / 1_000_000, perDeltaMs,
+            ChatFrozenPrefixPerfProbe.listBodyCount,
+            ChatFrozenPrefixPerfProbe.prefixBodyCount,
+            ChatFrozenPrefixPerfProbe.sizeCacheHits,
+            ChatFrozenPrefixPerfProbe.sizeCacheMisses,
+            MarkdownTablePerfProbe.fastExitCount,
+            MarkdownTablePerfProbe.fullApplyCount
         ))
         window.isHidden = true
         window.rootViewController = nil

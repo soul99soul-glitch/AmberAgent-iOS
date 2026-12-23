@@ -1079,8 +1079,11 @@ final class ChatViewModel {
 
     /// One derived contract shared by the composer and the send action.
     func composerSendBlockReason(for text: String) -> ChatComposerSendBlockReason? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !pendingImages.isEmpty || !pendingMedia.isEmpty || pendingSelectedFilePreview != nil else {
+        composerSendBlockReason(hasTrimmedText: text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil)
+    }
+
+    func composerSendBlockReason(hasTrimmedText: Bool) -> ChatComposerSendBlockReason? {
+        guard hasTrimmedText || !pendingImages.isEmpty || !pendingMedia.isEmpty || pendingSelectedFilePreview != nil else {
             return .emptyInput
         }
         // P1-e: 编排子线程只读（存在 thread_edge 即拦截，含生成中/已取消/已完成；

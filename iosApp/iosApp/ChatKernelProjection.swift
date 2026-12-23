@@ -50,14 +50,44 @@ final class ChatKernelProjection {
         self.bindings = bindings
     }
 
+    private struct UncheckedSendableMessages: @unchecked Sendable {
+        let messages: [UIMessage]
+    }
+
+    /// Background pre-warm entry point: precomputes immutable tool `Facts` (media detection,
+    /// GenUI/screenshot checks, part hashes, and turn group hashes) off the main thread before
+    /// hopping onto `@MainActor` to publish tool results.
+    nonisolated static func warmToolFacts(in messages: [UIMessage]) {
+        NativeTimelineToolFactsCache.warm(messages)
+    }
+
+    nonisolated static func warmToolFacts(in message: UIMessage) {
+        NativeTimelineToolFactsCache.warm(message: message)
+    }
+
+    private var warmTask: Task<Void, Never>?
+
+    deinit { warmTask?.cancel() }
+
+    private func prewarm(_ messages: [UIMessage]) {
+        warmTask?.cancel()
+        let box = UncheckedSendableMessages(messages: messages)
+        warmTask = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return }
+            NativeTimelineToolFactsCache.warm(box.messages)
+        }
+    }
+
     func publishAuthoritativeMessages(_ messages: [UIMessage]) {
         provisionalAssistant = nil
+        prewarm(Array(messages.suffix(4)))
         bindings.setMessages(messages)
         bindings.bumpMessageRevision(.toolResultAppended, 1)
     }
 
     func publishClosedAssistantMessages(_ messages: [UIMessage]) {
         provisionalAssistant = nil
+        prewarm(Array(messages.suffix(1)))
         bindings.setMessages(messages)
         bindings.bumpMessageRevision(.assistantStreamClosed, 1)
     }

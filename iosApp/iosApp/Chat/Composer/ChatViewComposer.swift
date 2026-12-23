@@ -50,8 +50,14 @@ extension ChatView {
             webMountApprovalTransition: webMountApprovalTransition,
             ishApprovalTransition: ishApprovalTransition,
             ishApprovalVisibilityAnimation: ishApprovalVisibilityAnimation,
-            gateHighlightRequest: $composerState.gateHighlightRequest,
-            siteMemoryApprovalMinimumHeights: $composerState.siteMemoryApprovalMinimumHeights
+            gateHighlightRequest: Binding(
+                get: { composerState.gateHighlightRequest },
+                set: { composerState.gateHighlightRequest = $0 }
+            ),
+            siteMemoryApprovalMinimumHeights: Binding(
+                get: { composerState.siteMemoryApprovalMinimumHeights },
+                set: { composerState.siteMemoryApprovalMinimumHeights = $0 }
+            )
         )
     }
 
@@ -852,7 +858,7 @@ extension ChatView {
     var effectiveCloudDialogueTarget: ChatComposerLocalState.CloudDialogueComposerTarget? {
         guard isCloudMainDialogueActive else { return nil }
         return Self.resolvedCloudDialogueTarget(
-            composerState: composerState,
+            composerState: composerState.localStateSnapshot,
             store: MacGatewayStore.shared
         )
     }
@@ -913,7 +919,11 @@ extension ChatView {
             return ComposerDestination(role: .cloud, workItemId: effectiveCloudDialogueTargetWorkItemId)
         }
         guard activeSpecialistBot == nil else { return ComposerDestination(role: nil, workItemId: nil) }
-        return .unified(target: effectiveExecutionTarget, state: composerState, hasMacConnection: MacGatewayStore.shared.hasMacConnection)
+        return .unified(
+            target: effectiveExecutionTarget,
+            state: composerState.localStateSnapshot,
+            hasMacConnection: MacGatewayStore.shared.hasMacConnection
+        )
     }
 
     var activeUnifiedDelegationRole: MacGatewayEndpointRole? {
@@ -1536,7 +1546,7 @@ extension ChatView {
         guard let targetWorkItemId = Self.cloudComposerStopTargetWorkItemId(
             hasTrimmedInput: hasTrimmedInput,
             isSubmittingCloudDialogue: composerState.isSubmittingCloudDialogue,
-            composerState: composerState,
+            composerState: composerState.localStateSnapshot,
             store: store
         ) else {
             return
@@ -2035,15 +2045,20 @@ private struct ChatComposerInputDockRow: View {
     @State private var composerInputHeight: CGFloat = 40
 
     var body: some View {
-        @Bindable var bindableViewModel = viewModel
-        let currentInputText = viewModel.inputText
-        let trimmedNonEmpty = !currentInputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let _ = ChatRenderProbe.record("composer-dock-row")
+        let runState = viewModel.currentRun.state
+        let hasDraftText = runState.hasDraftText
+        let trimmedNonEmpty = runState.hasTrimmedDraftText
+        let externalDraftToken = ComposerExternalDraftToken(
+            runStateID: ObjectIdentifier(runState),
+            revision: runState.externalDraftRevision
+        )
         let hasPendingAttachments = !viewModel.pendingImages.isEmpty || !viewModel.pendingMedia.isEmpty || viewModel.pendingSelectedFilePreview != nil
         let hasSendableContent = trimmedNonEmpty || hasPendingAttachments
         let _ = sharedSettings.revision
         let isSendEnabled = isRemoteSendTarget
             ? (hasSendableContent && !viewModel.isAttachingSelectedFile && !isSubmittingCloudDialogue)
-            : (viewModel.composerSendBlockReason(for: currentInputText) == nil)
+            : (viewModel.composerSendBlockReason(hasTrimmedText: trimmedNonEmpty) == nil)
         let isStopMode = ChatView.resolvedComposerStopMode(
             isCloudMainDialogueActive: isCloudMainDialogueActive,
             isRemoteSendTarget: isRemoteSendTarget,
@@ -2071,7 +2086,14 @@ private struct ChatComposerInputDockRow: View {
 
                 ZStack(alignment: .leading) {
                     ComposerInputTextView(
-                        text: $bindableViewModel.inputText,
+                        externalDraftToken: externalDraftToken,
+                        readDraft: { runState.untrackedInputText },
+                        writeDraft: { newValue in
+                            guard viewModel.currentRun.state === runState,
+                                  runState.externalDraftRevision == externalDraftToken.revision else { return }
+                            runState.updateInputTextFromEditor(newValue)
+                            viewModel.suggestionDraftChanged(newValue)
+                        },
                         height: $composerInputHeight,
                         isFocused: $isInputFocused,
                         isEnabled: !hasPendingComposerGate
@@ -2083,7 +2105,7 @@ private struct ChatComposerInputDockRow: View {
                     )
                     .frame(height: composerInputHeight)
 
-                    if currentInputText.isEmpty {
+                    if !hasDraftText {
                         ComposerPlaceholderText(text: inputPlaceholder)
                     }
                 }

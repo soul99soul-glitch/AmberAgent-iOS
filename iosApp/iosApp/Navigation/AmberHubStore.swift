@@ -1008,7 +1008,7 @@ enum AmberUnifiedTaskBuilder {
                 return latestResultEventByWorkItemId?[workItemId]
             }
 
-            for (key, progress) in slot.cloudDialogueProgressByWorkItem {
+            for (key, progress) in slot.visibleCloudDialogueProgress {
                 let workItemId = progress.workItemId.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.hasPrefix("topic:"), !workItemId.isEmpty, !workItemId.hasPrefix("topic:") else { continue }
                 guard !excludingExternalIds.contains("\(idPrefix):\(workItemId)") else { continue }
@@ -1291,10 +1291,11 @@ enum AmberUnifiedTaskBuilder {
             let slotOriginLabel = isMacSlot ? "Mac 对话" : "云端对话"
             let idPrefix = isMacSlot ? "mac-dialogue" : "cloud-dialogue"
             let gatewayScope = slot.connection?.gatewayId ?? (isMacSlot ? "mac-unpaired" : "unpaired")
-            guard !slot.cloudDialogueProgressByWorkItem.isEmpty else { continue }
+            let progressItems = slot.visibleCloudDialogueProgress
+            guard !progressItems.isEmpty else { continue }
             let eventIndex = CloudDialogueEventIndex(events: slot.cloudDialogueEvents)
-            for key in slot.cloudDialogueProgressByWorkItem.keys.sorted() {
-                guard let progress = slot.cloudDialogueProgressByWorkItem[key] else { continue }
+            for key in progressItems.keys.sorted() {
+                guard let progress = progressItems[key] else { continue }
                 let workItemId = progress.workItemId.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !key.hasPrefix("topic:"), !workItemId.isEmpty, !workItemId.hasPrefix("topic:") else { continue }
                 guard seenIdentities.insert("\(slot.endpointRole.rawValue)-work:\(gatewayScope):\(workItemId)").inserted else { continue }

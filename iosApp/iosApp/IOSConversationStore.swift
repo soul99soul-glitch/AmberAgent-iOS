@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 @preconcurrency import Shared
 
 // MARK: - IOSUserVisibleError
@@ -302,6 +303,13 @@ final class IOSConversationStore {
     private let listPreviewsFileURL: URL
     private let listIconsFileURL: URL
     private let latestImageGenerationFileURL: URL
+    @ObservationIgnored private let listPreviewsSnapshotFile: DebouncedSnapshotFile?
+    @ObservationIgnored private let listIconsSnapshotFile: DebouncedSnapshotFile?
+    @ObservationIgnored private let latestImageGenerationSnapshotFile: DebouncedSnapshotFile?
+    @ObservationIgnored private var hasPendingListPreviewsWrite = false
+    @ObservationIgnored private var hasPendingListIconsWrite = false
+    @ObservationIgnored private var hasPendingLatestImageGenWrite = false
+    @ObservationIgnored nonisolated(unsafe) private var auxiliaryBackgroundObserver: NSObjectProtocol?
     @ObservationIgnored private var latestImageGenerationStore = IOSLatestImageGenerationStoreState()
     @ObservationIgnored private var metadataHydrationTask: Task<Void, Never>?
     @ObservationIgnored private var dirtyListPreviewKeys: Set<String> = []
@@ -336,7 +344,8 @@ final class IOSConversationStore {
         baseDirectory: URL? = nil,
         subagentConversationIDsProvider: (() async throws -> Set<String>)? = nil,
         threadEdgeDaoProvider: (() -> ThreadEdgeDao)? = nil,
-        lazyBlobHydration: Bool? = nil
+        lazyBlobHydration: Bool? = nil,
+        asyncAuxiliaryPersistence: Bool? = nil
     ) {
         // Documents/conversations/ —— iOS Documents 目录会被 iTunes 文件共享暴露，
         // 第一版可接受（便于调试）；后续如要隐藏可换 Application Support。
@@ -377,6 +386,23 @@ final class IOSConversationStore {
         self.listPreviewsFileURL = previewsURL
         self.listIconsFileURL = iconsURL
         self.latestImageGenerationFileURL = latestImageGenURL
+        // App storage has a lifecycle flush. Isolated stores may be reopened immediately by their owner.
+        let useAsyncAuxiliary = asyncAuxiliaryPersistence ?? (baseDirectory == nil)
+        if useAsyncAuxiliary {
+            let previewsFile = DebouncedSnapshotFile(url: previewsURL)
+            previewsFile.delay = .milliseconds(300)
+            let iconsFile = DebouncedSnapshotFile(url: iconsURL)
+            iconsFile.delay = .milliseconds(300)
+            let latestImageFile = DebouncedSnapshotFile(url: latestImageGenURL)
+            latestImageFile.delay = .milliseconds(300)
+            self.listPreviewsSnapshotFile = previewsFile
+            self.listIconsSnapshotFile = iconsFile
+            self.latestImageGenerationSnapshotFile = latestImageFile
+        } else {
+            self.listPreviewsSnapshotFile = nil
+            self.listIconsSnapshotFile = nil
+            self.latestImageGenerationSnapshotFile = nil
+        }
         let edgeDao: (() -> ThreadEdgeDao)? = threadEdgeDaoProvider
             ?? (baseDirectory == nil ? { IosDatabaseFactory.shared.createDatabase().threadEdgeDao() } : nil)
         self.threadEdgeDaoProvider = edgeDao
@@ -406,6 +432,75 @@ final class IOSConversationStore {
         }
         if let error = intelligentUIStateStore.storageError {
             publishIOError(operation: "读取任务卡草稿", detail: error)
+        }
+        if useAsyncAuxiliary {
+            auxiliaryBackgroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.flushPendingAuxiliaryWritesSync()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = auxiliaryBackgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    func flushAuxiliarySnapshots() async {
+        await metadataHydrationTask?.value
+        if let task = listPreviewsSnapshotFile?.pending {
+            await task.value
+        }
+        if let task = listIconsSnapshotFile?.pending {
+            await task.value
+        }
+        if let task = latestImageGenerationSnapshotFile?.pending {
+            await task.value
+        }
+    }
+
+    func flushPendingAuxiliaryWritesSync() {
+        if hasPendingListPreviewsWrite, let snapshotFile = listPreviewsSnapshotFile {
+            snapshotFile.cancel()
+            hasPendingListPreviewsWrite = false
+            do {
+                try DebouncedSnapshotFile.write(
+                    try JSONEncoder().encode(listPreviewsByConversationId),
+                    to: listPreviewsFileURL
+                )
+            } catch {
+                publishIOError(operation: "保存会话预览", detail: "\(error)")
+            }
+        }
+        if hasPendingListIconsWrite, let snapshotFile = listIconsSnapshotFile {
+            snapshotFile.cancel()
+            hasPendingListIconsWrite = false
+            do {
+                try DebouncedSnapshotFile.write(
+                    try JSONEncoder().encode(listIconsByConversationId),
+                    to: listIconsFileURL
+                )
+            } catch {
+                publishIOError(operation: "保存会话图标", detail: "\(error)")
+            }
+        }
+        if hasPendingLatestImageGenWrite, let snapshotFile = latestImageGenerationSnapshotFile {
+            snapshotFile.cancel()
+            hasPendingLatestImageGenWrite = false
+            do {
+                try DebouncedSnapshotFile.write(
+                    try JSONEncoder().encode(latestImageGenerationStore),
+                    to: latestImageGenerationFileURL
+                )
+            } catch {
+                // Derived projection cache must never fail a canonical save.
+            }
         }
     }
 
@@ -2694,6 +2789,17 @@ final class IOSConversationStore {
 
     private func persistListPreviews() {
         guard metadataHydrationTask == nil else { return }
+        if let snapshotFile = listPreviewsSnapshotFile {
+            let snapshot = listPreviewsByConversationId
+            hasPendingListPreviewsWrite = true
+            snapshotFile.schedule(
+                encode: { try JSONEncoder().encode(snapshot) },
+                didWrite: { [weak self] _ in
+                    self?.hasPendingListPreviewsWrite = false
+                }
+            )
+            return
+        }
         do {
             let directory = listPreviewsFileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2706,6 +2812,17 @@ final class IOSConversationStore {
 
     private func persistListIcons() {
         guard metadataHydrationTask == nil else { return }
+        if let snapshotFile = listIconsSnapshotFile {
+            let snapshot = listIconsByConversationId
+            hasPendingListIconsWrite = true
+            snapshotFile.schedule(
+                encode: { try JSONEncoder().encode(snapshot) },
+                didWrite: { [weak self] _ in
+                    self?.hasPendingListIconsWrite = false
+                }
+            )
+            return
+        }
         do {
             let directory = listIconsFileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2914,6 +3031,8 @@ final class IOSConversationStore {
     private func resetLatestImageGenerationStore() {
         didMutateLatestImageGenerationStore = true
         latestImageGenerationStore = IOSLatestImageGenerationStoreState()
+        latestImageGenerationSnapshotFile?.cancel()
+        hasPendingLatestImageGenWrite = false
         try? FileManager.default.removeItem(at: latestImageGenerationFileURL)
     }
 
@@ -2926,6 +3045,17 @@ final class IOSConversationStore {
     }
 
     private func persistLatestImageGenerationStore() {
+        if let snapshotFile = latestImageGenerationSnapshotFile {
+            let snapshot = latestImageGenerationStore
+            hasPendingLatestImageGenWrite = true
+            snapshotFile.schedule(
+                encode: { try JSONEncoder().encode(snapshot) },
+                didWrite: { [weak self] _ in
+                    self?.hasPendingLatestImageGenWrite = false
+                }
+            )
+            return
+        }
         do {
             let directory = latestImageGenerationFileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

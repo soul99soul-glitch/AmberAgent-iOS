@@ -102,6 +102,125 @@ struct MacGatewayCloudDialogueTests {
         #expect(history.rows(in: scope).suffix(3).map(\.seq) == [101, 250, 251])
     }
 
+    @Test @MainActor func approvalResolutionKeepsRecentWorkWithoutRevivingOldOrphan() throws {
+        let now = Date()
+        let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+        func decision(_ outcome: String, at date: Date) throws -> MacGatewayCloudDialogueEvent {
+            let raw = #"{"seq":7,"id":"approval-resolved:a","kind":"process_event","topicId":"primary","workItemId":"w","conversationId":"chat","outcome":"\#(outcome)","approvalId":"a","createdAtMs":\#(Int64(date.timeIntervalSince1970 * 1000))}"#
+            let event = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(raw.utf8))
+            return try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: JSONEncoder().encode(event))
+        }
+        for outcome in ["approval_approved", "approval_answered", "approval_denied"] {
+            let event = try decision(outcome, at: now.addingTimeInterval(-1))
+            store.cloudDialogueEvents = [event]
+            store.applyCloudDialogueEvent(event)
+            #expect(store.hasActiveCloudDialogueWork == (outcome != "approval_denied"))
+        }
+        let receipt = MacGatewayCloudDialogueReceipt(eventId: "new-input", requestId: "new-request",
+            topicId: "primary", workItemIds: [], state: .received, replayed: false)
+        store.cloudDialogueSubmissions = [.init(gatewayId: "g", deviceId: "d", kind: .mainMessage,
+            requestId: "new-request", workItemId: nil, text: "今天的提问", receipt: receipt, lastError: nil,
+            updatedAt: now, conversationId: "chat")]
+        #expect(store.activeCloudDialogueWorkItemIds.contains("w"))
+        let input = MacGatewayCloudDialogueEvent(seq: 8, id: "new-input", kind: .userMessage, role: "user",
+            text: "今天的提问", topicId: "primary", conversationId: "chat", causedByRequestId: "new-request",
+            createdAtMs: Int64(now.timeIntervalSince1970 * 1000))
+        store.cloudDialogueEvents = [try decision("approval_approved", at: now.addingTimeInterval(-86400)), input]
+        let runs = store.unifiedMacDelegatedRuns(for: "chat")
+        #expect(runs.count == 1)
+        let fresh = try #require(runs.first)
+        #expect(fresh.id == "cloud-sub:new-request" && fresh.badge == .running && fresh.workItemId == nil)
+        #expect(fresh.promptText == "今天的提问" && !store.activeCloudDialogueWorkItemIds.contains("w"))
+    }
+
+    @Test @MainActor func legacyReceiptUsesOriginalInputWhenRefreshChangedUpdatedAt() throws {
+        let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+        let receipt = MacGatewayCloudDialogueReceipt(eventId: "original", requestId: "r",
+            topicId: "primary", workItemIds: [], state: .received, replayed: false)
+        var submission = MacGatewayCloudDialoguePersistedSubmission(gatewayId: "g", deviceId: "d", kind: .mainMessage,
+            requestId: "r", workItemId: nil, text: "OPPO", receipt: receipt, lastError: nil, updatedAt: Date(), conversationId: "chat")
+        submission.createdAt = nil
+        store.cloudDialogueSubmissions = [submission]
+        store.cloudDialogueEvents = [.init(seq: 1, id: "original", kind: .userMessage, role: "user",
+            text: "OPPO", topicId: "primary", conversationId: "chat", createdAtMs: 1000)]
+        let old = try #require(store.unifiedMacDelegatedRuns(for: "chat").first)
+        #expect(old.timelineDate == Date(timeIntervalSince1970: 1) && old.badge == .trackingEnded)
+        #expect(!store.hasActiveCloudDialogueWork)
+    }
+
+    @Test @MainActor func streamProgressIgnoresNonPositiveTimestamps() async throws {
+        let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+        store.configureForTesting(connection: .init(gatewayId: "g", name: "Cloud", addrs: ["example.invalid"],
+            port: 443, fingerprint: "fp", deviceId: "d"),
+            client: MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "fp", token: "fixture"))
+        let before = Date()
+        for seq: Int64 in [1, 2] {
+            let payload = #"{"workItemId":"w\#(seq)","statusText":"执行中","updatedAtMs":0}"#
+            await store.handleCrossDeviceStreamEvent(.init(eventSeq: seq, eventId: "event-\(seq)", type: "dialogue.process",
+                occurredAtMs: seq == 1 ? 123456 : -1, conversationId: "chat", payloadData: Data(payload.utf8)))
+        }
+        #expect(store.cloudDialogueProgressByWorkItem["w1"]?.lastStreamActivityAt == Date(timeIntervalSince1970: 123.456))
+        let fallback = try #require(store.cloudDialogueProgressByWorkItem["w2"]?.lastStreamActivityAt)
+        #expect(fallback >= before && fallback <= Date())
+    }
+
+    @Test @MainActor func staleReceiptStopsWaitingWithoutCancellingOrLosingHistory() throws {
+        let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+        let receipt = MacGatewayCloudDialogueReceipt(eventId: "input", requestId: "request", topicId: "topic",
+            workItemIds: [], state: .received, replayed: false)
+        let yesterday = Date().addingTimeInterval(-86400)
+        var submission = MacGatewayCloudDialoguePersistedSubmission(gatewayId: "g", deviceId: "d", kind: .mainMessage,
+            requestId: "request", workItemId: nil, text: "OPPO", receipt: receipt, lastError: nil,
+            updatedAt: yesterday, conversationId: "chat")
+        submission.updatedAt = Date() // A lookup of the same receipt is not new work.
+        store.cloudDialogueSubmissions = [submission]
+        store.cloudDialogueReceipts["request"] = receipt
+        store.cloudDialogueEvents = [.init(seq: 1, id: "another", kind: .userMessage, role: "user",
+            text: "另一次提问", topicId: "topic", causedByRequestId: "another", createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))]
+        let old = try #require(store.unifiedMacDelegatedRuns(for: "chat").first)
+        #expect(old.badge == .trackingEnded && old.promptText == "OPPO" && old.timelineDate == yesterday)
+        #expect(!old.canFollowup && !old.canStop && !store.hasActiveCloudDialogueWork)
+        #expect(store.cloudDialogueReceipts["request"]?.state == .received)
+        store.busyCloudDialogueRequestIds.insert("request")
+        let busy = try #require(store.unifiedMacDelegatedRuns(for: "chat").first)
+        #expect(busy.badge == .running && !store.dismissUnifiedDelegatedRun(busy))
+        #expect(!store.dismissUnifiedDelegatedRun(old))
+        store.busyCloudDialogueRequestIds.removeAll()
+        store.cloudDialogueSubmissions[0].createdAt = Date()
+        #expect(store.isAwaitingCloudMainReply && store.unifiedMacDelegatedRuns(for: "chat").first?.badge == .running)
+        store.cloudDialogueSubmissions[0].createdAt = yesterday
+        store.cloudDialogueEvents = [.init(seq: 3, id: "answer", kind: .assistantReply, role: "assistant",
+            text: "实际结果", topicId: "topic", causedByRequestId: "request", createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))]
+        #expect(!store.isAwaitingCloudMainReply)
+        #expect(store.unifiedMacDelegatedRuns(for: "chat").first?.resultText == "实际结果")
+    }
+
+    @Test @MainActor func resolvedApprovalAloneCannotKeepOrphanAliveAndRealActivityWins() throws {
+        let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
+        let raw = #"{"seq":3,"id":"approval-resolved:a","kind":"process_event","role":"system","text":"已在其他设备拒绝操作（search_web）","topicId":"topic","workItemId":"w","conversationId":"chat","outcome":"approval_denied","approvalId":"a","createdAtMs":1000}"#
+        let denial = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(raw.utf8))
+        store.ingestCloudDialogueEventsPage(.init(items: [denial], nextCursor: 3), requestedAfter: 0)
+        #expect(store.unifiedMacDelegatedRuns(for: "chat").isEmpty)
+        #expect(!store.hasActiveCloudDialogueWork && store.liveCloudDialogueProgressItems.isEmpty)
+        #expect(!store.cloudDialogueWorkItemAcceptsInput("w") && store.latestStoppableUnifiedWorkItemId(for: "chat") == nil)
+        #expect(store.activeCloudDialogueTargetWorkItemIds.isEmpty)
+        let pending = MacGatewayApprovalCardItem(sessionKey: "s", toolCallId: "b", tool: "search_web",
+            summary: "确认", targetDeviceName: "云端", workItemId: "w", conversationId: "chat")
+        let waiting = try #require(store.unifiedMacDelegatedRuns(for: "chat", approvals: [pending]).first)
+        #expect(waiting.pendingApproval == pending && !store.dismissUnifiedDelegatedRun(waiting))
+        let work = MacGatewayCloudWorkItem(id: "w", agentId: "main", title: "真实任务", state: .working, updatedAtMs: 1000)
+        store.cloudTasks = [.init(gatewayId: "g", deviceId: "d", request: .init(requestId: "r", text: "任务"),
+            workItemId: "w", workItem: work, detail: nil, lastError: nil, createdAt: Date(), updatedAt: Date())]
+        #expect(store.hasActiveCloudDialogueWork && store.unifiedMacDelegatedRuns(for: "chat").first?.canStop == true)
+        store.cloudTasks = []
+        store.cloudDialogueEvents = [] // Clipped ledger after restoring the same progress.
+        #expect(store.unifiedMacDelegatedRuns(for: "chat").isEmpty && store.liveCloudDialogueProgressItems.isEmpty)
+        let resumed = MacGatewayCloudDialogueEvent(seq: 4, id: "progress", kind: .processEvent, role: "system",
+            text: "继续执行", topicId: "topic", workItemId: "w", conversationId: "chat", createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+        store.ingestCloudDialogueEventsPage(.init(items: [resumed], nextCursor: 4), requestedAfter: 3)
+        #expect(store.hasActiveCloudDialogueWork && store.unifiedMacDelegatedRuns(for: "chat").first?.canFollowup == true)
+    }
+
     @Test @MainActor func delegatedWorkDatesDistinguishBackfillFromLiveArrival() throws {
         let store = MacGatewayStore(defaults: try #require(UserDefaults(suiteName: UUID().uuidString)))
         func item(_ seq: Int64, _ work: String, updated: Int64? = nil) -> MacGatewayCloudDialogueEvent {

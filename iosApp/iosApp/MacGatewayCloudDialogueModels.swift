@@ -281,6 +281,13 @@ enum MacGatewayCloudDialogueOutcome: String, Codable, Equatable, CaseIterable, S
 
 
 struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable {
+    // Keep receipts for settlement and deduplication even when there is no bubble to show.
+    var isEmptyAssistantReply: Bool {
+        (kind == .assistantReply || kind == .taskResult) && text.isEmpty &&
+            voiceMessage == nil && attachments?.isEmpty != false && replyTo == nil &&
+            displaySourceAnnotations.isEmpty && outcomeUnknown != true && outcome != .blocked
+    }
+
     var seq: Int64
     var id: String
     var kind: MacGatewayCloudDialogueEventKind
@@ -312,6 +319,8 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var targetOriginLedgerId: String? = nil
     var targetEventId: String? = nil
     var approvalId: String? = nil
+    // Approval decisions aren't task outcomes. Preserve a denial through cached ledger replays.
+    var approvalDenied: Bool? = nil
     var actor: String? = nil
     var emoji: String? = nil
     var createdAtMs: Int64? = nil
@@ -326,7 +335,7 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         case executorKind, executorId, epoch, observedSeq, ledgerId, originLedgerId, outcomeUnknown
         case sourceRefs, sourcePaths, proactive, replyTo, attachments, voiceMessage
         case target, targetConversationId, targetOriginLedgerId, targetEventId, actor, emoji, createdAtMs, updatedAtMs
-        case approvalId
+        case approvalId, approvalDenied
     }
 
     init(from decoder: Decoder) throws {
@@ -340,7 +349,12 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
         text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
         topicId = try container.decodeIfPresent(String.self, forKey: .topicId) ?? ""
         workItemId = try container.decodeIfPresent(String.self, forKey: .workItemId)
-        outcome = try container.decodeIfPresent(MacGatewayCloudDialogueOutcome.self, forKey: .outcome)
+        let rawOutcome = try container.decodeIfPresent(String.self, forKey: .outcome)
+        outcome = rawOutcome.map { MacGatewayCloudDialogueOutcome(rawValue: $0) ?? .unknown }
+        if kind == .processEvent && id.hasPrefix("approval-resolved:") {
+            approvalDenied = rawOutcome == "approval_denied" ? true :
+                try container.decodeIfPresent(Bool.self, forKey: .approvalDenied)
+        }
         soulRevision = try container.decodeIfPresent(Int64.self, forKey: .soulRevision)
         conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
         causedByInputId = try container.decodeIfPresent(String.self, forKey: .causedByInputId)
@@ -619,6 +633,8 @@ struct MacGatewayCloudDialogueWorkItemProgress: Codable, Equatable, Identifiable
     var statusLine: String
     var processEventCount: Int
     var lastEventSeq: Int64
+    // Lightweight dialogue.process frames have no row in the retained event ledger.
+    var lastStreamActivityAt: Date?
     var outcome: MacGatewayCloudDialogueOutcome?
     var isStopRequested: Bool = false
     /// Only the local request that set the optimistic flag may roll it back.
@@ -679,7 +695,7 @@ struct MacGatewayCloudDialogueWorkItemProgress: Codable, Equatable, Identifiable
     }
 
     private enum CodingKeys: String, CodingKey {
-        case workItemId, topicId, statusLine, processEventCount, lastEventSeq, outcome
+        case workItemId, topicId, statusLine, processEventCount, lastEventSeq, lastStreamActivityAt, outcome
         case isStopRequested, isStopTooLate, isOutcomeUnknown, outcomeUnknownResolution
         case conversationId, parentRunId, executorKind, executorId, epoch, observedSeq, ledgerId
         case sourceRefs, sourcePaths
@@ -692,6 +708,7 @@ struct MacGatewayCloudDialogueWorkItemProgress: Codable, Equatable, Identifiable
         statusLine = try c.decode(String.self, forKey: .statusLine)
         processEventCount = try c.decode(Int.self, forKey: .processEventCount)
         lastEventSeq = try c.decode(Int64.self, forKey: .lastEventSeq)
+        lastStreamActivityAt = try c.decodeIfPresent(Date.self, forKey: .lastStreamActivityAt)
         outcome = try c.decodeIfPresent(MacGatewayCloudDialogueOutcome.self, forKey: .outcome)
         isStopRequested = try c.decodeIfPresent(Bool.self, forKey: .isStopRequested) ?? false
         isStopTooLate = try c.decodeIfPresent(Bool.self, forKey: .isStopTooLate) ?? false

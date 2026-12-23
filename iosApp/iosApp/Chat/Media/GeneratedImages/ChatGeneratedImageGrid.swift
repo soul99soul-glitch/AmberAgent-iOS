@@ -241,64 +241,75 @@ struct ChatGeneratedImageRequestDisplay: Equatable, Sendable {
 
 }
 
-/// Shared animated dot surface used by image generation placeholders and MiniApp
-/// streaming cards. Kept internal so chat surfaces can reuse the same motion language.
-struct ChatGeneratedImageDotPlaceholder: View {
-    let aspectRatio: CGFloat
-    var cornerRadius: CGFloat = AmberTheme.radiusXLarge
-    var showsChrome: Bool = true
-    /// When false, freeze at a calm phase (no 30fps TimelineView).
-    var isAnimating: Bool = true
+/// UIKit `CADisplayLink` + `CGContext` canvas for the animated diagonal-wave dot placeholder.
+/// Runs entirely off the SwiftUI ViewGraph and pauses automatically when off-screen, occluded,
+/// reduced-motion, or backgrounded.
+@MainActor
+final class ChatGeneratedImageDotCanvasView: AmberDisplayLinkCanvasView {
+    static let period: TimeInterval = 2.2
+    static let calmPhase: CGFloat = 0.28
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
-    private let period: TimeInterval = 2.2
+    private var accentColor: UIColor = UIColor(AmberTheme.accent)
+    private var mutedColor: UIColor = UIColor(AmberTheme.muted)
+    private var isDark = false
 
-    private var isPaused: Bool {
-        reduceMotion || !isAnimating || scenePhase != .active || isUnderlyingSheetPresented
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // Match the original SwiftUI Canvas on 3x displays, including when paused.
+        if window != nil, traitCollection.displayScale > 0 { contentScaleFactor = traitCollection.displayScale }
     }
 
-    var body: some View {
-        let accentColor = AmberTheme.accent
-        let mutedColor = AmberTheme.muted
-        Group {
-            if isPaused {
-                Canvas { context, size in
-                    drawDots(context: context, size: size, phase: 0.28, accentColor: accentColor, mutedColor: mutedColor)
-                }
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                    Canvas { context, size in
-                        drawDots(context: context, size: size, phase: phase(at: timeline.date), accentColor: accentColor, mutedColor: mutedColor)
-                    }
-                }
-            }
+    func configure(
+        accentColor: UIColor,
+        mutedColor: UIColor,
+        paused: Bool,
+        reduceMotion: Bool,
+        dark: Bool
+    ) {
+        let colorChanged = self.accentColor != accentColor || self.mutedColor != mutedColor || isDark != dark
+        let pausedChanged = isPaused != paused
+        let motionChanged = isReduceMotion != reduceMotion
+
+        self.accentColor = accentColor
+        self.mutedColor = mutedColor
+        self.isDark = dark
+        self.isPaused = paused
+        self.isReduceMotion = reduceMotion
+
+        if pausedChanged || motionChanged {
+            updateDisplayLinkRunning()
+            setNeedsDisplay()
+        } else if colorChanged {
+            setNeedsDisplay()
         }
-        .modifier(ChatWidthDrivenAspectRatio(aspectRatio: aspectRatio))
-        .background(
-            showsChrome ? AmberTheme.surface : Color.clear,
-            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext(), bounds.width > 0, bounds.height > 0 else { return }
+        let phase: CGFloat
+        if isPaused || isReduceMotion {
+            phase = Self.calmPhase
+        } else {
+            let raw = Date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: Self.period) / Self.period
+            phase = CGFloat(raw >= 0 ? raw : raw + 1)
+        }
+        let resolvedAccent = accentColor.resolvedColor(with: traitCollection)
+        let resolvedMuted = mutedColor.resolvedColor(with: traitCollection)
+        Self.drawDots(
+            in: ctx,
+            size: bounds.size,
+            phase: phase,
+            accentColor: resolvedAccent,
+            mutedColor: resolvedMuted
         )
-        .overlay {
-            if showsChrome {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(AmberTheme.borderSoft, lineWidth: 1)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
-    private func phase(at date: Date) -> CGFloat {
-        CGFloat(date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period)
-    }
-
-    private func drawDots(
-        context: GraphicsContext,
+    static func drawDots(
+        in ctx: CGContext,
         size: CGSize,
         phase: CGFloat,
-        accentColor: Color,
-        mutedColor: Color
+        accentColor: UIColor,
+        mutedColor: UIColor
     ) {
         let padding: CGFloat = 20
         let spacing: CGFloat = 14
@@ -316,10 +327,10 @@ struct ChatGeneratedImageDotPlaceholder: View {
             let wavePhase = (phase + CGFloat(diagonal) / diagonalRange).truncatingRemainder(dividingBy: 1)
             let energy = max(0, 1 - abs(wavePhase - 0.5) * 2)
             let radius = dotRadius + 0.7 * energy
-            let color = energy > 0.64
-                ? accentColor.opacity(0.18 + 0.18 * energy)
-                : mutedColor.opacity(min(max(0.10 + 0.40 * energy, 0.08), 0.54))
-            var path = Path()
+            let color: UIColor = energy > 0.64
+                ? accentColor.withAlphaComponent(0.18 + 0.18 * energy)
+                : mutedColor.withAlphaComponent(min(max(0.10 + 0.40 * energy, 0.08), 0.54))
+            let path = CGMutablePath()
             for column in max(0, diagonal - rows + 1)...min(diagonal, columns - 1) {
                 let row = diagonal - column
                 let x = xOffset + CGFloat(column) * spacing
@@ -331,8 +342,120 @@ struct ChatGeneratedImageDotPlaceholder: View {
                     height: radius * 2
                 ))
             }
-            context.fill(path, with: .color(color))
+            ctx.addPath(path)
+            ctx.setFillColor(color.cgColor)
+            ctx.fillPath()
         }
+    }
+}
+
+private struct ChatGeneratedImageDotCanvasRepresentable: UIViewRepresentable {
+    let accentColor: Color
+    let mutedColor: Color
+    let isPaused: Bool
+    let reduceMotion: Bool
+    let isDark: Bool
+
+    func makeUIView(context: Context) -> ChatGeneratedImageDotCanvasView {
+        let view = ChatGeneratedImageDotCanvasView()
+        view.configure(
+            accentColor: UIColor(accentColor),
+            mutedColor: UIColor(mutedColor),
+            paused: isPaused,
+            reduceMotion: reduceMotion,
+            dark: isDark
+        )
+        return view
+    }
+
+    func updateUIView(_ view: ChatGeneratedImageDotCanvasView, context: Context) {
+        view.configure(
+            accentColor: UIColor(accentColor),
+            mutedColor: UIColor(mutedColor),
+            paused: isPaused,
+            reduceMotion: reduceMotion,
+            dark: isDark
+        )
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ChatGeneratedImageDotCanvasView, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+}
+
+/// Shared animated dot surface used by image generation placeholders and MiniApp
+/// streaming cards. Kept internal so chat surfaces can reuse the same motion language.
+struct ChatGeneratedImageDotPlaceholder: View {
+    let aspectRatio: CGFloat
+    var cornerRadius: CGFloat = AmberTheme.radiusXLarge
+    var showsChrome: Bool = true
+    /// When false, freeze at a calm phase (no CADisplayLink ticks).
+    var isAnimating: Bool = true
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isViewportVisible = true
+
+    /// Viewport visibility gate backed by `ChatMediaViewport`:
+    /// pauses immediately as soon as the placeholder scrolls outside the visible scroll viewport
+    /// or enters `.retained`/`.distant`, while remaining active outside scroll containers.
+    nonisolated static func isVisibleInViewport(
+        size: CGSize,
+        vertical: CGRect?,
+        horizontal: CGRect?
+    ) -> Bool? {
+        guard let viewport = ChatMediaViewport.position(
+            size: size,
+            vertical: vertical,
+            horizontal: horizontal
+        ) else {
+            return nil
+        }
+        guard viewport == .loading else { return false }
+        let itemRect = CGRect(origin: .zero, size: size)
+        if let vertical, !vertical.intersects(itemRect) { return false }
+        if let horizontal, !horizontal.intersects(itemRect) { return false }
+        return true
+    }
+
+    private var isPaused: Bool {
+        reduceMotion || !isAnimating || scenePhase != .active || isUnderlyingSheetPresented || !isViewportVisible
+    }
+
+    var body: some View {
+        ChatGeneratedImageDotCanvasRepresentable(
+            accentColor: AmberTheme.accent,
+            mutedColor: AmberTheme.muted,
+            isPaused: isPaused,
+            reduceMotion: reduceMotion,
+            isDark: colorScheme == .dark
+        )
+        .modifier(ChatWidthDrivenAspectRatio(aspectRatio: aspectRatio))
+        .onGeometryChange(for: Bool?.self) { proxy in
+            Self.isVisibleInViewport(
+                size: proxy.size,
+                vertical: proxy.bounds(of: .scrollView(axis: .vertical)),
+                horizontal: proxy.bounds(of: .scrollView(axis: .horizontal))
+            )
+        } action: { visible in
+            if let visible, isViewportVisible != visible {
+                isViewportVisible = visible
+            }
+        }
+        .background(
+            showsChrome ? AmberTheme.surface : Color.clear,
+            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        )
+        .overlay {
+            if showsChrome {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(AmberTheme.borderSoft, lineWidth: 1)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 

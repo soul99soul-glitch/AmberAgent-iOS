@@ -668,6 +668,174 @@ struct CrossDeviceApprovalResolutionResult: Equatable, Sendable {
     }
 }
 
+@MainActor
+final class CrossDeviceRefreshSingleFlight {
+    enum Operation: Hashable {
+        case approvals
+        case handoffs
+        case checkpoints
+        case relayInbox
+        case roundtrips(ObjectIdentifier)
+    }
+
+    static let shared = CrossDeviceRefreshSingleFlight()
+    static let defaultCooldownSeconds: TimeInterval = 3.0
+
+    var cooldownSeconds: TimeInterval = CrossDeviceRefreshSingleFlight.defaultCooldownSeconds
+    var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    private final class StoreState {
+        weak var store: MacGatewayStore?
+        var clientID: ObjectIdentifier?
+        var lastCompletedAt: [Operation: TimeInterval] = [:]
+        var inFlightVoid: [Operation: Task<Bool, Never>] = [:]
+        var inFlightHandoffs: (task: Task<(succeeded: Bool, changed: Bool), Never>, allowAutoReply: Bool)?
+        var lastHandoffAllowedAutoReply = false
+
+        init(store: MacGatewayStore, clientID: ObjectIdentifier?) {
+            self.store = store
+            self.clientID = clientID
+        }
+
+        func reset(clientID: ObjectIdentifier?) {
+            self.clientID = clientID
+            lastCompletedAt.removeAll()
+            inFlightVoid.removeAll()
+            inFlightHandoffs = nil
+            lastHandoffAllowedAutoReply = false
+        }
+    }
+
+    private var statesByStoreID: [ObjectIdentifier: StoreState] = [:]
+
+    private func state(for store: MacGatewayStore) -> StoreState {
+        if statesByStoreID.count > 16 {
+            statesByStoreID = statesByStoreID.filter { $0.value.store != nil }
+        }
+        let storeID = ObjectIdentifier(store)
+        let currentClientID = store.client.map(ObjectIdentifier.init)
+        if let existing = statesByStoreID[storeID] {
+            if existing.store !== store || existing.clientID != currentClientID {
+                existing.store = store
+                existing.reset(clientID: currentClientID)
+            }
+            return existing
+        }
+        let created = StoreState(store: store, clientID: currentClientID)
+        statesByStoreID[storeID] = created
+        return created
+    }
+
+    func reset(for store: MacGatewayStore? = nil) {
+        if let store {
+            statesByStoreID.removeValue(forKey: ObjectIdentifier(store))
+        } else {
+            statesByStoreID.removeAll()
+        }
+    }
+
+    func recordExternalCompletion(
+        _ op: Operation,
+        for store: MacGatewayStore,
+        allowedAutoReply: Bool = true
+    ) {
+        let storeState = state(for: store)
+        storeState.lastCompletedAt[op] = clock()
+        if op == .handoffs {
+            storeState.lastHandoffAllowedAutoReply = storeState.lastHandoffAllowedAutoReply || allowedAutoReply
+        }
+    }
+
+    func hasRecentCompletion(_ op: Operation, for store: MacGatewayStore) -> Bool {
+        let storeState = state(for: store)
+        if op == .handoffs, storeState.inFlightHandoffs != nil {
+            return true
+        }
+        if storeState.inFlightVoid[op] != nil {
+            return true
+        }
+        guard let last = storeState.lastCompletedAt[op] else { return false }
+        return clock() - last < cooldownSeconds
+    }
+
+    func runVoid(
+        _ op: Operation,
+        for store: MacGatewayStore,
+        force: Bool,
+        work: @escaping @MainActor () async -> Bool
+    ) async {
+        let storeState = state(for: store)
+        let expectedClientID = storeState.clientID
+        if !force {
+            if let existing = storeState.inFlightVoid[op] {
+                _ = await existing.value
+                return
+            }
+            if let last = storeState.lastCompletedAt[op],
+               clock() - last < cooldownSeconds {
+                return
+            }
+        }
+        if force { storeState.inFlightVoid[op]?.cancel() }
+        let task = Task<Bool, Never> { @MainActor in
+            guard !Task.isCancelled else { return false }
+            return await work()
+        }
+        storeState.inFlightVoid[op] = task
+        let succeeded = await task.value
+        let currentState = state(for: store)
+        guard currentState.inFlightVoid[op] == task else { return }
+        currentState.inFlightVoid.removeValue(forKey: op)
+        if succeeded && currentState.clientID == expectedClientID {
+            currentState.lastCompletedAt[op] = clock()
+        }
+    }
+
+    func runHandoffs(
+        for store: MacGatewayStore,
+        allowAutoReply: Bool,
+        force: Bool,
+        work: @escaping @MainActor () async -> (succeeded: Bool, changed: Bool),
+        onSkippedNetwork: @escaping @MainActor () async -> Bool
+    ) async -> Bool {
+        let storeState = state(for: store)
+        let expectedClientID = storeState.clientID
+        if !force {
+            if let existing = storeState.inFlightHandoffs {
+                let result = await existing.task.value
+                if allowAutoReply && !existing.allowAutoReply {
+                    let accepted = await onSkippedNetwork()
+                    return result.changed || accepted
+                }
+                return result.changed
+            }
+            if let last = storeState.lastCompletedAt[.handoffs],
+               clock() - last < cooldownSeconds {
+                let accepted = await onSkippedNetwork()
+                if allowAutoReply {
+                    storeState.lastHandoffAllowedAutoReply = true
+                }
+                return accepted
+            }
+        }
+        if force { storeState.inFlightHandoffs?.task.cancel() }
+        let task = Task<(succeeded: Bool, changed: Bool), Never> { @MainActor in
+            guard !Task.isCancelled else { return (false, false) }
+            return await work()
+        }
+        storeState.inFlightHandoffs = (task: task, allowAutoReply: allowAutoReply)
+        let result = await task.value
+        let currentState = state(for: store)
+        guard currentState.inFlightHandoffs?.task == task else { return result.changed }
+        currentState.inFlightHandoffs = nil
+        if result.succeeded && currentState.clientID == expectedClientID {
+            currentState.lastCompletedAt[.handoffs] = clock()
+            currentState.lastHandoffAllowedAutoReply = allowAutoReply
+        }
+        return result.changed
+    }
+}
+
 extension MacGatewayStore {
     static let shareLiveDevicePresenceKey = "macGateway.deviceContext.shareLivePresence.v1"
 
@@ -692,21 +860,30 @@ extension MacGatewayStore {
             .filter { $0.expiresAtMs > now }.sorted { $0.createdAtMs > $1.createdAtMs }
     }
 
-    func refreshPendingCrossDeviceApprovals() async {
-        guard !Task.isCancelled, let client, let connection else { return }
-        approvalRefreshGeneration += 1
-        let generation = approvalRefreshGeneration
-        do {
-            let response = try await client.fetchPendingApprovals()
-            guard !Task.isCancelled, self.client === client, approvalRefreshGeneration == generation else { return }
-            pendingCrossDeviceApprovals = response.items.map { item in
-                var scoped = item
-                scoped.endpointRole = endpointRole
-                scoped.pairingDeviceId = connection.deviceId
-                return scoped
+    func refreshPendingCrossDeviceApprovals(force: Bool = false) async {
+        guard !Task.isCancelled, client != nil, connection != nil else { return }
+        await CrossDeviceRefreshSingleFlight.shared.runVoid(.approvals, for: self, force: force) { [weak self] in
+            guard let self, !Task.isCancelled, let client = self.client, let connection = self.connection else {
+                return false
             }
-        } catch {
-            if forgetIfRevoked(error, for: client) { return }
+            self.approvalRefreshGeneration += 1
+            let generation = self.approvalRefreshGeneration
+            do {
+                let response = try await client.fetchPendingApprovals()
+                guard !Task.isCancelled, self.client === client, self.approvalRefreshGeneration == generation else {
+                    return false
+                }
+                self.pendingCrossDeviceApprovals = response.items.map { item in
+                    var scoped = item
+                    scoped.endpointRole = self.endpointRole
+                    scoped.pairingDeviceId = connection.deviceId
+                    return scoped
+                }
+                return true
+            } catch {
+                _ = self.forgetIfRevoked(error, for: client)
+                return false
+            }
         }
     }
 
@@ -966,32 +1143,48 @@ extension MacGatewayStore {
     }
 
     @discardableResult
-    func refreshIncomingHandoffs(allowAutoReply: Bool = true) async -> Bool {
-        guard !Task.isCancelled, let client, let connection else { return false }
-        handoffRefreshGeneration += 1
-        let generation = handoffRefreshGeneration
-        do {
-            let list = try await client.fetchLatestHandoffs(since: 0)
-            guard !Task.isCancelled, self.client === client, handoffRefreshGeneration == generation else { return false }
-            let scoped = list.items.map { item in
-                var item = item
-                item.endpointRole = endpointRole
-                item.pairingDeviceId = connection.deviceId
-                return item
+    func refreshIncomingHandoffs(allowAutoReply: Bool = true, force: Bool = false) async -> Bool {
+        guard !Task.isCancelled, client != nil, connection != nil else { return false }
+        return await CrossDeviceRefreshSingleFlight.shared.runHandoffs(
+            for: self,
+            allowAutoReply: allowAutoReply,
+            force: force,
+            work: { [weak self] in
+                guard let self, !Task.isCancelled, let client = self.client, let connection = self.connection else {
+                    return (false, false)
+                }
+                self.handoffRefreshGeneration += 1
+                let generation = self.handoffRefreshGeneration
+                do {
+                    let list = try await client.fetchLatestHandoffs(since: 0)
+                    guard !Task.isCancelled, self.client === client, self.handoffRefreshGeneration == generation else {
+                        return (false, false)
+                    }
+                    let scoped = list.items.map { item in
+                        var item = item
+                        item.endpointRole = self.endpointRole
+                        item.pairingDeviceId = connection.deviceId
+                        return item
+                    }
+                    let previous = self.incomingHandoffs
+                    self.incomingHandoffs = scoped.filter { !$0.isReturnResult }
+                    var appliedResult = false
+                    for item in scoped.filter(\.isReturnResult).sorted(by: { $0.createdAtMs < $1.createdAtMs }) {
+                        guard self.client === client, !Task.isCancelled else { return (false, appliedResult) }
+                        if await self.receiveReturnResultHandoff(item) { appliedResult = true }
+                    }
+                    let accepted = await self.processAutoAcceptIncomingHandoffsIfNeeded(allowAutoReply: allowAutoReply)
+                    return (true, appliedResult || accepted || self.incomingHandoffs != previous)
+                } catch {
+                    _ = self.forgetIfRevoked(error, for: client)
+                    return (false, false)
+                }
+            },
+            onSkippedNetwork: { [weak self] in
+                guard let self, !Task.isCancelled, !self.incomingHandoffs.isEmpty else { return false }
+                return await self.processAutoAcceptIncomingHandoffsIfNeeded(allowAutoReply: allowAutoReply)
             }
-            let previous = incomingHandoffs
-            incomingHandoffs = scoped.filter { !$0.isReturnResult }
-            var appliedResult = false
-            for item in scoped.filter(\.isReturnResult).sorted(by: { $0.createdAtMs < $1.createdAtMs }) {
-                guard self.client === client, !Task.isCancelled else { return appliedResult }
-                if await receiveReturnResultHandoff(item) { appliedResult = true }
-            }
-            let accepted = await processAutoAcceptIncomingHandoffsIfNeeded(allowAutoReply: allowAutoReply)
-            return appliedResult || accepted || incomingHandoffs != previous
-        } catch {
-            _ = forgetIfRevoked(error, for: client)
-            return false
-        }
+        )
     }
 
     /// Automatically accepts incoming explicit handoffs and unified roundtrip messages directly into
@@ -1180,13 +1373,21 @@ extension MacGatewayStore {
 
     /// §4.2 & §4.3: On foreground resume or reconnect, retry any unexpired `pending_return` uploads
     /// and trigger generation for any background-persisted `pending_reply` records.
-    func resumePendingRoundtripsIfNeeded(roundtripStore: IOSPendingRoundtripReplyStore = .shared) async {
+    func resumePendingRoundtripsIfNeeded(
+        roundtripStore: IOSPendingRoundtripReplyStore = .shared,
+        force: Bool = false
+    ) async {
         guard isApplicationForeground() else { return }
-        await activePendingRoundtripResumer?()
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        for pending in roundtripStore.pendingReturns(nowMs: nowMs) {
-            guard !Task.isCancelled else { return }
-            _ = await sendRoundtripReturnResult(for: pending, retryDelaysSeconds: [], roundtripStore: roundtripStore)
+        let op = CrossDeviceRefreshSingleFlight.Operation.roundtrips(ObjectIdentifier(roundtripStore))
+        await CrossDeviceRefreshSingleFlight.shared.runVoid(op, for: self, force: force) { [weak self] in
+            guard let self, !Task.isCancelled, self.isApplicationForeground() else { return false }
+            await self.activePendingRoundtripResumer?()
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            for pending in roundtripStore.pendingReturns(nowMs: nowMs) {
+                guard !Task.isCancelled else { return false }
+                _ = await self.sendRoundtripReturnResult(for: pending, retryDelaysSeconds: [], roundtripStore: roundtripStore)
+            }
+            return !Task.isCancelled
         }
     }
 
@@ -2024,6 +2225,12 @@ extension MacGatewayStore {
             guard self.client === client, !Task.isCancelled else { return false }
             await processAutoAcceptIncomingHandoffsIfNeeded()
             guard self.client === client, !Task.isCancelled else { return false }
+            if resetVisibleApprovals {
+                CrossDeviceRefreshSingleFlight.shared.recordExternalCompletion(.approvals, for: self)
+            }
+            if resetVisibleHandoffs {
+                CrossDeviceRefreshSingleFlight.shared.recordExternalCompletion(.handoffs, for: self, allowedAutoReply: true)
+            }
 
             let quickTransfers = response.relayItems.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByID(

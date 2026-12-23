@@ -159,8 +159,22 @@ struct ComposerPlaceholderText: View {
     }
 }
 
+struct ComposerExternalDraftToken: Equatable {
+    let runStateID: ObjectIdentifier
+    let revision: UInt64
+}
+
 struct ComposerInputTextView: UIViewRepresentable {
-    @Binding var text: String
+    private enum DraftChannel {
+        case binding(Binding<String>)
+        case external(
+            token: ComposerExternalDraftToken,
+            read: @MainActor () -> String,
+            write: @MainActor (String) -> Void
+        )
+    }
+
+    private let draftChannel: DraftChannel
     @Binding var height: CGFloat
     var isFocused: Binding<Bool>
     var isEnabled: Bool
@@ -168,17 +182,75 @@ struct ComposerInputTextView: UIViewRepresentable {
     var controller: ComposerInputController
     var onSubmit: () -> Void
 
+    init(
+        text: Binding<String>,
+        height: Binding<CGFloat>,
+        isFocused: Binding<Bool>,
+        isEnabled: Bool,
+        sendOnEnter: Bool,
+        controller: ComposerInputController,
+        onSubmit: @escaping () -> Void
+    ) {
+        self.draftChannel = .binding(text)
+        self._height = height
+        self.isFocused = isFocused
+        self.isEnabled = isEnabled
+        self.sendOnEnter = sendOnEnter
+        self.controller = controller
+        self.onSubmit = onSubmit
+    }
+
+    init(
+        externalDraftToken: ComposerExternalDraftToken,
+        readDraft: @escaping @MainActor () -> String,
+        writeDraft: @escaping @MainActor (String) -> Void,
+        height: Binding<CGFloat>,
+        isFocused: Binding<Bool>,
+        isEnabled: Bool,
+        sendOnEnter: Bool,
+        controller: ComposerInputController,
+        onSubmit: @escaping () -> Void
+    ) {
+        self.draftChannel = .external(token: externalDraftToken, read: readDraft, write: writeDraft)
+        self._height = height
+        self.isFocused = isFocused
+        self.isEnabled = isEnabled
+        self.sendOnEnter = sendOnEnter
+        self.controller = controller
+        self.onSubmit = onSubmit
+    }
+
     private var fontScale: Double { IOSChatRenderPreferences.shared.fontScale }
     private var chatFont: String { IOSChatRenderPreferences.shared.chatFont }
 
     private let minHeight: CGFloat = 40
     private let maxLines: CGFloat = 5
 
-    private var resolvedUIFont: UIFont {
-        let baseScaled = UIFontMetrics(forTextStyle: .body).scaledValue(for: IOSChatFont.defaultBodyPointSize)
-        let pointSize = baseScaled * IOSChatFont.clampedScale(fontScale)
-        let selectedFont = IOSChatFont(rawValue: chatFont) ?? .default
-        return selectedFont.uiFont(size: pointSize, weight: .regular)
+    @MainActor
+    private func currentDraftText() -> String {
+        switch draftChannel {
+        case .binding(let binding):
+            return binding.wrappedValue
+        case .external(_, let read, _):
+            return read()
+        }
+    }
+
+    @MainActor
+    private func writeDraftText(_ newText: String) {
+        switch draftChannel {
+        case .binding(let binding):
+            if binding.wrappedValue != newText {
+                binding.wrappedValue = newText
+            }
+        case .external(_, _, let write):
+            write(newText)
+        }
+    }
+
+    private var externalDraftToken: ComposerExternalDraftToken? {
+        if case .external(let token, _, _) = draftChannel { return token }
+        return nil
     }
 
     func makeUIView(context: Context) -> UITextView {
@@ -186,7 +258,11 @@ struct ComposerInputTextView: UIViewRepresentable {
         controller.textView = textView
         textView.delegate = context.coordinator
         textView.backgroundColor = .clear
-        textView.font = resolvedUIFont
+        textView.font = context.coordinator.resolvedFont(
+            chatFont: chatFont,
+            fontScale: fontScale,
+            contentSizeCategory: textView.traitCollection.preferredContentSizeCategory
+        )
         textView.adjustsFontForContentSizeCategory = true
         textView.textColor = .label
         textView.tintColor = UIColor(AmberTheme.accent)
@@ -195,18 +271,32 @@ struct ComposerInputTextView: UIViewRepresentable {
         textView.isScrollEnabled = false
         textView.keyboardDismissMode = .interactive
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let initialText = currentDraftText()
+        if !initialText.isEmpty {
+            textView.text = initialText
+        }
+        context.coordinator.lastSyncedExternalDraftToken = externalDraftToken
         return textView
     }
 
     func updateUIView(_ textView: UITextView, context: Context) {
         context.coordinator.parent = self
         controller.textView = textView
-        let targetFont = resolvedUIFont
+        let targetFont = context.coordinator.resolvedFont(
+            chatFont: chatFont,
+            fontScale: fontScale,
+            contentSizeCategory: textView.traitCollection.preferredContentSizeCategory
+        )
         if textView.font != targetFont {
             textView.font = targetFont
         }
-        if textView.markedTextRange == nil, textView.text != text {
-            textView.text = text
+        switch draftChannel {
+        case .binding(let binding):
+            if textView.markedTextRange == nil, textView.text != binding.wrappedValue {
+                textView.text = binding.wrappedValue
+            }
+        case .external:
+            context.coordinator.applyExternalDraftIfNeeded(to: textView)
         }
         textView.isEditable = isEnabled
         textView.isSelectable = isEnabled
@@ -226,8 +316,17 @@ struct ComposerInputTextView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
+        private struct CachedFontKey: Equatable {
+            let chatFont: String
+            let clampedScale: Double
+            let contentSizeCategory: UIContentSizeCategory
+        }
+
         var parent: ComposerInputTextView
         let controller: ComposerInputController
+        var lastSyncedExternalDraftToken: ComposerExternalDraftToken?
+        private var cachedFontKey: CachedFontKey?
+        private var cachedUIFont: UIFont?
         private var lastMeasuredText: String?
         private var lastMeasuredWidth: CGFloat = 0
         private var lastMeasuredFont: UIFont?
@@ -240,6 +339,30 @@ struct ComposerInputTextView: UIViewRepresentable {
             self.controller = parent.controller
         }
 
+        @MainActor
+        func resolvedFont(
+            chatFont: String,
+            fontScale: Double,
+            contentSizeCategory: UIContentSizeCategory
+        ) -> UIFont {
+            let clamped = IOSChatFont.clampedScale(fontScale)
+            let key = CachedFontKey(
+                chatFont: chatFont,
+                clampedScale: clamped,
+                contentSizeCategory: contentSizeCategory
+            )
+            if let cachedUIFont, cachedFontKey == key {
+                return cachedUIFont
+            }
+            let baseScaled = UIFontMetrics(forTextStyle: .body).scaledValue(for: IOSChatFont.defaultBodyPointSize)
+            let pointSize = baseScaled * clamped
+            let selectedFont = IOSChatFont(rawValue: chatFont) ?? .default
+            let resolved = selectedFont.uiFont(size: pointSize, weight: .regular)
+            cachedFontKey = key
+            cachedUIFont = resolved
+            return resolved
+        }
+
         func textViewDidBeginEditing(_ textView: UITextView) {
             ChatRenderProbe.record("keyboard:begin-editing")
             ChatRenderProbe.beginScene("keyboard-show", ttlSeconds: 2.5, restart: false)
@@ -248,7 +371,24 @@ struct ComposerInputTextView: UIViewRepresentable {
             }
         }
 
+        // Ending composition may synchronously call the delegate. Never send the old marked
+        // span back through the replacement draft's binding.
+        private var applyingExternalDraft = false
+        @discardableResult
+        func applyExternalDraftIfNeeded(to textView: UITextView) -> Bool {
+            guard let token = parent.externalDraftToken, lastSyncedExternalDraftToken != token else { return false }
+            guard !applyingExternalDraft else { return true }
+            applyingExternalDraft = true
+            defer { applyingExternalDraft = false }
+            if textView.markedTextRange != nil { textView.unmarkText() }
+            lastSyncedExternalDraftToken = token
+            textView.text = parent.currentDraftText()
+            updateHeight(for: textView)
+            return true
+        }
+
         func textViewDidEndEditing(_ textView: UITextView) {
+            applyExternalDraftIfNeeded(to: textView)
             ChatRenderProbe.record("keyboard:end-editing")
             ChatRenderProbe.beginScene("keyboard-hide", ttlSeconds: 2.5, restart: false)
             ChatRenderProbe.measureUs("us:keyboard-editing-delegate") {
@@ -257,8 +397,8 @@ struct ComposerInputTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            if parent.text != textView.text {
-                parent.text = textView.text
+            if !applyExternalDraftIfNeeded(to: textView) {
+                parent.writeDraftText(textView.text)
             }
             updateHeight(for: textView)
         }
@@ -375,11 +515,17 @@ struct ContextRingButton: View {
     let action: () -> Void
     @State private var rotates = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
 
     /// 0.5% 步进（18pt 环上约 0.28pt，肉眼不可辨）：流式每拍的占用增长不再
     /// 各自触发一段 0.3s 动画，避免环与玻璃按钮在整段流式中逐帧重算。
     private var displayedFillFraction: CGFloat {
         (snapshot.contextFillFraction * 200).rounded() / 200
+    }
+
+    private var shouldRotate: Bool {
+        compactState.isActive && !reduceMotion && scenePhase == .active && !isUnderlyingSheetPresented
     }
 
     var body: some View {
@@ -391,7 +537,11 @@ struct ContextRingButton: View {
                     Circle()
                         .trim(from: 0.05, to: 0.78)
                         .stroke(Color.blue, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(reduceMotion ? 0 : (rotates ? 360 : 0)))
+                        .rotationEffect(.degrees(shouldRotate && rotates ? 360 : 0))
+                        .animation(
+                            shouldRotate ? .linear(duration: 1.0).repeatForever(autoreverses: false) : nil,
+                            value: rotates
+                        )
                     Image(systemName: "shippingbox")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color.blue)
@@ -407,26 +557,18 @@ struct ContextRingButton: View {
                         .trim(from: 0, to: displayedFillFraction)
                         .stroke(AmberTheme.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                         .rotationEffect(.degrees(-90))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: displayedFillFraction)
                 }
             }
             .frame(width: 18, height: 18)
             .frame(width: 34, height: 34)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: displayedFillFraction)
-            .animation(
-                reduceMotion ? nil : .linear(duration: 1.0).repeatForever(autoreverses: false),
-                value: rotates
-            )
             .modifier(ComposerDockCircleGlass())
             .frame(width: 44, height: 44)
             .contentShape(Circle())
         }
         .buttonStyle(AmberPressFeedbackStyle(pressedScale: 0.9, haptic: .selection))
-        .onAppear { rotates = compactState.isActive && !reduceMotion }
-        .onChange(of: compactState.isActive) { _, active in
-            rotates = active && !reduceMotion
-        }
-        .onChange(of: reduceMotion) { _, shouldReduceMotion in
-            rotates = compactState.isActive && !shouldReduceMotion
+        .onChange(of: shouldRotate, initial: true) { _, active in
+            rotates = active
         }
         .accessibilityLabel("上下文统计")
         .accessibilityValue(compactState.isActive ? "正在压缩上下文" : snapshot.occupancyText)

@@ -1433,9 +1433,10 @@ struct MacGatewayCloudDialogueSheet: View {
         let continuationIDs = store.cloudDialogueContinuationEventIds
         NavigationStack {
             VStack(spacing: 0) {
-                if !store.cloudDialogueProgressByWorkItem.isEmpty {
+                let progressItems = store.visibleCloudDialogueProgress
+                if !progressItems.isEmpty {
                     VStack(spacing: 6) {
-                        ForEach(Array(store.cloudDialogueProgressByWorkItem.values.sorted(by: { $0.lastEventSeq > $1.lastEventSeq }))) { progress in
+                        ForEach(Array(progressItems.values.sorted(by: { $0.lastEventSeq > $1.lastEventSeq }))) { progress in
                             AmberCloudTaskProgressRowView(
                                 headline: store.cloudPersonaHeadline(for: progress),
                                 isLive: progress.isLive,

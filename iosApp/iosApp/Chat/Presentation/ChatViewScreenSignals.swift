@@ -4,6 +4,65 @@ import UIKit
 import UniformTypeIdentifiers
 import PhotosUI
 
+@MainActor
+final class ChatListSummaryScanCache {
+    struct TailToolScanResult {
+        let activeToolStep: ChatToolStepModel?
+        let activeAvatarToolSlot: AmberPersonaMotionSlot?
+        let failedToolStep: ChatToolStepModel?
+    }
+
+    var lastMessageIDsBox: ChatMessageIDSetBox?
+    var lastBeforeLatestUserBox: ChatMessageIDSetBox?
+    var lastMessageCount: Int = 0
+    weak var lastTailMessage: UIMessage?
+    var lastTailWasUser: Bool = false
+    var cachedWebMountRecentUserTurnStartMillis: Int64?
+
+    var lastTailWindow: [UIMessage] = []
+    var lastFocusedWindow: [UIMessage] = []
+    var lastMetadataEpoch: UInt64 = .max
+    var cachedTailToolScan = TailToolScanResult(
+        activeToolStep: nil,
+        activeAvatarToolSlot: nil,
+        failedToolStep: nil
+    )
+
+    func canReuseWebMountRecentUserTurnStartMillis(
+        messages: [UIMessage],
+        historySlice: ChatListSummaryHistoryCache.SummarySlice
+    ) -> Bool {
+        guard !messages.isEmpty else { return false }
+        let tailIsUser = messages.last?.role == MessageRole.user
+        // Fast path A: identical array or in-place non-user tail replacement.
+        if messages.count == lastMessageCount,
+           historySlice.messageIDsBox === lastMessageIDsBox,
+           ((!lastTailWasUser && !tailIsUser) || messages.last === lastTailMessage) {
+            return true
+        }
+        // Fast path B: single non-user message appended (user turn boundary untouched).
+        if messages.count == lastMessageCount + 1,
+           historySlice.messageIDsBeforeLatestUserBox === lastBeforeLatestUserBox,
+           !tailIsUser {
+            return true
+        }
+        return false
+    }
+
+    func recordWebMountScan(
+        messages: [UIMessage],
+        historySlice: ChatListSummaryHistoryCache.SummarySlice,
+        millis: Int64?
+    ) {
+        lastMessageIDsBox = historySlice.messageIDsBox
+        lastBeforeLatestUserBox = historySlice.messageIDsBeforeLatestUserBox
+        lastMessageCount = messages.count
+        lastTailMessage = messages.last
+        lastTailWasUser = messages.last?.role == MessageRole.user
+        cachedWebMountRecentUserTurnStartMillis = millis
+    }
+}
+
 private struct UncheckedArtifactSendableBox<Value>: @unchecked Sendable {
     let value: Value
     init(_ value: Value) { self.value = value }
@@ -184,25 +243,79 @@ extension ChatView {
 
     func refreshChatListSummary(resetTitleSeed: Bool = false) {
         let messages = viewModel.messages
+        let historySlice = summaryHistoryCache.resolve(
+            messages: messages,
+            conversationId: currentConversationIdString
+        )
+        let scanCache = summaryHistoryCache.scanCache
+        let canReuseWebMount = scanCache.canReuseWebMountRecentUserTurnStartMillis(
+            messages: messages,
+            historySlice: historySlice
+        )
+
+        // Single reverse scan collects both the latest conversation message (for awaiting-chunk,
+        // open-reasoning, and browser-task-title) and the 6th-most-recent user turn timestamp
+        // when the user-turn prefix changed.
+        var lastConversationMessage: UIMessage?
+        var webMountMillis: Int64? = canReuseWebMount
+            ? scanCache.cachedWebMountRecentUserTurnStartMillis
+            : nil
+        var userTurnsSeen = 0
+        for message in messages.reversed() {
+            if lastConversationMessage == nil, ChatMessageProjector.isConversationMessage(message) {
+                lastConversationMessage = message
+            }
+            if !canReuseWebMount, userTurnsSeen < 6, message.role == MessageRole.user {
+                userTurnsSeen += 1
+                webMountMillis = ChatContextSnapshot.epochMillis(from: message.createdAt)
+            }
+            if lastConversationMessage != nil && (canReuseWebMount || userTurnsSeen >= 6) {
+                break
+            }
+        }
+        scanCache.recordWebMountScan(
+            messages: messages,
+            historySlice: historySlice,
+            millis: webMountMillis
+        )
+
         let awaitingFirstAssistantChunk = isStreamingFollowActive
-            && messages.last(where: ChatMessageProjector.isConversationMessage)?.role == MessageRole.user
-        let focusedMessages = viewModel.focusedActiveTask.map { Array($0.generatedMessages.suffix(3)) }
-        let activeToolStep = activeToolStepForIsland(
-            messages: messages, focusedMessages: focusedMessages
+            && lastConversationMessage?.role == MessageRole.user
+
+        var lastAssistantHasOpenReasoning = false
+        var browserTaskTitleCandidate: String?
+        if let lastConv = lastConversationMessage, lastConv.role == MessageRole.assistant {
+            let parts = ChatPreparedMessageIdentityCache.shared.identity(for: lastConv).cachedParts
+            var lastWebMountTool: UIMessagePart.Tool?
+            for part in parts {
+                if !lastAssistantHasOpenReasoning,
+                   let reasoning = part as? UIMessagePart.Reasoning,
+                   reasoning.finishedAt == nil {
+                    lastAssistantHasOpenReasoning = true
+                } else if let tool = part as? UIMessagePart.Tool,
+                          tool.toolName.hasPrefix("wm_") {
+                    lastWebMountTool = tool
+                }
+            }
+            if let lastWebMountTool {
+                browserTaskTitleCandidate = ChatToolStepModel(tool: lastWebMountTool).title.nilIfBlank
+            }
+        }
+
+        let focusedSlice = viewModel.focusedActiveTask.map { $0.generatedMessages.suffix(3) }
+        let tailSlice = messages.suffix(3)
+        let tailToolScan = Self.scanTailToolSignals(
+            tailSlice: tailSlice,
+            focusedSlice: focusedSlice,
+            cache: scanCache
         )
-        let activeAvatarToolSlot = Self.highestPriorityActiveAvatarToolSlot(
-            messages: messages, focusedMessages: focusedMessages
-        )
-        let failedToolStep = failedToolStepForIsland(messages: messages)
-        let lastAssistantHasOpenReasoning = lastAssistantHasOpenReasoning(messages: messages)
-        let browserTaskTitleCandidate = Self.browserTaskTitleCandidate(messages: messages)
         let taskCounts = taskCountCache.counts(messages: messages, isGenerationActive: viewModel.isGenerationActive)
         liveSummaryState.update(
             awaitingFirstAssistantChunk: awaitingFirstAssistantChunk,
             lastAssistantHasOpenReasoning: lastAssistantHasOpenReasoning,
-            activeToolStep: activeToolStep,
-            activeAvatarToolSlot: activeAvatarToolSlot,
-            failedToolStep: failedToolStep,
+            activeToolStep: tailToolScan.activeToolStep,
+            activeAvatarToolSlot: tailToolScan.activeAvatarToolSlot,
+            failedToolStep: tailToolScan.failedToolStep,
             browserTaskTitleCandidate: browserTaskTitleCandidate,
             inChatActiveTaskCount: taskCounts.active,
             inChatNeedsAttentionCount: taskCounts.needsAttention
@@ -210,11 +323,7 @@ extension ChatView {
 
         var next = chatListSummary
         next.hasMessages = !messages.isEmpty
-        next.webMountRecentUserTurnStartMillis = Self.webMountRecentUserTurnStartMillis(from: messages)
-        let historySlice = summaryHistoryCache.resolve(
-            messages: messages,
-            conversationId: currentConversationIdString
-        )
+        next.webMountRecentUserTurnStartMillis = webMountMillis
         next.messageIDsBox = historySlice.messageIDsBox
         next.messageIDsBeforeLatestUserBox = historySlice.messageIDsBeforeLatestUserBox
         next.userMessageCount = historySlice.userMessageCount
@@ -237,33 +346,109 @@ extension ChatView {
         }
     }
 
-    private func activeToolStepForIsland(messages: [UIMessage], focusedMessages: [UIMessage]?) -> ChatToolStepModel? {
-        func activeStep(in candidates: [UIMessage]) -> ChatToolStepModel? {
-            for message in candidates.reversed() {
-                let hasAssistantReplyText = message.parts.contains { part in
-                    guard let text = part as? UIMessagePart.Text else { return false }
-                    return text.text.contains { !$0.isWhitespace }
-                }
-                let tools = message.parts.compactMap { $0 as? UIMessagePart.Tool }
-                if let active = tools.reversed().first(where: { tool in
-                    guard tool.output.isEmpty else { return false }
-                    if hasAssistantReplyText {
-                        let lower = tool.toolName.lowercased()
-                        if lower.contains("subagent") || lower.contains("cloud") || lower.contains("background") {
-                            return false
-                        }
-                    }
-                    return true
-                }) {
-                    return ChatToolStepModel(tool: active)
+    private static func scanTailToolSignals(
+        tailSlice: ArraySlice<UIMessage>,
+        focusedSlice: ArraySlice<UIMessage>?,
+        cache: ChatListSummaryScanCache
+    ) -> ChatListSummaryScanCache.TailToolScanResult {
+        let metadataEpoch = ChatTimelineUpdates.partMetadataMutationEpoch
+        // Verify live identity. Recycled addresses cannot stand in for previous messages.
+        if cache.lastMetadataEpoch == metadataEpoch,
+           cache.lastTailWindow.elementsEqual(tailSlice, by: { $0 === $1 }),
+           cache.lastFocusedWindow.elementsEqual(focusedSlice ?? [], by: { $0 === $1 }) {
+            return cache.cachedTailToolScan
+        }
+
+        func inspectMessage(
+            _ message: UIMessage,
+            needActiveStep: Bool,
+            needFailedStep: Bool,
+            bestSlot: inout AmberPersonaMotionSlot?,
+            activeTool: inout UIMessagePart.Tool?,
+            failedTool: inout UIMessagePart.Tool?
+        ) {
+            let parts = ChatPreparedMessageIdentityCache.shared.identity(for: message).cachedParts
+            var hasAssistantReplyText = false
+            for part in parts {
+                if let text = part as? UIMessagePart.Text, text.text.contains(where: { !$0.isWhitespace }) {
+                    hasAssistantReplyText = true
+                    break
                 }
             }
-            return nil
+            for part in parts.reversed() {
+                guard let tool = part as? UIMessagePart.Tool else { continue }
+                if tool.output.isEmpty {
+                    let excludedBackground: Bool
+                    if hasAssistantReplyText {
+                        let lower = tool.toolName.lowercased()
+                        excludedBackground = lower.contains("subagent")
+                            || lower.contains("cloud")
+                            || lower.contains("background")
+                    } else {
+                        excludedBackground = false
+                    }
+                    if !excludedBackground {
+                        if needActiveStep && activeTool == nil {
+                            activeTool = tool
+                        }
+                        if bestSlot != .handoff,
+                           let slot = AmberPersonaMotionSlot.classifyTool(
+                            name: tool.toolName,
+                            title: nil,
+                            input: tool.input
+                           ),
+                           bestSlot == nil || slot.activePriority > bestSlot!.activePriority {
+                            bestSlot = slot
+                        }
+                    }
+                } else if needFailedStep && failedTool == nil {
+                    if ChatToolOutputFormatter.analysis(for: tool).failureReason != nil {
+                        failedTool = tool
+                    }
+                }
+            }
         }
-        if let focusedMessages, let active = activeStep(in: focusedMessages) {
-            return active
+
+        var activeTool: UIMessagePart.Tool?
+        var failedTool: UIMessagePart.Tool?
+        var bestSlot: AmberPersonaMotionSlot?
+
+        if let focusedSlice {
+            for message in focusedSlice.reversed() {
+                inspectMessage(
+                    message,
+                    needActiveStep: true,
+                    needFailedStep: false,
+                    bestSlot: &bestSlot,
+                    activeTool: &activeTool,
+                    failedTool: &failedTool
+                )
+            }
         }
-        return activeStep(in: Array(messages.suffix(3)))
+        for message in tailSlice.reversed() {
+            inspectMessage(
+                message,
+                needActiveStep: activeTool == nil,
+                needFailedStep: failedTool == nil,
+                bestSlot: &bestSlot,
+                activeTool: &activeTool,
+                failedTool: &failedTool
+            )
+            if activeTool != nil && failedTool != nil && bestSlot == .handoff {
+                break
+            }
+        }
+
+        let result = ChatListSummaryScanCache.TailToolScanResult(
+            activeToolStep: activeTool.map(ChatToolStepModel.init(tool:)),
+            activeAvatarToolSlot: bestSlot,
+            failedToolStep: failedTool.map(ChatToolStepModel.init(tool:))
+        )
+        cache.lastMetadataEpoch = metadataEpoch
+        cache.lastTailWindow = Array(tailSlice)
+        cache.lastFocusedWindow = Array(focusedSlice ?? [])
+        cache.cachedTailToolScan = result
+        return result
     }
 
     /// Evaluates all currently pending tools in parallel using priority `handoff > searching > working`
@@ -328,20 +513,6 @@ extension ChatView {
         }
     }
 
-    /// 最近一个失败的工具（suffix(3) 窗口内）：输出含失败原因时才构造模型，
-    /// 仅供岛在 active→idle 边缘匹配 terminalHold，不参与渲染。
-    private func failedToolStepForIsland(messages: [UIMessage]) -> ChatToolStepModel? {
-        for message in messages.suffix(3).reversed() {
-            let tools = message.parts.compactMap { $0 as? UIMessagePart.Tool }
-            if let failed = tools.reversed().first(where: {
-                ChatToolOutputFormatter.analysis(for: $0).failureReason != nil
-            }) {
-                return ChatToolStepModel(tool: failed)
-            }
-        }
-        return nil
-    }
-
     /// 活动岛呈现的唯一入口：topIslandState 变化 → presentation（含 settle/terminalHold）。
     func syncIslandPresentation() {
         let now = ProcessInfo.processInfo.systemUptime
@@ -365,14 +536,6 @@ extension ChatView {
                 prev: islandPresentation ?? .idle(topIslandState),
                 now: ProcessInfo.processInfo.systemUptime
             )
-        }
-    }
-
-    private func lastAssistantHasOpenReasoning(messages: [UIMessage]) -> Bool {
-        guard let last = messages.last(where: ChatMessageProjector.isConversationMessage), last.role == MessageRole.assistant else { return false }
-        return last.parts.contains { part in
-            guard let reasoning = part as? UIMessagePart.Reasoning else { return false }
-            return reasoning.finishedAt == nil
         }
     }
 

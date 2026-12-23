@@ -24,6 +24,26 @@ final class ChatTimelineReviewRegressionTests: ChatNativeTimelineReplayTestCase 
         XCTAssertEqual(cache.displayTexts(for: result)[0], "可读的历史子任务结果")
     }
 
+    func testSingleToolChunkNeverSwallowsChangedBaseDigest() throws {
+        let message = makeAssistantMessage(text: "正文", finished: false)
+        let projection = NativeTimelineProjector.build(messages: [message], event: .assistantStreamDelta)
+        var entry = try XCTUnwrap(projection.entries.first { $0.kind == .message })
+        entry.assistantTurn = .member(groupID: "turn", isCollapsed: false, hasVisibleText: true)
+        let callbacks = ChatTimelineChunkCallbacks()
+        func view(_ digest: String) throws -> ChatTimelineChunkView<EmptyView, EmptyView> {
+            var row = entry
+            row.baseRenderDigest = ChatRowDigest(layout: digest, presentation: "same")
+            let chunk = try XCTUnwrap(NativeTimelineChunk.group([row]).first)
+            return ChatTimelineChunkView(
+                chunk: chunk, presentationSignature: 0, firstEntryID: nil, historyLoadTriggerID: nil,
+                tracksInitialHistoryPosition: false, historyBoundaryIDs: [], activity: nil,
+                hasActivityAnchor: true, contextCompactState: .idle, callbacks: callbacks,
+                delegatedAfterEntry: [:], delegatedRowView: { _ in EmptyView() }, entryView: { _ in EmptyView() }
+            )
+        }
+        XCTAssertNotEqual(try view("before"), try view("after"))
+    }
+
     func testHistorySectionUpdatesDelegatedReplyWithStableID() {
         let callbacks = ChatTimelineChunkCallbacks()
         func row(_ text: String) -> UnifiedDelegatedTimelineRow {
@@ -1508,5 +1528,154 @@ final class ChatTimelineReviewRegressionTests: ChatNativeTimelineReplayTestCase 
         XCTAssertEqual(layoutInvalidates, 0, "row=0 外层/键盘刷新不得清空 ChatTimelineRowLayout 缓存")
         XCTAssertEqual(layoutMeasures, 0, "row=0 外层/键盘刷新不得触发全表重新测量")
         XCTAssertEqual(summaryParses, 0, "后台通知后相同任务摘要不得重复触发 task-summary-parse")
+    }
+
+    func testTrackBStreamingTailChunkIsolationAndActivityStructuralKey() {
+        // 1. Streaming tail splits its 10-message block at most once into `"chunk-b"` + `"stream-tail-b"`,
+        // keeping its chunk identity stable across completion and subsequent turns in the same block.
+        let history = (0..<3).flatMap { turn in
+            [
+                makeUserMessage("历史问题 \(turn)"),
+                makeAssistantMessage(id: KotlinUuid.companion.random(), text: "历史回复 \(turn)", finished: true)
+            ]
+        }
+        let userMsg = makeUserMessage("当前问题")
+        let replyID = KotlinUuid.companion.random()
+        let replyHex = replyID.toHexDashString()
+        let streamingReply = makeAssistantMessage(id: replyID, text: "正在流式输出正文", finished: false)
+
+        let streamingProjection = NativeTimelineProjector.build(
+            messages: history + [userMsg, streamingReply],
+            event: .assistantStreamDelta,
+            isGenerationActive: true,
+            streamedMessageIDs: [replyHex]
+        )
+        let streamingChunks = NativeTimelineChunk.group(streamingProjection.entries)
+        let prefixChunk = streamingChunks.first { $0.id == "chunk-0" }
+        let tailChunk = streamingChunks.first { $0.id == "stream-tail-0" }
+        XCTAssertNotNil(prefixChunk, "前序历史行应保持在 chunk-0")
+        XCTAssertNotNil(tailChunk, "活跃流式尾行应独立拆入 stream-tail-0")
+        XCTAssertEqual(prefixChunk?.entries.count, 7)
+        XCTAssertEqual(tailChunk?.entries.map(\.messageId), [replyHex])
+
+        // After completion and another user message in the same block, chunk IDs remain stable
+        // and chunk count does not grow.
+        let settledReply = makeAssistantMessage(id: replyID, text: "已完成输出正文", finished: true)
+        let nextUser = makeUserMessage("下一轮提问")
+        let settledProjection = NativeTimelineProjector.build(
+            messages: history + [userMsg, settledReply, nextUser],
+            event: .userMessageAppended,
+            isGenerationActive: true,
+            streamedMessageIDs: [replyHex]
+        )
+        let settledChunks = NativeTimelineChunk.group(settledProjection.entries, reusing: streamingChunks)
+        XCTAssertEqual(settledChunks.filter { $0.blockIndex == 0 }.map(\.id), ["chunk-0", "stream-tail-0"])
+        XCTAssertEqual(settledChunks.first { $0.id == "stream-tail-0" }?.entries.first?.messageId, replyHex)
+
+        // Use the same marker kind as a real context-compaction boundary between turns.
+        let boundary = ChatContextCompactBoundary(id: "tail-boundary", afterMessageId: replyHex,
+            coveredMessageIds: [], state: ChatContextCompactState(status: .completed, summary: "摘要", updatedAt: Date()))
+        let marked = NativeTimelineProjector.build(
+            messages: history + [userMsg, settledReply, nextUser], event: .userMessageAppended,
+            isGenerationActive: true, contextCompactBoundaries: [boundary], streamedMessageIDs: [replyHex]
+        )
+        XCTAssertTrue(marked.entries.contains { $0.kind == .contextMarker })
+        let ids = NativeTimelineChunk.group(marked.entries).map(\.id)
+        XCTAssertEqual(ids.count, Set(ids).count, "摘要不能把同一个流式分块拆出两个同名兄弟节点")
+
+        // 2. Activity structural key ignores high-frequency title/tool/summary ticks.
+        let toolA = UIMessagePart.Tool(
+            toolCallId: "tool-a", toolName: "web_search", input: "{}", output: [],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        let toolB = UIMessagePart.Tool(
+            toolCallId: "tool-b", toolName: "terminal_execute", input: "{}", output: [],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
+        )
+        let activityA = ChatTimelineActivity(
+            anchorMessageID: replyHex,
+            hasAssistant: true,
+            presentation: .activity(kind: .tool, title: "正在执行工具 #1", systemImage: "wrench", tint: .accent),
+            tool: toolA,
+            taskSlot: nil,
+            plannedStages: [],
+            stagePlanStartedUptime: nil,
+            liveReasoningSummary: "思考摘要 A",
+            tracksTaskLiveness: false,
+            showsThought: false
+        )
+        let activityB = ChatTimelineActivity(
+            anchorMessageID: replyHex,
+            hasAssistant: true,
+            presentation: .activity(kind: .tool, title: "正在执行工具 #2", detail: "新详情", systemImage: "wrench", tint: .accent),
+            tool: toolB,
+            taskSlot: nil,
+            plannedStages: [],
+            stagePlanStartedUptime: nil,
+            liveReasoningSummary: "思考摘要 B",
+            tracksTaskLiveness: false,
+            showsThought: false
+        )
+        let generatingActivity = ChatTimelineActivity(
+            anchorMessageID: replyHex,
+            hasAssistant: true,
+            presentation: .activity(kind: .generating, title: "正在生成回复", systemImage: "sparkles", tint: .accent),
+            tool: nil,
+            taskSlot: nil,
+            plannedStages: [],
+            stagePlanStartedUptime: nil,
+            liveReasoningSummary: nil,
+            tracksTaskLiveness: false,
+            showsThought: false
+        )
+        XCTAssertEqual(activityA.structuralKey, activityB.structuralKey, "工具标题与 toolCallId 变化不得击穿 chunk 结构键")
+        XCTAssertNotEqual(activityA.structuralKey, generatingActivity.structuralKey, "切换生成态必须更新结构键")
+    }
+
+    @MainActor
+    private final class MockImperativeMarkdownTarget: ChatStreamingImperativeMarkdownTarget {
+        var isOffscreenInScrollView: Bool = false
+        var hasPendingInternalWork: Bool = false
+        var onInternalWorkSettled: (() -> Void)?
+        var lastText: String?
+        func applyImperativeStreamingText(_ text: String, isStreaming: Bool, reduceMotion: Bool, liveRenderingEnabled: Bool) {
+            lastText = text
+        }
+        func applyImperativeTableDocument(fullText: String, isStreaming: Bool, reduceMotion: Bool, liveRenderingEnabled: Bool) {
+            lastText = fullText
+        }
+        func handleDirectAppendHeightChanged(revealedUTF16Count: Int) {}
+        func flushFinalText(_ text: String, reduceMotion: Bool) {
+            lastText = text
+        }
+    }
+
+    func testTrackBStreamingLiveTextRelayHandlesMarkdownAndEscalatesMedia() {
+        let relay = ChatStreamingLiveTextRelay()
+        let pacerBox = ChatStreamingRevealPacerBox(initialUTF16Count: 0)
+        let target = MockImperativeMarkdownTarget()
+        pacerBox.imperativeChannel.attach(target: target)
+        var wakeCount = 0
+        relay.attach(pacerBox: pacerBox, wakeDrain: { wakeCount += 1 })
+
+        let base = "连续正文开始。"
+        let withMarkdown = base + "\n\n### 小节标题\n\n- **要点一**与 `code`\n\n```swift\nlet x = 1\n```\n"
+        XCTAssertTrue(relay.tryRelayStreamingUpdate(from: base, to: withMarkdown),
+                      "普通 Markdown 语法增量（标题/粗体/列表/代码块）应通过 relay 直推，避免重置外层 SwiftUI 树")
+        XCTAssertEqual(pacerBox.liveRelayedText, withMarkdown)
+        XCTAssertGreaterThan(wakeCount, 0)
+
+        let withTableAndPostProse = withMarkdown + "\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n表后继续正文。"
+        XCTAssertTrue(relay.tryRelayStreamingUpdate(from: withMarkdown, to: withTableAndPostProse),
+                      "含表格及表后正文应支持 relay 直推")
+        XCTAssertEqual(pacerBox.liveRelayedText, withTableAndPostProse)
+
+        let withInlineImage = withTableAndPostProse + "\n![示意图](https://example.com/a.png)"
+        XCTAssertFalse(relay.tryRelayStreamingUpdate(from: withTableAndPostProse, to: withInlineImage),
+                       "内联图片必须回退外层 SwiftUI 挂载媒体节点")
+
+        let withSplitMarker = withTableAndPostProse + "\n<amber-split/>\n下一条气泡"
+        XCTAssertFalse(relay.tryRelayStreamingUpdate(from: withTableAndPostProse, to: withSplitMarker),
+                       "分段标记必须回退外层 SwiftUI")
     }
 }

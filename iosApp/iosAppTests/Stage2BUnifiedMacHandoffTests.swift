@@ -21,6 +21,7 @@ struct Stage2BUnifiedMacHandoffTests {
     @MainActor
     private func makeTestStore(
         suiteSuffix: String,
+        role: MacGatewayEndpointRole = .cloud,
         transport: @escaping MacGatewayClient.Transport
     ) throws -> (store: MacGatewayStore, defaults: UserDefaults, suiteName: String) {
         let suiteName = "Stage2BTests.\(suiteSuffix).\(UUID().uuidString)"
@@ -29,7 +30,8 @@ struct Stage2BUnifiedMacHandoffTests {
         let store = MacGatewayStore(
             defaults: defaults,
             biometricAuthenticator: AlwaysPassBiometricAuth(),
-            isApplicationForeground: { true }
+            isApplicationForeground: { true },
+            endpointRole: role
         )
         let connection = MacGatewayConnection(
             gatewayId: "gw-stage2b",
@@ -46,7 +48,7 @@ struct Stage2BUnifiedMacHandoffTests {
             token: "tok-stage2b",
             transport: transport
         )
-        store.configureForTesting(connection: connection, client: client)
+        store.configureForTesting(role: role, connection: connection, client: client)
         return (store, defaults, suiteName)
     }
 
@@ -54,6 +56,10 @@ struct Stage2BUnifiedMacHandoffTests {
 
     @Test @MainActor func explicitMacDelegationCarriesStableConversationIdAndNeverSilentlyFallsBackOnWeakNetwork() async throws {
         actor RequestRecorder {
+            // The initial weak-network phase has no progress yet. Only the explicit
+            // receipt lookup reveals the work item to the event stream.
+            private(set) var receiptChecked = false
+            func markReceiptChecked() { receiptChecked = true }
             var failMainPost = true
             var receivedHeaders: [String: String] = [:]
             var receivedBodies: [String] = []
@@ -84,6 +90,7 @@ struct Stage2BUnifiedMacHandoffTests {
                 }
             }
             if method == "GET", path == "/v2/dialogue/receipts/\(reqWeak)" {
+                await recorder.markReceiptChecked()
                 return Self.jsonResponse(
                     url: url,
                     status: 200,
@@ -101,6 +108,9 @@ struct Stage2BUnifiedMacHandoffTests {
                 )
             }
             if method == "GET", path == "/v2/dialogue/events" {
+                if !(await recorder.receiptChecked) {
+                    return Self.jsonResponse(url: url, status: 200, json: #"{"items":[],"nextCursor":0}"#)
+                }
                 return Self.jsonResponse(
                     url: url,
                     status: 200,
@@ -151,6 +161,8 @@ struct Stage2BUnifiedMacHandoffTests {
         let unconfirmedRuns = store.unifiedMacDelegatedRuns(for: convId)
         #expect(unconfirmedRuns.count == 1)
         let weakRun = try #require(unconfirmedRuns.first)
+        #expect(weakRun.requestId == reqWeak)
+        #expect(!store.dismissUnifiedDelegatedRun(weakRun))
         #expect(weakRun.badge == .running)
         #expect(weakRun.isReceiptUnconfirmed == true)
         #expect(weakRun.conversationId == convId)
@@ -161,6 +173,8 @@ struct Stage2BUnifiedMacHandoffTests {
         #expect((try? recheckResult.get()) != nil)
         let recoveredRuns = store.unifiedMacDelegatedRuns(for: convId)
         let recovered = try #require(recoveredRuns.first(where: { $0.workItemId == "work:mac-weak-1" }))
+        #expect(await recorder.receiptChecked)
+        #expect(recovered.requestId == reqWeak)
         #expect(recovered.badge == .running)
         #expect(recovered.isReceiptUnconfirmed == false)
         #expect(recovered.statusLine.contains("正在 Mac 端编译测试"))
@@ -405,7 +419,7 @@ struct Stage2BUnifiedMacHandoffTests {
         }
         let spy = DecisionSpy()
 
-        let (store, defaults, suiteName) = try makeTestStore(suiteSuffix: "LocalApprovalRedline") { request, _ in
+        let (store, defaults, suiteName) = try makeTestStore(suiteSuffix: "LocalApprovalRedline", role: .mac) { request, _ in
             let url = request.url!
             let method = request.httpMethod ?? "GET"
             let path = url.path
@@ -513,8 +527,10 @@ struct Stage2BUnifiedMacHandoffTests {
             allow: true,
             source: .foregroundApp
         )
+        #expect(store.endpointRole == .mac)
         #expect(allowedLocalOnly == false)
-        #expect(store.notice?.text == "此高危操作请在 Mac 上批准")
+        #expect(store.notice?.isError == true)
+        #expect(store.notice?.text == store.localized("该操作需在目标设备确认"))
         #expect(await spy.all().isEmpty, "Must not send remote approve when requiresLocalApproval == true")
 
         // Rejecting a local-only approval from iPhone is still permitted as safe stop-loss.

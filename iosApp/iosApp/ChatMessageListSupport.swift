@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Shared
 import SwiftStreamingMarkdown
 
@@ -670,6 +671,287 @@ private struct ChatActiveUserSendEntranceModifier: ViewModifier {
     }
 }
 
+/// Single coalesced 1Hz timer shared by live elapsed labels (`ActivityStatusLine`,
+/// `ActivityDurationLabel`, `ChatReasoningCard`, `ChatAssistantPendingResponseView`).
+/// Runs ONLY while at least one live UIKit label is attached to an active window and
+/// immediately invalidates when the last subscriber detaches or the app enters background.
+@MainActor
+final class AmberSharedSecondTicker {
+    static let shared = AmberSharedSecondTicker()
+
+    private var listeners: [UUID: (Date) -> Void] = [:]
+    private var timer: Timer?
+    private var isBackgrounded = false
+
+    var isTimerRunningForTesting: Bool {
+        timer != nil && timer?.isValid == true
+    }
+
+    var activeSubscriberCountForTesting: Int {
+        listeners.count
+    }
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    func subscribe(_ handler: @escaping (Date) -> Void) -> UUID {
+        let token = UUID()
+        listeners[token] = handler
+        syncTimerState()
+        return token
+    }
+
+    func unsubscribe(_ token: UUID) {
+        listeners.removeValue(forKey: token)
+        syncTimerState()
+    }
+
+    private func syncTimerState() {
+        let shouldRun = !listeners.isEmpty && !isBackgrounded
+        if shouldRun {
+            guard timer == nil else { return }
+            let nextTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.fireTick()
+                }
+            }
+            nextTimer.tolerance = 0.2
+            RunLoop.main.add(nextTimer, forMode: .common)
+            timer = nextTimer
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func fireTick() {
+        guard !isBackgrounded, !listeners.isEmpty else { return }
+        let now = Date()
+        let snapshot = Array(listeners.values)
+        for listener in snapshot {
+            listener(now)
+        }
+    }
+
+    @objc private func handleDidEnterBackground() {
+        isBackgrounded = true
+        syncTimerState()
+    }
+
+    @objc private func handleWillEnterForeground() {
+        isBackgrounded = false
+        syncTimerState()
+        fireTick()
+    }
+}
+
+/// UIKit `UILabel` driven by `AmberSharedSecondTicker` so 1Hz elapsed counters update directly
+/// on the UILabel layer with 0 SwiftUI `TimelineView` / ViewGraph ticks.
+@MainActor
+final class AmberLiveElapsedUILabel: UILabel {
+    private var textStyle: UIFont.TextStyle = .footnote
+    private var fontWeight: UIFont.Weight = .medium
+    private var fontDesign: UIFontDescriptor.SystemDesign = .default
+    private var usesMonospacedDigits = false
+    private var color: UIColor = UIColor(AmberTheme.foreground2)
+    private var isLive = false
+    private var formatText: (Date) -> String = { _ in "" }
+    private var formatAccessibilityLabel: ((Date) -> String)?
+    private var tickerToken: UUID?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        numberOfLines = 1
+        lineBreakMode = .byTruncatingTail
+        adjustsFontForContentSizeCategory = true
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitUserInterfaceStyle.self]) { (self: AmberLiveElapsedUILabel, _) in
+            self.applyTypographyAndColor()
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        if let token = tickerToken {
+            Task { @MainActor in
+                AmberSharedSecondTicker.shared.unsubscribe(token)
+            }
+        }
+    }
+
+    func configure(
+        textStyle: UIFont.TextStyle,
+        weight: UIFont.Weight,
+        design: UIFontDescriptor.SystemDesign,
+        monospacedDigits: Bool,
+        color: UIColor,
+        isLive: Bool,
+        compressesHorizontally: Bool,
+        formatText: @escaping (Date) -> String,
+        formatAccessibilityLabel: ((Date) -> String)?
+    ) {
+        let styleChanged = self.textStyle != textStyle
+            || self.fontWeight != weight
+            || self.fontDesign != design
+            || self.usesMonospacedDigits != monospacedDigits
+            || self.color != color
+
+        self.textStyle = textStyle
+        self.fontWeight = weight
+        self.fontDesign = design
+        self.usesMonospacedDigits = monospacedDigits
+        self.color = color
+        self.isLive = isLive
+        self.formatText = formatText
+        self.formatAccessibilityLabel = formatAccessibilityLabel
+
+        setContentCompressionResistancePriority(compressesHorizontally ? .defaultLow : .required, for: .horizontal)
+        setContentHuggingPriority(compressesHorizontally ? .defaultLow : .required, for: .horizontal)
+
+        if styleChanged || font == nil {
+            applyTypographyAndColor()
+        }
+        refreshText(at: Date())
+        syncSubscription()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            applyTypographyAndColor()
+            refreshText(at: Date())
+        }
+        syncSubscription()
+    }
+
+    func detachFromTicker() {
+        if let token = tickerToken {
+            AmberSharedSecondTicker.shared.unsubscribe(token)
+            tickerToken = nil
+        }
+    }
+
+    private func syncSubscription() {
+        let shouldSubscribe = isLive && window != nil
+        if shouldSubscribe {
+            guard tickerToken == nil else { return }
+            tickerToken = AmberSharedSecondTicker.shared.subscribe { [weak self] date in
+                self?.refreshText(at: date)
+            }
+        } else {
+            detachFromTicker()
+        }
+    }
+
+    private func refreshText(at date: Date) {
+        let nextText = formatText(date)
+        if text != nextText {
+            let previousWidth = intrinsicContentSize.width
+            text = nextText
+            let nextWidth = intrinsicContentSize.width
+            if abs(nextWidth - previousWidth) > 0.5 {
+                invalidateIntrinsicContentSize()
+            }
+        }
+        if let formatAccessibilityLabel {
+            let nextA11y = formatAccessibilityLabel(date)
+            if accessibilityLabel != nextA11y {
+                accessibilityLabel = nextA11y
+            }
+        } else if accessibilityLabel != nil {
+            accessibilityLabel = nil
+        }
+    }
+
+    private func applyTypographyAndColor() {
+        let base = UIFont.preferredFont(forTextStyle: textStyle, compatibleWith: traitCollection)
+        var descriptor = base.fontDescriptor
+        if let designed = descriptor.withDesign(fontDesign) {
+            descriptor = designed
+        }
+        var attributes: [UIFontDescriptor.AttributeName: Any] = [
+            .traits: [UIFontDescriptor.TraitKey.weight: fontWeight]
+        ]
+        if usesMonospacedDigits {
+            attributes[.featureSettings] = [[
+                UIFontDescriptor.FeatureKey.type: kNumberSpacingType,
+                UIFontDescriptor.FeatureKey.selector: kMonospacedNumbersSelector
+            ]]
+        }
+        descriptor = descriptor.addingAttributes(attributes)
+        font = UIFont(descriptor: descriptor, size: base.pointSize)
+        textColor = color.resolvedColor(with: traitCollection)
+    }
+}
+
+struct AmberLiveElapsedLabel: UIViewRepresentable {
+    let textStyle: UIFont.TextStyle
+    var weight: UIFont.Weight = .medium
+    var design: UIFontDescriptor.SystemDesign = .default
+    var monospacedDigits: Bool = false
+    let color: Color
+    let isLive: Bool
+    var compressesHorizontally: Bool = false
+    let formatText: (Date) -> String
+    var formatAccessibilityLabel: ((Date) -> String)? = nil
+
+    func makeUIView(context: Context) -> AmberLiveElapsedUILabel {
+        let label = AmberLiveElapsedUILabel()
+        label.configure(
+            textStyle: textStyle,
+            weight: weight,
+            design: design,
+            monospacedDigits: monospacedDigits,
+            color: UIColor(color),
+            isLive: isLive,
+            compressesHorizontally: compressesHorizontally,
+            formatText: formatText,
+            formatAccessibilityLabel: formatAccessibilityLabel
+        )
+        return label
+    }
+
+    func updateUIView(_ label: AmberLiveElapsedUILabel, context: Context) {
+        label.configure(
+            textStyle: textStyle,
+            weight: weight,
+            design: design,
+            monospacedDigits: monospacedDigits,
+            color: UIColor(color),
+            isLive: isLive,
+            compressesHorizontally: compressesHorizontally,
+            formatText: formatText,
+            formatAccessibilityLabel: formatAccessibilityLabel
+        )
+    }
+
+    static func dismantleUIView(_ uiView: AmberLiveElapsedUILabel, coordinator: ()) {
+        uiView.detachFromTicker()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: AmberLiveElapsedUILabel, context: Context) -> CGSize? {
+        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        let measured = uiView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        let width = proposal.width.map { min(measured.width, $0) } ?? measured.width
+        return CGSize(width: ceil(width), height: ceil(measured.height))
+    }
+}
+
 struct ChatAssistantPendingResponseView: View {
     @State private var startedAt = Date()
     @Environment(\.scenePhase) private var scenePhase
@@ -685,6 +967,7 @@ struct ChatAssistantPendingResponseView: View {
     }
 
     var body: some View {
+        let isLive = scenePhase == .active && !isUnderlyingSheetPresented
         ChatAssistantStack {
             ChatAgentName()
             HStack(spacing: 8) {
@@ -692,18 +975,24 @@ struct ChatAssistantPendingResponseView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(AmberTheme.accentAmber)
 
-                if scenePhase != .active || isUnderlyingSheetPresented {
+                if isLive {
+                    AmberLiveElapsedLabel(
+                        textStyle: .footnote,
+                        weight: .medium,
+                        design: .default,
+                        monospacedDigits: true,
+                        color: AmberTheme.foreground2,
+                        isLive: true,
+                        compressesHorizontally: false,
+                        formatText: { date in
+                            label(Int(max(0, date.timeIntervalSince(startedAt))))
+                        }
+                    )
+                } else {
                     let elapsed = Int(max(0, Date().timeIntervalSince(startedAt)))
                     Text(label(elapsed))
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(AmberTheme.foreground2)
-                } else {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        let elapsed = Int(max(0, context.date.timeIntervalSince(startedAt)))
-                        Text(label(elapsed))
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(AmberTheme.foreground2)
-                    }
                 }
 
                 TypingDots()
@@ -815,41 +1104,144 @@ struct ContextCompactTimelineMarker: View {
     }
 }
 
+/// UIKit `CADisplayLink` + `CGContext` canvas for the 3-dot typing indicator.
+/// Zero SwiftUI `TimelineView` / ViewGraph cost; automatically pauses on background,
+/// reduce motion, occlusion, or off-screen scroll.
+@MainActor
+final class TypingDotsCanvasView: AmberDisplayLinkCanvasView {
+    private var mutedColor: UIColor = UIColor(AmberTheme.muted)
+    private var isDark = false
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: 20, height: 8)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // Match the original SwiftUI Canvas on 3x displays, including when paused.
+        if window != nil, traitCollection.displayScale > 0 { contentScaleFactor = traitCollection.displayScale }
+    }
+
+    func configure(mutedColor: UIColor, paused: Bool, reduceMotion: Bool, dark: Bool) {
+        let colorChanged = self.mutedColor != mutedColor || isDark != dark
+        let pausedChanged = isPaused != paused
+        let motionChanged = isReduceMotion != reduceMotion
+
+        self.mutedColor = mutedColor
+        self.isDark = dark
+        self.isPaused = paused
+        self.isReduceMotion = reduceMotion
+
+        if pausedChanged || motionChanged {
+            updateDisplayLinkRunning()
+            setNeedsDisplay()
+        } else if colorChanged {
+            setNeedsDisplay()
+        }
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext(), bounds.width > 0, bounds.height > 0 else { return }
+        let resolvedMuted = mutedColor.resolvedColor(with: traitCollection)
+        let timestamp: TimeInterval = (isPaused || isReduceMotion) ? 0 : Date.timeIntervalSinceReferenceDate
+        Self.drawDots(
+            in: ctx,
+            size: bounds.size,
+            timestamp: timestamp,
+            reduceMotion: isReduceMotion,
+            mutedColor: resolvedMuted
+        )
+    }
+
+    static func dotOpacity(index: Int, timestamp: TimeInterval, reduceMotion: Bool) -> Double {
+        if reduceMotion { return 0.55 }
+        let raw = (timestamp * 1.8 + Double(index) * 0.28).truncatingRemainder(dividingBy: 1)
+        let phase = raw >= 0 ? raw : raw + 1
+        return 0.25 + 0.55 * (0.5 + 0.5 * sin(phase * .pi * 2))
+    }
+
+    static func drawDots(
+        in ctx: CGContext,
+        size: CGSize,
+        timestamp: TimeInterval,
+        reduceMotion: Bool,
+        mutedColor: UIColor
+    ) {
+        let dotSize: CGFloat = 4
+        let spacing: CGFloat = 3
+        let totalWidth = dotSize * 3 + spacing * 2
+        let startX = (size.width - totalWidth) * 0.5
+        let y = (size.height - dotSize) * 0.5
+
+        for index in 0..<3 {
+            let alpha = dotOpacity(index: index, timestamp: timestamp, reduceMotion: reduceMotion)
+            let x = startX + CGFloat(index) * (dotSize + spacing)
+            ctx.setFillColor(mutedColor.withAlphaComponent(alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: x, y: y, width: dotSize, height: dotSize))
+        }
+    }
+}
+
+private struct TypingDotsCanvasRepresentable: UIViewRepresentable {
+    let mutedColor: Color
+    let isPaused: Bool
+    let reduceMotion: Bool
+    let isDark: Bool
+
+    func makeUIView(context: Context) -> TypingDotsCanvasView {
+        let view = TypingDotsCanvasView()
+        view.configure(
+            mutedColor: UIColor(mutedColor),
+            paused: isPaused,
+            reduceMotion: reduceMotion,
+            dark: isDark
+        )
+        return view
+    }
+
+    func updateUIView(_ view: TypingDotsCanvasView, context: Context) {
+        view.configure(
+            mutedColor: UIColor(mutedColor),
+            paused: isPaused,
+            reduceMotion: reduceMotion,
+            dark: isDark
+        )
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TypingDotsCanvasView, context: Context) -> CGSize? {
+        CGSize(width: 20, height: 8)
+    }
+}
+
 struct TypingDots: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isViewportVisible = true
 
     private var isPaused: Bool {
-        reduceMotion || scenePhase != .active || isUnderlyingSheetPresented
+        reduceMotion || scenePhase != .active || isUnderlyingSheetPresented || !isViewportVisible
     }
 
     var body: some View {
-        Group {
-            if isPaused {
-                dots(at: Date(timeIntervalSinceReferenceDate: 0))
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
-                    dots(at: timeline.date)
-                }
-            }
-        }
+        TypingDotsCanvasRepresentable(
+            mutedColor: AmberTheme.muted,
+            isPaused: isPaused,
+            reduceMotion: reduceMotion,
+            isDark: colorScheme == .dark
+        )
         .frame(width: 20, height: 8)
-    }
-
-    private func dots(at date: Date) -> some View {
-        HStack(spacing: 3) {
-            ForEach(0..<3, id: \.self) { index in
-                Circle()
-                    .fill(AmberTheme.muted.opacity(reduceMotion ? 0.55 : dotOpacity(index: index, date: date)))
-                    .frame(width: 4, height: 4)
+        .onGeometryChange(for: Bool?.self) { proxy in
+            ChatGeneratedImageDotPlaceholder.isVisibleInViewport(
+                size: proxy.size,
+                vertical: proxy.bounds(of: .scrollView(axis: .vertical)),
+                horizontal: proxy.bounds(of: .scrollView(axis: .horizontal))
+            )
+        } action: { visible in
+            if let visible, isViewportVisible != visible {
+                isViewportVisible = visible
             }
         }
-    }
-
-    private func dotOpacity(index: Int, date: Date) -> Double {
-        let phase = (date.timeIntervalSinceReferenceDate * 1.8 + Double(index) * 0.28)
-            .truncatingRemainder(dividingBy: 1)
-        return 0.25 + 0.55 * (0.5 + 0.5 * sin(phase * .pi * 2))
     }
 }

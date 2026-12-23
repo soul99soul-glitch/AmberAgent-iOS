@@ -741,9 +741,104 @@ extension MacGatewayClient {
     }
 }
 
+// MARK: - Background Poll Batch Classification (Off-MainActor)
+
+enum IOSDeviceEventDecodedAction: Equatable, Sendable {
+    case chatSync
+    case memorySync
+    case approvalResolved(id: String, status: String, conversationId: String?)
+    case proactiveWhisper(IOSProactiveWhisperEvent)
+}
+
+struct IOSDeviceEventsPollBatch: Equatable, Sendable {
+    let needsIncomingHandoffsRefresh: Bool
+    let needsCheckpointsRefresh: Bool
+    let needsRelayInboxRefresh: Bool
+    let needsApprovalsRefresh: Bool
+    let actions: [IOSDeviceEventDecodedAction]
+    let nextSeq: Int64
+    let nextStreamID: UUID?
+    let cursorChanged: Bool
+
+    var hasAnyWork: Bool {
+        needsIncomingHandoffsRefresh
+            || needsCheckpointsRefresh
+            || needsRelayInboxRefresh
+            || needsApprovalsRefresh
+            || !actions.isEmpty
+            || cursorChanged
+    }
+}
+
 // MARK: - MacGatewayStore Realtime Long-Poll Consumer & Passive Checkpoint Uploader
 
 extension MacGatewayStore {
+    nonisolated static func classifyDeviceEventsPollResponse(
+        _ response: IOSDeviceEventsResponse,
+        cursor: Int64,
+        currentStreamID: UUID?
+    ) -> IOSDeviceEventsPollBatch {
+        let needsSnapshot = response.needsSnapshot == true || response.latestSeq < cursor
+        var needsHandoffs = needsSnapshot
+        var needsCheckpoints = needsSnapshot
+        var needsRelay = needsSnapshot
+        var needsApprovals = needsSnapshot
+        var actions: [IOSDeviceEventDecodedAction] = []
+
+        for event in response.events {
+            switch event.type {
+            case "handoff.created":
+                needsHandoffs = true
+            case "handoff.checkpoint":
+                needsCheckpoints = true
+            case "relay.created":
+                needsRelay = true
+            case "approval.pending":
+                needsApprovals = true
+            case "chat.sync":
+                actions.append(.chatSync)
+            case "memory.sync":
+                actions.append(.memorySync)
+            case "approval.resolved":
+                let resolvedId = event.payload?["id"]?.stringValue ?? event.entityId
+                if let resolvedId, !resolvedId.isEmpty,
+                   let status = event.payload?["status"]?.stringValue?.lowercased() {
+                    let convId = event.payload?["conversationId"]?.stringValue
+                    actions.append(.approvalResolved(id: resolvedId, status: status, conversationId: convId))
+                }
+            case "proactive.whisper":
+                let whisper: IOSProactiveWhisperEvent
+                if var decoded = event.decodePayload(IOSProactiveWhisperEvent.self) {
+                    decoded.createdAtMs = event.createdAtMs
+                    whisper = decoded
+                } else {
+                    whisper = IOSProactiveWhisperEvent(
+                        signalId: event.entityId ?? "whisper-\(event.seq)",
+                        title: "Amber 悄悄话",
+                        summary: "有新的主动提醒",
+                        createdAtMs: event.createdAtMs
+                    )
+                }
+                actions.append(.proactiveWhisper(whisper))
+            default:
+                break
+            }
+        }
+
+        let nextStreamID = response.streamId.flatMap(UUID.init(uuidString:))
+        let cursorChanged = response.latestSeq != cursor || nextStreamID != currentStreamID
+        return IOSDeviceEventsPollBatch(
+            needsIncomingHandoffsRefresh: needsHandoffs,
+            needsCheckpointsRefresh: needsCheckpoints,
+            needsRelayInboxRefresh: needsRelay,
+            needsApprovalsRefresh: needsApprovals,
+            actions: actions,
+            nextSeq: response.latestSeq,
+            nextStreamID: nextStreamID,
+            cursorChanged: cursorChanged
+        )
+    }
+
     private var deviceEventSeqCursorKey: String {
         "crossDevice.selfEventsSeq.\(connection?.gatewayId ?? "").\(connection?.deviceId ?? "")"
     }
@@ -766,7 +861,8 @@ extension MacGatewayStore {
     }
 
     /// Starts the foreground long-poll consumer (`GET /v2/devices/self/events`)
-    /// with exponential backoff, pausing on background and catching up immediately on foreground return.
+    /// with exponential backoff, running HTTP decoding and event filtering off `@MainActor`
+    /// and hopping to `@MainActor` only when actionable changes arrive.
     func startForegroundDeviceEventsConsumer() {
         guard endpointRole == .cloud else { return }
         guard let client else {
@@ -783,82 +879,123 @@ extension MacGatewayStore {
         lastDeviceEventStreamID = (saved?["streamId"] as? String).flatMap(UUID.init(uuidString:))
         deviceEventsLongPollGeneration &+= 1
         let generation = deviceEventsLongPollGeneration
+        let initialCursor = lastDeviceEventSeq
+        let initialStreamID = lastDeviceEventStreamID
+        let backoffSchedule = crossDeviceEventStreamReconnectBaseSeconds
 
-        deviceEventsLongPollTask = Task { @MainActor [weak self] in
+        deviceEventsLongPollTask = Task.detached(priority: .utility) { [weak self] in
             defer {
-                if self?.deviceEventsLongPollGeneration == generation {
-                    self?.deviceEventsLongPollTask = nil
+                Task { @MainActor [weak self] in
+                    if self?.deviceEventsLongPollGeneration == generation {
+                        self?.deviceEventsLongPollTask = nil
+                    }
                 }
             }
-            await self?.refreshRemoteSessionCheckpoints()
-            await self?.refreshPendingCrossDeviceApprovals()
-            await self?.refreshIncomingHandoffs()
-            await self?.refreshRelayInbox()
 
+            var cursor = initialCursor
+            var streamID = initialStreamID
             var attempt = 0
-            while !Task.isCancelled,
-                  self?.deviceEventsLongPollGeneration == generation,
-                  self?.client === client,
-                  let cursor = self?.lastDeviceEventSeq {
+
+            while !Task.isCancelled {
+                guard self != nil else { return }
                 do {
                     // Leave response headroom inside MacGatewayClient's 25-second timeout.
-                    let response = try await client.pollDeviceEvents(sinceSeq: cursor, streamID: self?.lastDeviceEventStreamID)
-                    guard let self, !Task.isCancelled, self.deviceEventsLongPollGeneration == generation,
-                          self.client === client else { return }
+                    let response = try await client.pollDeviceEvents(sinceSeq: cursor, streamID: streamID)
+                    guard !Task.isCancelled else { return }
                     attempt = 0
 
-                    let types = Set(response.events.map(\.type))
-                    let needsSnapshot = response.needsSnapshot == true || response.latestSeq < cursor
-                    if needsSnapshot || types.contains("handoff.created") {
-                        await self.refreshIncomingHandoffs()
-                    }
-                    if needsSnapshot || types.contains("handoff.checkpoint") {
-                        await self.refreshRemoteSessionCheckpoints()
-                    }
-                    if needsSnapshot || types.contains("relay.created") {
-                        await self.refreshRelayInbox()
-                    }
-                    if needsSnapshot || types.contains("approval.pending") {
-                        await self.refreshPendingCrossDeviceApprovals()
-                    }
-                    for event in response.events {
-                        guard !Task.isCancelled, self.deviceEventsLongPollGeneration == generation,
-                              self.client === client else { return }
-                        await self.handleRealtimeDeviceEvent(event)
-                    }
-                    guard !Task.isCancelled, self.deviceEventsLongPollGeneration == generation,
-                          self.client === client else { return }
-                    let streamID = response.streamId.flatMap(UUID.init(uuidString:))
-                    if response.latestSeq != cursor || streamID != self.lastDeviceEventStreamID {
-                        self.lastDeviceEventSeq = response.latestSeq
-                        self.lastDeviceEventStreamID = streamID
-                        var saved: [String: Any] = ["seq": response.latestSeq]
-                        if let streamID { saved["streamId"] = streamID.uuidString.lowercased() }
-                        self.defaults.set(saved, forKey: self.deviceEventSeqCursorKey)
-                    }
+                    let batch = Self.classifyDeviceEventsPollResponse(
+                        response,
+                        cursor: cursor,
+                        currentStreamID: streamID
+                    )
+                    guard batch.hasAnyWork else { continue }
+
+                    guard let store = self else { return }
+                    let shouldContinue = await store.applyDeviceEventsPollBatch(
+                        batch,
+                        generation: generation,
+                        expectedClient: client
+                    )
+                    guard shouldContinue else { return }
+                    cursor = batch.nextSeq
+                    streamID = batch.nextStreamID
                 } catch MacGatewayError.notFound {
-                    guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,
-                          self?.client === client else { return }
-                    self?.deviceEventsPollSupported = false
-                    self?.startForegroundCrossDeviceInboxPolling()
+                    guard !Task.isCancelled, let store = self else { return }
+                    await store.handleDeviceEventsConsumerNotFound(generation: generation, expectedClient: client)
                     return
                 } catch MacGatewayError.unauthorized {
-                    guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,
-                          self?.client === client else { return }
-                    _ = self?.forgetIfRevoked(MacGatewayError.unauthorized, for: client)
+                    guard !Task.isCancelled, let store = self else { return }
+                    await store.handleDeviceEventsConsumerUnauthorized(generation: generation, expectedClient: client)
                     return
                 } catch is CancellationError {
                     return
                 } catch {
-                    guard !Task.isCancelled, self?.deviceEventsLongPollGeneration == generation,
-                          self?.client === client,
-                          let schedule = self?.crossDeviceEventStreamReconnectBaseSeconds else { return }
-                    let delay = CrossDeviceSSEBackoff.delaySeconds(attempt: attempt, schedule: schedule)
+                    guard !Task.isCancelled, self != nil else { return }
+                    let delay = CrossDeviceSSEBackoff.delaySeconds(attempt: attempt, schedule: backoffSchedule)
                     attempt += 1
                     try? await Task.sleep(for: .seconds(delay))
                 }
             }
         }
+    }
+
+    private func applyDeviceEventsPollBatch(
+        _ batch: IOSDeviceEventsPollBatch,
+        generation: UInt64,
+        expectedClient: MacGatewayClient
+    ) async -> Bool {
+        guard !Task.isCancelled,
+              deviceEventsLongPollGeneration == generation,
+              client === expectedClient else { return false }
+
+        if batch.needsIncomingHandoffsRefresh {
+            await refreshIncomingHandoffs(force: true)
+        }
+        if batch.needsCheckpointsRefresh {
+            await refreshRemoteSessionCheckpoints(force: true)
+        }
+        if batch.needsRelayInboxRefresh {
+            await refreshRelayInbox(force: true)
+        }
+        if batch.needsApprovalsRefresh {
+            await refreshPendingCrossDeviceApprovals(force: true)
+        }
+        for action in batch.actions {
+            guard !Task.isCancelled,
+                  deviceEventsLongPollGeneration == generation,
+                  client === expectedClient else { return false }
+            await applyDecodedDeviceEventAction(action)
+        }
+        guard !Task.isCancelled,
+              deviceEventsLongPollGeneration == generation,
+              client === expectedClient else { return false }
+
+        if batch.cursorChanged {
+            lastDeviceEventSeq = batch.nextSeq
+            lastDeviceEventStreamID = batch.nextStreamID
+            var saved: [String: Any] = ["seq": batch.nextSeq]
+            if let streamID = batch.nextStreamID {
+                saved["streamId"] = streamID.uuidString.lowercased()
+            }
+            defaults.set(saved, forKey: deviceEventSeqCursorKey)
+        }
+        return true
+    }
+
+    private func handleDeviceEventsConsumerNotFound(generation: UInt64, expectedClient: MacGatewayClient) {
+        guard !Task.isCancelled,
+              deviceEventsLongPollGeneration == generation,
+              client === expectedClient else { return }
+        deviceEventsPollSupported = false
+        startForegroundCrossDeviceInboxPolling()
+    }
+
+    private func handleDeviceEventsConsumerUnauthorized(generation: UInt64, expectedClient: MacGatewayClient) {
+        guard !Task.isCancelled,
+              deviceEventsLongPollGeneration == generation,
+              client === expectedClient else { return }
+        _ = forgetIfRevoked(MacGatewayError.unauthorized, for: expectedClient)
     }
 
     func stopForegroundDeviceEventsConsumer() {
@@ -867,75 +1004,68 @@ extension MacGatewayStore {
         deviceEventsLongPollTask = nil
     }
 
-    func refreshRemoteSessionCheckpoints() async {
-        guard !Task.isCancelled, endpointRole == .cloud, let client, deviceSessionCheckpointsSupported else { return }
-        checkpointRefreshGeneration &+= 1
-        let generation = checkpointRefreshGeneration
-        do {
-            let response = try await client.fetchDeviceSessionCheckpoints()
-            guard !Task.isCancelled, self.client === client, checkpointRefreshGeneration == generation else { return }
-            let nowMs = response.serverTimeMs
-            let checkpoints = response.checkpoints
-                .filter { $0.expiresAtMs > nowMs }
-                .sorted { $0.updatedAtMs > $1.updatedAtMs }
-            if remoteSessionCheckpoints != checkpoints {
-                remoteSessionCheckpoints = checkpoints
+    func refreshRemoteSessionCheckpoints(force: Bool = false) async {
+        guard !Task.isCancelled, endpointRole == .cloud, client != nil, deviceSessionCheckpointsSupported else { return }
+        await CrossDeviceRefreshSingleFlight.shared.runVoid(.checkpoints, for: self, force: force) { [weak self] in
+            guard let self, !Task.isCancelled, self.endpointRole == .cloud,
+                  let client = self.client, self.deviceSessionCheckpointsSupported else {
+                return false
             }
-        } catch MacGatewayError.notFound {
-            if !Task.isCancelled, self.client === client, checkpointRefreshGeneration == generation {
-                deviceSessionCheckpointsSupported = false
+            self.checkpointRefreshGeneration &+= 1
+            let generation = self.checkpointRefreshGeneration
+            do {
+                let response = try await client.fetchDeviceSessionCheckpoints()
+                guard !Task.isCancelled, self.client === client, self.checkpointRefreshGeneration == generation else {
+                    return false
+                }
+                let nowMs = response.serverTimeMs
+                let checkpoints = response.checkpoints
+                    .filter { $0.expiresAtMs > nowMs }
+                    .sorted { $0.updatedAtMs > $1.updatedAtMs }
+                if self.remoteSessionCheckpoints != checkpoints {
+                    self.remoteSessionCheckpoints = checkpoints
+                }
+                return true
+            } catch MacGatewayError.notFound {
+                if !Task.isCancelled, self.client === client, self.checkpointRefreshGeneration == generation {
+                    self.deviceSessionCheckpointsSupported = false
+                }
+                return false
+            } catch {
+                _ = self.forgetIfRevoked(error, for: client)
+                return false
             }
-        } catch {
-            _ = forgetIfRevoked(error, for: client)
         }
     }
 
-    private func handleRealtimeDeviceEvent(_ event: IOSDeviceEvent) async {
-        switch event.type {
-        case "chat.sync":
+    private func applyDecodedDeviceEventAction(_ action: IOSDeviceEventDecodedAction) async {
+        switch action {
+        case .chatSync:
             chatSync.schedule(self)
-        case "memory.sync":
+        case .memorySync:
             if cloudFullMemorySyncEnabled {
                 Task { await syncCloudMemoryIfNeeded(trigger: .statusHint, observedRev: nil) }
             }
-        case "approval.resolved":
-            let resolvedId = event.payload?["id"]?.stringValue ?? event.entityId
-            guard let status = event.payload?["status"]?.stringValue?.lowercased() else { return }
-            let convId = event.payload?["conversationId"]?.stringValue
-            if let resolvedId, !resolvedId.isEmpty {
-                approvalRefreshGeneration += 1
-                pendingCrossDeviceApprovals.removeAll { $0.id == resolvedId }
-                let mapped: CrossDeviceCard.Status = switch status {
-                case "approved", "answered": .done
-                case "expired": .expired
-                default: .failed
-                }
-                await activeCrossDeviceCardStatusUpdater?("approval:\(resolvedId)", mapped, convId)
+        case .approvalResolved(let resolvedId, let status, let convId):
+            approvalRefreshGeneration += 1
+            pendingCrossDeviceApprovals.removeAll { $0.id == resolvedId }
+            let mapped: CrossDeviceCard.Status = switch status {
+            case "approved", "answered": .done
+            case "expired": .expired
+            default: .failed
             }
-
-        case "proactive.whisper":
-            let whisper: IOSProactiveWhisperEvent
-            if var decoded = event.decodePayload(IOSProactiveWhisperEvent.self) {
-                decoded.createdAtMs = event.createdAtMs
-                whisper = decoded
-            } else {
-                whisper = IOSProactiveWhisperEvent(
-                    signalId: event.entityId ?? "whisper-\(event.seq)",
-                    title: "Amber 悄悄话",
-                    summary: "有新的主动提醒",
-                    createdAtMs: event.createdAtMs
-                )
-            }
-            pendingProactiveWhispers = Array(
+            await activeCrossDeviceCardStatusUpdater?("approval:\(resolvedId)", mapped, convId)
+        case .proactiveWhisper(let whisper):
+            let merged = Array(
                 CrossDeviceInboxDeduplicator.mergeByID(
                     incoming: [whisper],
                     existing: pendingProactiveWhispers,
                     orderBy: { $0.createdAtMs > $1.createdAtMs }
                 ).prefix(10)
             )
-
-        default:
-            break
+            if merged != pendingProactiveWhispers {
+                pendingProactiveWhispers = merged
+            }
         }
     }
 

@@ -226,9 +226,10 @@ enum ChatTaskStreamGrouping {
         messageID: String,
         isGeneratingTail: Bool,
         stepCache: ChatTaskToolStepCache? = nil,
-        usesTurnProgress: Bool = false
+        usesTurnProgress: Bool = false,
+        cachedParts: [UIMessagePart]? = nil
     ) -> [ChatTaskMessageSegment] {
-        let parts = message.parts
+        let parts = cachedParts ?? message.parts
         guard !parts.isEmpty else { return [] }
 
         let hasNonEmptyText = parts.contains { part in
@@ -285,7 +286,7 @@ enum ChatTaskStreamGrouping {
 
                 if usesTurnProgress && !runTools.isEmpty {
                     result.append(.groupedTools(id: "\(messageID):task:\(runStart)",
-                                                mediaBearingTools: runTools.filter(isMediaBearing)))
+                                                mediaBearingTools: runTools.filter { NativeTimelineToolFactsCache.facts(for: $0).isMediaBearing }))
                 } else if let segment = buildTaskSegment(
                     messageID: messageID,
                     runStart: runStart,
@@ -401,7 +402,7 @@ enum ChatTaskStreamGrouping {
             subAgentPresentation: subAgentStep?.subAgentPresentation
         )
 
-        let mediaTools = tools.filter(isMediaBearing)
+        let mediaTools = tools.filter { NativeTimelineToolFactsCache.facts(for: $0).isMediaBearing }
 
         return ChatTaskRunSegment(
             id: "\(messageID):task:\(runStart)",
@@ -422,13 +423,7 @@ enum ChatTaskStreamGrouping {
 
     /// Tools that draw images/video/GenUI surfaces in the conversation besides their task row.
     static func isMediaBearing(_ tool: UIMessagePart.Tool) -> Bool {
-        if tool.toolName == "generate_image" { return true }
-        if tool.toolName == GenUINativeSurface.renderNativeToolName && tool.output.isEmpty { return true }
-        if IOSGenUIWave2Runtime.toolSurfaceJSON(in: tool) != nil { return true }
-        if tool.output.contains(where: { $0 is UIMessagePart.Image || $0 is UIMessagePart.Video }) {
-            return true
-        }
-        return !ChatMediaItem.toolImages(tool.output).isEmpty
+        NativeTimelineToolFactsCache.facts(for: tool).isMediaBearing
     }
 
     /// The single row of a whole assistant turn. Its text follows real state only:

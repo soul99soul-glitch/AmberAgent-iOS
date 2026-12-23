@@ -202,7 +202,7 @@ final class IOSPermissionStore {
 
         policies = loaded
         approvalRecords = Self.loadApprovalRecords(from: userDefaults, key: approvalStorageKey)
-        if didDropUnknown || savedRaw.isEmpty == false {
+        if didDropUnknown {
             persist()
         }
     }

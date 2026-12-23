@@ -222,7 +222,17 @@ actor PeerDirectSession {
     }
 
     func setActiveRPCCount(_ count: Int) {
+        let wasActive = activeRPCCount > 0
         activeRPCCount = max(0, count)
+        let isNowActive = activeRPCCount > 0
+        if !wasActive && isNowActive && state == .ready && keepaliveTask != nil {
+            // Wake immediately from a long idle sleep so active keepalive cadence begins without delay.
+            keepaliveTask?.cancel()
+            keepaliveTask = Task { [weak self] in
+                guard let self else { return }
+                await self.runKeepaliveLoop()
+            }
+        }
     }
 
     /// Executes the full §2 mutual `hello` + `hello_ack` handshake within `budgetMs` (capped at 1,200 ms).
@@ -481,22 +491,40 @@ actor PeerDirectSession {
         }
     }
 
+    nonisolated static func nextKeepaliveSleepMs(
+        isActive: Bool,
+        nowMs: Int64,
+        lastValidInboundMonoMs: Int64,
+        outstandingPingSentMonoMs: Int64?
+    ) -> Int64 {
+        if isActive {
+            if let sentMonoMs = outstandingPingSentMonoMs {
+                let remainingTimeout = PeerDirectNetworkConstants.activeNoInboundTimeoutMs - (nowMs - sentMonoMs)
+                return remainingTimeout <= 0 ? 0 : min(PeerDirectNetworkConstants.activePingIntervalMs, remainingTimeout)
+            }
+            let remainingToPing = PeerDirectNetworkConstants.activePingIntervalMs - (nowMs - lastValidInboundMonoMs)
+            return remainingToPing <= 0 ? 0 : min(PeerDirectNetworkConstants.activePingIntervalMs, remainingToPing)
+        }
+        if let sentMonoMs = outstandingPingSentMonoMs {
+            let remainingTimeout = PeerDirectNetworkConstants.idleNoInboundTimeoutMs - (nowMs - sentMonoMs)
+            return remainingTimeout <= 0 ? 0 : min(PeerDirectNetworkConstants.idleNoInboundTimeoutMs, remainingTimeout)
+        }
+        let remainingToPing = PeerDirectNetworkConstants.idlePingIntervalMs - (nowMs - lastValidInboundMonoMs)
+        return remainingToPing <= 0 ? 0 : min(PeerDirectNetworkConstants.idlePingIntervalMs, remainingToPing)
+    }
+
     private func runKeepaliveLoop() async {
         while !Task.isCancelled && state == .ready {
             let nowBeforeSleep = monotonicMs()
-            let isActiveBeforeSleep = activeRPCCount > 0
-            let sleepMs: Int64
-            if isActiveBeforeSleep {
-                sleepMs = 250
-            } else if let ping = outstandingPing {
-                let remainingTimeout = PeerDirectNetworkConstants.idleNoInboundTimeoutMs - (nowBeforeSleep - ping.sentMonoMs)
-                sleepMs = max(250, min(1_000, remainingTimeout))
-            } else {
-                let silentBeforeSleep = nowBeforeSleep - lastValidInboundMonoMs
-                let remainingToPing = PeerDirectNetworkConstants.idlePingIntervalMs - silentBeforeSleep
-                sleepMs = max(250, min(5_000, remainingToPing))
+            let sleepMs = Self.nextKeepaliveSleepMs(
+                isActive: activeRPCCount > 0,
+                nowMs: nowBeforeSleep,
+                lastValidInboundMonoMs: lastValidInboundMonoMs,
+                outstandingPingSentMonoMs: outstandingPing?.sentMonoMs
+            )
+            if sleepMs > 0 {
+                try? await Task.sleep(for: .milliseconds(Int(sleepMs)))
             }
-            try? await Task.sleep(for: .milliseconds(Int(sleepMs)))
             guard !Task.isCancelled && state == .ready else { return }
 
             let now = monotonicMs()
@@ -506,10 +534,12 @@ actor PeerDirectSession {
                 ? PeerDirectNetworkConstants.activeNoInboundTimeoutMs
                 : PeerDirectNetworkConstants.idleNoInboundTimeoutMs
 
+            var madeProgress = sleepMs > 0
             if let ping = outstandingPing {
                 if lastValidInboundMonoMs >= ping.sentMonoMs {
                     // Valid inbound arrived after probe was sent; link is healthy (§4.2).
                     outstandingPing = nil
+                    madeProgress = true
                 } else if silentMs >= disconnectThreshold && now - ping.sentMonoMs >= disconnectThreshold {
                     await close(code: 1001)
                     return
@@ -527,12 +557,17 @@ actor PeerDirectSession {
                 let seq = nextPingSeq
                 nextPingSeq += 1
                 outstandingPing = (seq: seq, sentMonoMs: now)
+                madeProgress = true
                 do {
                     try await sendText(.ping(seq: seq))
                 } catch {
                     await close(code: 1006)
                     return
                 }
+            }
+            if !madeProgress {
+                let fallbackMs = Int(PeerDirectNetworkConstants.activePingIntervalMs)
+                try? await Task.sleep(for: .milliseconds(fallbackMs))
             }
         }
     }
@@ -800,6 +835,10 @@ actor PeerDirectSessionManager {
         }
     }
 
+    var isBrowserActive: Bool {
+        browser != nil
+    }
+
     func disconnectPeers(_ peerIds: Set<String>) async {
         for peerId in peerIds {
             if let session = sessionsByPeerId.removeValue(forKey: peerId) {
@@ -809,6 +848,7 @@ actor PeerDirectSessionManager {
             }
             resumeReadyWaiters(for: peerId, with: nil)
         }
+        syncBrowserLifecycle()
         await notifyReadyPeersChanged()
     }
 
@@ -861,6 +901,7 @@ actor PeerDirectSessionManager {
         peerInfoByPeerId[peerId] = info
         dialState.consecutiveFailures = 0
         await wireSessionHandlers(session)
+        syncBrowserLifecycle()
         resumeReadyWaiters(for: peerId, with: session)
         await notifyReadyPeersChanged()
         return true
@@ -893,6 +934,7 @@ actor PeerDirectSessionManager {
         dialState.consecutiveFailures = 0
         dialState.backoffTask?.cancel()
         dialState.backoffTask = nil
+        syncBrowserLifecycle()
         Task { [weak self] in
             await self?.dialCandidatesIfNeeded(generation: self?.dialState.generation ?? 0)
         }
@@ -909,15 +951,36 @@ actor PeerDirectSessionManager {
 
     // MARK: - Networking Lifecycle (§3)
 
+    private func hasUnreadyTrustedPeers() -> Bool {
+        guard let domain = activeDomain else { return false }
+        let trusted = trustStore.trustedPeers(for: domain)
+        guard !trusted.isEmpty else { return false }
+        return trusted.contains { sessionsByPeerId[$0.deviceId] == nil }
+    }
+
+    private func stopBrowser() {
+        browser?.cancel()
+        browser = nil
+    }
+
+    private func syncBrowserLifecycle() {
+        guard isForegroundActive, localIdentity != nil, hasUnreadyTrustedPeers() else {
+            stopBrowser()
+            return
+        }
+        startBrowserIfNeeded()
+    }
+
     private func startNetworkingIfEligible() async {
         guard isForegroundActive,
               let domain = activeDomain,
               let identity = localIdentity,
               !trustStore.trustedPeers(for: domain).isEmpty else {
+            stopBrowser()
             return
         }
         startListenerIfNeeded(identity: identity)
-        startBrowserIfNeeded()
+        syncBrowserLifecycle()
         startPathMonitorIfNeeded()
     }
 
@@ -1306,6 +1369,7 @@ actor PeerDirectSessionManager {
         if let current = sessionsByPeerId[peerId], current.id == sessionId {
             sessionsByPeerId.removeValue(forKey: peerId)
             peerInfoByPeerId.removeValue(forKey: peerId)
+            syncBrowserLifecycle()
             await onPeerDisconnected?(peerId)
             await notifyReadyPeersChanged()
             recordDialFailure(generation: dialState.generation)

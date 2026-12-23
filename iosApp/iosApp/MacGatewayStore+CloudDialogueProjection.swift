@@ -83,8 +83,128 @@ extension MacGatewayStore {
         return .healthy
     }
 
+    // Local expiry is reversible. Never turn a missing cloud result (or a denied tool)
+    // into a fabricated task outcome: a later event or server snapshot can resume it.
+    struct DialogueInactivity {
+        var requests = Set<String>()
+        var work = Set<String>()
+        var orphans = Set<String>()
+    }
+
+    func dialogueInactivity(now: Date = Date()) -> DialogueInactivity {
+        var inactive = DialogueInactivity()
+        guard endpointRole == .cloud, !cloudDialogueProgressByWorkItem.isEmpty || !cloudDialogueSubmissions.isEmpty ||
+                !cloudDialogueEvents.isEmpty else { return inactive }
+        let cutoff = now.addingTimeInterval(-6 * 60 * 60)
+        var active = Set(activeMacApprovalCardItems().compactMap(\.workItemId))
+        let nowMs = Int64(now.timeIntervalSince1970 * 1_000)
+        for approval in pendingCrossDeviceApprovals where (approval.expiresAtMs ?? .max) > nowMs {
+            if let id = approval.workItemId { active.insert(id) }
+        }
+        var recentRequests = busyCloudDialogueRequestIds
+        for task in cloudTasks where !task.isTerminal {
+            if let id = task.workItemId { active.insert(id) }
+            recentRequests.insert(task.requestId)
+        }
+        var recentInputs = Set<String>()
+        var retained = Set<String>()
+        var resolvedApprovals = Set<String>()
+        var recentDenials: [(id: String, topic: String)] = []
+        var activeTopics = Set<String>()
+        var originalInputDates: [String: Date] = [:]
+        var datedWork = Set<String>()
+        for event in cloudDialogueEvents {
+            guard event.kind == .processEvent || event.kind == .userMessage || event.kind == .followup ||
+                    event.kind == .assistantReply || event.kind == .taskResult else { continue }
+            let id = event.workItemId ?? "topic:" + event.topicId
+            let arrivedLive = cloudDialogueInitialHistoryThroughSeq.map { event.seq > $0 } == true
+            let date = event.timelineDate ?? (arrivedLive ? cloudDialogueFirstSeenAtByEventId[event.id] : nil)
+            if event.kind == .processEvent && event.id.hasPrefix("approval-resolved:") {
+                resolvedApprovals.insert(id)
+                if let date, date >= cutoff {
+                    if event.approvalDenied == true {
+                        recentDenials.append((id, event.topicId))
+                    } else {
+                        active.insert(id)
+                    }
+                }
+                continue
+            }
+            retained.insert(id)
+            guard let date else { continue }
+            if event.kind == .userMessage {
+                originalInputDates[event.id] = date
+                if date >= cutoff && !event.topicId.isEmpty { activeTopics.insert(event.topicId) }
+            }
+            datedWork.insert(id)
+            guard date >= cutoff else { continue }
+            active.insert(id)
+            if let request = event.causedByRequestId { recentRequests.insert(request) }
+            if let input = event.causedByInputId { recentInputs.insert(input) }
+            if event.kind == .userMessage { recentInputs.insert(event.id) }
+        }
+        for progress in cloudDialogueProgressByWorkItem.values {
+            if let date = progress.lastStreamActivityAt {
+                datedWork.insert(progress.workItemId)
+                if date >= cutoff { active.insert(progress.workItemId) }
+            }
+            if progress.needsOutcomeUnknownAction || progress.outcome == .blocked || progress.isStopRequested {
+                active.insert(progress.workItemId)
+            }
+        }
+        // A topic can span several requests. Never renew an old receipt solely by
+        // seeing another message in the same topic, or depend on submission order.
+        var oldRequests: [(request: String, work: [String])] = []
+        for submission in cloudDialogueSubmissions where submission.kind == .mainMessage {
+            let receipt = cloudDialogueReceipts[submission.requestId] ?? submission.receipt
+            var ids = receipt?.workItemIds ?? []
+            if let id = submission.workItemId { ids.append(id) }
+            // Old clients rewrote updatedAt on receipt refresh. A retained input is
+            // stronger evidence of the send time when createdAt was never persisted.
+            let inputDate = receipt.flatMap { originalInputDates[$0.eventId] }
+            let sentAt = submission.createdAt ?? min(submission.updatedAt, inputDate ?? .distantFuture)
+            if let receipt, !submission.isOutcomeUnknown, receipt.outcomeUnknown != true,
+               !recentRequests.contains(submission.requestId), !recentInputs.contains(receipt.eventId),
+               sentAt < cutoff {
+                oldRequests.append((submission.requestId, ids))
+            } else {
+                active.formUnion(ids)
+                if let receipt, !receipt.topicId.isEmpty {
+                    activeTopics.insert(receipt.topicId)
+                    if ids.isEmpty { active.insert("topic:" + receipt.topicId) }
+                }
+            }
+        }
+        for denial in recentDenials where activeTopics.contains(denial.topic) {
+            active.insert(denial.id)
+        }
+        for old in oldRequests where active.isDisjoint(with: old.work) {
+            inactive.requests.insert(old.request)
+            inactive.work.formUnion(old.work)
+        }
+        for progress in cloudDialogueProgressByWorkItem.values where progress.isLive {
+            let id = progress.workItemId
+            guard !active.contains(id) else { continue }
+            if resolvedApprovals.contains(id) || (!retained.contains(id) && progress.conversationId != nil) {
+                inactive.orphans.insert(id)
+                inactive.work.insert(id)
+            } else if datedWork.contains(id) {
+                inactive.work.insert(id)
+            }
+        }
+        inactive.work.formUnion(resolvedApprovals)
+        inactive.work.subtract(active)
+        return inactive
+    }
+
+    var visibleCloudDialogueProgress: [String: MacGatewayCloudDialogueWorkItemProgress] {
+        let inactive = dialogueInactivity()
+        guard !inactive.work.isEmpty else { return cloudDialogueProgressByWorkItem }
+        return cloudDialogueProgressByWorkItem.filter { !$0.value.isLive || !inactive.work.contains($0.key) }
+    }
+
     var liveCloudDialogueProgressItems: [MacGatewayCloudDialogueWorkItemProgress] {
-        cloudDialogueProgressByWorkItem.values
+        visibleCloudDialogueProgress.values
             .filter(\.isLive)
             .sorted { $0.lastEventSeq > $1.lastEventSeq }
     }
@@ -146,6 +266,7 @@ extension MacGatewayStore {
     @discardableResult
     func prepareCloudDialogueTaskInput(workItemId: String) -> Bool {
         let acceptsInput: Bool = {
+            guard !dialogueInactivity().work.contains(workItemId) else { return false }
             guard let progress = cloudDialogueProgressByWorkItem[workItemId] else { return true }
             return progress.outcome == nil && !progress.isOutcomeUnknown && progress.outcomeUnknownResolution == nil
         }()
@@ -217,7 +338,7 @@ extension MacGatewayStore {
         cloudDialogueEvents.filter { event in
             switch event.kind {
             case .userMessage, .followup, .assistantReply, .taskResult, .stopRequested, .proactiveMessage:
-                true
+                !event.isEmptyAssistantReply
             case .messageReaction, .stopTooLate, .processEvent, .inputConsumed, .inputCancelled, .unknown:
                 false
             }
@@ -226,6 +347,10 @@ extension MacGatewayStore {
 
     /// Active (non-terminal) workItemIds discovered from receipts or dialogue events.
     var activeCloudDialogueWorkItemIds: [String] {
+        activeCloudDialogueWorkItemIds(excluding: dialogueInactivity().work)
+    }
+
+    func activeCloudDialogueWorkItemIds(excluding inactive: Set<String>) -> [String] {
         var ordered: [String] = []
         var seen = Set<String>()
         for submission in cloudDialogueSubmissions {
@@ -244,6 +369,7 @@ extension MacGatewayStore {
             }
         }
         return ordered.filter { id in
+            guard !inactive.contains(id) else { return false }
             if let progress = cloudDialogueProgressByWorkItem[id] {
                 if progress.outcome?.isTerminal == true
                     || progress.outcomeUnknownResolution == .abandoned
@@ -264,7 +390,8 @@ extension MacGatewayStore {
     var activeCloudDialogueTargetWorkItemIds: [String] {
         var ordered: [String] = []
         var seen = Set<String>()
-        for id in activeCloudDialogueWorkItemIds where seen.insert(id).inserted {
+        let inactive = dialogueInactivity().work
+        for id in activeCloudDialogueWorkItemIds(excluding: inactive) where seen.insert(id).inserted {
             ordered.append(id)
         }
         for progress in cloudDialogueProgressByWorkItem.values.sorted(by: { $0.lastEventSeq > $1.lastEventSeq }) {
@@ -275,7 +402,7 @@ extension MacGatewayStore {
         }
         let activeConversationId = Self.nonEmptyTrimmed(cloudDialogueConversationId)
         return ordered.filter { id in
-            guard cloudDialogueWorkItemAcceptsInput(id) else { return false }
+            guard cloudDialogueWorkItemAcceptsInput(id, excluding: inactive) else { return false }
             if let activeConversationId,
                let workItemConvId = Self.nonEmptyTrimmed(conversationId(forWorkItemId: id)),
                workItemConvId.caseInsensitiveCompare(activeConversationId) != .orderedSame {
@@ -296,8 +423,12 @@ extension MacGatewayStore {
 
     /// Read-only check for whether a cloud work item is still active and accepts follow-up/stop actions.
     func cloudDialogueWorkItemAcceptsInput(_ workItemId: String) -> Bool {
+        cloudDialogueWorkItemAcceptsInput(workItemId, excluding: dialogueInactivity().work)
+    }
+
+    func cloudDialogueWorkItemAcceptsInput(_ workItemId: String, excluding inactive: Set<String>) -> Bool {
         let trimmed = workItemId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("topic:") else { return false }
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("topic:"), !inactive.contains(trimmed) else { return false }
         if let progress = cloudDialogueProgressByWorkItem[trimmed] {
             guard progress.isLive,
                   !progress.isStopRequested,
@@ -372,9 +503,10 @@ extension MacGatewayStore {
     /// or failed locally, and whose user event has not yet been merged into `cloudDialogueVisibleEvents`.
     var unmergedCloudMainSubmissions: [MacGatewayCloudDialoguePersistedSubmission] {
         let mergedEventIds = cloudDialogueMergedInputEventIds
+        let inactive = dialogueInactivity()
         return cloudDialogueSubmissions
             .filter { submission in
-                guard submission.kind == .mainMessage else { return false }
+                guard submission.kind == .mainMessage, !inactive.requests.contains(submission.requestId) else { return false }
                 if let eventId = submission.receipt?.eventId,
                    mergedEventIds.contains(eventId) {
                     return false
@@ -401,10 +533,13 @@ extension MacGatewayStore {
     /// once work is delegated to a `WorkItem` or a direct reply arrives, `isAwaitingCloudMainReply` clears
     /// while `activeCloudDialogueWorkItemIds` continues tracking any delegated `WorkItem`.
     var isAwaitingCloudMainReply: Bool {
-        if !busyCloudDialogueRequestIds.isEmpty {
-            return true
-        }
+        isAwaitingCloudMainReply(excluding: dialogueInactivity().requests)
+    }
+
+    func isAwaitingCloudMainReply(excluding inactive: Set<String>) -> Bool {
+        if !busyCloudDialogueRequestIds.isEmpty { return true }
         for submission in cloudDialogueSubmissions where submission.kind == .mainMessage {
+            if inactive.contains(submission.requestId) { continue }
             if submission.receipt == nil {
                 if submission.isAwaitingReceiptConfirmation {
                     return true
@@ -439,7 +574,11 @@ extension MacGatewayStore {
                 if !hasReplyAfter {
                     return true
                 }
-            } else {
+            } else if !cloudDialogueEvents.contains(where: { event in
+                (event.kind == .taskResult || (event.kind == .assistantReply && !event.isUpfrontAcknowledgement)) &&
+                    event.topicId == effectiveReceipt.topicId &&
+                    (event.causedByRequestId == submission.requestId || event.causedByInputId == effectiveReceipt.eventId)
+            }) {
                 return true
             }
         }
@@ -585,7 +724,7 @@ extension MacGatewayStore {
 
     nonisolated static func cloudDialogueDisplayEvent(_ source: MacGatewayCloudDialogueEvent) -> MacGatewayCloudDialogueEvent {
         var event = source
-        if event.kind == .assistantReply || event.kind == .taskResult || event.kind == .processEvent {
+        if event.kind == .assistantReply || event.kind == .taskResult || event.kind == .processEvent || event.kind == .proactiveMessage {
             event.text = IOSSubAgentOutputProjection.sanitizeAssistantDisplayTextIfEnvelope(event.text)
         }
         return event
@@ -966,7 +1105,8 @@ extension MacGatewayStore {
         guard maxEvents > 0 else { return false }
         var didMutate = false
 
-        var protectedWorkItemIds = Set(activeCloudDialogueWorkItemIds)
+        let inactive = dialogueInactivity()
+        var protectedWorkItemIds = Set(activeCloudDialogueWorkItemIds(excluding: inactive.work))
         var protectedTopicIds = Set<String>()
         var protectedEventIds = Set<String>()
         var protectedRequestIds = busyCloudDialogueRequestIds
@@ -974,7 +1114,7 @@ extension MacGatewayStore {
         for (key, progress) in cloudDialogueProgressByWorkItem {
             let blockedAwaitingDecision = progress.outcome == .blocked
                 && !dismissedUnifiedMacRunIds.contains(Self.dismissedWorkRunKey(role: endpointRole, workItemId: progress.workItemId))
-            if progress.isLive || progress.isOutcomeUnknown || progress.needsOutcomeUnknownAction || progress.isStopRequested || blockedAwaitingDecision {
+            if (progress.isLive && !inactive.work.contains(key)) || progress.isOutcomeUnknown || progress.needsOutcomeUnknownAction || progress.isStopRequested || blockedAwaitingDecision {
                 protectedWorkItemIds.insert(key)
                 protectedWorkItemIds.insert(progress.workItemId)
                 if !progress.topicId.isEmpty {
@@ -990,7 +1130,7 @@ extension MacGatewayStore {
             let isUnsettledSubmission = submission.isAwaitingReceiptConfirmation
                 || submission.isOutcomeUnknown
                 || (!submission.isAbandoned && !submission.isConfirmedNotExecuted && effectiveReceipt == nil)
-                || effectiveReceipt?.state == .received
+                || (effectiveReceipt?.state == .received && !inactive.requests.contains(submission.requestId))
                 || effectiveReceipt?.outcomeUnknown == true
                 || hasProtectedWorkItem
             if isUnsettledSubmission {
@@ -1019,7 +1159,7 @@ extension MacGatewayStore {
         }
 
         for (requestId, receipt) in cloudDialogueReceipts {
-            let isUnsettledReceipt = receipt.state == .received
+            let isUnsettledReceipt = (receipt.state == .received && !inactive.requests.contains(requestId))
                 || receipt.outcomeUnknown == true
                 || protectedRequestIds.contains(requestId)
                 || receipt.workItemIds.contains { protectedWorkItemIds.contains($0) }
@@ -1080,7 +1220,7 @@ extension MacGatewayStore {
                 let isProtected = protectedRequestIds.contains(submission.requestId)
                     || submission.isAwaitingReceiptConfirmation
                     || (!submission.isAbandoned && !submission.isConfirmedNotExecuted && effectiveReceipt == nil)
-                    || effectiveReceipt?.state == .received
+                    || (effectiveReceipt?.state == .received && !inactive.requests.contains(submission.requestId))
                     || effectiveReceipt?.outcomeUnknown == true
                     || (submission.workItemId.map { referencedWorkItemIds.contains($0) } == true)
                     || (effectiveReceipt?.workItemIds.contains { referencedWorkItemIds.contains($0) } == true)
@@ -1156,7 +1296,7 @@ extension MacGatewayStore {
             var keptKeys = Set<String>()
             var terminalCandidates: [(key: String, seq: Int64)] = []
             for (key, progress) in cloudDialogueProgressByWorkItem {
-                let isProtected = progress.isLive
+                let isProtected = (progress.isLive && !inactive.work.contains(key))
                     || progress.isOutcomeUnknown
                     || progress.needsOutcomeUnknownAction
                     || progress.isStopRequested
@@ -1194,7 +1334,7 @@ extension MacGatewayStore {
             var terminalCandidates: [(key: String, seq: Int64)] = []
             for (key, receipt) in cloudDialogueReceipts {
                 let isProtected = keptKeys.contains(key)
-                    || receipt.state == .received
+                    || (receipt.state == .received && !inactive.requests.contains(key))
                     || receipt.outcomeUnknown == true
                     || keptEventIds.contains(receipt.eventId)
                     || receipt.workItemIds.contains { referencedWorkItemIds.contains($0) }

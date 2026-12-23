@@ -621,6 +621,7 @@ extension MacGatewayStore {
     /// and refreshes receipts for turns that have received an upfront acknowledgement while awaiting `WorkItem` assignment.
     func reconcilePendingCloudDialogueSubmissionsIfNeeded() async {
         guard let connection, let client else { return }
+        let inactive = dialogueInactivity()
         let pendingSubmissions = cloudDialogueSubmissions
             .filter { $0.gatewayId == connection.gatewayId && $0.deviceId == connection.deviceId && !busyCloudDialogueRequestIds.contains($0.requestId) }
             .sorted { $0.updatedAt < $1.updatedAt }
@@ -656,14 +657,14 @@ extension MacGatewayStore {
                         }
                     }
                 }
-            } else if submission.kind == .mainMessage,
+            } else if submission.kind == .mainMessage, !inactive.requests.contains(submission.requestId),
                       let receipt = submission.receipt,
                       (cloudDialogueReceipts[receipt.requestId]?.state ?? receipt.state) == .received,
                       (cloudDialogueReceipts[receipt.requestId]?.workItemIds ?? receipt.workItemIds).isEmpty,
                       cloudDialogueEvents.contains(where: { $0.topicId == receipt.topicId && $0.isUpfrontAcknowledgement }),
                       !cloudDialogueEvents.contains(where: { $0.topicId == receipt.topicId && $0.workItemId != nil }) {
                 if let refreshed = try? await client.dialogueReceipt(requestId: submission.requestId), self.client === client {
-                    applyReceipt(refreshed)
+                    applyReceipt(refreshed, isRefresh: true)
                     persistCloudDialogueState()
                 }
             }

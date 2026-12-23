@@ -445,20 +445,27 @@ struct UnifiedDelegatedTimelineProjection: Equatable, Sendable {
         approvals: [MacGatewayApprovalCardItem]
     ) -> Self {
         let attached = Set(runs.compactMap { $0.pendingApproval?.id })
-        return Self(runs: runs, standalone: approvals.filter { !attached.contains($0.id) })
+        return Self(runs: runs, standalone: standaloneApprovals(approvals, excluding: attached))
+    }
+
+    static func standaloneApprovals(_ approvals: [MacGatewayApprovalCardItem], excluding placed: Set<String>) -> [MacGatewayApprovalCardItem] {
+        approvals.filter { !placed.contains($0.id) }
     }
 }
 
-/// 底部安全区仅保留未归属任何主时间线 run 的独立待审批轻量提示；常规运行与已完成轮次已融进主对话流。
+/// Keep approvals reachable when their turns fall outside the loaded page.
 struct UnifiedMacStandaloneApprovalDock: View {
+    let timelineUpdates: ChatTimelineUpdates
     let conversationId: String?
     let onOpenApproval: (MacGatewayApprovalCardItem) -> Void
 
     @Environment(\.locale) private var locale
-    @State private var standalone: [MacGatewayApprovalCardItem] = []
+    @State private var approvals: [MacGatewayApprovalCardItem] = []
+    @State private var placedIDs: Set<String> = []
     private let store = MacGatewayStore.shared
 
     var body: some View {
+        let standalone = UnifiedDelegatedTimelineProjection.standaloneApprovals(approvals, excluding: placedIDs)
         if !standalone.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(standalone) { approval in
@@ -476,15 +483,14 @@ struct UnifiedMacStandaloneApprovalDock: View {
             .frame(height: 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+            .onReceive(timelineUpdates.placedDelegatedApprovalIDs) { placedIDs = $0 }
             .task(id: "\(conversationId ?? "")|\(locale.identifier)") {
                 let updates = Observations { @MainActor in
-                    let approvals = store.allActiveApprovalCardItems(for: conversationId)
-                    let runs = store.allUnifiedDelegatedRuns(for: conversationId, approvals: approvals)
-                    return UnifiedDelegatedTimelineProjection.make(runs: runs, approvals: approvals).standalone
+                    store.allActiveApprovalCardItems(for: conversationId)
                 }
                 for await update in updates {
                     guard !Task.isCancelled else { break }
-                    if standalone != update { standalone = update }
+                    if approvals != update { approvals = update }
                 }
             }
     }
@@ -505,6 +511,15 @@ enum UnifiedDelegatedTimelineRow: Identifiable, Equatable {
         switch self {
         case let .turn(run, _, _): run.timelineDate
         case let .event(_, date): date
+        }
+    }
+
+    var requiresLivePlacement: Bool {
+        switch self {
+        case let .turn(run, _, _):
+            return run.isBusy || run.pendingApproval != nil
+        case .event:
+            return false
         }
     }
 
@@ -536,10 +551,10 @@ enum UnifiedDelegatedTimelineRow: Identifiable, Equatable {
         var result = runs.map { run -> Self in
             let attached = run.endpointRole == .cloud && run.workItemId == nil
                 ? run.requestId.flatMap { rows[$0] } ?? [] : []
-            return .turn(settling(run, with: attached), attached: attached.filter { $0.kind != .userMessage },
+            return .turn(settling(run, with: attached), attached: attached.filter { $0.kind != .userMessage && !$0.isEmptyAssistantReply },
                          animate: animated.contains(run.id))
         }
-        for event in rows[nil] ?? [] {
+        for event in rows[nil] ?? [] where !event.isEmptyAssistantReply {
             let owningTurn = runs.first { run in
                 run.endpointRole == .cloud && (
                     (event.causedByRequestId != nil && event.causedByRequestId == run.requestId) ||

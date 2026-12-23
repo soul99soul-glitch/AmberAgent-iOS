@@ -168,18 +168,23 @@ public struct RenderableDocument: Equatable, Sendable {
     var index = 0
     while index < sharedCount,
           merged[index].id == previous[index].id {
-      if merged[index] == previous[index] {
-        merged[index] = previous[index]
-        index += 1
-        continue
-      }
-      switch (merged[index], previous[index]) {
-      case let (.table(id, headers, rows, rawMarkdown), .table(_, prevHeaders, prevRows, _)):
-        let reusedHeaders = headers == prevHeaders ? prevHeaders : headers
+      if case let (.table(id, headers, rows, rawMarkdown), .table(_, prevHeaders, prevRows, prevRawMarkdown)) = (merged[index], previous[index]) {
+        let headersEqual = headers == prevHeaders
+        let reusedHeaders = headersEqual ? prevHeaders : headers
         var reusedRows = rows
         let sharedRows = min(rows.count, prevRows.count)
-        for rowIndex in 0..<sharedRows where rows[rowIndex] == prevRows[rowIndex] {
-          reusedRows[rowIndex] = prevRows[rowIndex]
+        var allSharedRowsMatched = true
+        for rowIndex in 0..<sharedRows {
+          if Self.tableRowMatches(rows[rowIndex], prevRows[rowIndex]) {
+            reusedRows[rowIndex] = prevRows[rowIndex]
+          } else {
+            allSharedRowsMatched = false
+          }
+        }
+        if headersEqual && allSharedRowsMatched && rows.count == prevRows.count && rawMarkdown == prevRawMarkdown {
+          merged[index] = previous[index]
+          index += 1
+          continue
         }
         merged[index] = .table(
           id: id,
@@ -187,6 +192,14 @@ public struct RenderableDocument: Equatable, Sendable {
           rows: reusedRows,
           rawMarkdown: rawMarkdown
         )
+        break
+      }
+      if merged[index] == previous[index] {
+        merged[index] = previous[index]
+        index += 1
+        continue
+      }
+      switch (merged[index], previous[index]) {
       case let (.orderedList(id, items), .orderedList(_, prevItems)):
         merged[index] = .orderedList(
           id: id,
@@ -206,6 +219,15 @@ public struct RenderableDocument: Equatable, Sendable {
     }
     let reusedAll = index == merged.count && merged.count == previous.count
     return (merged, reusedAll)
+  }
+
+  private static func tableRowMatches(_ lhs: [RowContent], _ rhs: [RowContent]) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    for col in 0..<lhs.count {
+      if lhs[col].isIdentical(to: rhs[col]) { continue }
+      if lhs[col] != rhs[col] { return false }
+    }
+    return true
   }
 
   private static func reusingUnchangedListItems(

@@ -7,40 +7,152 @@ import Foundation
 import SwiftUI
 import UIKit
 
-enum RowContent: Equatable {
-  case text(string: AttributedString)
-  case containsAttachment(string: NSAttributedString)
+/// Reference-backed immutable cell payload for Markdown tables.
+///
+/// Storing `NSAttributedString` directly avoids the expensive double bridging
+/// (`NSMutableAttributedString` → `SwiftUI.AttributedString` → `NSAttributedString`)
+/// on every cell of every streaming parse, and provides an O(1) pointer-identity
+/// fast path for reused prefix rows plus an O(1) hash fast-reject for mutated cells.
+struct RowContent: Equatable, @unchecked Sendable {
+  private final class Storage: @unchecked Sendable {
+    let attributedString: NSAttributedString
+    let containsAttachment: Bool
+    let containsLink: Bool
+    let fastHash: Int
+
+    // Main-actor themed attributed string cache so repeated lookups across
+    // column-width reflows avoid reallocating NSMutableAttributedString.
+    @MainActor private var cachedThemeColor: UIColor?
+    @MainActor private var cachedThemeFont: UIFont?
+    @MainActor private var cachedThemed: NSAttributedString?
+
+    init(_ source: NSAttributedString) {
+      let immutable: NSAttributedString = (source.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: source)
+      self.attributedString = immutable
+
+      let length = immutable.length
+      let fullRange = NSRange(location: 0, length: length)
+      var hasAttachment = false
+      var hasLink = false
+      var firstFontPointSize: CGFloat = 0
+      var firstFontName: String = ""
+
+      if length > 0 {
+        immutable.enumerateAttributes(in: fullRange, options: []) { attrs, _, _ in
+          if !hasAttachment, attrs[.attachment] != nil {
+            hasAttachment = true
+          }
+          if !hasLink, attrs[.link] != nil {
+            hasLink = true
+          }
+          if firstFontPointSize == 0, let font = attrs[.font] as? UIFont {
+            firstFontPointSize = font.pointSize
+            firstFontName = font.fontName
+          }
+        }
+      }
+
+      self.containsAttachment = hasAttachment
+      self.containsLink = hasLink
+
+      var hasher = Hasher()
+      hasher.combine(length)
+      hasher.combine(hasAttachment)
+      hasher.combine(hasLink)
+      hasher.combine(firstFontPointSize)
+      hasher.combine(firstFontName)
+      hasher.combine(immutable.string)
+      self.fastHash = hasher.finalize()
+    }
+
+    @MainActor
+    func themedAttributedString(
+      defaultForegroundColor: UIColor,
+      defaultFont: UIFont
+    ) -> NSAttributedString {
+      if let cachedThemed, let cachedThemeColor, let cachedThemeFont,
+         cachedThemeColor === defaultForegroundColor || cachedThemeColor.isEqual(defaultForegroundColor),
+         cachedThemeFont === defaultFont || cachedThemeFont.isEqual(defaultFont) {
+        return cachedThemed
+      }
+      let themed = MarkdownTableUIView.themedNSAttributedString(
+        from: attributedString,
+        defaultForegroundColor: defaultForegroundColor,
+        defaultFont: defaultFont
+      )
+      cachedThemeColor = defaultForegroundColor
+      cachedThemeFont = defaultFont
+      cachedThemed = themed
+      return themed
+    }
+  }
+
+  static let empty = RowContent(NSAttributedString(string: ""))
+  private let storage: Storage
 
   init(_ content: NSMutableAttributedString) {
-    if content.containsAttachments(in: NSRange(location: 0, length: content.length)) {
-      self = .containsAttachment(string: content)
-    } else {
-      self = .text(string: AttributedString(content))
-    }
+    self.storage = Storage(content)
+  }
+
+  init(_ content: NSAttributedString) {
+    self.storage = Storage(content)
+  }
+
+  init(attributedString: AttributedString) {
+    self.storage = Storage(NSAttributedString(attributedString))
   }
 
   var attributedString: NSAttributedString {
-    switch self {
-    case .text(let string):
-      NSAttributedString(string)
-    case .containsAttachment(let string):
-      string
+    storage.attributedString
+  }
+
+  var containsAttachment: Bool {
+    storage.containsAttachment
+  }
+
+  var containsLink: Bool {
+    storage.containsLink
+  }
+
+  func isIdentical(to other: RowContent) -> Bool {
+    storage === other.storage
+  }
+
+  @MainActor
+  func themedAttributedString(
+    defaultForegroundColor: UIColor,
+    defaultFont: UIFont
+  ) -> NSAttributedString {
+    storage.themedAttributedString(
+      defaultForegroundColor: defaultForegroundColor,
+      defaultFont: defaultFont
+    )
+  }
+
+  static func == (lhs: RowContent, rhs: RowContent) -> Bool {
+    if lhs.storage === rhs.storage {
+      return true
     }
+    if lhs.storage.fastHash != rhs.storage.fastHash {
+      return false
+    }
+    if lhs.storage.attributedString.length != rhs.storage.attributedString.length {
+      return false
+    }
+    return lhs.storage.attributedString.isEqual(to: rhs.storage.attributedString)
   }
 }
 
-struct TableView: View {
+struct TableView: View, Equatable {
   @Environment(\.markdownConfig) var config: MarkdownRenderConfig
   @Environment(\.markdownAnimateInitialText) var animateInitialText
   @Environment(\.markdownController) var controller: MarkdownController?
   @Environment(\.markdownUsesLayerBackedTableAnimation) var usesLayerBackedTableAnimation
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   let headings: [AttributedString]
   let rows: [[RowContent]]
   let columnMaxWidths: [Int: CGFloat]
 
-  @State private var scrollWidth: CGFloat = 0
   @State private var isExpanded: Bool = false
   @State private var isCopyPressed: Bool = false
   @State private var isCopyScaled: Bool = false
@@ -63,115 +175,58 @@ struct TableView: View {
     )
   }
 
-  private var numOfRows: Int {
-    return rows.count
-  }
-
-  private var a11yTotalRowCount: Int {
-    config.shouldAnimateText ? 0 : (numOfRows + 1)
-  }
-
-  private func headerView(colIdx: Int) -> some View {
-    TableHeaderCellView(
-      attributedString: headings[colIdx],
-      foregroundColor: config.tableStyle.headerTextColor,
-      headerBackgroundColor: config.tableStyle.headerBackgroundColor,
-      borderColor: config.tableStyle.borderColor,
-      horizontalPadding: config.tableCellHorizontalPadding,
-      verticalPadding: config.tableCellVerticalPadding,
-      colIdx: colIdx,
-      colCount: headings.count,
-      a11yTotalRowCount: a11yTotalRowCount,
-      shouldAnimate: shouldAnimateTableText(headings[colIdx]),
-      usesLayerBackedAnimation: usesLayerBackedTableAnimation
-    )
-    .equatable()
-  }
-
-  @ViewBuilder
-  var gridView: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      TableLayout(
-        columnCount: headings.count,
-        columnMaxWidths: self.actualColumnMaxWidths(),
-        headings: headings,
-        rows: rows,
-        cellPadding: CGSize(width: config.tableCellHorizontalPadding, height: config.tableCellVerticalPadding),
-        dynamicTypeSize: dynamicTypeSize
-      ) {
-        ForEach(0..<headings.count, id: \.self) { colIdx in
-          headerView(colIdx: colIdx)
-        }
-
-        ForEach(0..<numOfRows, id: \.self) { rowIdx in
-          ForEach(0..<headings.count, id: \.self) { colIdx in
-            gridCellViewFor(rowIdx: rowIdx, colIdx: colIdx)
-          }
-        }
+  static func == (lhs: TableView, rhs: TableView) -> Bool {
+    guard lhs.rows.count == rhs.rows.count,
+          lhs.headings.count == rhs.headings.count,
+          lhs.columnMaxWidths == rhs.columnMaxWidths,
+          lhs.rawMarkdown == rhs.rawMarkdown,
+          lhs.headings == rhs.headings else {
+      return false
+    }
+    // Check from the trailing row backwards: streaming appends/edits mutate the tail first.
+    var rowIdx = lhs.rows.count - 1
+    while rowIdx >= 0 {
+      let lRow = lhs.rows[rowIdx]
+      let rRow = rhs.rows[rowIdx]
+      guard lRow.count == rRow.count else { return false }
+      for col in 0..<lRow.count {
+        if lRow[col].isIdentical(to: rRow[col]) { continue }
+        if lRow[col] != rRow[col] { return false }
       }
+      rowIdx -= 1
     }
+    return true
   }
 
-  private func actualColumnMaxWidths() -> [CGFloat] {
-    let averageWidth = scrollWidth / CGFloat(headings.count)
-    var actualColumnMaxWidths = Array(repeating: CGFloat(0), count: headings.count)
-    for idx in 0..<headings.count {
-      let maxColumnWidth = columnMaxWidths[idx] ?? config.tableMaxColumnWidth
-      actualColumnMaxWidths[idx] = max(averageWidth, maxColumnWidth)
-    }
-
-    return actualColumnMaxWidths
+  private var numOfRows: Int {
+    rows.count
   }
 
-  @ViewBuilder
-  private func gridCellViewFor(rowIdx: Int, colIdx: Int) -> some View {
-    let content = rows[rowIdx][colIdx]
-    switch content {
-    case .containsAttachment(let nsAttributedString):
-      // Vendored fix (AmberAgent): no trailing Spacer — it let Paragraph ideal
-      // width expand the cell/column the same way chat paragraphs used to.
-      ParagraphView(contents: applyTypographyThemingAndGetContent(nsAttributedString))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .accessibilityValue(
-          a11yTotalRowCount > 0
-            ? String.itemPositionInTable(rowIndex: rowIdx + 2, totalRow: a11yTotalRowCount, columnIndex: colIdx + 1, totalColumn: headings.count)
-            : ""
-        )
-        .frame(maxHeight: .infinity)
-        .padding(.horizontal, config.tableCellHorizontalPadding)
-        .padding(.vertical, config.tableCellVerticalPadding)
-        .id("\(colIdx)-\(rowIdx)")
-        .applyCellBorder(colIndex: colIdx, colCount: headings.count, rowIndex: rowIdx, rowCount: numOfRows, color: Color(config.tableStyle.borderColor))
-    case .text(let attributedString):
-      TableRegularCellView(
-        attributedString: attributedString,
-        foregroundColor: config.tableStyle.regularTextColor,
-        borderColor: config.tableStyle.borderColor,
-        horizontalPadding: config.tableCellHorizontalPadding,
-        verticalPadding: config.tableCellVerticalPadding,
-        colIdx: colIdx,
-        rowIdx: rowIdx,
-        colCount: headings.count,
-        hasBottomBorder: rowIdx < numOfRows - 1,
-        a11yTotalRowCount: a11yTotalRowCount,
-        shouldAnimate: shouldAnimateTableText(attributedString),
-        usesLayerBackedAnimation: usesLayerBackedTableAnimation
-      )
-      .equatable()
-    }
+  private var shouldAnimateTableEntrance: Bool {
+    TableViewAnimationPolicy.shouldAnimateCellText(
+      configShouldAnimateText: config.shouldAnimateText && animateInitialText,
+      headingCount: headings.count,
+      rowCount: numOfRows,
+      characterCount: 0
+    )
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if controller != nil {
-        scrollView.onTapGesture {
+      MarkdownTableRepresentable(
+        headings: headings,
+        rows: rows,
+        columnMaxWidths: columnMaxWidths,
+        config: config,
+        shouldAnimate: shouldAnimateTableEntrance,
+        usesLayerBackedAnimation: usesLayerBackedTableAnimation || shouldAnimateTableEntrance,
+        controller: controller,
+        onToggleExpand: controller != nil ? {
           withAnimation(.easeInOut(duration: 0.2)) {
             isExpanded.toggle()
           }
-        }
-      } else {
-        scrollView
-      }
+        } : nil
+      )
 
       if isExpanded {
         HStack(spacing: 0) {
@@ -185,52 +240,87 @@ struct TableView: View {
     }
   }
 
-  private func shouldAnimateTableText(_ attributedString: AttributedString) -> Bool {
-    TableViewAnimationPolicy.shouldAnimateCellText(
-      configShouldAnimateText: config.shouldAnimateText && animateInitialText,
-      headingCount: headings.count,
-      rowCount: numOfRows,
-      characterCount: 0
-    )
+  /// Lazily formats GFM Markdown only when the user explicitly taps Copy or Download,
+  /// eliminating eager full-table serialization on every streaming delta.
+  private func resolvedRawMarkdown() -> String {
+    if !rawMarkdown.isEmpty {
+      return rawMarkdown
+    }
+    return Self.formatMarkdownTable(headings: headings, rows: rows, citationCoder: config.citationConfig.coder)
   }
 
-  var scrollView: some View {
-    ScrollView([.horizontal]) {
-      gridView
-        .overlay(
-          RoundedRectangle(cornerRadius: 12)
-            .inset(by: 0.5)
-            .stroke(Color(config.tableStyle.borderColor), lineWidth: 1)
-        )
-        .cornerRadius(12)
-        .onWidthChange { newWidth in
-          if scrollWidth != newWidth {
-            scrollWidth = newWidth
+  static func formatMarkdownTable(
+    headings: [AttributedString], rows: [[RowContent]], citationCoder: CitationCoder = .default
+  ) -> String {
+    guard !headings.isEmpty else { return "" }
+    // Recover inline Markdown only on export. Never serialize the entire table during a delta.
+    func escapedCell(_ value: NSAttributedString, header: Bool = false) -> String {
+      let source = value.string as NSString
+      var raw = ""
+      value.enumerateAttributes(in: NSRange(location: 0, length: value.length)) { attributes, range, _ in
+        if let attachment = attributes[.attachment] as? NSTextAttachment {
+          if let citation = (attachment as? InlineCitationAttachment)?.citationData {
+            // The query carries the title. The link label must be the marker for round-tripping.
+            raw += "[\(citationCoder.citationMarker)](\(citation.url.absoluteString))"
+          } else if let data = attachment.contents,
+                    let math = try? JSONDecoder().decode(LatexAttachmentData.self, from: data) {
+            raw += "$\(math.latex)$"
           }
+          return
         }
-    }
-    .background {
-      GeometryReader { geo in
-        Color.clear
-          .onAppear {
-            if scrollWidth != geo.size.width {
-              scrollWidth = geo.size.width
-            }
+        var text = source.substring(with: range).replacingOccurrences(of: "\u{FFFC}", with: "")
+        if (attributes[.underlineStyle] as? NSNumber)?.intValue == NSUnderlineStyle.patternDot.rawValue,
+           attributes[.backgroundColor] != nil {
+          let longest = text.split(whereSeparator: { $0 != "`" }).map(\.count).max() ?? 0
+          let fence = String(repeating: "`", count: longest + 1)
+          let pad = text.hasPrefix("`") || text.hasSuffix("`") ? " " : ""
+          text = fence + pad + text + pad + fence
+        } else if let font = attributes[.font] as? UIFont {
+          let traits = font.fontDescriptor.symbolicTraits
+          let fonts = attributes[.typography] as? TextFonts
+          if !header && (traits.contains(.traitBold) || font == fonts?.bold || font == fonts?.boldItalic) {
+            text = "**" + text + "**"
           }
-          .onChange(of: geo.size.width) { newValue in
-            if scrollWidth != newValue {
-              scrollWidth = newValue
-            }
-          }
+          if traits.contains(.traitItalic) { text = "*" + text + "*" }
+        }
+        if let url = (attributes[.link] as? URL)?.absoluteString ?? (attributes[.link] as? String) {
+          text = "[\(text)](\(url))"
+        }
+        raw += text
       }
+      return raw
+        .replacingOccurrences(of: "|", with: "\\|")
+        .replacingOccurrences(of: "\r\n", with: "<br>")
+        .replacingOccurrences(of: "\n", with: "<br>")
+        .replacingOccurrences(of: "\r", with: "<br>")
+        .trimmingCharacters(in: .whitespaces)
     }
-    .scrollIndicators(.hidden)
-    .contentShape(Rectangle())
+
+    var lines: [String] = []
+    lines.reserveCapacity(rows.count + 2)
+
+    let headerCells = headings.map { escapedCell(NSAttributedString($0), header: true) }
+    lines.append("| " + headerCells.joined(separator: " | ") + " |")
+    lines.append("| " + Array(repeating: "---", count: headings.count).joined(separator: " | ") + " |")
+
+    for row in rows {
+      var formattedCells: [String] = []
+      formattedCells.reserveCapacity(headings.count)
+      for col in 0..<headings.count {
+        if col < row.count {
+          formattedCells.append(escapedCell(row[col].attributedString))
+        } else {
+          formattedCells.append("")
+        }
+      }
+      lines.append("| " + formattedCells.joined(separator: " | ") + " |")
+    }
+    return lines.joined(separator: "\n")
   }
 
   private var tableCopyButton: some View {
     Button(action: {
-      controller?.onTableCopyTap(content: rawMarkdown)
+      controller?.onTableCopyTap(content: resolvedRawMarkdown())
       isCopyPressed = true
       withAnimation(.easeInOut(duration: 0.2)) {
         isCopyScaled = true
@@ -264,7 +354,7 @@ struct TableView: View {
 
   private var tableDownloadButton: some View {
     Button(action: {
-      controller?.onTableDownloadTap(content: rawMarkdown)
+      controller?.onTableDownloadTap(content: resolvedRawMarkdown())
     }, label: {
       Image("downloadArrow", bundle: .module)
         .renderingMode(.template)
@@ -274,231 +364,6 @@ struct TableView: View {
     })
     .frame(width: 32, height: 32)
     .contentShape(Rectangle())
-  }
-}
-
-private struct TableHeaderCellView: View, Equatable {
-  let attributedString: AttributedString
-  let foregroundColor: UIColor
-  let headerBackgroundColor: UIColor
-  let borderColor: UIColor
-  let horizontalPadding: CGFloat
-  let verticalPadding: CGFloat
-  let colIdx: Int
-  let colCount: Int
-  let a11yTotalRowCount: Int
-  let shouldAnimate: Bool
-  let usesLayerBackedAnimation: Bool
-
-  var body: some View {
-    TableCellTextView(
-      attributedString: attributedString,
-      foregroundColor: foregroundColor,
-      shouldAnimate: shouldAnimate,
-      usesLayerBackedAnimation: usesLayerBackedAnimation
-    )
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-      .accessibilityValue(
-        a11yTotalRowCount > 0
-          ? String.itemPositionInTable(rowIndex: 1, totalRow: a11yTotalRowCount, columnIndex: colIdx + 1, totalColumn: colCount)
-          : ""
-      )
-      .padding(.horizontal, horizontalPadding)
-      .padding(.vertical, verticalPadding)
-      .id("\(colIdx)-heading")
-      .background(Color(headerBackgroundColor))
-      .applyHeaderBorder(colIndex: colIdx, colCount: colCount, color: Color(borderColor))
-  }
-}
-
-private struct TableRegularCellView: View, Equatable {
-  let attributedString: AttributedString
-  let foregroundColor: UIColor
-  let borderColor: UIColor
-  let horizontalPadding: CGFloat
-  let verticalPadding: CGFloat
-  let colIdx: Int
-  let rowIdx: Int
-  let colCount: Int
-  let hasBottomBorder: Bool
-  let a11yTotalRowCount: Int
-  let shouldAnimate: Bool
-  let usesLayerBackedAnimation: Bool
-
-  var body: some View {
-    var edges: [Edge] = []
-    if hasBottomBorder {
-      edges.append(.bottom)
-    }
-    if colIdx < colCount - 1 {
-      edges.append(.trailing)
-    }
-    return TableCellTextView(
-      attributedString: attributedString,
-      foregroundColor: foregroundColor,
-      shouldAnimate: shouldAnimate,
-      usesLayerBackedAnimation: usesLayerBackedAnimation
-    )
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .accessibilityValue(
-        a11yTotalRowCount > 0
-          ? String.itemPositionInTable(rowIndex: rowIdx + 2, totalRow: a11yTotalRowCount, columnIndex: colIdx + 1, totalColumn: colCount)
-          : ""
-      )
-      .frame(maxHeight: .infinity)
-      .padding(.horizontal, horizontalPadding)
-      .padding(.vertical, verticalPadding)
-      .id("\(colIdx)-\(rowIdx)")
-      .border(width: 1, edges: edges, color: Color(borderColor))
-  }
-}
-
-private struct TableCellTextView: View {
-  let attributedString: AttributedString
-  let foregroundColor: UIColor
-  let shouldAnimate: Bool
-  let usesLayerBackedAnimation: Bool
-
-  @State private var layerAnimationCompleted = false
-
-  var body: some View {
-    let text = Text(attributedString)
-      .foregroundStyle(Color(foregroundColor))
-      .lineLimit(nil)
-      .multilineTextAlignment(.leading)
-
-    if shouldAnimate && usesLayerBackedAnimation && !layerAnimationCompleted {
-      text
-        .opacity(0)
-        .overlay(alignment: .topLeading) {
-          TableTextEntranceOverlay(
-            attributedString: attributedString,
-            foregroundColor: foregroundColor
-          ) {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-              layerAnimationCompleted = true
-            }
-          }
-          .allowsHitTesting(false)
-          .accessibilityHidden(true)
-        }
-    } else {
-      text.if(shouldAnimate && !usesLayerBackedAnimation) { view in
-        view.fadeInTextTransition(attributedString: attributedString)
-      }
-    }
-  }
-}
-
-private struct TableTextEntranceOverlay: UIViewRepresentable {
-  let attributedString: AttributedString
-  let foregroundColor: UIColor
-  let onCompletion: () -> Void
-
-  func makeUIView(context: Context) -> TableTextEntranceLabel {
-    let label = TableTextEntranceLabel()
-    label.numberOfLines = 0
-    label.lineBreakMode = .byWordWrapping
-    label.backgroundColor = .clear
-    label.setContentHuggingPriority(.defaultHigh, for: .vertical)
-    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    label.configure(
-      attributedString: themedAttributedString(),
-      onCompletion: onCompletion
-    )
-    return label
-  }
-
-  func updateUIView(_ uiView: TableTextEntranceLabel, context: Context) {
-    let themed = themedAttributedString()
-    if uiView.attributedText?.isEqual(to: themed) != true {
-      uiView.attributedText = themed
-    }
-  }
-
-  func sizeThatFits(
-    _ proposal: ProposedViewSize,
-    uiView: TableTextEntranceLabel,
-    context: Context
-  ) -> CGSize? {
-    guard let width = proposal.width, width > 0, width.isFinite else { return nil }
-    return uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-  }
-
-  private func themedAttributedString() -> NSAttributedString {
-    let result = NSMutableAttributedString(attributedString: NSAttributedString(attributedString))
-    let range = NSRange(location: 0, length: result.length)
-    result.enumerateAttribute(.foregroundColor, in: range) { value, subrange, _ in
-      if value == nil {
-        result.addAttribute(.foregroundColor, value: foregroundColor, range: subrange)
-      }
-    }
-    return result
-  }
-}
-
-private final class TableTextEntranceLabel: UILabel {
-  private var hasStarted = false
-  private var onCompletion: (() -> Void)?
-
-  func configure(attributedString: NSAttributedString, onCompletion: @escaping () -> Void) {
-    attributedText = attributedString
-    alpha = 0
-    self.onCompletion = onCompletion
-    setNeedsLayout()
-  }
-
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    startAnimationIfNeeded()
-  }
-
-  override func drawText(in rect: CGRect) {
-    let fitted = super.textRect(forBounds: rect, limitedToNumberOfLines: numberOfLines)
-    super.drawText(in: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: fitted.height))
-  }
-
-  private func startAnimationIfNeeded() {
-    guard !hasStarted, window != nil, bounds.width > 0, bounds.height > 0 else { return }
-    hasStarted = true
-
-    let gradient = CAGradientLayer()
-    gradient.colors = [
-      UIColor.white.cgColor,
-      UIColor.white.cgColor,
-      UIColor.clear.cgColor,
-      UIColor.clear.cgColor
-    ]
-    gradient.locations = [0, 0.55, 0.65, 1]
-    gradient.startPoint = CGPoint(x: 0, y: 0.5)
-    gradient.endPoint = CGPoint(x: 1, y: 0.5)
-    gradient.frame = CGRect(x: 0, y: 0, width: bounds.width * 2, height: bounds.height)
-    layer.mask = gradient
-    alpha = 1
-
-    transform = CGAffineTransform(translationX: 0, y: 3).scaledBy(x: 0.995, y: 0.995)
-    let sweep = CABasicAnimation(keyPath: "transform.translation.x")
-    sweep.fromValue = -bounds.width * 2
-    sweep.toValue = 0
-    sweep.duration = 0.34
-    sweep.timingFunction = CAMediaTimingFunction(name: .easeOut)
-    sweep.fillMode = .forwards
-    sweep.isRemovedOnCompletion = false
-    gradient.add(sweep, forKey: "table-text-reveal")
-
-    UIView.animate(
-      withDuration: 0.34,
-      delay: 0,
-      options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]
-    ) {
-      self.transform = .identity
-    } completion: { _ in
-      self.layer.mask = nil
-      self.onCompletion?()
-      self.onCompletion = nil
-    }
   }
 }
 
@@ -513,261 +378,17 @@ enum TableViewAnimationPolicy {
   }
 }
 
-extension View {
-
-  func applyHeaderBorder(colIndex: Int, colCount: Int, color: Color) -> some View {
-    var edges: [Edge] = [.bottom]
-    if colIndex != colCount - 1 {
-      edges.append(.trailing)
-    }
-    return border(width: 1, edges: edges, color: color)
-  }
-
-  func applyCellBorder(colIndex: Int, colCount: Int, rowIndex: Int, rowCount: Int, color: Color) -> some View {
-    var edges: [Edge] = []
-    if rowIndex < rowCount - 1 {
-      edges.append(.bottom)
-    }
-    if colIndex < colCount - 1 {
-      edges.append(.trailing)
-    }
-    return border(width: 1, edges: edges, color: color)
-  }
-
-  @ViewBuilder
-  func fadeInTextTransition(attributedString: AttributedString) -> some View {
-    self.fadeInTextTransition(config: .variableDuration(
-      glyphCount: attributedString.characters.count,
-      glyphDelay: 0.02,
-      glyphDuration: 0.2))
-  }
-}
-
-struct TableLayout: Layout {
-  struct CacheData {
-    var columnCount: Int = 0
-    var columnMaxWidths: [CGFloat] = []
-    var headings: [AttributedString] = []
-    var rows: [[RowContent]] = []
-    var cellPadding: CGSize = .zero
-    var dynamicTypeSize: DynamicTypeSize = .large
-    var cellUnconstrainedWidths: [CGFloat] = []
-    var columnWidths: [CGFloat] = []
-    var rowHeights: [CGFloat] = []
-  }
-
-  let columnCount: Int
-  let columnMaxWidths: [CGFloat]
-  let headings: [AttributedString]
-  let rows: [[RowContent]]
-  let cellPadding: CGSize
-  let dynamicTypeSize: DynamicTypeSize
-
-  private let defaultRowHeight: CGFloat = 44
-
-  func makeCache(subviews: Subviews) -> CacheData {
-    var cache = CacheData()
-    updateCache(&cache, subviews: subviews)
-    return cache
-  }
-
-  func updateCache(_ cache: inout CacheData, subviews: Subviews) {
-    guard columnCount > 0, columnMaxWidths.count >= columnCount else {
-      cache = CacheData()
-      return
-    }
-    let rowCount = subviews.count / columnCount
-    let totalCells = rowCount * columnCount
-    let previousRowCount = cache.rowHeights.count
-
-    let canReuseMeasurements = cache.columnCount == columnCount
-      && cache.columnMaxWidths == columnMaxWidths
-      && cache.cellPadding == cellPadding
-      && cache.dynamicTypeSize == dynamicTypeSize
-      && previousRowCount > 0
-      && cache.headings.count == columnCount
-      && cache.rows.count == previousRowCount - 1
-      && cache.cellUnconstrainedWidths.count == previousRowCount * columnCount
-
-    // A partial trailing row can grow without adding a row. Reuse only the
-    // equal content prefix, including attributed fonts, rather than row counts.
-    var preservedRowCount = 0
-    if canReuseMeasurements, cache.headings == headings {
-      if rowCount == previousRowCount, cache.rows == rows {
-        return
-      }
-      preservedRowCount = 1
-      let sharedDataRowCount = min(cache.rows.count, rows.count)
-      var dataRow = 0
-      while dataRow < sharedDataRowCount,
-            cache.rows[dataRow] == rows[dataRow] {
-        preservedRowCount += 1
-        dataRow += 1
-      }
-      if preservedRowCount == rowCount, rowCount == previousRowCount {
-        return
-      }
-    }
-    let preservedCellCount = preservedRowCount * columnCount
-
-    var cellUnconstrainedWidths: [CGFloat]
-    if preservedCellCount > 0 {
-      cellUnconstrainedWidths = Array(cache.cellUnconstrainedWidths.prefix(preservedCellCount))
-      cellUnconstrainedWidths.reserveCapacity(totalCells)
-    } else {
-      cellUnconstrainedWidths = []
-      cellUnconstrainedWidths.reserveCapacity(totalCells)
-    }
-
-    for row in preservedRowCount..<rowCount {
-      for col in 0..<columnCount {
-        let index = row * columnCount + col
-        let size = subviews[index].sizeThatFits(.unspecified)
-        cellUnconstrainedWidths.append(size.width)
-      }
-    }
-
-    var columnWidths = Array(repeating: CGFloat(0), count: columnCount)
-    for row in 0..<rowCount {
-      let rowBase = row * columnCount
-      for col in 0..<columnCount {
-        let width = cellUnconstrainedWidths[rowBase + col]
-        columnWidths[col] = min(max(columnWidths[col], width), columnMaxWidths[col])
-      }
-    }
-
-    let columnsChanged = !canReuseMeasurements || columnWidths != cache.columnWidths
-    let heightStartRow = columnsChanged ? 0 : preservedRowCount
-
-    var rowHeights: [CGFloat]
-    if heightStartRow > 0 {
-      rowHeights = Array(cache.rowHeights.prefix(heightStartRow))
-      rowHeights.reserveCapacity(rowCount)
-    } else {
-      rowHeights = []
-      rowHeights.reserveCapacity(rowCount)
-    }
-
-    for row in heightStartRow..<rowCount {
-      var rowHeight: CGFloat = 0
-      for col in 0..<columnCount {
-        let index = row * columnCount + col
-        let height = subviews[index].sizeThatFits(.init(width: columnWidths[col], height: nil)).height
-        let cellHeight = height.isFinite ? height : defaultRowHeight
-        rowHeight = max(rowHeight, cellHeight)
-      }
-      rowHeights.append(rowHeight)
-    }
-
-    cache.columnCount = columnCount
-    cache.columnMaxWidths = columnMaxWidths
-    cache.headings = headings
-    cache.rows = rows
-    cache.cellPadding = cellPadding
-    cache.dynamicTypeSize = dynamicTypeSize
-    cache.cellUnconstrainedWidths = cellUnconstrainedWidths
-    cache.columnWidths = columnWidths
-    cache.rowHeights = rowHeights
-  }
-
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) -> CGSize {
-    let totalWidth = cache.columnWidths.reduce(0, +)
-    let totalHeight = cache.rowHeights.reduce(0, +)
-    return CGSize(width: totalWidth, height: totalHeight)
-  }
-
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) {
-    guard bounds.origin.y.isFinite else {
-      return
-    }
-    let rowCount = subviews.count / columnCount
-    var y: CGFloat = bounds.origin.y
-
-    for row in 0..<rowCount {
-      var x: CGFloat = bounds.minX.isNaN ? 0 : bounds.minX
-      let rowHeight = cache.rowHeights[row]
-
-      for col in 0..<columnCount {
-        let index = row * columnCount + col
-        subviews[index].place(at: CGPoint(x: x, y: y), proposal: .init(width: cache.columnWidths[col], height: rowHeight))
-        x += cache.columnWidths[col]
-      }
-
-      y += rowHeight
-    }
-  }
-}
-
-// MARK: - Helper Functions
-extension TableView {
-  /// Apply typography theming and return themed content for use with ParagraphView
-  private func applyTypographyThemingAndGetContent(_ attributedString: NSAttributedString) -> NSMutableAttributedString {
-    // Apply typography theming for table cells
-    let mutableAttributedString = NSMutableAttributedString(attributedString: attributedString)
-    let fullRange = NSRange(location: 0, length: mutableAttributedString.length)
-    let themeColor = config.tableStyle.regularTextColor
-
-    // Apply theme color to text that doesn't already have a foreground color
-    mutableAttributedString.enumerateAttribute(.foregroundColor, in: fullRange, options: []) { existingColor, range, _ in
-      if existingColor == nil {
-        mutableAttributedString.addAttribute(.foregroundColor, value: themeColor, range: range)
-      }
-    }
-
-    // Apply citation baseline offset for proper alignment
-    // This is needed because table cells bypass Paragraph+ parsing where baseline offset is normally applied
-    var containsCitationAttachments = false
-    var containsNonAttachmentContent = false
-    var citationRanges: [NSRange] = []
-
-    // One pass: detect & collect citation ranges
-    mutableAttributedString.enumerateAttributes(in: fullRange, options: []) { attributes, range, _ in
-      guard range.length > 0 else { return }
-
-      // Check if it's a citation attachment
-      if let citationAttachment = attributes[.attachment] as? InlineCitationAttachment,
-         citationAttachment.citationData != nil {
-        containsCitationAttachments = true
-        citationRanges.append(range)
-        return
-      }
-
-      if attributes[.link] != nil {
-        containsNonAttachmentContent = true
-        return
-      }
-
-      // Plain text (non-attachment content)
-      containsNonAttachmentContent = true
-    }
-
-    // Apply baseline offset only when we have both citations and non-attachment content
-    let shouldApplyBaselineOffset = containsCitationAttachments && containsNonAttachmentContent
-    if shouldApplyBaselineOffset {
-      let baselineOffsetValue = Typography.base.uiFont.descender
-      for range in citationRanges {
-        mutableAttributedString.addAttribute(.baselineOffset, value: baselineOffsetValue, range: range)
-      }
-    }
-
-    // Since citations are now already NSTextAttachment in the attributed string during parsing,
-    // we can return the themed string directly
-    return mutableAttributedString
-  }
-}
-
 #if DEBUG
 
 let tableViewHeadingMock: [NSMutableAttributedString] = [
   NSMutableAttributedString(string: "Table Heading"),
-
   NSMutableAttributedString(string: "heading2"),
   NSMutableAttributedString(string: "heading3"),
   NSMutableAttributedString(string: "heading4"),
   NSMutableAttributedString(string: "heading5")
 ]
 
-let tableviewRowsMock: [[NSMutableAttributedString]] =  [
+let tableviewRowsMock: [[NSMutableAttributedString]] = [
   [
     NSMutableAttributedString(string: "row1-1 cell Dragon"),
     NSMutableAttributedString(string: "Table body"),
@@ -815,223 +436,6 @@ let tableviewRowsMock: [[NSMutableAttributedString]] =  [
     Spacer()
       .frame(maxHeight: .infinity)
   }
-})
-
-#Preview("Table with Citations", body: {
-  // Create citation attachments safely
-  guard let citationData1 = CitationCoder.default.decode(
-    linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=Research&citationA11yValue=Research%20Study"
-  ),
-    let citation1 = InlineCitationAttachment(citationData: citationData1, citationConfig: .default),
-    let citationData2 = CitationCoder.default.decode(
-      linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=Analysis&citationA11yValue=Data%20Analysis"
-    ),
-    let citation2 = InlineCitationAttachment(citationData: citationData2, citationConfig: .default) else {
-    return Text(verbatim: "Preview unavailable: Citation creation failed")
-  }
-
-  // Create rows with citations
-  let rowWithCitation1 = NSMutableAttributedString(string: "Study shows ")
-  rowWithCitation1.append(NSAttributedString(attachment: citation1))
-  rowWithCitation1.append(NSAttributedString(string: " significant results"))
-
-  let rowWithCitation2 = NSMutableAttributedString(string: "According to ")
-  rowWithCitation2.append(NSAttributedString(attachment: citation2))
-  rowWithCitation2.append(NSAttributedString(string: ", data confirms trends"))
-
-  let headings = [
-    NSMutableAttributedString(string: "Finding"),
-    NSMutableAttributedString(string: "Source")
-  ]
-
-  let rows = [
-    [rowWithCitation1, NSMutableAttributedString(string: "Primary research")],
-    [rowWithCitation2, NSMutableAttributedString(string: "Secondary analysis")]
-  ]
-
-  return VStack {
-    TableView(
-      headings: headings,
-      rows: rows
-    )
-    Spacer()
-  }
-})
-
-#Preview("Citation Only Cells", body: {
-  // Create citation with NFL (known rendering issue case)
-  guard let nflCitationData = CitationCoder.default.decode(
-    linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=NFL&citationA11yValue=National%20Football%20League"
-  ),
-    let nflCitation = InlineCitationAttachment(citationData: nflCitationData, citationConfig: .default),
-    let espnCitationData = CitationCoder.default.decode(
-      linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=ESPN&citationA11yValue=ESPN%20Sports"
-    ),
-    let espnCitation = InlineCitationAttachment(citationData: espnCitationData, citationConfig: .default) else {
-    return Text(verbatim: "Preview unavailable: Citation creation failed")
-  }
-
-  // Create cells with ONLY citations (no other text) to test alignment
-  let nflOnlyCell = NSMutableAttributedString(attachment: nflCitation)
-  let espnOnlyCell = NSMutableAttributedString(attachment: espnCitation)
-
-  let headings = [
-    NSMutableAttributedString(string: "Citation Only"),
-    NSMutableAttributedString(string: "Status")
-  ]
-
-  let rows = [
-    [nflOnlyCell, NSMutableAttributedString(string: "NFL citation alignment test")],
-    [espnOnlyCell, NSMutableAttributedString(string: "ESPN citation alignment test")],
-    [NSMutableAttributedString(string: "Regular text"), NSMutableAttributedString(string: "Standard text alignment")]
-  ]
-
-  return VStack {
-    TableView(
-      headings: headings,
-      rows: rows
-    )
-    Spacer()
-  }
-})
-
-#Preview("Citation Only - Dark Mode", body: {
-  // Create citation with NFL (known rendering issue case)
-  guard let nflCitationData = CitationCoder.default.decode(
-    linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=NFL&citationA11yValue=National%20Football%20League"
-  ),
-    let nflCitation = InlineCitationAttachment(citationData: nflCitationData, citationConfig: .default),
-    let espnCitationData = CitationCoder.default.decode(
-      linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=ESPN&citationA11yValue=ESPN%20Sports"
-    ),
-    let espnCitation = InlineCitationAttachment(citationData: espnCitationData, citationConfig: .default) else {
-    return Text(verbatim: "Preview unavailable: Citation creation failed")
-      .preferredColorScheme(.dark)
-  }
-
-  // Create cells with ONLY citations (no other text) to test alignment
-  let nflOnlyCell = NSMutableAttributedString(attachment: nflCitation)
-  let espnOnlyCell = NSMutableAttributedString(attachment: espnCitation)
-
-  let headings = [
-    NSMutableAttributedString(string: "Citation Only"),
-    NSMutableAttributedString(string: "Status")
-  ]
-
-  let rows = [
-    [nflOnlyCell, NSMutableAttributedString(string: "NFL citation alignment test")],
-    [espnOnlyCell, NSMutableAttributedString(string: "ESPN citation alignment test")],
-    [NSMutableAttributedString(string: "Regular text"), NSMutableAttributedString(string: "Standard text alignment")]
-  ]
-
-  return VStack {
-    TableView(
-      headings: headings,
-      rows: rows
-    )
-    Spacer()
-  }
-  .preferredColorScheme(.dark)
-})
-
-#Preview("Table with Mixed Content", body: {
-  // Create citation safely (NO LaTeX to avoid iosMath bundle issues)
-  guard let citationData = CitationCoder.default.decode(
-    linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=Source&citationA11yValue=Primary%20Source"
-  ),
-    let citation = InlineCitationAttachment(citationData: citationData, citationConfig: .default) else {
-    return Text(verbatim: "Preview unavailable: Citation creation failed")
-  }
-
-  // Create content with citation, bold text, and links (NO LaTeX)
-  let complexContent = NSMutableAttributedString(string: "Results from ")
-  complexContent.append(NSAttributedString(attachment: citation))
-  complexContent.append(NSAttributedString(string: " show "))
-
-  let boldText = NSAttributedString(string: "significant improvement", attributes: [
-    .font: UIFont.boldSystemFont(ofSize: 14)
-  ])
-  complexContent.append(boldText)
-
-  // Add regular link instead of LaTeX
-  if let docURL = URL(string: "https://example.com") {
-    complexContent.append(NSAttributedString(string: " and see "))
-    let linkText = NSAttributedString(string: "documentation", attributes: [
-      .link: docURL,
-      .foregroundColor: UIColor.systemBlue
-    ])
-    complexContent.append(linkText)
-    complexContent.append(NSAttributedString(string: " for details."))
-  }
-
-  let headings = [
-    NSMutableAttributedString(string: "Summary"),
-    NSMutableAttributedString(string: "Status")
-  ]
-
-  let rows = [
-    [complexContent, NSMutableAttributedString(string: "Complete")],
-    [NSMutableAttributedString(string: "Standard text only"), NSMutableAttributedString(string: "Pending")]
-  ]
-
-  return VStack {
-    TableView(
-      headings: headings,
-      rows: rows
-    )
-    Spacer()
-  }
-})
-
-#Preview("Mixed Content - Dark Mode", body: {
-  // Create citation safely (NO LaTeX to avoid iosMath bundle issues)
-  guard let citationData = CitationCoder.default.decode(
-    linkDestination: "http://example.com?citationMarker=9F742443&citationTitle=Source&citationA11yValue=Primary%20Source"
-  ),
-    let citation = InlineCitationAttachment(citationData: citationData, citationConfig: .default) else {
-    return Text(verbatim: "Preview unavailable: Citation creation failed")
-      .preferredColorScheme(.dark)
-  }
-
-  // Create content with citation, bold text, and links (NO LaTeX)
-  let complexContent = NSMutableAttributedString(string: "Results from ")
-  complexContent.append(NSAttributedString(attachment: citation))
-  complexContent.append(NSAttributedString(string: " show "))
-
-  let boldText = NSAttributedString(string: "significant improvement", attributes: [
-    .font: UIFont.boldSystemFont(ofSize: 14)
-  ])
-  complexContent.append(boldText)
-
-  // Add regular link instead of LaTeX
-  if let docURL = URL(string: "https://example.com") {
-    complexContent.append(NSAttributedString(string: " and see "))
-    let linkText = NSAttributedString(string: "documentation", attributes: [
-      .link: docURL,
-      .foregroundColor: UIColor.systemBlue
-    ])
-    complexContent.append(linkText)
-    complexContent.append(NSAttributedString(string: " for details."))
-  }
-
-  let headings = [
-    NSMutableAttributedString(string: "Summary"),
-    NSMutableAttributedString(string: "Status")
-  ]
-
-  let rows = [
-    [complexContent, NSMutableAttributedString(string: "Complete")],
-    [NSMutableAttributedString(string: "Standard text only"), NSMutableAttributedString(string: "Pending")]
-  ]
-
-  return VStack {
-    TableView(
-      headings: headings,
-      rows: rows
-    )
-    Spacer()
-  }
-  .preferredColorScheme(.dark)
 })
 
 #Preview("Compact Table", body: {

@@ -29,30 +29,101 @@ enum IOSMcpImportParsingError: LocalizedError, Equatable {
 @MainActor
 @Observable
 final class IOSMcpConfigStore {
-    private let userDefaults: UserDefaults
-    private let storageKey = "app.amber.ios.mcpServers"
-    private let loadCredential: (String) -> String?
-    private let storeCredential: (String, String) -> Bool
-    private let deleteCredential: (String) -> Bool
+    private struct UncheckedUserDefaultsBox: @unchecked Sendable {
+        let defaults: UserDefaults
+    }
+
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let storageKey = "app.amber.ios.mcpServers"
+    @ObservationIgnored private let customCredentialLoader: ((String) -> String?)?
+    private var loadCredential: (String) -> String? { customCredentialLoader ?? IOSCredentialSideTable.load }
+    @ObservationIgnored private let storeCredential: (String, String) -> Bool
+    @ObservationIgnored private let deleteCredential: (String) -> Bool
+    @ObservationIgnored private var isHydrated: Bool
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
+    @ObservationIgnored private var _servers: [IOSMcpServerConfig] = []
 
     /// [Slice 3] Shared instance so ChatViewModel can build an IOSMcpManager
     /// that reads the same persisted MCP server config as McpServersView
     /// (both read the same UserDefaults key).
-    static let shared = IOSMcpConfigStore()
+    static let shared = IOSMcpConfigStore(deferInitialLoad: true)
 
-    private(set) var servers: [IOSMcpServerConfig] = []
+    var servers: [IOSMcpServerConfig] {
+        access(keyPath: \.servers)
+        if !isHydrated {
+            ensureHydratedSyncIfNeeded()
+        }
+        return _servers
+    }
 
     init(
         userDefaults: UserDefaults = .standard,
-        loadCredential: @escaping (String) -> String? = IOSCredentialSideTable.load,
+        loadCredential: ((String) -> String?)? = nil,
         storeCredential: @escaping (String, String) -> Bool = IOSCredentialSideTable.store,
-        deleteCredential: @escaping (String) -> Bool = IOSCredentialSideTable.delete
+        deleteCredential: @escaping (String) -> Bool = IOSCredentialSideTable.delete,
+        deferInitialLoad: Bool = false
     ) {
         self.userDefaults = userDefaults
-        self.loadCredential = loadCredential
+        self.customCredentialLoader = loadCredential
         self.storeCredential = storeCredential
         self.deleteCredential = deleteCredential
-        self.servers = Self.loadServers(from: userDefaults, key: storageKey, loadCredential: loadCredential)
+        if deferInitialLoad {
+            self._servers = []
+            self.isHydrated = false
+        } else {
+            self._servers = Self.loadServers(from: userDefaults, key: storageKey, loadCredential: loadCredential ?? IOSCredentialSideTable.load)
+            self.isHydrated = true
+        }
+    }
+
+    func hydrateAsyncIfNeeded() async {
+        guard !isHydrated else { return }
+        if let existing = hydrationTask {
+            await existing.value
+            return
+        }
+        let defaultsBox = UncheckedUserDefaultsBox(defaults: userDefaults)
+        let key = storageKey
+        // Only the synchronized Keychain side table is safe to invoke off MainActor.
+        // An injected loader may close over mutable, actor-isolated state.
+        let customLoader = customCredentialLoader
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            let loaded: [IOSMcpServerConfig]
+            if let customLoader {
+                let stored = await Task.detached(priority: .utility) {
+                    Self.decodeServers(from: defaultsBox.defaults, key: key)
+                }.value
+                guard self?.isHydrated == false else { return }
+                loaded = Self.restoreHeaders(stored, loadCredential: customLoader)
+            } else {
+                loaded = await Task.detached(priority: .utility) {
+                    Self.loadServers(from: defaultsBox.defaults, key: key, loadCredential: IOSCredentialSideTable.load)
+                }.value
+            }
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            guard !self.isHydrated else { return }
+            self.withMutation(keyPath: \.servers) {
+                self._servers = loaded
+                self.isHydrated = true
+            }
+        }
+        hydrationTask = task
+        await task.value
+    }
+
+    private func ensureHydratedSyncIfNeeded() {
+        guard !isHydrated else { return }
+        hydrationTask?.cancel()
+        hydrationTask = nil
+        _servers = Self.loadServers(from: userDefaults, key: storageKey, loadCredential: loadCredential)
+        isHydrated = true
+    }
+
+    private func setServers(_ next: [IOSMcpServerConfig]) {
+        withMutation(keyPath: \.servers) {
+            _servers = next
+        }
     }
 
     @discardableResult
@@ -76,13 +147,14 @@ final class IOSMcpConfigStore {
     }
 
     private func commit(_ incoming: [IOSMcpServerConfig], replacing names: Set<String>) throws {
+        ensureHydratedSyncIfNeeded()
         guard !incoming.contains(where: { $0.headers.values.contains(IOSCredentialRedactor.mask) }) else {
             throw IOSMcpConfigError.missingCredential
         }
         let incoming = incoming.map { $0.droppingConflictingTools() }
-        let next = servers.filter { !names.contains($0.name) } + incoming
+        let next = _servers.filter { !names.contains($0.name) } + incoming
         let data = try Self.encodedServers(next)
-        let previous = Self.credentials(in: servers.filter { names.contains($0.name) })
+        let previous = Self.credentials(in: _servers.filter { names.contains($0.name) })
         let proposed = Self.credentials(in: incoming)
 
         // A later header can fail after an earlier one was updated in place.
@@ -104,7 +176,7 @@ final class IOSMcpConfigStore {
             written.append((key, old ?? previous[key]))
         }
         userDefaults.set(data, forKey: storageKey)
-        servers = next
+        setServers(next)
         for key in previous.keys where proposed[key] == nil {
             _ = deleteCredential(key)
         }
@@ -145,25 +217,32 @@ final class IOSMcpConfigStore {
     }
 
     func remove(named name: String) {
-        let removed = servers.filter { $0.name == name }
-        servers.removeAll { $0.name == name }
+        ensureHydratedSyncIfNeeded()
+        let removed = _servers.filter { $0.name == name }
+        var next = _servers
+        next.removeAll { $0.name == name }
+        setServers(next)
         persist()
         for key in Self.credentials(in: removed).keys { _ = deleteCredential(key) }
     }
 
     @discardableResult
     func setEnabled(named name: String, enabled: Bool) -> Bool {
-        guard let index = servers.firstIndex(where: { $0.name == name }) else { return false }
-        servers[index] = servers[index].withEnabled(enabled)
+        ensureHydratedSyncIfNeeded()
+        guard let index = _servers.firstIndex(where: { $0.name == name }) else { return false }
+        var next = _servers
+        next[index] = next[index].withEnabled(enabled)
+        setServers(next)
         persist()
         return true
     }
 
     @discardableResult
     func mergeDiscoveredTools(named name: String, tools discoveredTools: [IOSMcpTool]) -> [IOSMcpTool]? {
-        guard let index = servers.firstIndex(where: { $0.name == name }),
+        ensureHydratedSyncIfNeeded()
+        guard let index = _servers.firstIndex(where: { $0.name == name }),
               Set(discoveredTools.map(\.name)).count == discoveredTools.count else { return nil }
-        let existingByName = Dictionary(uniqueKeysWithValues: servers[index].tools.map { ($0.name, $0) })
+        let existingByName = Dictionary(uniqueKeysWithValues: _servers[index].tools.map { ($0.name, $0) })
         let merged = discoveredTools.map { discovered in
             guard let existing = existingByName[discovered.name] else { return discovered }
             return IOSMcpTool(
@@ -173,18 +252,23 @@ final class IOSMcpConfigStore {
                 inputSchema: discovered.inputSchema ?? existing.inputSchema
             )
         }
-        servers[index] = servers[index].withTools(merged)
+        var next = _servers
+        next[index] = next[index].withTools(merged)
+        setServers(next)
         persist()
         return merged
     }
 
     @discardableResult
     func setToolEnabled(serverName: String, toolName: String, enabled: Bool) -> Bool {
-        guard let index = servers.firstIndex(where: { $0.name == serverName }) else { return false }
-        var tools = servers[index].tools
+        ensureHydratedSyncIfNeeded()
+        guard let index = _servers.firstIndex(where: { $0.name == serverName }) else { return false }
+        var tools = _servers[index].tools
         guard let toolIndex = tools.firstIndex(where: { $0.name == toolName }) else { return false }
         tools[toolIndex] = tools[toolIndex].withEnabled(enabled)
-        servers[index] = servers[index].withTools(tools)
+        var next = _servers
+        next[index] = next[index].withTools(tools)
+        setServers(next)
         persist()
         return true
     }
@@ -201,7 +285,7 @@ final class IOSMcpConfigStore {
 
     // Toggles and discovery never change credentials, even if the Keychain was unavailable at load.
     private func persist() {
-        guard let data = try? Self.encodedServers(servers) else { return }
+        guard let data = try? Self.encodedServers(_servers) else { return }
         userDefaults.set(data, forKey: storageKey)
     }
 
@@ -214,13 +298,20 @@ final class IOSMcpConfigStore {
         return try JSONEncoder().encode(stored)
     }
 
-    private static func loadServers(
+    private nonisolated static func loadServers(
         from defaults: UserDefaults, key: String, loadCredential: (String) -> String?
     ) -> [IOSMcpServerConfig] {
-        guard let data = defaults.data(forKey: key),
-              let stored = try? JSONDecoder().decode([IOSMcpStoredServer].self, from: data) else {
-            return []
-        }
+        restoreHeaders(decodeServers(from: defaults, key: key), loadCredential: loadCredential)
+    }
+
+    private nonisolated static func decodeServers(from defaults: UserDefaults, key: String) -> [IOSMcpStoredServer] {
+        guard let data = defaults.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([IOSMcpStoredServer].self, from: data)) ?? []
+    }
+
+    private nonisolated static func restoreHeaders(
+        _ stored: [IOSMcpStoredServer], loadCredential: (String) -> String?
+    ) -> [IOSMcpServerConfig] {
         // Scheme B: rehydrate credential header values from the Keychain
         // side-table so the reloaded MCP client can authenticate.
         return stored.map { storedServer in

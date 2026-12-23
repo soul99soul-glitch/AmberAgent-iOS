@@ -627,7 +627,7 @@ struct ChatAssistantMarkdownView: View {
         switch selection {
         case .block:
             if let config {
-                ChatStreamingBlockMarkdownView(
+                NativeStreamingMarkdownContainerView(
                     text: content,
                     config: config,
                     liveStreaming: liveStreaming,

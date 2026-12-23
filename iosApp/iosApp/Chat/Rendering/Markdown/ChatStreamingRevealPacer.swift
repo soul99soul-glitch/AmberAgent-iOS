@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import SwiftStreamingMarkdown
 import UIKit
 
@@ -20,6 +21,10 @@ private struct ChatStreamingGraphMessageIDKey: EnvironmentKey {
 
 private struct ChatStreamingLiveTextRelayKey: EnvironmentKey {
     static let defaultValue: ChatStreamingLiveTextRelay? = nil
+}
+
+private struct ChatStreamingImperativeChannelKey: EnvironmentKey {
+    static let defaultValue: ChatStreamingImperativeMarkdownChannel? = nil
 }
 
 extension EnvironmentValues {
@@ -46,6 +51,106 @@ extension EnvironmentValues {
     var chatStreamingLiveTextRelay: ChatStreamingLiveTextRelay? {
         get { self[ChatStreamingLiveTextRelayKey.self] }
         set { self[ChatStreamingLiveTextRelayKey.self] = newValue }
+    }
+
+    var chatStreamingImperativeChannel: ChatStreamingImperativeMarkdownChannel? {
+        get { self[ChatStreamingImperativeChannelKey.self] }
+        set { self[ChatStreamingImperativeChannelKey.self] = newValue }
+    }
+}
+
+@MainActor
+protocol ChatStreamingImperativeMarkdownTarget: AnyObject {
+    var hasPendingInternalWork: Bool { get }
+    var isOffscreenInScrollView: Bool { get }
+    var onInternalWorkSettled: (() -> Void)? { get set }
+    func applyImperativeStreamingText(
+        _ text: String,
+        isStreaming: Bool,
+        reduceMotion: Bool,
+        liveRenderingEnabled: Bool
+    )
+    func applyImperativeTableDocument(
+        fullText: String,
+        isStreaming: Bool,
+        reduceMotion: Bool,
+        liveRenderingEnabled: Bool
+    )
+    func handleDirectAppendHeightChanged(revealedUTF16Count: Int)
+    func flushFinalText(_ text: String, reduceMotion: Bool)
+}
+
+/// Identity-stable imperative bridge from `ChatStreamingRevealPacer` to
+/// `NativeStreamingMarkdownContainerView`, eliminating `@State revealedUTF16Count`
+/// invalidations across the 6-layer SwiftUI Markdown tree during streaming.
+@MainActor
+final class ChatStreamingImperativeMarkdownChannel: Equatable {
+    nonisolated static func == (
+        lhs: ChatStreamingImperativeMarkdownChannel,
+        rhs: ChatStreamingImperativeMarkdownChannel
+    ) -> Bool {
+        lhs === rhs
+    }
+
+    private weak var target: (any ChatStreamingImperativeMarkdownTarget)?
+
+    nonisolated init() {}
+
+    var isAttached: Bool {
+        target != nil
+    }
+
+    var hasPendingInternalWork: Bool {
+        target?.hasPendingInternalWork ?? false
+    }
+
+    var isOffscreenInScrollView: Bool {
+        target?.isOffscreenInScrollView ?? false
+    }
+
+    func attach(target: any ChatStreamingImperativeMarkdownTarget) {
+        self.target = target
+    }
+
+    func detach(target: any ChatStreamingImperativeMarkdownTarget) {
+        guard self.target === target else { return }
+        self.target = nil
+    }
+
+    func applyImperativeStreamingText(
+        _ text: String,
+        isStreaming: Bool,
+        reduceMotion: Bool,
+        liveRenderingEnabled: Bool
+    ) {
+        target?.applyImperativeStreamingText(
+            text,
+            isStreaming: isStreaming,
+            reduceMotion: reduceMotion,
+            liveRenderingEnabled: liveRenderingEnabled
+        )
+    }
+
+    func applyImperativeTableDocument(
+        fullText: String,
+        isStreaming: Bool,
+        reduceMotion: Bool,
+        liveRenderingEnabled: Bool
+    ) {
+        target?.applyImperativeTableDocument(
+            fullText: fullText,
+            isStreaming: isStreaming,
+            reduceMotion: reduceMotion,
+            liveRenderingEnabled: liveRenderingEnabled
+        )
+    }
+
+    func handleDirectAppendHeightChanged(revealedUTF16Count: Int) {
+        target?.handleDirectAppendHeightChanged(revealedUTF16Count: revealedUTF16Count)
+    }
+
+    func flushFinalText(_ text: String, reduceMotion: Bool) {
+        target?.flushFinalText(text, reduceMotion: reduceMotion)
     }
 }
 
@@ -80,6 +185,26 @@ final class ChatStreamingLiveTextRelay: Equatable {
         pacerBox?.relayDrainTask = nil
     }
 
+    func tryRelayStreamingUpdate(from previousText: String, to newText: String) -> Bool {
+        guard let pacerBox, let wakeDrain else {
+            return false
+        }
+        if pacerBox.imperativeChannel.isAttached {
+            let oldUTF16 = previousText.utf16.count
+            let newUTF16 = newText.utf16.count
+            guard oldUTF16 > 0,
+                  newUTF16 > oldUTF16,
+                  ChatStreamingTailCoordinator.hasUTF16PrefixFast(newText, matching: previousText, length: oldUTF16),
+                  !Self.requiresOuterSwiftUISync(in: newText, fromUTF16: oldUTF16, toUTF16: newUTF16, pacerBox: pacerBox) else {
+                return false
+            }
+            pacerBox.liveRelayedText = newText
+            wakeDrain()
+            return true
+        }
+        return tryRelayPlainAppend(from: previousText, to: newText)
+    }
+
     func tryRelayPlainAppend(from previousText: String, to newText: String) -> Bool {
         guard let pacerBox,
               let wakeDrain,
@@ -101,11 +226,104 @@ final class ChatStreamingLiveTextRelay: Equatable {
         return true
     }
 
+    /// O(Δ) gate checking whether a newly appended Markdown slice contains outer-tree
+    /// syntax (`<amber-split/>`, inline media `![` / video links, GenUI fences, task-ui cards,
+    /// or Generative Widget payloads) that requires escalating back to `MessageBubbleView` /
+    /// `ChatAssistantMarkdownView`. Pure Markdown (`\n`, `###`, `**`, `` ` ``, fences, lists,
+    /// quotes, math, and tables) all stay inside `NativeStreamingMarkdownContainerView`.
+    static func requiresOuterSwiftUISync(
+        in text: String,
+        fromUTF16 start: Int,
+        toUTF16 end: Int,
+        pacerBox: ChatStreamingRevealPacerBox
+    ) -> Bool {
+        let ns = text as NSString
+        let total = ns.length
+        guard total > 0 else { return false }
+        let clampedEnd = min(max(0, end), total)
+        let clampedStart = min(max(0, start), clampedEnd)
+
+        // Root-level JSON widget payloads begin with '{' as their first non-whitespace char.
+        var firstIdx = 0
+        while firstIdx < total {
+            let unit = ns.character(at: firstIdx)
+            if unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D {
+                firstIdx += 1
+                continue
+            }
+            if unit == 0x7B { // '{'
+                return true
+            }
+            break
+        }
+
+        // Incremental O(Δ) widget & task-ui detectors.
+        let prefixForDetectors = clampedEnd == total
+            ? text
+            : ns.substring(with: NSRange(location: 0, length: clampedEnd))
+        pacerBox.relayWidgetDetector.update(with: prefixForDetectors)
+        if pacerBox.relayWidgetDetector.mayContainPayload {
+            return true
+        }
+        pacerBox.relayTaskUIDetector.update(with: prefixForDetectors)
+        if pacerBox.relayTaskUIDetector.mayContainPayload {
+            return true
+        }
+
+        // Scan only overlap + newly appended slice for `<amber-split`, `genui`, and media syntax.
+        let windowStart = max(0, clampedStart - 24)
+        let windowLen = clampedEnd - windowStart
+        if windowLen > 0 {
+            // Check `<` for `<amber-split` or incomplete trailing tag within final 13 units.
+            for idx in windowStart..<clampedEnd {
+                if ns.character(at: idx) == 0x3C { // '<'
+                    let remaining = clampedEnd - idx
+                    if remaining <= 13 {
+                        return true
+                    }
+                    if remaining >= 12 {
+                        let c1 = ns.character(at: idx + 1) | 0x20
+                        let c2 = ns.character(at: idx + 2) | 0x20
+                        let c3 = ns.character(at: idx + 3) | 0x20
+                        let c4 = ns.character(at: idx + 4) | 0x20
+                        let c5 = ns.character(at: idx + 5) | 0x20
+                        let c6 = ns.character(at: idx + 6)
+                        if c1 == 0x61 && c2 == 0x6D && c3 == 0x62 && c4 == 0x65 && c5 == 0x72 && c6 == 0x2D {
+                            return true
+                        }
+                    }
+                }
+            }
+            let slice = ns.substring(with: NSRange(location: windowStart, length: windowLen))
+            if slice.contains("genui") || ChatMarkdownMediaParser.mayContainMediaSyntax(slice) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func containsRelayForbiddenSyntax(in text: String, fromUTF16 start: Int, toUTF16 end: Int) -> Bool {
         let ns = text as NSString
+        let total = ns.length
+        // Root-level JSON widget payloads always begin with '{' as their first non-whitespace char.
+        var firstIdx = 0
+        while firstIdx < total {
+            let unit = ns.character(at: firstIdx)
+            if unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D {
+                firstIdx += 1
+                continue
+            }
+            if unit == 0x7B { // '{'
+                return true
+            }
+            break
+        }
+        // In non-JSON prose, contractions (`it's`, `don't`) and quoted phrases (`"hello"`) are safe
+        // to direct-append. Only block quotes immediately following `=` (`class="slides"`, `id='deck'`),
+        // since code fences (``` / ~~~) and HTML tags (`<`) are already rejected by `canDirectAppendSlice`.
         for idx in start..<end {
             let unit = ns.character(at: idx)
-            if unit == 0x7B || unit == 0x22 || unit == 0x27 { // '{', '"', '\''
+            if (unit == 0x22 || unit == 0x27), idx > 0, ns.character(at: idx - 1) == 0x3D {
                 return true
             }
         }
@@ -124,6 +342,7 @@ final class ChatStreamingTailCoordinator: Equatable {
 
     private weak var sink: SwiftStreamingMarkdown.MarkdownStreamingTailSink?
     private var syncedBaseText: String?
+    private var syncedBaseUTF16Offset = 0
     private var syncedUTF16Count = 0
     private var syncedEndsWithTrimmedWhitespace = false
     private var lastVerifiedSourceText: String?
@@ -140,25 +359,35 @@ final class ChatStreamingTailCoordinator: Equatable {
 
     func invalidateSync() {
         syncedBaseText = nil
+        syncedBaseUTF16Offset = 0
         syncedUTF16Count = 0
         syncedEndsWithTrimmedWhitespace = false
         lastVerifiedSourceText = nil
         lastVerifiedSourceUTF16Count = 0
     }
 
-    func didSyncRenderedText(_ text: String) {
-        if syncedBaseText == text, syncedUTF16Count >= text.utf16.count {
+    func didSyncRenderedText(_ text: String, baseUTF16Offset: Int = 0) {
+        let targetEndUTF16 = baseUTF16Offset + text.utf16.count
+        if syncedBaseUTF16Offset == baseUTF16Offset,
+           syncedBaseText == text,
+           syncedUTF16Count >= targetEndUTF16 {
             return
         }
         syncedBaseText = text
-        syncedUTF16Count = text.utf16.count
+        syncedBaseUTF16Offset = baseUTF16Offset
+        syncedUTF16Count = targetEndUTF16
         if let lastUnit = text.utf16.last, lastUnit == 0x20 || lastUnit == 0x09 {
             syncedEndsWithTrimmedWhitespace = true
         } else {
             syncedEndsWithTrimmedWhitespace = false
         }
-        lastVerifiedSourceText = text
-        lastVerifiedSourceUTF16Count = text.utf16.count
+        if baseUTF16Offset == 0 {
+            lastVerifiedSourceText = text
+            lastVerifiedSourceUTF16Count = text.utf16.count
+        } else {
+            lastVerifiedSourceText = nil
+            lastVerifiedSourceUTF16Count = 0
+        }
     }
 
     func canDirectAppend() -> Bool {
@@ -178,7 +407,8 @@ final class ChatStreamingTailCoordinator: Equatable {
     func tryDirectAppend(
         in fullText: String,
         from currentUTF16: Int,
-        to nextUTF16: Int
+        to nextUTF16: Int,
+        suppressIntrinsicInvalidation: Bool = true
     ) -> SwiftStreamingMarkdown.MarkdownStreamingTailSink.PlainTailAppendResult {
         guard currentUTF16 > 0,
               nextUTF16 > currentUTF16,
@@ -190,15 +420,25 @@ final class ChatStreamingTailCoordinator: Equatable {
             return .notAppended
         }
         let totalUTF16 = fullText.utf16.count
-        guard nextUTF16 <= totalUTF16 else { return .notAppended }
+        guard nextUTF16 <= totalUTF16, currentUTF16 >= syncedBaseUTF16Offset else { return .notAppended }
 
         if totalUTF16 != lastVerifiedSourceUTF16Count {
             if let previousSource = lastVerifiedSourceText,
                Self.hasUTF16PrefixFast(fullText, matching: previousSource, length: currentUTF16) {
                 lastVerifiedSourceText = fullText
                 lastVerifiedSourceUTF16Count = totalUTF16
-            } else if currentUTF16 == syncedBaseText.utf16.count,
+            } else if syncedBaseUTF16Offset == 0,
+                      currentUTF16 == syncedBaseText.utf16.count,
                       Self.hasUTF16PrefixFast(fullText, matching: syncedBaseText, length: currentUTF16) {
+                lastVerifiedSourceText = fullText
+                lastVerifiedSourceUTF16Count = totalUTF16
+            } else if syncedBaseUTF16Offset > 0,
+                      currentUTF16 == syncedBaseUTF16Offset + syncedBaseText.utf16.count,
+                      (fullText as NSString).compare(
+                        syncedBaseText,
+                        options: .literal,
+                        range: NSRange(location: syncedBaseUTF16Offset, length: syncedBaseText.utf16.count)
+                      ) == .orderedSame {
                 lastVerifiedSourceText = fullText
                 lastVerifiedSourceUTF16Count = totalUTF16
             } else {
@@ -218,7 +458,7 @@ final class ChatStreamingTailCoordinator: Equatable {
         // `.appendedHeightChanged` is returned, `ChatStreamingRevealPacer` advances
         // `revealedUTF16Count` so SwiftUI measures and pins `.sizeChanges` in one
         // atomic `UIUpdateCycle` layout pass.
-        let result = sink.appendPlainTailWithResult(suffix, suppressIntrinsicInvalidation: true)
+        let result = sink.appendPlainTailWithResult(suffix, suppressIntrinsicInvalidation: suppressIntrinsicInvalidation)
         guard result != .notAppended else {
             return .notAppended
         }
@@ -444,6 +684,19 @@ struct ChatStreamingRevealProgressModifier: ViewModifier {
     }
 }
 
+private struct ChatStreamingRevealCompletionObserver: ViewModifier {
+    let enabled: Bool
+    let onProgress: (ChatStreamingRevealProgress) -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onPreferenceChange(ChatStreamingRevealProgressKey.self, perform: onProgress)
+        } else {
+            content
+        }
+    }
+}
+
 /// 流式正文的平滑吐字器 + 平滑高度。
 ///
 /// 三个问题一起解决：
@@ -649,6 +902,9 @@ struct ChatStreamingRevealPacer<Content: View>: View {
                     return
                 }
                 let isFirstMeasurement = contentHeight == 0
+                if !isFirstMeasurement && abs(height - contentHeight) <= 0.5 {
+                    return
+                }
                 if !isFirstMeasurement && height > contentHeight {
                     pacerBox.lastGrowthUptime = ProcessInfo.processInfo.systemUptime
                 }
@@ -677,20 +933,24 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             .environment(\.chatIsActivelyPacingReveal, isActivelyRevealing)
             .environment(\.markdownSegmentedBlockEntrance, activeSegmented)
             .environment(\.chatStreamingTailCoordinator, activePacing && liveRenderingEnabled && !bypassPacingForTable ? pacerBox.tailCoordinator : nil)
+            .environment(\.chatStreamingImperativeChannel, initiallyRevealedUTF16Count == nil && !isSegmentedMode ? pacerBox.imperativeChannel : nil)
             .modifier(ChatStreamingRevealProgressModifier(progress: .init(
                 isMounted: true, hasPendingReveal: hasPendingReveal)))
-            .onPreferenceChange(ChatStreamingRevealProgressKey.self) { progress in
-                guard progress.isMounted, !progress.hasPendingReveal,
-                      let messageID else { return }
-                let resolvedRunID = completionFeedback?.runID(forMessageID: messageID)
-                    ?? latchedCompletionRunID
-                    ?? completionRunID
-                    ?? completionFeedback?.untrackedCurrentRunID()
-                guard let resolvedRunID else { return }
-                completionFeedback?.didDrain(
-                    runID: resolvedRunID, messageID: messageID, partIndex: textPartIndex, text: text
-                )
-            }
+            .modifier(ChatStreamingRevealCompletionObserver(
+                enabled: messageID != nil,
+                onProgress: { progress in
+                    guard progress.isMounted, !progress.hasPendingReveal,
+                          let messageID else { return }
+                    let resolvedRunID = completionFeedback?.runID(forMessageID: messageID)
+                        ?? latchedCompletionRunID
+                        ?? completionRunID
+                        ?? completionFeedback?.untrackedCurrentRunID()
+                    guard let resolvedRunID else { return }
+                    completionFeedback?.didDrain(
+                        runID: resolvedRunID, messageID: messageID, partIndex: textPartIndex, text: text
+                    )
+                }
+            ))
             .onAppear {
                 if initiallyRevealedUTF16Count == nil {
                     attachLiveTextRelay()
@@ -796,6 +1056,7 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             pacerBox.relayDrainTask?.cancel()
             pacerBox.relayDrainTask = Task { @MainActor in
                 await self.drain()
+                pacerBox.relayDrainTask = nil
             }
         }
     }
@@ -847,6 +1108,9 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         guard !reduceMotion else {
             pacerBox.lastTickUptime = nil
             pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
+            if pacerBox.imperativeChannel.isAttached {
+                pacerBox.imperativeChannel.flushFinalText(activeTargetText, reduceMotion: true)
+            }
             if isActivelyPacing { isActivelyPacing = false }
             return
         }
@@ -865,6 +1129,21 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             return
         }
         if pacerBox.containsTable(in: activeTargetText) {
+            if pacerBox.imperativeChannel.isAttached {
+                pacerBox.isTableBypassed = false
+                pacerBox.lastTickUptime = nil
+                pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
+                pacerBox.tailCoordinator.invalidateSync()
+                let targetText = activeTargetText
+                pacerBox.currentUTF16Count = targetText.utf16.count
+                pacerBox.imperativeChannel.applyImperativeTableDocument(
+                    fullText: targetText,
+                    isStreaming: isStreaming,
+                    reduceMotion: reduceMotion,
+                    liveRenderingEnabled: liveRenderingEnabled
+                )
+                return
+            }
             pacerBox.isTableBypassed = true
             pacerBox.lastTickUptime = nil
             pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
@@ -892,6 +1171,9 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             pacerBox.lastTickUptime = nil
             if !isStreaming {
                 pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
+                if pacerBox.imperativeChannel.isAttached {
+                    pacerBox.imperativeChannel.flushFinalText(currentTargetText, reduceMotion: reduceMotion)
+                }
                 if revealedUTF16Count != totalUTF16 {
                     revealedUTF16Count = totalUTF16
                 }
@@ -906,6 +1188,42 @@ struct ChatStreamingRevealPacer<Content: View>: View {
         let maxCreditWindow = Double(maxCatchUpTicks) * tickSeconds
         while !Task.isCancelled {
             currentTargetText = activeTargetText
+            if isStreaming && pacerBox.imperativeChannel.isAttached && pacerBox.imperativeChannel.isOffscreenInScrollView {
+                // While the live tail is scrolled completely offscreen below the viewport,
+                // sleep quietly instead of burning 60fps ticks, Markdown parses, and display-link
+                // fade frames on invisible text. When the user scrolls back onscreen, fast-forward
+                // to the reentry tail budget so visible pacing resumes smoothly with zero lag.
+                pacerBox.lastTickUptime = nil
+                pacerBox.didSleepOffscreen = true
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                continue
+            }
+            if pacerBox.didSleepOffscreen {
+                pacerBox.didSleepOffscreen = false
+                if isStreaming && !pacerBox.containsTable(in: currentTargetText) {
+                    let floorOffset = ChatStreamingRevealTiming.reentryStartUTF16Offset(
+                        in: currentTargetText,
+                        tailCharacterBudget: ChatStreamingRevealTiming.reentryTailBudget
+                    )
+                    if pacerBox.currentUTF16Count < floorOffset {
+                        pacerBox.currentUTF16Count = floorOffset
+                        pacerBox.tailCoordinator.invalidateSync()
+                    }
+                }
+            }
+            if pacerBox.imperativeChannel.isAttached && pacerBox.containsTable(in: currentTargetText) {
+                pacerBox.lastTickUptime = nil
+                pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
+                pacerBox.tailCoordinator.invalidateSync()
+                pacerBox.currentUTF16Count = currentTargetText.utf16.count
+                pacerBox.imperativeChannel.applyImperativeTableDocument(
+                    fullText: currentTargetText,
+                    isStreaming: isStreaming,
+                    reduceMotion: reduceMotion,
+                    liveRenderingEnabled: liveRenderingEnabled
+                )
+                return
+            }
             totalUTF16 = currentTargetText.utf16.count
             guard pacerBox.currentUTF16Count < totalUTF16 else {
                 pacerBox.lastTickUptime = nil
@@ -956,13 +1274,48 @@ struct ChatStreamingRevealPacer<Content: View>: View {
             let appendResult = pacerBox.tailCoordinator.tryDirectAppend(
                 in: currentTargetText,
                 from: currentUTF16,
-                to: nextUTF16
+                to: nextUTF16,
+                suppressIntrinsicInvalidation: !pacerBox.imperativeChannel.isAttached
             )
             pacerBox.currentUTF16Count = nextUTF16
             if reachedTerminalEnd {
                 pacerBox.tailCoordinator.setGatesHeightByLineCount(false)
             }
-            if reachedTerminalEnd || appendResult != .appendedSameLine {
+            if pacerBox.imperativeChannel.isAttached {
+                if reachedTerminalEnd {
+                    pacerBox.imperativeChannel.flushFinalText(currentTargetText, reduceMotion: reduceMotion)
+                    if revealedUTF16Count != nextUTF16 {
+                        revealedUTF16Count = nextUTF16
+                    }
+                } else if appendResult == .appendedSameLine {
+                    // Direct-append stayed on the same line: zero SwiftUI or UIKit layout work.
+                } else if appendResult == .appendedHeightChanged {
+                    // Line wrapped in ParagraphUIView: re-measure only the active tail slot in UIKit,
+                    // without mutating `@State revealedUTF16Count` or rebuilding SwiftUI Markdown views.
+                    pacerBox.imperativeChannel.handleDirectAppendHeightChanged(revealedUTF16Count: nextUTF16)
+                } else if !ChatStreamingLiveTextRelay.requiresOuterSwiftUISync(
+                    in: currentTargetText,
+                    fromUTF16: pacerBox.lastEscalationCheckedUTF16,
+                    toUTF16: nextUTF16,
+                    pacerBox: pacerBox
+                ) {
+                    pacerBox.lastEscalationCheckedUTF16 = nextUTF16
+                    let revealedPrefix = ChatStreamingRevealTiming.slicedPrefix(
+                        of: currentTargetText,
+                        utf16Count: nextUTF16
+                    )
+                    pacerBox.imperativeChannel.applyImperativeStreamingText(
+                        revealedPrefix,
+                        isStreaming: isStreaming,
+                        reduceMotion: reduceMotion,
+                        liveRenderingEnabled: liveRenderingEnabled
+                    )
+                } else {
+                    if revealedUTF16Count != nextUTF16 {
+                        revealedUTF16Count = nextUTF16
+                    }
+                }
+            } else if reachedTerminalEnd || appendResult != .appendedSameLine {
                 if revealedUTF16Count != nextUTF16 {
                     revealedUTF16Count = nextUTF16
                 }
@@ -1023,7 +1376,12 @@ final class ChatStreamingRevealPacerBox {
     var relayDrainTask: Task<Void, Never>?
     var isDrainLoopActive = false
     var isTableBypassed = false
+    var didSleepOffscreen = false
+    var lastEscalationCheckedUTF16 = 0
     let tailCoordinator = ChatStreamingTailCoordinator()
+    let imperativeChannel = ChatStreamingImperativeMarkdownChannel()
+    var relayWidgetDetector = IOSGenerativeWidgetPayloadDetector()
+    var relayTaskUIDetector = IOSIntelligentUIPayloadDetector()
     private var tableDetector = ChatStreamingTableDetectionState()
     private var segmentedScanner = ChatSegmentedMarkdownCommitScanner()
     private var lastSegmentedText: String?
@@ -1700,6 +2058,8 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
         let scenePhase: ScenePhase
         let locale: Locale
         let artifactMessageID: String?
+        let artifactPinAction: ChatArtifactPinHandler?
+        let codeCopyHitOutset: CGFloat?
         let layoutInvalidationID: String?
         let fontScale: Double
         let chatFont: String
@@ -1714,6 +2074,8 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             scenePhase = env.scenePhase
             locale = env.locale
             artifactMessageID = env.chatArtifactMessageID
+            artifactPinAction = env.chatArtifactPinAction
+            codeCopyHitOutset = env.swiftStreamingMarkdownCodeCopyHitOutset
             layoutInvalidationID = env.markdownLayoutInvalidationID
             fontScale = prefs.fontScale
             chatFont = prefs.chatFont
@@ -1723,15 +2085,26 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
         }
     }
 
+    @MainActor
+    @Observable
+    final class RootBox {
+        var content: Content
+        var environment: EnvironmentValues
+
+        init(content: Content, environment: EnvironmentValues) {
+            self.content = content
+            self.environment = environment
+        }
+    }
+
     struct Root: View {
-        let content: Content
-        let environment: EnvironmentValues
+        let box: RootBox
         let heightChanged: (CGFloat) -> Void
 
         var body: some View {
             let _ = ChatRenderProbe.record("graph-host-root")
-            content
-                .environment(\.self, environment)
+            box.content
+                .environment(\.self, box.environment)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heightChanged($0) }
@@ -1754,6 +2127,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
 
     final class Controller: UIViewController {
         var host: UIHostingController<Root>!
+        private var rootBox: RootBox!
         var messageID: String
         let liveTextRelay = ChatStreamingLiveTextRelay()
         private var lastIsStreaming: Bool
@@ -1762,6 +2136,8 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
         private var measuredWidth: CGFloat?
         private var hasMeasured = false
         private var pendingHeightVerificationScheduled = false
+        private var pendingOffscreenInvalidationWorkItem: DispatchWorkItem?
+        private var lastOuterInvalidationUptime: TimeInterval = 0
         private var sizedView: SizedView { view as! SizedView }
 
         init(
@@ -1778,12 +2154,32 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             self.lastEnvKey = envKey
             super.init(nibName: nil, bundle: nil)
             ChatRenderProbe.record("graph-host-created")
-            host = UIHostingController(rootView: root(content, environment: environment))
+            let hostedEnv = makeHostedEnvironment(from: environment, messageID: messageID)
+            let box = RootBox(content: content, environment: hostedEnv)
+            self.rootBox = box
+            host = UIHostingController(rootView: Root(box: box, heightChanged: { [weak self] height in
+                guard let self, height.isFinite, height >= 0,
+                      abs(sizedView.height - height) > 0.5 else { return }
+                let previousHeight = sizedView.height
+                sizedView.height = height
+                if lastIsStreaming && previousHeight > 0 && height > previousHeight && isOffscreenBelowEnclosingScrollView() {
+                    scheduleOffscreenOuterInvalidation()
+                } else {
+                    notifyOuterHeightInvalidation()
+                    scheduleHeightSyncVerificationIfNeeded()
+                }
+            }))
             host.safeAreaRegions = []
             host.view.backgroundColor = .clear
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        deinit { ChatRenderProbe.record("graph-host-released") }
+        deinit {
+            ChatRenderProbe.record("graph-host-released")
+        }
+        func cancelPendingOffscreenInvalidation() {
+            pendingOffscreenInvalidationWorkItem?.cancel()
+            pendingOffscreenInvalidationWorkItem = nil
+        }
         override func loadView() {
             let sized = SizedView()
             sized.onMovedToWindowWithPendingHeight = { [weak self] in
@@ -1802,7 +2198,23 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             super.viewDidLayoutSubviews()
             host.view.frame = view.bounds
         }
+        private func isOffscreenBelowEnclosingScrollView() -> Bool {
+            guard sizedView.window != nil else { return false }
+            var cursor = sizedView.superview
+            while let current = cursor {
+                if let scrollView = current as? UIScrollView {
+                    let rectInScroll = sizedView.convert(sizedView.bounds, to: scrollView)
+                    let visibleBottom = scrollView.bounds.maxY + 120
+                    return rectInScroll.minY > visibleBottom
+                }
+                cursor = current.superview
+            }
+            return false
+        }
         private func notifyOuterHeightInvalidation() {
+            pendingOffscreenInvalidationWorkItem?.cancel()
+            pendingOffscreenInvalidationWorkItem = nil
+            lastOuterInvalidationUptime = ProcessInfo.processInfo.systemUptime
             if !messageID.isEmpty {
                 ChatTimelineRowLayoutInvalidation.markRowDirty(messageID)
             }
@@ -1817,29 +2229,47 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             sizedView.setNeedsLayout()
             sizedView.superview?.setNeedsLayout()
         }
+        private func scheduleOffscreenOuterInvalidation() {
+            let now = ProcessInfo.processInfo.systemUptime
+            let coalesceInterval: TimeInterval = 0.40
+            if now - lastOuterInvalidationUptime >= coalesceInterval {
+                notifyOuterHeightInvalidation()
+                return
+            }
+            guard pendingOffscreenInvalidationWorkItem == nil else { return }
+            let remaining = max(0.02, coalesceInterval - (now - lastOuterInvalidationUptime))
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingOffscreenInvalidationWorkItem = nil
+                guard abs(self.sizedView.bounds.height - self.sizedView.height) > 0.5 else { return }
+                self.notifyOuterHeightInvalidation()
+            }
+            pendingOffscreenInvalidationWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+        }
         private func scheduleHeightSyncVerificationIfNeeded() {
             guard !pendingHeightVerificationScheduled else { return }
             pendingHeightVerificationScheduled = true
-            DispatchQueue.main.async { [weak self] in
+            // Wait until after the upcoming CA layout commit (50ms) so normal layout passes
+            // settle without firing a redundant second `markRowDirty` on the same height growth.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self else { return }
                 self.pendingHeightVerificationScheduled = false
                 guard self.sizedView.window != nil,
+                      self.pendingOffscreenInvalidationWorkItem == nil,
                       abs(self.sizedView.bounds.height - self.sizedView.height) > 0.5 else { return }
                 self.notifyOuterHeightInvalidation()
             }
         }
-        func root(_ content: Content, environment: EnvironmentValues) -> Root {
+        private func makeHostedEnvironment(
+            from environment: EnvironmentValues,
+            messageID: String
+        ) -> EnvironmentValues {
             var hostedEnvironment = environment
             hostedEnvironment.markdownLayoutInvalidationID = ChatTimelineRowLayoutInvalidation.graphHostContainedID
             hostedEnvironment.chatStreamingGraphMessageID = messageID
             hostedEnvironment.chatStreamingLiveTextRelay = liveTextRelay
-            return Root(content: content, environment: hostedEnvironment, heightChanged: { [weak self] height in
-                guard let self, height.isFinite, height >= 0,
-                      abs(sizedView.height - height) > 0.5 else { return }
-                sizedView.height = height
-                notifyOuterHeightInvalidation()
-                scheduleHeightSyncVerificationIfNeeded()
-            })
+            return hostedEnvironment
         }
         func tryRelayPlainAppendIfEligible(
             isStreaming: Bool,
@@ -1859,7 +2289,7 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
                   case .full(let nextText) = next.textToken else {
                 return false
             }
-            guard liveTextRelay.tryRelayPlainAppend(from: prevText, to: nextText) else {
+            guard liveTextRelay.tryRelayStreamingUpdate(from: prevText, to: nextText) else {
                 return false
             }
             self.lastContentSignature = next
@@ -1888,12 +2318,21 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
             contentSignature: ChatStreamingGraphContentSignature?,
             envKey: HostEnvironmentKey
         ) {
+            let envOrMessageChanged = envKey != lastEnvKey || self.messageID != messageID
             liveTextRelay.clearRelayedText()
             self.messageID = messageID
             self.lastIsStreaming = isStreaming
             self.lastContentSignature = contentSignature
             self.lastEnvKey = envKey
-            host.rootView = root(content, environment: environment)
+            if !isStreaming, pendingOffscreenInvalidationWorkItem != nil {
+                notifyOuterHeightInvalidation()
+            }
+            // Never replace `host.rootView`: push updates through the `@Observable`
+            // `RootBox` so the `UIHostingController` keeps a single root graph for its lifetime.
+            if envOrMessageChanged {
+                rootBox.environment = makeHostedEnvironment(from: environment, messageID: messageID)
+            }
+            rootBox.content = content
         }
         func size(width: CGFloat) -> CGSize {
             if !hasMeasured || measuredWidth.map({ abs($0 - width) > 0.5 }) == true {
@@ -1947,6 +2386,9 @@ private struct ChatStreamingGraphHost<Content: View>: UIViewControllerRepresenta
                 envKey: envKey
             )
         }
+    }
+    static func dismantleUIViewController(_ uiViewController: Controller, coordinator: ()) {
+        uiViewController.cancelPendingOffscreenInvalidation()
     }
     func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Controller, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0, width.isFinite else { return nil }

@@ -528,7 +528,9 @@ extension MacGatewayStore {
     }
 
     var hasActiveCloudDialogueWork: Bool {
-        isAwaitingCloudMainReply || !activeCloudDialogueWorkItemIds.isEmpty
+        let inactive = dialogueInactivity()
+        return isAwaitingCloudMainReply(excluding: inactive.requests) ||
+            !activeCloudDialogueWorkItemIds(excluding: inactive.work).isEmpty
     }
 
     var shouldSuspendCloudDialoguePollingInBackground: Bool {

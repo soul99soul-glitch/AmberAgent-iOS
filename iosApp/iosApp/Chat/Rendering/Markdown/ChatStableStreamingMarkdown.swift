@@ -1,5 +1,6 @@
 import SwiftUI
 import Observation
+import os
 import Shared
 import SwiftStreamingMarkdown
 
@@ -15,70 +16,144 @@ extension EnvironmentValues {
 /// bubble container (`ChatAssistantStack` + `ChatAgentName()`) stays unpresented
 /// at zero height and the single-line task activity row remains visible, so the
 /// bubble container and first rendered block enter atomically on the exact same frame.
+///
+/// Storage is sharded into per-`messageID` and per-`cardKey` `@Observable` cells
+/// inside non-observed dictionaries so readiness transitions notify only the exact
+/// row/card waiting on that key (O(1) fanout instead of O(N_mounted)).
 @MainActor
-@Observable
 final class ChatSegmentedBubbleReadiness {
+    @MainActor
+    @Observable
+    final class MessageCell {
+        var isReady = false
+        var isSegmentedPacingActive = false
+        @ObservationIgnored var pacingOwners: Set<ObjectIdentifier> = []
+    }
+
+    @MainActor
+    @Observable
+    final class CardCell {
+        var isReady = false
+    }
+
     static let shared = ChatSegmentedBubbleReadiness()
-    private(set) var readyMessageIDs: Set<String> = []
-    private var activeSegmentedPacingOwners: [String: Set<ObjectIdentifier>] = [:]
-    private var readyCardKeys: Set<String> = []
-    @ObservationIgnored private var readyCardOrder: [String] = []
+    private static let maxTrackedCells = 512
+
+    private var messageCells: [String: MessageCell] = [:]
+    private var messageCellOrder: [String] = []
+    private var cardCells: [String: CardCell] = [:]
+    private var cardCellOrder: [String] = []
     #if DEBUG
     static var prewarmGateForTesting: (@Sendable () async -> Void)?
     #endif
 
+    private func messageCell(for messageID: String) -> MessageCell {
+        if let existing = messageCells[messageID] {
+            return existing
+        }
+        let created = MessageCell()
+        messageCells[messageID] = created
+        messageCellOrder.append(messageID)
+        if messageCellOrder.count > Self.maxTrackedCells {
+            if let evictIdx = messageCellOrder.firstIndex(where: { id in
+                guard id != messageID, let cell = messageCells[id] else { return false }
+                return cell.pacingOwners.isEmpty
+            }) {
+                let evicted = messageCellOrder.remove(at: evictIdx)
+                messageCells.removeValue(forKey: evicted)
+            } else {
+                let evicted = messageCellOrder.removeFirst()
+                if evicted != messageID {
+                    messageCells.removeValue(forKey: evicted)
+                }
+            }
+        }
+        return created
+    }
+
+    private func cardCell(for key: String) -> CardCell {
+        if let existing = cardCells[key] {
+            return existing
+        }
+        let created = CardCell()
+        cardCells[key] = created
+        cardCellOrder.append(key)
+        if cardCellOrder.count > Self.maxTrackedCells {
+            let evicted = cardCellOrder.removeFirst()
+            if evicted != key {
+                cardCells.removeValue(forKey: evicted)
+            }
+        }
+        return created
+    }
+
     func isReady(messageID: String?) -> Bool {
         guard let messageID, !messageID.isEmpty else { return true }
-        return readyMessageIDs.contains(messageID)
+        return messageCell(for: messageID).isReady
     }
 
     func markReady(messageID: String?) {
-        guard let messageID, !messageID.isEmpty, !readyMessageIDs.contains(messageID) else { return }
-        readyMessageIDs.insert(messageID)
+        guard let messageID, !messageID.isEmpty else { return }
+        let cell = messageCell(for: messageID)
+        guard !cell.isReady else { return }
+        cell.isReady = true
     }
 
     func isSegmentedPacingActive(messageID: String?) -> Bool {
         guard let messageID, !messageID.isEmpty else { return false }
-        return activeSegmentedPacingOwners[messageID] != nil
+        return messageCell(for: messageID).isSegmentedPacingActive
     }
 
     func setSegmentedPacingActive(_ active: Bool, messageID: String?, owner: ObjectIdentifier) {
         guard let messageID, !messageID.isEmpty else { return }
-        var owners = activeSegmentedPacingOwners[messageID] ?? []
+        if !active, messageCells[messageID] == nil { return }
+        let cell = messageCell(for: messageID)
         if active {
-            guard owners.insert(owner).inserted else { return }
+            guard cell.pacingOwners.insert(owner).inserted else { return }
+            if !cell.isSegmentedPacingActive {
+                cell.isSegmentedPacingActive = true
+            }
         } else {
-            guard owners.remove(owner) != nil else { return }
+            guard cell.pacingOwners.remove(owner) != nil else { return }
+            if cell.pacingOwners.isEmpty, cell.isSegmentedPacingActive {
+                cell.isSegmentedPacingActive = false
+            }
         }
-        activeSegmentedPacingOwners[messageID] = owners.isEmpty ? nil : owners
     }
 
     func isCardReady(_ key: String) -> Bool {
-        readyCardKeys.contains(key)
+        cardCell(for: key).isReady
     }
 
     func markCardReady(_ key: String) {
-        guard !readyCardKeys.contains(key) else { return }
-        var next = readyCardKeys
-        next.insert(key)
-        readyCardOrder.append(key)
-        if readyCardOrder.count > 512 {
-            next.remove(readyCardOrder.removeFirst())
-        }
-        readyCardKeys = next
+        let cell = cardCell(for: key)
+        guard !cell.isReady else { return }
+        cell.isReady = true
     }
 
     func reset(messageID: String?) {
         guard let messageID, !messageID.isEmpty else { return }
-        readyMessageIDs.remove(messageID)
-        activeSegmentedPacingOwners.removeValue(forKey: messageID)
+        if let cell = messageCells.removeValue(forKey: messageID) {
+            cell.pacingOwners.removeAll()
+            if cell.isReady { cell.isReady = false }
+            if cell.isSegmentedPacingActive { cell.isSegmentedPacingActive = false }
+        }
+        messageCellOrder.removeAll { $0 == messageID }
     }
 
     func resetAllForTesting() {
-        readyMessageIDs.removeAll()
-        activeSegmentedPacingOwners.removeAll()
-        readyCardKeys.removeAll()
-        readyCardOrder.removeAll()
+        for cell in messageCells.values {
+            cell.pacingOwners.removeAll()
+            if cell.isReady { cell.isReady = false }
+            if cell.isSegmentedPacingActive { cell.isSegmentedPacingActive = false }
+        }
+        for cell in cardCells.values {
+            if cell.isReady { cell.isReady = false }
+        }
+        messageCells.removeAll()
+        messageCellOrder.removeAll()
+        cardCells.removeAll()
+        cardCellOrder.removeAll()
     }
 }
 
@@ -99,14 +174,159 @@ struct ChatStableStreamingMarkdownView: View {
     var preservesRenderedTable = false
     @StateObject private var controller = ChatStableStreamingMarkdownController()
 
-    private struct RenderedChunk: Identifiable {
+    fileprivate struct RenderedChunk: Identifiable {
         let id: String
         let renderable: SwiftStreamingMarkdown.RenderableDocument
         let isFrozen: Bool
     }
 
+    private struct EquatableChunksView: View, @MainActor Equatable {
+        let renderSignature: ChatStableStreamingMarkdownController.RenderInvalidationSignature
+        let chunks: [RenderedChunk]
+        let config: SwiftStreamingMarkdown.MarkdownRenderConfig
+        let frozenConfig: SwiftStreamingMarkdown.MarkdownRenderConfig
+        let blockSpacing: CGFloat
+        let tailAnimateInitialText: Bool
+        let shouldAnimateText: Bool
+        let animatesSegmentedBlocks: Bool
+        let segmentedEntranceNamespace: String?
+        let tailSink: SwiftStreamingMarkdown.MarkdownStreamingTailSink?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.renderSignature == rhs.renderSignature
+                && lhs.blockSpacing == rhs.blockSpacing
+                && lhs.tailAnimateInitialText == rhs.tailAnimateInitialText
+                && lhs.shouldAnimateText == rhs.shouldAnimateText
+                && lhs.animatesSegmentedBlocks == rhs.animatesSegmentedBlocks
+                && lhs.segmentedEntranceNamespace == rhs.segmentedEntranceNamespace
+                && lhs.tailSink === rhs.tailSink
+                && lhs.config == rhs.config
+                && lhs.chunks.elementsEqual(rhs.chunks) { $0.id == $1.id && $0.isFrozen == $1.isFrozen }
+        }
+
+        var body: some View {
+            // Unified `VStack { ForEach(chunks) }` keeps `chunk-0`'s SwiftUI structural
+            // identity intact when it transitions from active tail to frozen prefix and
+            // `chunk-1` opens below it, preventing unmount/re-fade flicker.
+            VStack(alignment: .leading, spacing: blockSpacing) {
+                ForEach(chunks) { chunk in
+                    let chunkNamespace = ChatStableStreamingMarkdownController.chunkNamespace(
+                        base: segmentedEntranceNamespace,
+                        chunkID: chunk.id
+                    )
+                    SwiftStreamingMarkdown.DocumentView(
+                        renderableDocument: chunk.renderable,
+                        config: chunk.isFrozen ? frozenConfig : config,
+                        // Frozen prefix chunks are already visible; never re-fade them.
+                        // Bubble and text enter together. Tail appends and tables keep their own animations.
+                        animateInitialText: chunk.isFrozen ? false : tailAnimateInitialText,
+                        usesLayerBackedTableAnimation: chunk.isFrozen ? false : shouldAnimateText,
+                        usesTextKit1ForAttachmentFreeText: true
+                    )
+                    .environment(\.markdownSegmentedBlockEntrance, animatesSegmentedBlocks)
+                    .environment(\.markdownSegmentedBlockEntranceNamespace, chunkNamespace)
+                    .environment(\.markdownStreamingTailSink, !chunk.isFrozen ? tailSink : nil)
+                }
+            }
+        }
+    }
+
+    private struct SizeCacheLayout: Layout {
+        let signature: ChatStableStreamingMarkdownController.RenderInvalidationSignature
+        let cachesSize: Bool
+
+        struct ProposalKey: Hashable {
+            let widthKey: Int?
+
+            init(_ proposal: ProposedViewSize) {
+                if let width = proposal.width, width > 0, width.isFinite {
+                    widthKey = Int((width * 10).rounded())
+                } else {
+                    widthKey = nil
+                }
+            }
+        }
+
+        struct Cache {
+            var signature: ChatStableStreamingMarkdownController.RenderInvalidationSignature?
+            var sizes: [ProposalKey: CGSize] = [:]
+            var lastFiniteSize: CGSize?
+        }
+
+        func makeCache(subviews: Subviews) -> Cache {
+            Cache(signature: cachesSize ? signature : nil)
+        }
+
+        func updateCache(_ cache: inout Cache, subviews: Subviews) {
+            if cachesSize, cache.signature == signature, !cache.sizes.isEmpty {
+                return
+            }
+            cache.signature = cachesSize ? signature : nil
+            cache.sizes.removeAll(keepingCapacity: true)
+            cache.lastFiniteSize = nil
+        }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+            guard let child = subviews.first else { return .zero }
+            guard cachesSize else {
+                return child.sizeThatFits(proposal)
+            }
+            if cache.signature != signature {
+                cache.signature = signature
+                cache.sizes.removeAll(keepingCapacity: true)
+                cache.lastFiniteSize = nil
+            }
+            if let width = proposal.width {
+                if width <= 0 {
+                    return CGSize(width: 0, height: cache.lastFiniteSize?.height ?? 0)
+                }
+                if !width.isFinite {
+                    return cache.lastFiniteSize ?? .zero
+                }
+            } else if let last = cache.lastFiniteSize {
+                return last
+            }
+            let key = ProposalKey(proposal)
+            if let cached = cache.sizes[key] {
+                return cached
+            }
+            let measurementProposal = (proposal.width != nil && proposal.width! > 0 && proposal.width!.isFinite)
+                ? ProposedViewSize(width: proposal.width, height: nil)
+                : proposal
+            let size = child.sizeThatFits(measurementProposal)
+            cache.sizes[key] = size
+            if let width = proposal.width, width > 0, width.isFinite {
+                cache.lastFiniteSize = size
+            }
+            return size
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+            subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
+        }
+
+        func explicitAlignment(
+            of guide: HorizontalAlignment,
+            in bounds: CGRect,
+            proposal: ProposedViewSize,
+            subviews: Subviews,
+            cache: inout Cache
+        ) -> CGFloat? {
+            nil
+        }
+
+        func explicitAlignment(
+            of guide: VerticalAlignment,
+            in bounds: CGRect,
+            proposal: ProposedViewSize,
+            subviews: Subviews,
+            cache: inout Cache
+        ) -> CGFloat? {
+            nil
+        }
+    }
+
     var body: some View {
-        let _ = ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
         let visualHash = ChatStableStreamingMarkdownController.cachedVisualConfigHash(for: config)
         let resolution = controller.resolution(
             for: text,
@@ -123,60 +343,76 @@ struct ChatStableStreamingMarkdownView: View {
         let animatesSegmentedBlocks = segmentedBlockEntrance
             && (segmentedCardEntranceKey.map { ChatSegmentedBubbleReadiness.shared.isCardReady($0) } ?? true)
         let frozenConfig = controller.frozenConfig(for: config, visualConfigHash: visualHash)
-        let chunks = buildRenderedChunks(resolution: resolution)
+        let (chunks, placeholderUTF16Count) = buildRenderedChunks(resolution: resolution)
         let tailAnimateInitialText = !resolution.suppressesInitialFade && (!bubbleOwnsInitialTextFade || preservesRenderedTable)
-
-        // Unified `VStack { ForEach(chunks) }` keeps `chunk-0`'s SwiftUI structural
-        // identity intact when it transitions from active tail to frozen prefix and
-        // `chunk-1` opens below it, preventing unmount/re-fade flicker.
-        VStack(alignment: .leading, spacing: config.blockSpacing) {
-            ForEach(chunks) { chunk in
-                let chunkNamespace = ChatStableStreamingMarkdownController.chunkNamespace(
-                    base: segmentedEntranceNamespace,
-                    chunkID: chunk.id
-                )
-                SwiftStreamingMarkdown.DocumentView(
-                    renderableDocument: chunk.renderable,
-                    config: chunk.isFrozen ? frozenConfig : config,
-                    // Frozen prefix chunks are already visible; never re-fade them.
-                    // Bubble and text enter together. Tail appends and tables keep their own animations.
-                    animateInitialText: chunk.isFrozen ? false : tailAnimateInitialText,
-                    usesLayerBackedTableAnimation: chunk.isFrozen ? false : config.shouldAnimateText,
-                    usesTextKit1ForAttachmentFreeText: true
-                )
-                .environment(\.markdownSegmentedBlockEntrance, animatesSegmentedBlocks)
-                .environment(\.markdownSegmentedBlockEntranceNamespace, chunkNamespace)
-                .environment(\.markdownStreamingTailSink, (!chunk.isFrozen && tailCoordinator != nil) ? controller.tailSink : nil)
-            }
-        }
-            .modifier(ChatStreamingRevealProgressModifier(progress: .init(
-                hasPendingReveal: !controller.hasRendered(text))))
-            .task(id: ChatStableStreamingMarkdownParseKey(
+        let renderSignature = ChatStableStreamingMarkdownController.RenderInvalidationSignature(
+            visualHash: visualHash,
+            controllerRevision: controller.revision,
+            frozenChunkCount: resolution.frozenChunks.count,
+            frozenLastEndUTF8: resolution.frozenChunks.last?.endUTF8Offset ?? 0,
+            tailChunkID: resolution.tailChunkID,
+            hasTailRenderable: resolution.tailRenderable != nil,
+            resolvedCacheGeneration: resolution.cacheGeneration,
+            placeholderUTF16Count: placeholderUTF16Count
+        )
+        let _ = controller.markRowDirtyIfRenderChanged(
+            layoutInvalidationID: layoutInvalidationID,
+            signature: renderSignature
+        )
+        let parseKey = ChatStableStreamingMarkdownParseKey(
+            text: text,
+            animate: config.shouldAnimateText,
+            configHash: visualHash,
+            cacheIdentity: cacheIdentity,
+            hasTailCoordinator: tailCoordinator != nil,
+            segmentedEntranceNamespace: segmentedEntranceNamespace,
+            segmentedCardEntranceKey: segmentedCardEntranceKey,
+            preservesRenderedTable: preservesRenderedTable
+        )
+        let schedule = { @MainActor in
+            controller.scheduleParseIfNeeded(
+                key: parseKey,
                 text: text,
-                animate: config.shouldAnimateText,
-                configHash: visualHash,
+                config: config,
                 cacheIdentity: cacheIdentity,
-                hasTailCoordinator: tailCoordinator != nil,
+                tailCoordinator: tailCoordinator,
+                readinessMessageID: segmentedBlockEntrance ? (streamingGraphMessageID ?? layoutInvalidationID) : nil,
                 segmentedEntranceNamespace: segmentedEntranceNamespace,
                 segmentedCardEntranceKey: segmentedCardEntranceKey,
                 preservesRenderedTable: preservesRenderedTable
-            )) {
-                controller.scheduleParse(
-                    text: text,
-                    config: config,
-                    cacheIdentity: cacheIdentity,
-                    tailCoordinator: tailCoordinator,
-                    readinessMessageID: segmentedBlockEntrance ? (streamingGraphMessageID ?? layoutInvalidationID) : nil,
-                    segmentedEntranceNamespace: segmentedEntranceNamespace,
-                    segmentedCardEntranceKey: segmentedCardEntranceKey,
-                    preservesRenderedTable: preservesRenderedTable
-                )
+            )
+        }
+        let _ = schedule()
+
+        SizeCacheLayout(
+            signature: renderSignature,
+            cachesSize: tailCoordinator == nil
+        ) {
+            EquatableChunksView(
+                renderSignature: renderSignature,
+                chunks: chunks,
+                config: config,
+                frozenConfig: frozenConfig,
+                blockSpacing: config.blockSpacing,
+                tailAnimateInitialText: tailAnimateInitialText,
+                shouldAnimateText: config.shouldAnimateText,
+                animatesSegmentedBlocks: animatesSegmentedBlocks,
+                segmentedEntranceNamespace: segmentedEntranceNamespace,
+                tailSink: tailCoordinator != nil ? controller.tailSink : nil
+            )
+            .equatable()
+        }
+            .modifier(ChatStreamingRevealProgressModifier(progress: .init(
+                hasPendingReveal: !controller.hasRendered(text))))
+            .onAppear { schedule() }
+            .onDisappear {
+                controller.cancelInFlightParseOnDisappear()
             }
     }
 
     private func buildRenderedChunks(
         resolution: ChatStableStreamingMarkdownController.Resolution
-    ) -> [RenderedChunk] {
+    ) -> ([RenderedChunk], Int) {
         if resolution.frozenChunks.isEmpty {
             let holdsPlaceholderForMarkdownSyntax = resolution.tailRenderable == nil
                 && bubbleOwnsInitialTextFade
@@ -188,16 +424,19 @@ struct ChatStableStreamingMarkdownView: View {
             // 消除历史行首次实例化时"占位偏高→解析后整章收缩"的可见位移。
             // 实时新气泡首帧若含 Markdown 语法（**、##、列表等），则暂不落未格式化纯文本占位，
             // 避免外层淡入半途被解析结果替换造成二次闪跳。
-            let renderable = resolution.tailRenderable
-                ?? ((segmentedBlockEntrance || holdsPlaceholderForMarkdownSyntax || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    ? SwiftStreamingMarkdown.RenderableDocument.empty
-                    : SwiftStreamingMarkdown.RenderableDocument(
-                        plainText: text,
-                        id: "0",
-                        config: config,
-                        splittingParagraphsOnBlankLines: true
-                    ))
-            return [RenderedChunk(id: resolution.tailChunkID, renderable: renderable, isFrozen: false)]
+            if let tailRenderable = resolution.tailRenderable {
+                return ([RenderedChunk(id: resolution.tailChunkID, renderable: tailRenderable, isFrozen: false)], 0)
+            }
+            if segmentedBlockEntrance || holdsPlaceholderForMarkdownSyntax || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ([RenderedChunk(id: resolution.tailChunkID, renderable: .empty, isFrozen: false)], 0)
+            }
+            let placeholder = SwiftStreamingMarkdown.RenderableDocument(
+                plainText: text,
+                id: "0",
+                config: config,
+                splittingParagraphsOnBlankLines: true
+            )
+            return ([RenderedChunk(id: resolution.tailChunkID, renderable: placeholder, isFrozen: false)], text.utf16.count)
         }
 
         var result: [RenderedChunk] = []
@@ -209,11 +448,11 @@ struct ChatStableStreamingMarkdownView: View {
            tailRenderable != SwiftStreamingMarkdown.RenderableDocument.empty {
             result.append(RenderedChunk(id: resolution.tailChunkID, renderable: tailRenderable, isFrozen: false))
         }
-        return result
+        return (result, 0)
     }
 }
 
-private struct ChatStableStreamingMarkdownParseKey: Equatable {
+struct ChatStableStreamingMarkdownParseKey: Equatable {
     let text: String
     let animate: Bool
     let configHash: Int
@@ -499,7 +738,7 @@ enum ChatStableStreamingMarkdownPrefixSplitter {
 }
 
 @MainActor
-private final class ChatStableStreamingMarkdownController: ObservableObject {
+final class ChatStableStreamingMarkdownController: ObservableObject {
     struct FrozenChunk: Identifiable, Equatable {
         let id: String
         let text: String
@@ -508,11 +747,23 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         let renderable: SwiftStreamingMarkdown.RenderableDocument
     }
 
+    struct RenderInvalidationSignature: Equatable {
+        let visualHash: Int
+        let controllerRevision: Int
+        let frozenChunkCount: Int
+        let frozenLastEndUTF8: Int
+        let tailChunkID: String
+        let hasTailRenderable: Bool
+        let resolvedCacheGeneration: UInt64
+        let placeholderUTF16Count: Int
+    }
+
     struct Resolution {
         let frozenChunks: [FrozenChunk]
         let tailChunkID: String
         let tailRenderable: SwiftStreamingMarkdown.RenderableDocument?
         let suppressesInitialFade: Bool
+        let cacheGeneration: UInt64
 
         var hasAnyRenderable: Bool {
             !frozenChunks.isEmpty || tailRenderable != nil
@@ -530,6 +781,31 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         let tailStartUTF8Offset: Int
         let tailText: String
         let tailRenderable: SwiftStreamingMarkdown.RenderableDocument
+        let generation: UInt64
+
+        init(
+            frozenChunks: [FrozenChunk],
+            tailChunkID: String,
+            tailStartUTF8Offset: Int,
+            tailText: String,
+            tailRenderable: SwiftStreamingMarkdown.RenderableDocument,
+            generation: UInt64 = ChatStableStreamingMarkdownController.nextSnapshotGeneration()
+        ) {
+            self.frozenChunks = frozenChunks
+            self.tailChunkID = tailChunkID
+            self.tailStartUTF8Offset = tailStartUTF8Offset
+            self.tailText = tailText
+            self.tailRenderable = tailRenderable
+            self.generation = generation
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.frozenChunks == rhs.frozenChunks
+                && lhs.tailChunkID == rhs.tailChunkID
+                && lhs.tailStartUTF8Offset == rhs.tailStartUTF8Offset
+                && lhs.tailText == rhs.tailText
+                && lhs.tailRenderable == rhs.tailRenderable
+        }
 
         static func single(_ renderable: SwiftStreamingMarkdown.RenderableDocument, text: String) -> RenderSnapshot {
             RenderSnapshot(
@@ -543,6 +819,14 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
 
         var isEmpty: Bool {
             frozenChunks.isEmpty && tailRenderable == SwiftStreamingMarkdown.RenderableDocument.empty
+        }
+    }
+
+    nonisolated private static let snapshotGenerationCounter = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    nonisolated static func nextSnapshotGeneration() -> UInt64 {
+        snapshotGenerationCounter.withLock { value in
+            value &+= 1
+            return value
         }
     }
 
@@ -606,8 +890,13 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
     }
 
     @Published private(set) var revision = 0
+    /// Imperative callback fired on the main actor after a new snapshot is committed,
+    /// allowing UIKit hosts (`NativeStreamingMarkdownContainerView`) to update without
+    /// subscribing to SwiftUI `ObservableObject` invalidations.
+    var onSnapshotPublished: (() -> Void)?
     let tailSink = SwiftStreamingMarkdown.MarkdownStreamingTailSink()
     private weak var tailCoordinator: ChatStreamingTailCoordinator?
+    private var tailCoordinatorBaseUTF16Offset = 0
     private var readinessMessageID: String?
     private var segmentedEntranceNamespace: String?
     private var segmentedCardEntranceKey: String?
@@ -624,8 +913,12 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
     )?
     private var parseTask: Task<Void, Never>?
     private var throttleSleepTask: Task<Void, Never>?
+    private var readinessPublishTask: Task<Void, Never>?
     private var parseTaskGeneration: UInt64 = 0
     private var lastLiveParseAt = Date.distantPast
+    private var lastAnimatedPublishUptime: TimeInterval = 0
+    private var lastInvalidatedRenderSignature: RenderInvalidationSignature?
+    private var lastScheduledParseKey: ChatStableStreamingMarkdownParseKey?
     private(set) var canceledInFlightParseCountForTesting = 0
     #if DEBUG
     private(set) var totalParsedUTF8BytesForTesting = 0
@@ -635,6 +928,55 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
     deinit {
         throttleSleepTask?.cancel()
         parseTask?.cancel()
+        readinessPublishTask?.cancel()
+    }
+
+    func markRowDirtyIfRenderChanged(
+        layoutInvalidationID: String?,
+        signature: RenderInvalidationSignature
+    ) {
+        guard signature != lastInvalidatedRenderSignature else { return }
+        let hadPrevious = lastInvalidatedRenderSignature != nil
+        lastInvalidatedRenderSignature = signature
+        if hadPrevious || (layoutInvalidationID != nil && (signature.hasTailRenderable || signature.frozenChunkCount > 0 || signature.placeholderUTF16Count > 0)) {
+            ChatTimelineRowLayoutInvalidation.markRowDirty(layoutInvalidationID)
+        }
+    }
+
+    func cancelInFlightParseOnDisappear() {
+        throttleSleepTask?.cancel()
+        throttleSleepTask = nil
+        parseTask?.cancel()
+        parseTask = nil
+        readinessPublishTask?.cancel()
+        readinessPublishTask = nil
+        lastScheduledParseKey = nil
+    }
+
+    func scheduleParseIfNeeded(
+        key: ChatStableStreamingMarkdownParseKey,
+        text: String,
+        config: SwiftStreamingMarkdown.MarkdownRenderConfig,
+        cacheIdentity: String?,
+        tailCoordinator: ChatStreamingTailCoordinator?,
+        readinessMessageID: String?,
+        segmentedEntranceNamespace: String?,
+        segmentedCardEntranceKey: String?,
+        preservesRenderedTable: Bool
+    ) {
+        guard key != lastScheduledParseKey else { return }
+        lastScheduledParseKey = key
+        scheduleParse(
+            text: text,
+            config: config,
+            cacheIdentity: cacheIdentity,
+            tailCoordinator: tailCoordinator,
+            readinessMessageID: readinessMessageID,
+            segmentedEntranceNamespace: segmentedEntranceNamespace,
+            segmentedCardEntranceKey: segmentedCardEntranceKey,
+            preservesRenderedTable: preservesRenderedTable,
+            deferReadinessPublish: true
+        )
     }
 
     func frozenConfig(
@@ -689,7 +1031,8 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
                 frozenChunks: snapshot.frozenChunks,
                 tailChunkID: snapshot.tailChunkID,
                 tailRenderable: snapshot.tailRenderable,
-                suppressesInitialFade: restoredFromCache || renderedSignature.speculative != signature.speculative
+                suppressesInitialFade: restoredFromCache || renderedSignature.speculative != signature.speculative,
+                cacheGeneration: snapshot.generation
             )
         }
         if let renderedSignature,
@@ -705,7 +1048,8 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
                 frozenChunks: snapshot.frozenChunks,
                 tailChunkID: snapshot.tailChunkID,
                 tailRenderable: snapshot.tailRenderable,
-                suppressesInitialFade: false
+                suppressesInitialFade: false,
+                cacheGeneration: snapshot.generation
             )
         }
         if let cacheIdentity,
@@ -719,7 +1063,8 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
                 frozenChunks: cached.frozenChunks,
                 tailChunkID: cached.tailChunkID,
                 tailRenderable: cached.tailRenderable,
-                suppressesInitialFade: true
+                suppressesInitialFade: true,
+                cacheGeneration: cached.generation
             )
         }
         if let cached = Self.cachedSnapshot(for: text, config: config) {
@@ -727,14 +1072,16 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
                 frozenChunks: cached.frozenChunks,
                 tailChunkID: cached.tailChunkID,
                 tailRenderable: cached.tailRenderable,
-                suppressesInitialFade: true
+                suppressesInitialFade: true,
+                cacheGeneration: cached.generation
             )
         }
         return Resolution(
             frozenChunks: [],
             tailChunkID: "chunk-0",
             tailRenderable: nil,
-            suppressesInitialFade: false
+            suppressesInitialFade: false,
+            cacheGeneration: 0
         )
     }
 
@@ -743,13 +1090,16 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         config: SwiftStreamingMarkdown.MarkdownRenderConfig,
         cacheIdentity: String? = nil,
         tailCoordinator: ChatStreamingTailCoordinator? = nil,
+        tailCoordinatorBaseUTF16Offset: Int = 0,
         readinessMessageID: String? = nil,
         segmentedEntranceNamespace: String? = nil,
         segmentedCardEntranceKey: String? = nil,
-        preservesRenderedTable: Bool = false
+        preservesRenderedTable: Bool = false,
+        deferReadinessPublish: Bool = false
     ) {
         ChatRenderProbe.record("md-schedule")
         self.tailCoordinator = tailCoordinator
+        self.tailCoordinatorBaseUTF16Offset = tailCoordinatorBaseUTF16Offset
         self.readinessMessageID = readinessMessageID
         self.segmentedEntranceNamespace = segmentedEntranceNamespace
         self.segmentedCardEntranceKey = segmentedCardEntranceKey
@@ -762,11 +1112,25 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
                 preservesRenderedTable: preservesRenderedTable
             )
             if resolved.hasNonEmptyRenderable {
-                publishSegmentedReadiness(
-                    frozenChunks: resolved.frozenChunks,
-                    tailChunkID: resolved.tailChunkID,
-                    tailRenderable: resolved.tailRenderable
-                )
+                if deferReadinessPublish {
+                    let frozen = resolved.frozenChunks
+                    let tailID = resolved.tailChunkID
+                    let tailDoc = resolved.tailRenderable
+                    readinessPublishTask?.cancel()
+                    readinessPublishTask = Task { @MainActor [weak self] in
+                        self?.publishSegmentedReadiness(
+                            frozenChunks: frozen,
+                            tailChunkID: tailID,
+                            tailRenderable: tailDoc
+                        )
+                    }
+                } else {
+                    publishSegmentedReadiness(
+                        frozenChunks: resolved.frozenChunks,
+                        tailChunkID: resolved.tailChunkID,
+                        tailRenderable: resolved.tailRenderable
+                    )
+                }
             }
         }
         if let tailCoordinator {
@@ -808,7 +1172,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
         )
         if let tailCoordinator, targetContents != nil {
             tailCoordinator.bindSink(tailSink)
-            tailCoordinator.didSyncRenderedText(text)
+            tailCoordinator.didSyncRenderedText(text, baseUTF16Offset: tailCoordinatorBaseUTF16Offset)
         } else {
             tailCoordinator?.invalidateSync()
         }
@@ -833,8 +1197,13 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
                 if next.config.shouldAnimateText {
                     let elapsed = Date().timeIntervalSince(self.lastLiveParseAt)
                     let liveParseInterval = self.liveParseInterval(for: next.text)
-                    if elapsed < liveParseInterval {
-                        let delay = UInt64((liveParseInterval - elapsed) * 1_000_000_000)
+                    // Apply frame pacing before choosing the latest pending input. Do not
+                    // parse an obsolete snapshot and then hold it across the frame boundary.
+                    let sincePublish = ProcessInfo.processInfo.systemUptime - self.lastAnimatedPublishUptime
+                    let frameWait = self.tailCoordinator == nil ? 0.017 - sincePublish : 0
+                    let wait = max(liveParseInterval - elapsed, frameWait)
+                    if wait > 0 {
+                        let delay = UInt64(wait * 1_000_000_000)
                         let sleepTask = Task<Void, Never> {
                             _ = try? await Task.sleep(nanoseconds: delay)
                         }
@@ -1100,6 +1469,9 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
             renderedSnapshot = nextSnapshot
             renderedSignature = signature
             restoredFromCache = cached != nil
+            if config.shouldAnimateText {
+                lastAnimatedPublishUptime = ProcessInfo.processInfo.systemUptime
+            }
             if let cacheIdentity {
                 Self.storeIdentitySnapshot(
                     nextSnapshot,
@@ -1122,6 +1494,7 @@ private final class ChatStableStreamingMarkdownController: ObservableObject {
                 )
             }
             revision &+= 1
+            onSnapshotPublished?()
         }
     }
 

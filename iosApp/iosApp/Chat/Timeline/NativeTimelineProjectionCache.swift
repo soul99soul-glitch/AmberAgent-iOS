@@ -112,7 +112,7 @@ final class NativeTimelineProjectionCache {
             factsByObjectID[key] = NativeTimelineMessageFacts(
                 message: message,
                 identity: identity,
-                displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+                displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message, cachedParts: identity.cachedParts)
             )
         }
         preparedWindowStart = revealedStart
@@ -148,7 +148,7 @@ final class NativeTimelineProjectionCache {
                 prepared[key] = NativeTimelineMessageFacts(
                     message: message,
                     identity: identity,
-                    displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+                    displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message, cachedParts: identity.cachedParts)
                 )
             }
         }
@@ -169,6 +169,7 @@ final class NativeTimelineProjectionCache {
             if let cached = factsByObjectID[key],
                cached.hasPreparedDisplayTexts,
                cached.identity.matches(message) {
+                ChatPreparedMessageIdentityCache.shared.store(cached.identity)
                 continue
             }
             ChatRenderProbe.record("display-facts:visit")
@@ -177,7 +178,11 @@ final class NativeTimelineProjectionCache {
             factsByObjectID[key] = NativeTimelineMessageFacts(
                 message: message,
                 identity: identity,
-                displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+                displayTexts: IOSSubAgentOutputProjection.displayTexts(
+                    in: message,
+                    cachedParts: identity.cachedParts,
+                    hasTopLevelTextMetadata: identity.hasNonNilTopLevelTextMetadata
+                )
             )
         }
         preparedWindowStart = min(preparedWindowStart, clampedLower)
@@ -300,17 +305,29 @@ final class NativeTimelineProjectionCache {
                     if let cached = factsByObjectID[key],
                        cached.hasPreparedDisplayTexts,
                        cached.identity.matches(message) {
+                        ChatPreparedMessageIdentityCache.shared.store(cached.identity)
                         continue
                     }
                 }
                 allUnchanged = false
                 ChatRenderProbe.record("display-facts:visit")
-                factsByObjectID.removeValue(forKey: ObjectIdentifier(baseline[index]))
+                let previousFacts = factsByObjectID.removeValue(forKey: ObjectIdentifier(baseline[index]))
                 let key = ObjectIdentifier(message)
+                let identity = ChatMessageContentIdentity(
+                    message,
+                    index: index,
+                    reusingFrom: previousFacts?.identity
+                )
+                ChatPreparedMessageIdentityCache.shared.store(identity)
                 factsByObjectID[key] = NativeTimelineMessageFacts(
                     message: message,
-                    identity: ChatMessageContentIdentity(message, index: index),
-                    displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+                    identity: identity,
+                    displayTexts: IOSSubAgentOutputProjection.displayTexts(
+                        in: message,
+                        cachedParts: identity.cachedParts,
+                        hasTopLevelTextMetadata: identity.hasNonNilTopLevelTextMetadata
+                    ),
+                    reusingFrom: previousFacts
                 )
             }
             if messages.count == sharedCount + 1 {
@@ -320,13 +337,19 @@ final class NativeTimelineProjectionCache {
                 if let cached = factsByObjectID[key],
                    cached.hasPreparedDisplayTexts,
                    cached.identity.matches(message) {
-                    // Already prepared
+                    ChatPreparedMessageIdentityCache.shared.store(cached.identity)
                 } else {
                     ChatRenderProbe.record("display-facts:visit")
+                    let identity = ChatMessageContentIdentity(message, index: index)
+                    ChatPreparedMessageIdentityCache.shared.store(identity)
                     factsByObjectID[key] = NativeTimelineMessageFacts(
                         message: message,
-                        identity: ChatMessageContentIdentity(message, index: index),
-                        displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+                        identity: identity,
+                        displayTexts: IOSSubAgentOutputProjection.displayTexts(
+                            in: message,
+                            cachedParts: identity.cachedParts,
+                            hasTopLevelTextMetadata: identity.hasNonNilTopLevelTextMetadata
+                        )
                     )
                 }
             }
@@ -356,10 +379,44 @@ final class NativeTimelineProjectionCache {
         return grouped
     }
 
-    func preparedIdentity(for message: UIMessage) -> ChatMessageContentIdentity? {
+    func preparedIdentity(
+        for message: UIMessage,
+        trustingMetadataEpoch: Bool = false
+    ) -> ChatMessageContentIdentity? {
         guard let cached = factsByObjectID[ObjectIdentifier(message)],
-              cached.identity.matches(message) else { return nil }
+              cached.identity.matches(message, trustingMetadataEpoch: trustingMetadataEpoch) else { return nil }
         return cached.identity
+    }
+
+    func existingPreparedFacts(
+        for message: UIMessage,
+        trustingMetadataEpoch: Bool = false
+    ) -> NativeTimelineMessageFacts? {
+        guard let cached = factsByObjectID[ObjectIdentifier(message)],
+              cached.hasPreparedDisplayTexts,
+              cached.identity.matches(message, trustingMetadataEpoch: trustingMetadataEpoch) else { return nil }
+        return cached
+    }
+
+    /// O(1) incremental fact replacement used by the status-only / non-visual tool update bypass.
+    func replacePreparedFacts(
+        _ nextFacts: NativeTimelineMessageFacts,
+        replacing previous: UIMessage,
+        at index: Int,
+        in messages: [UIMessage]
+    ) {
+        let previousKey = ObjectIdentifier(previous)
+        factsByObjectID.removeValue(forKey: previousKey)
+        ChatPreparedMessageIdentityCache.shared.evict(objectID: previousKey)
+        factsByObjectID[nextFacts.identity.messageObjectID] = nextFacts
+        ChatPreparedMessageIdentityCache.shared.store(nextFacts.identity)
+        if preparedMessagesSnapshot.count == messages.count,
+           index < preparedMessagesSnapshot.count,
+           preparedMessagesSnapshot[index] === previous {
+            preparedMessagesSnapshot[index] = messages[index]
+        } else {
+            preparedMessagesSnapshot = messages
+        }
     }
 
     func prepareTailDisplayTexts(
@@ -368,13 +425,21 @@ final class NativeTimelineProjectionCache {
         identity: ChatMessageContentIdentity? = nil
     ) {
         ChatRenderProbe.record("display-facts:visit")
-        factsByObjectID.removeValue(forKey: ObjectIdentifier(previous))
-        let resolvedIdentity = identity ?? ChatMessageContentIdentity(message)
+        let previousFacts = factsByObjectID.removeValue(forKey: ObjectIdentifier(previous))
+        let resolvedIdentity = identity ?? ChatMessageContentIdentity(
+            message,
+            reusingFrom: previousFacts?.identity
+        )
         ChatPreparedMessageIdentityCache.shared.store(resolvedIdentity)
         factsByObjectID[ObjectIdentifier(message)] = NativeTimelineMessageFacts(
             message: message,
             identity: resolvedIdentity,
-            displayTexts: IOSSubAgentOutputProjection.displayTexts(in: message)
+            displayTexts: IOSSubAgentOutputProjection.displayTexts(
+                in: message,
+                cachedParts: resolvedIdentity.cachedParts,
+                hasTopLevelTextMetadata: resolvedIdentity.hasNonNilTopLevelTextMetadata
+            ),
+            reusingFrom: previousFacts
         )
         if !preparedMessagesSnapshot.isEmpty, preparedMessagesSnapshot.last === previous {
             preparedMessagesSnapshot[preparedMessagesSnapshot.count - 1] = message

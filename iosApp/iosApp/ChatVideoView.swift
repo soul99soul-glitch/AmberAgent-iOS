@@ -463,6 +463,8 @@ final class ChatAudioPlayback {
     private(set) var totalDuration: Double = 0
     private(set) var failure: String?
 
+    @ObservationIgnored var onFirstProgress: (@MainActor (Double) -> Void)?
+    @ObservationIgnored var onDidPlayToEnd: (@MainActor () -> Void)?
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
@@ -498,9 +500,15 @@ final class ChatAudioPlayback {
             let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
             timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.audioOwner == owner else { return }
                     let secs = CMTimeGetSeconds(time)
-                    if secs.isFinite && secs >= 0 { self.currentTime = secs }
+                    if secs.isFinite && secs >= 0 {
+                        self.currentTime = secs
+                        if secs > 0, let notify = self.onFirstProgress {
+                            self.onFirstProgress = nil
+                            notify(secs)
+                        }
+                    }
                     if let itemDuration = self.player?.currentItem?.duration {
                         let total = CMTimeGetSeconds(itemDuration)
                         if total.isFinite && total > 0 { self.totalDuration = total }
@@ -513,10 +521,11 @@ final class ChatAudioPlayback {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.audioOwner == owner else { return }
                     self.isPlaying = false
                     self.currentTime = 0
                     self.player?.seek(to: .zero)
+                    self.onDidPlayToEnd?()
                 }
             }
         }
@@ -709,22 +718,141 @@ struct VoiceBarInteraction {
     }
 }
 
+/// Observes global voice-call / TTS preemption ONLY while a voice message bar is actively
+/// playing, so idle `VoiceMessageBar` rows in the timeline carry zero global `@Observable`
+/// subscriptions to `VoiceCallSession` or `IOSTTSPlayer`.
+@MainActor
+final class VoicePlaybackPreemptionMonitor {
+    static let shared = VoicePlaybackPreemptionMonitor()
+    private var isTracking = false
+
+    static func isGlobalAudioBusy() -> Bool {
+        VoiceCallSession.appSession.isActive || IOSTTSPlayer.shared.isSpeaking
+    }
+
+    func armIfPlaying(_ player: ChatAudioPlayback) {
+        guard player.isPlaying else { return }
+        if Self.isGlobalAudioBusy() {
+            player.stop(keepSession: true)
+            return
+        }
+        guard !isTracking else { return }
+        beginObservation()
+    }
+
+    private func beginObservation() {
+        guard let active = VoiceMessageBar.active, active.isPlaying else {
+            isTracking = false
+            return
+        }
+        isTracking = true
+        let busyNow = withObservationTracking {
+            Self.isGlobalAudioBusy()
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleObservedChange()
+            }
+        }
+        if busyNow {
+            isTracking = false
+            active.stop(keepSession: true)
+        }
+    }
+
+    private func handleObservedChange() {
+        isTracking = false
+        guard let active = VoiceMessageBar.active, active.isPlaying else { return }
+        if Self.isGlobalAudioBusy() {
+            active.stop(keepSession: true)
+        } else {
+            beginObservation()
+        }
+    }
+}
+
+/// Independent leaf view for the 28-bar voice message waveform.
+/// Precomputes bar heights once from `seconds`, batches all 28 bars into at most 2 `Path` fills
+/// (played vs. unplayed), and isolates 5Hz `player.currentTime` observation from `VoiceMessageBar`.
+struct VoiceWaveformView: View {
+    let player: ChatAudioPlayback
+    let levels: [CGFloat]
+    let maxWidth: CGFloat
+
+    static func barLevels(for seconds: Int) -> [CGFloat] {
+        (0..<28).map { i in
+            CGFloat(0.2 + 0.8 * abs(sin(Double(i + seconds) * 1.73) * cos(Double(i) * 0.37)))
+        }
+    }
+
+    static func buildPaths(
+        size: CGSize,
+        levels: [CGFloat],
+        progress: Double
+    ) -> (played: Path, unplayed: Path) {
+        guard !levels.isEmpty, size.width > 0, size.height > 0 else {
+            return (Path(), Path())
+        }
+        let count = levels.count
+        let step = size.width / CGFloat(count)
+        let barWidth = step * 0.65
+        let cornerSize = CGSize(width: 2, height: 2)
+        var played = Path()
+        var unplayed = Path()
+        for (i, level) in levels.enumerated() {
+            let height = size.height * level
+            let rect = CGRect(
+                x: CGFloat(i) * step,
+                y: (size.height - height) / 2,
+                width: barWidth,
+                height: height
+            )
+            if Double(i) / Double(count) < progress {
+                played.addRoundedRect(in: rect, cornerSize: cornerSize)
+            } else {
+                unplayed.addRoundedRect(in: rect, cornerSize: cornerSize)
+            }
+        }
+        return (played, unplayed)
+    }
+
+    var body: some View {
+        let accent = AmberTheme.accent
+        let progress = player.currentTime / max(player.totalDuration, 1)
+        Canvas { context, size in
+            let paths = Self.buildPaths(size: size, levels: levels, progress: progress)
+            if !paths.played.isEmpty {
+                context.fill(paths.played, with: .color(accent))
+            }
+            if !paths.unplayed.isEmpty {
+                context.fill(paths.unplayed, with: .color(accent.opacity(0.4)))
+            }
+        }
+        .frame(maxWidth: maxWidth)
+        .frame(height: 24)
+    }
+}
+
 struct VoiceMessageBar: View {
     let clip: VoiceClip
+    private let waveformLevels: [CGFloat]
     @State private var player = ChatAudioPlayback()
     @Environment(\.markdownLayoutInvalidationID) private var rowID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var interaction = VoiceBarInteraction()
     @State private var notice: String?
-    @MainActor private static weak var active: ChatAudioPlayback?
+    @MainActor static weak var active: ChatAudioPlayback?
     static let barHeight: CGFloat = 44
     static func waveWidth(_ seconds: Int) -> CGFloat { 58 + 86 * sqrt(CGFloat(seconds) / 60) }
     private var heardKey: String { "voice.heard." + clip.url.lastPathComponent }
-    private var busy: Bool { VoiceCallSession.appSession.isActive || IOSTTSPlayer.shared.isSpeaking }
 
     #if DEBUG
     static var onToggleAvailableForTesting: ((String?, @escaping () -> Void) -> Void)?
     #endif
+
+    init(clip: VoiceClip) {
+        self.clip = clip
+        self.waveformLevels = VoiceWaveformView.barLevels(for: clip.seconds)
+    }
 
     var body: some View {
         #if DEBUG
@@ -735,19 +863,11 @@ struct VoiceMessageBar: View {
                 Button(action: toggle) {
                     HStack(spacing: 8) {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").frame(width: 18)
-                        Canvas { context, size in
-                            let progress = player.currentTime / max(player.totalDuration, 1)
-                            let step = size.width / 28
-                            for i in 0..<28 {
-                                let level = 0.2 + 0.8 * abs(sin(Double(i + clip.seconds) * 1.73) * cos(Double(i) * 0.37))
-                                let height = size.height * level
-                                let rect = CGRect(x: CGFloat(i) * step, y: (size.height - height) / 2,
-                                                  width: step * 0.65, height: height)
-                                context.fill(Path(roundedRect: rect, cornerRadius: 2),
-                                             with: .color(AmberTheme.accent.opacity(Double(i) / 28 < progress ? 1 : 0.4)))
-                            }
-                        }
-                        .frame(maxWidth: Self.waveWidth(clip.seconds)).frame(height: 24)
+                        VoiceWaveformView(
+                            player: player,
+                            levels: waveformLevels,
+                            maxWidth: Self.waveWidth(clip.seconds)
+                        )
                         Text("\(clip.seconds)″").font(.subheadline.monospacedDigit()).fixedSize()
                     }
                     .padding(.horizontal, 12).frame(minHeight: Self.barHeight)
@@ -783,17 +903,22 @@ struct VoiceMessageBar: View {
             }
             if let notice { Text(verbatim: notice).font(.caption).foregroundStyle(AmberTheme.muted) }
         }
-        .onAppear { interaction.heard = UserDefaults.standard.bool(forKey: heardKey) }
-        .onChange(of: player.currentTime) { previous, time in
-            if interaction.observe(time) {
-                UserDefaults.standard.set(true, forKey: heardKey)
+        .onAppear {
+            interaction.heard = UserDefaults.standard.bool(forKey: heardKey)
+            player.onFirstProgress = { seconds in
+                if interaction.observe(seconds) {
+                    UserDefaults.standard.set(true, forKey: heardKey)
+                }
             }
-            if previous > 0, time == 0, !player.isPlaying { player.stop(keepSession: busy) }
+            player.onDidPlayToEnd = { [player] in
+                player.stop(keepSession: VoicePlaybackPreemptionMonitor.isGlobalAudioBusy())
+            }
         }
-        .onChange(of: busy) { _, value in
-            if value { player.stop(keepSession: true) }
+        .onDisappear {
+            player.onFirstProgress = nil
+            player.onDidPlayToEnd = nil
+            player.stop(keepSession: VoicePlaybackPreemptionMonitor.isGlobalAudioBusy())
         }
-        .onDisappear { player.stop(keepSession: busy) }
     }
 
     private func toggleTranscript() {
@@ -803,7 +928,14 @@ struct VoiceMessageBar: View {
     }
 
     private func toggle() {
-        guard !busy else { notice = "请先结束通话或朗读"; return }
+        let oldNotice = notice
+        defer {
+            if oldNotice != notice { ChatTimelineRowLayoutInvalidation.markRowDirty(rowID) }
+        }
+        guard !VoicePlaybackPreemptionMonitor.isGlobalAudioBusy() else {
+            notice = "请先结束通话或朗读"
+            return
+        }
         guard let url = IOSConversationBlobResolver.isBlobURL(clip.url.absoluteString)
             ? IOSConversationBlobResolver.resolvedFileURL(from: clip.url.absoluteString) : clip.url,
               url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
@@ -814,5 +946,8 @@ struct VoiceMessageBar: View {
         if Self.active !== player { Self.active?.stop(keepSession: true) }
         Self.active = player
         player.toggle(url: url, fallbackDuration: Double(clip.seconds))
+        if player.isPlaying {
+            VoicePlaybackPreemptionMonitor.shared.armIfPlaying(player)
+        }
     }
 }

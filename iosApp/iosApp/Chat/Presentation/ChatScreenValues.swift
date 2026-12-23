@@ -129,6 +129,7 @@ struct ChatListSummarySnapshot: Equatable {
 /// long conversations (2,000+ messages) stay O(1) on tool results and status bumps.
 @MainActor
 final class ChatListSummaryHistoryCache {
+    let scanCache = ChatListSummaryScanCache()
     struct SummarySlice {
         let messageIDsBox: ChatMessageIDSetBox
         let messageIDsBeforeLatestUserBox: ChatMessageIDSetBox

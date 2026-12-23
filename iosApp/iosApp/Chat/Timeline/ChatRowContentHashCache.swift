@@ -10,61 +10,137 @@ import Combine
 struct ChatMessageContentIdentity {
     weak var message: UIMessage?
     let messageObjectID: ObjectIdentifier
+    let messageId: String
     let index: Int?
     let cachedParts: [UIMessagePart]
+    let metadataEpoch: UInt64
+    let hasNonNilMetadata: Bool
+    let hasNonNilTopLevelTextMetadata: Bool
     typealias Metadata = [String: Kotlinx_serialization_jsonJsonElement]
-    private let trackedParts: [UIMessagePart]
-    private let metadata: [Metadata?]
-    private let hasNonNilMetadata: Bool
 
-    init(_ message: UIMessage, index: Int? = nil, bridgedParts: [UIMessagePart]? = nil) {
-        self.message = message
-        self.messageObjectID = ObjectIdentifier(message)
-        self.index = index
-        let topParts = bridgedParts ?? message.parts
-        self.cachedParts = topParts
-        var flatParts: [UIMessagePart] = []
-        flatParts.reserveCapacity(topParts.count)
-        Self.collectTrackedParts(from: topParts, into: &flatParts)
-        self.trackedParts = flatParts
-        if flatParts.contains(where: { $0.metadata != nil }) {
-            self.metadata = flatParts.map(\.metadata)
-            self.hasNonNilMetadata = true
-        } else {
-            self.metadata = []
-            self.hasNonNilMetadata = false
+    private struct PartMetadataSlice {
+        let part: UIMessagePart
+        let subparts: [UIMessagePart]
+        let metadata: [Metadata?]
+        let hasNonNilMetadata: Bool
+        let isTopLevelTextWithMetadata: Bool
+
+        static func make(for part: UIMessagePart) -> PartMetadataSlice {
+            if let tool = part as? UIMessagePart.Tool {
+                var subparts: [UIMessagePart] = [tool]
+                ChatMessageContentIdentity.collectTrackedParts(
+                    from: NativeTimelineToolFactsCache.outputs(for: tool),
+                    into: &subparts
+                )
+                if subparts.contains(where: { $0.metadata != nil }) {
+                    return PartMetadataSlice(
+                        part: tool,
+                        subparts: subparts,
+                        metadata: subparts.map(\.metadata),
+                        hasNonNilMetadata: true,
+                        isTopLevelTextWithMetadata: false
+                    )
+                }
+                return PartMetadataSlice(
+                    part: tool,
+                    subparts: subparts,
+                    metadata: [],
+                    hasNonNilMetadata: false,
+                    isTopLevelTextWithMetadata: false
+                )
+            }
+            if let meta = part.metadata {
+                return PartMetadataSlice(
+                    part: part,
+                    subparts: [part],
+                    metadata: [meta],
+                    hasNonNilMetadata: true,
+                    isTopLevelTextWithMetadata: part is UIMessagePart.Text
+                )
+            }
+            return PartMetadataSlice(
+                part: part,
+                subparts: [part],
+                metadata: [],
+                hasNonNilMetadata: false,
+                isTopLevelTextWithMetadata: false
+            )
         }
     }
 
-    init(reusingMetadataFrom previous: ChatMessageContentIdentity, message: UIMessage) {
-        let topParts = message.parts
+    private let partSlices: [PartMetadataSlice]
+
+    init(
+        _ message: UIMessage,
+        index: Int? = nil,
+        bridgedParts: [UIMessagePart]? = nil,
+        reusingFrom previous: ChatMessageContentIdentity? = nil,
+        knownMessageId: String? = nil
+    ) {
         self.message = message
         self.messageObjectID = ObjectIdentifier(message)
-        self.index = previous.index
+        self.messageId = knownMessageId ?? ChatMessageProjector.messageId(for: message)
+        self.index = index
+        let topParts = bridgedParts ?? message.parts
         self.cachedParts = topParts
-        var flatParts: [UIMessagePart] = []
-        flatParts.reserveCapacity(topParts.count)
-        Self.collectTrackedParts(from: topParts, into: &flatParts)
-        self.trackedParts = flatParts
-        self.metadata = previous.metadata
-        self.hasNonNilMetadata = previous.hasNonNilMetadata
+        let currentEpoch = ChatPartMetadataEpoch.current()
+        self.metadataEpoch = currentEpoch
+
+        let canReusePreviousSlices = previous.map { $0.metadataEpoch == currentEpoch } ?? false
+        let previousSlices = canReusePreviousSlices ? (previous?.partSlices ?? []) : []
+
+        var slices: [PartMetadataSlice] = []
+        slices.reserveCapacity(topParts.count)
+        var anyMetadata = false
+        var anyTopTextMetadata = false
+        for (idx, part) in topParts.enumerated() {
+            let slice: PartMetadataSlice
+            if idx < previousSlices.count, previousSlices[idx].part === part {
+                slice = previousSlices[idx]
+            } else {
+                slice = PartMetadataSlice.make(for: part)
+            }
+            if slice.hasNonNilMetadata { anyMetadata = true }
+            if slice.isTopLevelTextWithMetadata { anyTopTextMetadata = true }
+            slices.append(slice)
+        }
+        self.partSlices = slices
+        self.hasNonNilMetadata = anyMetadata
+        self.hasNonNilTopLevelTextMetadata = anyTopTextMetadata
     }
 
-    func matches(_ message: UIMessage) -> Bool {
+    init(reusingMetadataFrom previous: ChatMessageContentIdentity, message: UIMessage) {
+        self.init(message, index: previous.index, bridgedParts: nil, reusingFrom: previous)
+    }
+
+    func matches(_ message: UIMessage, trustingMetadataEpoch: Bool = false) -> Bool {
         guard let held = self.message, held === message else { return false }
+        if trustingMetadataEpoch && metadataEpoch == ChatPartMetadataEpoch.current() {
+            return true
+        }
         return hasSameTrackedMetadata()
     }
 
     private func hasSameTrackedMetadata() -> Bool {
         if !hasNonNilMetadata {
-            for part in trackedParts where part.metadata != nil {
-                return false
+            for slice in partSlices {
+                for part in slice.subparts where part.metadata != nil {
+                    return false
+                }
             }
             return true
         }
-        guard metadata.count == trackedParts.count else { return false }
-        for index in trackedParts.indices where metadata[index] != trackedParts[index].metadata {
-            return false
+        for slice in partSlices {
+            if !slice.hasNonNilMetadata {
+                for part in slice.subparts where part.metadata != nil {
+                    return false
+                }
+            } else {
+                guard slice.metadata.count == slice.subparts.count else { return false }
+                for idx in slice.subparts.indices where slice.metadata[idx] != slice.subparts[idx].metadata {
+                    return false
+                }
+            }
         }
         return true
     }
@@ -73,14 +149,24 @@ struct ChatMessageContentIdentity {
         if !hasNonNilMetadata {
             return !Self.containsNonNilMetadata(in: parts)
         }
-        return Self.sameMetadata(metadata, Self.metadata(in: parts))
+        var expected: [Metadata?] = []
+        for slice in partSlices {
+            if slice.hasNonNilMetadata {
+                expected.append(contentsOf: slice.metadata)
+            } else {
+                for _ in 0 ..< slice.subparts.count {
+                    expected.append(nil)
+                }
+            }
+        }
+        return Self.sameMetadata(expected, Self.metadata(in: parts))
     }
 
     private static func collectTrackedParts(from parts: [UIMessagePart], into output: inout [UIMessagePart]) {
         for part in parts {
             output.append(part)
             if let tool = part as? UIMessagePart.Tool {
-                collectTrackedParts(from: tool.output, into: &output)
+                collectTrackedParts(from: NativeTimelineToolFactsCache.outputs(for: tool), into: &output)
             }
         }
     }
@@ -89,7 +175,7 @@ struct ChatMessageContentIdentity {
         for part in parts {
             if part.metadata != nil { return true }
             if let tool = part as? UIMessagePart.Tool,
-               containsNonNilMetadata(in: tool.output) {
+               containsNonNilMetadata(in: NativeTimelineToolFactsCache.outputs(for: tool)) {
                 return true
             }
         }
@@ -101,7 +187,7 @@ struct ChatMessageContentIdentity {
         for part in parts {
             result.append(part.metadata)
             if let tool = part as? UIMessagePart.Tool {
-                result.append(contentsOf: metadata(in: tool.output))
+                result.append(contentsOf: metadata(in: NativeTimelineToolFactsCache.outputs(for: tool)))
             }
         }
         return result
@@ -137,20 +223,22 @@ final class ChatRowContentHashCache {
             for child in parts {
                 result.append(child)
                 if let nested = child as? UIMessagePart.Tool {
-                    appendChildren(nested.output)
+                    appendChildren(NativeTimelineToolFactsCache.outputs(for: nested))
                 }
             }
         }
-        appendChildren(tool.output)
+        appendChildren(NativeTimelineToolFactsCache.outputs(for: tool))
         return result
     }
 
     private func partEntry(_ part: UIMessagePart, cached: PartEntry?) -> PartEntry {
+        var mutatedSamePartMetadata = false
         if let cached, cached.part === part {
             if cached.metadata.isEmpty {
                 if !cached.trackedSubparts.contains(where: { $0.metadata != nil }) {
                     return cached
                 }
+                mutatedSamePartMetadata = true
             } else if cached.metadata.count == cached.trackedSubparts.count {
                 var allSame = true
                 for index in cached.trackedSubparts.indices
@@ -159,6 +247,7 @@ final class ChatRowContentHashCache {
                     break
                 }
                 if allSame { return cached }
+                mutatedSamePartMetadata = true
             }
         }
         let trackedSubparts = Self.collectSubparts(of: part)
@@ -169,16 +258,28 @@ final class ChatRowContentHashCache {
         // serializes its base64 screenshots (100–200 KB each, MBs per row).
         // ChatPartSignature keeps tool payloads bounded and text parts exact.
         partHashComputationCount &+= 1
+        let computedHash: Int
+        if let tool = part as? UIMessagePart.Tool {
+            if mutatedSamePartMetadata {
+                NativeTimelineToolFactsCache.invalidate(tool)
+                computedHash = ChatPartSignature.hash(tool, exactText: true)
+            } else {
+                computedHash = NativeTimelineToolFactsCache.partHash(for: tool)
+            }
+        } else {
+            computedHash = ChatPartSignature.hash(part, exactText: true)
+        }
         return PartEntry(
             part: part,
             trackedSubparts: trackedSubparts,
             metadata: metadata,
-            hash: ChatPartSignature.hash(part, exactText: true)
+            hash: computedHash
         )
     }
 
     func contentHash(for row: ChatMessageRowModel) -> Int {
-        if let cachedRow = rowHashes[row.messageId],
+        let previousRowEntry = rowHashes[row.messageId]
+        if let cachedRow = previousRowEntry,
            cachedRow.identity.matches(row.message) {
             return cachedRow.hash
         }
@@ -198,7 +299,11 @@ final class ChatRowContentHashCache {
         entries[row.messageId] = next
         let finalized = hasher.finalize()
         rowHashes[row.messageId] = RowHashEntry(
-            identity: ChatMessageContentIdentity(row.message, bridgedParts: row.parts),
+            identity: ChatMessageContentIdentity(
+                row.message,
+                bridgedParts: row.parts,
+                reusingFrom: previousRowEntry?.identity
+            ),
             hash: finalized
         )
         return finalized

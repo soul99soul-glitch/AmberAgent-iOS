@@ -233,7 +233,8 @@ enum ChatAssistantTurnToolGrouping {
             return
         }
 
-        guard !tools.allSatisfy({ ChatPhoneToolGrouping.isPhoneTool($0.toolName) }),
+        let toolFactsList = NativeTimelineToolFactsCache.facts(for: tools)
+        guard !toolFactsList.allSatisfy(\.isPhoneTool),
               let firstToolMessage = turnMessages.first(where: resolvedCanHost),
               let head = loaded.first(where: { resolvedCanHost($0.1) }),
               let headMessageID = entries[head.0].messageId else { return }
@@ -242,7 +243,7 @@ enum ChatAssistantTurnToolGrouping {
         let isTailTurn = loaded.last.map { entries[$0.0].isLastMessage } ?? false
         let hasPendingToolCall = factsByObjectID != nil
             ? turnMessages.contains { resolvedFacts($0)?.hasPendingTurnTool ?? false }
-            : tools.contains { $0.output.isEmpty }
+            : toolFactsList.contains(where: \.outputIsEmpty)
         let isSlotLive = !liveMessageIDs.isEmpty && turnMessages.contains {
             liveMessageIDs.contains(resolvedMessageID($0))
         }
@@ -261,29 +262,32 @@ enum ChatAssistantTurnToolGrouping {
             (trailingSignal.map { $0 == .thinking } ?? endsWithThinking(turnMessages))
         let isComposingReply = isLive && !hasPendingToolCall &&
             (trailingSignal.map { $0 == .replyText } ?? endsWithReplyText(turnMessages))
-        let anchorIDs = turnMessages.flatMap { message -> [String] in
+
+        var anchorIDs: [String] = []
+        anchorIDs.reserveCapacity(tools.count)
+        var toolCursor = 0
+        for message in turnMessages {
             let messageID = resolvedMessageID(message)
-            return resolvedTools(message).map {
-                ChatToolCallAnchorTarget.id(messageID: messageID, toolCallID: $0.toolCallId)
+            let msgToolCount = resolvedTools(message).count
+            for _ in 0 ..< msgToolCount {
+                anchorIDs.append(ChatToolCallAnchorTarget.id(
+                    messageID: messageID,
+                    toolCallID: toolFactsList[toolCursor].toolCallId
+                ))
+                toolCursor += 1
             }
         }
 
         var hasher = Hasher()
         hasher.combine(groupID)
         hasher.combine(headMessageID)
-        for tool in tools {
+        for index in tools.indices {
             // A backfilled earlier step can change without changing its output count.
-            hasher.combine(ObjectIdentifier(tool))
-            hasher.combine(tool.toolCallId)
-            hasher.combine(tool.toolName)
-            hasher.combine(tool.output.count)
-            ChatPartSignature.combineApproval(tool.approvalState, into: &hasher)
-            for metadata in ChatMessageContentIdentity.metadata(in: [tool]) {
-                ChatPartSignature.combineMetadata(metadata, into: &hasher)
-            }
+            hasher.combine(ObjectIdentifier(tools[index]))
+            hasher.combine(toolFactsList[index].turnGroupHash)
         }
-        for part in tools.last?.output ?? [] {
-            ChatPartSignature.combine(part, exactText: false, into: &hasher)
+        if let lastTool = tools.last {
+            hasher.combine(toolFactsList.last?.partHash ?? NativeTimelineToolFactsCache.partHash(for: lastTool))
         }
         hasher.combine(isLive)
         hasher.combine(isThinking)
@@ -365,7 +369,7 @@ enum ChatAssistantTurnToolGrouping {
         guard message.annotations.isEmpty else { return false }
         return message.parts.allSatisfy { part in
             if let tool = part as? UIMessagePart.Tool {
-                return !ChatTaskStreamGrouping.isMediaBearing(tool)
+                return !NativeTimelineToolFactsCache.facts(for: tool).isMediaBearing
             }
             if let text = part as? UIMessagePart.Text {
                 return !text.text.contains(where: { !$0.isWhitespace })

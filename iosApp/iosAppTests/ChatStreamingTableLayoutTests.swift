@@ -9,6 +9,7 @@ final class ChatStreamingTableLayoutTests: XCTestCase {
     private final class Stream: ObservableObject {
         @Published var text = ""
         @Published var fontPointSize: CGFloat = 17
+        @Published var isStreaming = true
     }
 
     private struct Fixture: View {
@@ -20,6 +21,42 @@ final class ChatStreamingTableLayoutTests: XCTestCase {
                 .padding(16)
                 .frame(maxHeight: .infinity, alignment: .top)
         }
+    }
+
+    func testNativeContainerKeepsTableMountedThroughTailGrowthAndCompletion() async throws {
+        struct Combined: View {
+            @ObservedObject var stream: Stream
+            var body: some View {
+                NativeStreamingMarkdownContainerView(
+                    text: stream.text, config: .default, liveStreaming: stream.isStreaming,
+                    renderCacheNamespace: nil
+                )
+                .frame(width: 340)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        let stream = Stream()
+        stream.text = "| A | B |\n| --- | --- |\n| 1 | [link](https://example.com) |\n"
+        let (host, window) = try makeHostedWindow(Combined(stream: stream))
+        defer { HostedFixture(host: host, window: window).tearDown() }
+        await settleLiveTable(in: host)
+        let table = try XCTUnwrap(scrollView(in: host.view))
+        let initial = table.frame.height
+        stream.text += "| 2 | 追加行 |\n\n表后第一句"
+        await settleLiveTable(in: host)
+        XCTAssertTrue(table === scrollView(in: host.view))
+        XCTAssertGreaterThan(table.frame.height, initial)
+        let grown = table.frame.height
+        stream.text += String(repeating: "继续补充。", count: 30)
+        await settleLiveTable(in: host)
+        let proposal = CGSize(width: 340, height: 1200)
+        let measured = host.sizeThatFits(in: proposal).height
+        XCTAssertGreaterThan(measured, grown + 40)
+        stream.isStreaming = false
+        await settleLiveTable(in: host)
+        XCTAssertTrue(table === scrollView(in: host.view))
+        XCTAssertEqual(table.frame.height, grown, accuracy: 0.5)
+        XCTAssertEqual(host.sizeThatFits(in: proposal).height, measured, accuracy: 1)
     }
 
     func testGrowingTableDoesNotShrinkOrReplaceDisplayedTable() async throws {
@@ -275,6 +312,146 @@ final class ChatStreamingTableLayoutTests: XCTestCase {
         }
         walk(root.layer)
         return matches.sorted()
+    }
+
+    // MARK: - Track A: UIKit Table Visual/Interaction/Lazy-Serialization & Incremental Parser Regression
+
+    func testLazyTableMarkdownFormattingAndZeroEagerSerialization() async throws {
+        let markdown = """
+        | 维度 | 说明 |
+        | --- | --- |
+        | 符号 | 支持 `a \\| b` 与 **加粗** |
+        | 链接 | 查看 [文档](https://example.com) |
+        | 公式 | \\(x+1\\) |
+        | 引用 | [9F742443](https://example.com?citationMarker=9F742443&citationTitle=Source&citationA11yValue=Source) |
+        """
+        let parsed = await MarkdownParserImpl().parse(text: markdown)
+        let doc = await RenderableDocument(document: parsed, config: .default)
+        guard case let .table(_, headers, rows, rawMarkdown) = try XCTUnwrap(doc.renderables.first) else {
+            return XCTFail("Expected .table renderable")
+        }
+        XCTAssertTrue(rawMarkdown.isEmpty, "Table+.convert 不应在每个流式 delta 急切序列化整表 rawMarkdown")
+
+        let formatted = TableView.formatMarkdownTable(headings: headers, rows: rows)
+        XCTAssertTrue(formatted.contains("| 维度 | 说明 |"))
+        XCTAssertTrue(formatted.contains("| --- | --- |"))
+        XCTAssertTrue(formatted.contains("a \\| b"))
+        XCTAssertTrue(formatted.contains("查看 [文档](https://example.com)"))
+        XCTAssertTrue(formatted.contains("`a \\| b`"))
+        XCTAssertTrue(formatted.contains("**加粗**"))
+        XCTAssertTrue(formatted.contains("$x+1$"))
+        XCTAssertTrue(formatted.contains("[9F742443](https://example.com?citationMarker=9F742443"))
+        XCTAssertFalse(formatted.contains("\u{FFFC}"))
+    }
+
+    func testMissingCellsAndAttachmentTapsStayInsideTable() throws {
+        let url = "https://example.com?citationMarker=9F742443&citationTitle=Source&citationA11yValue=Source"
+        let data = try XCTUnwrap(CitationCoder.default.decode(linkDestination: url))
+        let citation = try XCTUnwrap(InlineCitationAttachment(citationData: data, citationConfig: .default))
+        let text = NSMutableAttributedString(attachment: citation)
+        text.append(NSAttributedString(string: "来源", attributes: [.link: data.url]))
+        let view = MarkdownTableUIView(frame: .zero)
+        let snapshot = MarkdownTableUIView.Snapshot(
+            headings: [AttributedString("A"), AttributedString("B")],
+            rows: [[RowContent(text)], []], columnMaxWidths: [:], config: .default,
+            dynamicTypeSize: .large, shouldAnimate: false, usesLayerBackedAnimation: false,
+            controller: nil, onOpenURL: { _ in }, onToggleExpand: nil
+        )
+        let size = view.apply(snapshot: snapshot, availableWidth: 240, suppressIntrinsicInvalidation: true)
+        XCTAssertGreaterThan(size.height, 0)
+        func paragraph(_ node: UIView) -> ParagraphUIView? {
+            if let text = node as? ParagraphUIView { return text }
+            return node.subviews.lazy.compactMap { paragraph($0) }.first
+        }
+        let attachmentCell = try XCTUnwrap(paragraph(view))
+        XCTAssertFalse(view.acceptsGridTap(from: attachmentCell))
+        let child = UIView()
+        attachmentCell.addSubview(child)
+        XCTAssertFalse(view.acceptsGridTap(from: child))
+        XCTAssertTrue(view.acceptsGridTap(from: view.scrollView))
+    }
+
+    func testUIKitTableDynamicTypeAndDarkLightColorSchemeRemeasureWithoutRebuilding() async throws {
+        final class StyleState: ObservableObject {
+            @Published var dynamicTypeSize: DynamicTypeSize = .large
+            @Published var colorScheme: ColorScheme = .light
+        }
+        struct StyleFixture: View {
+            @ObservedObject var state: StyleState
+            let markdown: String
+            var body: some View {
+                ChatAssistantMarkdownView(markdown: markdown, isStreaming: false)
+                    .environment(\.dynamicTypeSize, state.dynamicTypeSize)
+                    .preferredColorScheme(state.colorScheme)
+                    .frame(width: 361)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(16)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            }
+        }
+
+        let markdown = """
+        | 指标 | 说明 | 链接 |
+        | --- | --- | --- |
+        | **延时** | `p95` 与 *主线程* 帧预算对照说明文字 | [详情](https://example.com/perf) |
+        | **渲染** | 原生 UIKit 网格线与动态主题配色校验 | [指南](https://example.com/guide) |
+        """
+        let state = StyleState()
+        let (host, window) = try makeHostedWindow(StyleFixture(state: state, markdown: markdown))
+        defer { HostedFixture(host: host, window: window).tearDown() }
+        await settleLiveTable(in: host)
+
+        let initialScroll = try XCTUnwrap(scrollView(in: host.view))
+        let initialHeight = initialScroll.frame.height
+        XCTAssertGreaterThan(initialHeight, 40)
+
+        // Switch to Dark Mode + larger Dynamic Type
+        state.colorScheme = .dark
+        state.dynamicTypeSize = .accessibility2
+        await settleLiveTable(in: host)
+
+        let updatedScroll = try XCTUnwrap(scrollView(in: host.view))
+        XCTAssertTrue(initialScroll === updatedScroll, "主题与字号变化应复用原 UIKit 表格容器")
+        XCTAssertGreaterThanOrEqual(updatedScroll.frame.height, initialHeight)
+
+        // Compare against fresh dark + accessibility2 table
+        let expectedState = StyleState()
+        expectedState.colorScheme = .dark
+        expectedState.dynamicTypeSize = .accessibility2
+        let (expectedHost, expectedWindow) = try makeHostedWindow(StyleFixture(state: expectedState, markdown: markdown))
+        defer { HostedFixture(host: expectedHost, window: expectedWindow).tearDown() }
+        await settleLiveTable(in: expectedHost)
+        let expectedScroll = try XCTUnwrap(scrollView(in: expectedHost.view))
+        XCTAssertEqual(updatedScroll.frame.height, expectedScroll.frame.height, accuracy: 1.0)
+        XCTAssertEqual(updatedScroll.contentSize.width, expectedScroll.contentSize.width, accuracy: 1.0)
+    }
+
+    func testIncrementalBlockParserMatchesFullParseAcrossTableGrowthAndTermination() {
+        let steps: [String] = [
+            "前导段落。\n\n| 列A | 列B |\n| --- | --- |\n",
+            "前导段落。\n\n| 列A | 列B |\n| --- | --- |\n| 1 | 半截",
+            "前导段落。\n\n| 列A | 列B |\n| --- | --- |\n| 1 | 完整行 |\n",
+            "前导段落。\n\n| 列A | 列B |\n| --- | --- |\n| 1 | 完整行 |\n| 2 | 第二行 |\n",
+            "前导段落。\n\n| 列A | 列B |\n| --- | --- |\n| 1 | 完整行 |\n| 2 | 第二行 |\n\n表格结束后的新正文。\n",
+            "前导段落。\n\n| 列A | 列B |\n| --- | --- |\n| 1 | 完整行 |\n| 2 | 第二行 |\n\n表格结束后的新正文。\n\n| 二表A | 二表B |\n| --- | --- |\n| x | y |\n"
+        ]
+        for includePartial in [false, true] {
+            let incremental = ChatStreamingMarkdownBlockParserTestSupport.incrementalBlocksSequence(
+                steps: steps,
+                includeTrailingPartialTableRow: includePartial
+            )
+            for (idx, step) in steps.enumerated() {
+                let full = ChatStreamingMarkdownBlockParser.blocks(
+                    in: step,
+                    includeTrailingPartialTableRow: includePartial
+                )
+                XCTAssertEqual(
+                    incremental[idx],
+                    full,
+                    "增量分块解析第 \(idx) 步 (includePartial=\(includePartial)) 必须与全量解析完全一致"
+                )
+            }
+        }
     }
 
 }

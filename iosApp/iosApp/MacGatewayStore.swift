@@ -405,6 +405,7 @@ final class MacGatewayStore {
     )
     /// Wave 1 Amber Drop inbox items & online device capabilities snapshot.
     var relayInboxItems: [IOSRelayItemMetadata] = []
+    private var relayRefreshGeneration: UInt64 = 0
     var isRefreshingRelay: Bool = false
     var relayError: String? = nil
     var pairedDevicesCapabilities: [IOSPairedDeviceCapabilitiesSnapshot] = []
@@ -1867,18 +1868,37 @@ final class MacGatewayStore {
         }
     }
 
-    func refreshRelayInbox(targetSelf: Bool = true) async {
-        guard !Task.isCancelled, let client, !isRefreshingRelay else { return }
+    func refreshRelayInbox(targetSelf: Bool = true, force: Bool = false) async {
+        guard !Task.isCancelled, let client else { return }
+        guard targetSelf else {
+            _ = await loadRelayInbox(targetSelf: false)
+            return
+        }
+        await CrossDeviceRefreshSingleFlight.shared.runVoid(.relayInbox, for: self, force: force) { [weak self] in
+            guard let self, self.client === client else { return false }
+            return await self.loadRelayInbox(targetSelf: true)
+        }
+    }
+
+    private func loadRelayInbox(targetSelf: Bool) async -> Bool {
+        guard !Task.isCancelled, let client else { return false }
+        relayRefreshGeneration &+= 1
+        let generation = relayRefreshGeneration
         isRefreshingRelay = true
-        defer { if self.client === client { isRefreshingRelay = false } }
+        defer {
+            if self.client === client, generation == relayRefreshGeneration { isRefreshingRelay = false }
+        }
         do {
             let list = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
-            guard !Task.isCancelled, self.client === client else { return }
+            guard !Task.isCancelled, self.client === client, generation == relayRefreshGeneration else { return false }
             relayInboxItems = list.items.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
             relayError = nil
+            return true
         } catch {
-            guard self.client === client, !forgetIfRevoked(error, for: client) else { return }
+            guard !Task.isCancelled, self.client === client, generation == relayRefreshGeneration,
+                  !forgetIfRevoked(error, for: client) else { return false }
             relayError = error.localizedDescription
+            return false
         }
     }
 

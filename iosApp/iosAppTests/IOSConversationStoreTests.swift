@@ -720,4 +720,53 @@ final class IOSConversationStoreTests: IOSConversationStoreTestCase {
         XCTAssertNotEqual(restarted.currentConversation?.id, olderID)
     }
 
+    func testAsyncAuxiliarySnapshotsPersistOffMainAndCoalesceRapidWrites() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IOSConversationStoreAsyncAux-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = IOSConversationStore(baseDirectory: directory, asyncAuxiliaryPersistence: true)
+        await store.bootstrap()
+        let convID = try XCTUnwrap(store.currentConversation?.id)
+        let key = String(describing: convID)
+        let previewsURL = directory.appendingPathComponent("list-previews.json")
+        let iconsURL = directory.appendingPathComponent("list-icons.json")
+        let latestImageURL = directory.appendingPathComponent("latest-image-gen-v1.json")
+
+        // Rapid burst writes should be debounced off the main thread (not synchronously written immediately).
+        store.setListPreview(id: convID, preview: "第一版预览")
+        store.setListPreview(id: convID, preview: "最终版预览")
+        store.setListIconKey(id: convID, key: "sparkles")
+        store.setListIconKey(id: convID, key: "bolt")
+        let resumeCtx = ChatImageGenerationResumeContext(
+            id: "img-1",
+            conversationID: convID.toHexDashString(),
+            messageID: "msg-1",
+            toolCallID: "tc-1",
+            prompt: "sunset",
+            state: .completed,
+            updatedAt: Date(timeIntervalSince1970: 1_765_000_000)
+        )
+        store.commitImageGenerationProjectionScan(
+            latest: resumeCtx,
+            scannedVersions: [convID.toHexDashString(): 1_765_000_000_000]
+        )
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: previewsURL.path), "Debounced preview write must not block main thread synchronously")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: iconsURL.path), "Debounced icon write must not block main thread synchronously")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: latestImageURL.path), "Debounced image projection write must not block main thread synchronously")
+
+        await store.flushAuxiliarySnapshots()
+
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: previewsURL)), [key: "最终版预览"])
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: iconsURL)), [key: "bolt"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: latestImageURL.path))
+
+        // Background flush persists latest pending state immediately without waiting for debounce delay.
+        store.setListPreview(id: convID, preview: "切后台前预览")
+        store.flushPendingAuxiliaryWritesSync()
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(contentsOf: previewsURL)), [key: "切后台前预览"])
+    }
+
 }

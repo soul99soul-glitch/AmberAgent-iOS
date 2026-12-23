@@ -343,7 +343,10 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
     private var observesChatGenerationActive: Bool {
         contentIdentity.cachedParts.contains { part in
             if part is UIMessagePart.MiniApp { return true }
-            return (part as? UIMessagePart.Tool)?.toolName == "generate_image"
+            if let tool = part as? UIMessagePart.Tool {
+                return NativeTimelineToolFactsCache.facts(for: tool).isGenerateImage
+            }
+            return false
         }
     }
 
@@ -357,7 +360,7 @@ private struct MessageBubbleEquatableContent: View, @MainActor Equatable {
             lhs.mailboxPixelNickname == rhs.mailboxPixelNickname &&
             lhs.voiceCallCard == rhs.voiceCallCard &&
             lhs.crossDeviceCard == rhs.crossDeviceCard &&
-            lhs.contentIdentity.matches(rhs.message) &&
+            lhs.contentIdentity.matches(rhs.message, trustingMetadataEpoch: true) &&
             lhs.isAssistantContinuation == rhs.isAssistantContinuation &&
             lhs.variantInfo == rhs.variantInfo &&
             lhs.displaySignature == rhs.displaySignature &&
@@ -724,22 +727,25 @@ private struct MessageBubbleStatefulContent: View {
         cachedParts.contains { part in
             if part is UIMessagePart.Text || part is UIMessagePart.Reasoning { return false }
             if let tool = part as? UIMessagePart.Tool {
-                return ChatTaskStreamGrouping.isMediaBearing(tool)
+                return NativeTimelineToolFactsCache.facts(for: tool).isMediaBearing
             }
             return true
         }
     }
 
     private func isAwaitingSegmentedFirstBlock(messageHexID: String) -> Bool {
-        let isLiveStream = isGenerating && isLastMessage
         guard !isUser,
+              isLastMessage,
               liveMarkdownRenderingEnabled,
               IOSChatRenderPreferences.shared.isSegmentedReplyDelivery,
               !hasNonTextVisibleAssistantParts else {
             return false
         }
+        let isLiveStream = isGenerating && isLastMessage
         let isActiveSegmentedTurn = isLiveStream
-            || (isLastMessage && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID) && hasVisibleAssistantContent)
+            || (hasEverStreamed
+                && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID)
+                && hasVisibleAssistantContent)
         guard isActiveSegmentedTurn else {
             return false
         }
@@ -753,7 +759,9 @@ private struct MessageBubbleStatefulContent: View {
         streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact],
         awaitingSegmentedFirstBlock: Bool
     ) {
-        let hasMediaTurnTools = assistantTurn?.progress?.tools.contains(where: ChatTaskStreamGrouping.isMediaBearing) == true
+        let hasMediaTurnTools = assistantTurn?.progress?.tools.contains {
+            NativeTimelineToolFactsCache.facts(for: $0).isMediaBearing
+        } == true
         let hasOuterMediaOrNonTextParts = hasNonTextVisibleAssistantParts || hasMediaTurnTools || automationScreenshotGroup != nil
         let shouldInvalidate = outerLayoutTracker.shouldMarkRowDirty(
             messageID: messageHexID,
@@ -797,8 +805,9 @@ private struct MessageBubbleStatefulContent: View {
     }
 
     var body: some View {
-        let messageHexID = ChatMessageProjector.messageId(for: message)
-        let isSubAgentResult = ChatMessageProjector.isSubAgentResult(message)
+        let messageHexID = contentIdentity.messageId
+        let isSubAgentResult = contentIdentity.hasNonNilTopLevelTextMetadata
+            && ChatMessageProjector.isSubAgentResult(message)
         let isLiveStream = isGenerating && isLastMessage
         let streamingFrontendArtifacts = computeStreamingFrontendArtifacts(
             isLiveStream: isLiveStream,
@@ -893,13 +902,20 @@ private struct MessageBubbleStatefulContent: View {
                     && hasEverStreamed
                     && frozenMarkdownSnapshot == nil
                     && !ChatLiveEntranceRegistry.hasRevealed(headerEntranceKey)
-                let animateSegmentedHeader = isSegmented
-                    && (isLiveStream
-                        || (isLastMessage && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID))
-                        || needsDeferredSegmentedHeaderEntrance)
-                let headerReady = !needsDeferredSegmentedHeaderEntrance
-                    || !hasVisibleAssistantText
-                    || ChatSegmentedBubbleReadiness.shared.isReady(messageID: messageHexID)
+                let (animateSegmentedHeader, headerReady): (Bool, Bool) = {
+                    if !isGenerating && !isLastMessage && !needsDeferredSegmentedHeaderEntrance {
+                        // Finalized historical bubble: never subscribe to any readiness cell.
+                        return (false, true)
+                    }
+                    let animate = isSegmented
+                        && (isLiveStream
+                            || (isLastMessage && hasEverStreamed && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageHexID))
+                            || needsDeferredSegmentedHeaderEntrance)
+                    let ready = !needsDeferredSegmentedHeaderEntrance
+                        || !hasVisibleAssistantText
+                        || ChatSegmentedBubbleReadiness.shared.isReady(messageID: messageHexID)
+                    return (animate, ready)
+                }()
                 let headerPresentation = MessageBubbleView.assistantHeaderPresentation(
                     isAssistantContinuation: isAssistantContinuation,
                     hasMultipleVariants: variantInfo?.hasMultipleVariants == true,
@@ -970,7 +986,7 @@ private struct MessageBubbleStatefulContent: View {
             )
         }
         .environment(\.markdownLayoutInvalidationID, messageHexID)
-        .environment(\.chatArtifactMessageID, hasArtifactPinAction ? ChatMessageProjector.messageId(for: message) : nil)
+        .environment(\.chatArtifactMessageID, hasArtifactPinAction ? messageHexID : nil)
         .environment(\.swiftStreamingMarkdownCodeCopyHitOutset, 13)
         .environment(
             \.swiftStreamingMarkdownCodeBlockHeaderAccessory,
@@ -1238,13 +1254,9 @@ private struct MessageBubbleStatefulContent: View {
 
     private func displayText(for part: UIMessagePart.Text, at index: Int) -> String {
         if let projected = displayTexts[index] { return projected }
-        // Preview/unprojected callers may render ordinary prose, but never decode or expose an envelope.
-        let text = IosMailboxMessageBridge.shared.displayText(part: part)
-        if IOSSubAgentOutputProjection.isKnownSubAgentResultEnvelope(text)
-            || IosToolOutputJsonBridge.shared.metadataString(part: part, key: "kind") == "FINAL_ANSWER" {
-            return ""
-        }
-        return text
+        return IOSSubAgentOutputProjection.unpreparedDisplayText(
+            part, role: message.role, skipMetadataBridge: part.metadata == nil
+        )
     }
 
     @ViewBuilder
@@ -1360,11 +1372,7 @@ private struct MessageBubbleStatefulContent: View {
                         )
                         .environment(\.chatBubbleOwnsInitialTextFade, ownsInitialTextFade)
                         .environment(\.chatSegmentedCardEntranceKey, entranceLive ? entranceKey : nil)
-                        .transformEnvironment(\.chatStreamingTailCoordinator) { coordinator in
-                            if usesMultiBubbleLayout {
-                                coordinator = nil
-                            }
-                        }
+                        .modifier(ChatMultiBubbleTailCoordinatorModifier(disablesCoordinator: usesMultiBubbleLayout))
                     }
                 }
             }
@@ -1376,9 +1384,21 @@ private struct MessageBubbleStatefulContent: View {
         isLiveStream: Bool,
         streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> some View {
-        let messageID = ChatMessageProjector.messageId(for: message)
-        let currentTools = cachedParts.compactMap { $0 as? UIMessagePart.Tool } +
-            (assistantTurn?.progress?.tools ?? [])
+        let messageID = contentIdentity.messageId
+        let currentTools: [UIMessagePart.Tool] = {
+            var tools = cachedParts.compactMap { $0 as? UIMessagePart.Tool }
+            if let turnTools = assistantTurn?.progress?.tools, !turnTools.isEmpty {
+                if tools.isEmpty {
+                    tools = turnTools
+                } else if turnTools.count != tools.count || turnTools.last !== tools.last {
+                    var seen = Set(tools.map(ObjectIdentifier.init))
+                    for tool in turnTools where seen.insert(ObjectIdentifier(tool)).inserted {
+                        tools.append(tool)
+                    }
+                }
+            }
+            return tools
+        }()
         let _ = taskStepCache.prepare(
             tools: currentTools,
             languageKey: "\(appLanguage)|\(locale.identifier)"
@@ -1388,8 +1408,16 @@ private struct MessageBubbleStatefulContent: View {
             messageID: messageID,
             isGeneratingTail: isLiveStream,
             stepCache: taskStepCache,
-            usesTurnProgress: true
+            usesTurnProgress: true,
+            cachedParts: cachedParts
         )
+        let firstMediaSegmentID: String? = segments.first(where: {
+            switch $0 {
+            case .taskGroup(let s): !s.mediaBearingTools.isEmpty
+            case .groupedTools(_, let tools): !tools.isEmpty
+            default: false
+            }
+        })?.id
         ForEach(segments) { segment in
             switch segment {
             case .text(_, let partIndex, let textPart):
@@ -1425,25 +1453,13 @@ private struct MessageBubbleStatefulContent: View {
                 toolSegmentMediaViews(
                     tools: taskSegment.mediaBearingTools,
                     segmentID: taskSegment.id,
-                    isFirstMediaSegment: segments.firstIndex(where: {
-                        switch $0 {
-                        case .taskGroup(let s): !s.mediaBearingTools.isEmpty
-                        case .groupedTools(_, let tools): !tools.isEmpty
-                        default: false
-                        }
-                    }).map { segments[$0].id == segment.id } ?? false
+                    isFirstMediaSegment: firstMediaSegmentID == segment.id
                 )
             case .groupedTools(let segID, let mediaBearingTools):
                 toolSegmentMediaViews(
                     tools: mediaBearingTools,
                     segmentID: segID,
-                    isFirstMediaSegment: segments.firstIndex(where: {
-                        switch $0 {
-                        case .taskGroup(let s): !s.mediaBearingTools.isEmpty
-                        case .groupedTools(_, let tools): !tools.isEmpty
-                        default: false
-                        }
-                    }).map { segments[$0].id == segment.id } ?? false
+                    isFirstMediaSegment: firstMediaSegmentID == segment.id
                 )
             case .imageGallery(_, let startIndex, let images):
                 ChatMediaGallery(items: images.enumerated().map { offset, image in
@@ -1483,9 +1499,9 @@ private struct MessageBubbleStatefulContent: View {
         segmentID: String,
         isFirstMediaSegment: Bool
     ) -> some View {
-        let messageID = ChatMessageProjector.messageId(for: message)
+        let messageID = contentIdentity.messageId
         let nonAutomationTools = tools.filter {
-            !ChatAutomationScreenshotGrouping.isAutomationScreenshotTool($0, allowDiskLookup: false)
+            !NativeTimelineToolFactsCache.facts(for: $0).isAutomationScreenshotTool
         }
         if let batch = automationScreenshotGroup {
             if isFirstMediaSegment {
@@ -1893,8 +1909,8 @@ private struct MessageBubbleStatefulContent: View {
         streamingFrontendArtifacts: [Int: IOSStreamingFrontendArtifact]
     ) -> String {
         if let tool = part as? UIMessagePart.Tool {
-            let imageCount = tool.output.compactMap { $0 as? UIMessagePart.Image }.count
-            return "tool:\(tool.toolCallId):\(tool.output.isEmpty):\(imageCount)"
+            let toolFacts = NativeTimelineToolFactsCache.facts(for: tool)
+            return "tool:\(toolFacts.toolCallId):\(toolFacts.outputIsEmpty):\(toolFacts.directImageCount)"
         }
         if let miniApp = part as? UIMessagePart.MiniApp {
             return "mini_app:\(miniApp.appId):\(miniApp.version):\(miniApp.htmlHash ?? "")"
@@ -1985,6 +2001,17 @@ private enum WorkspaceSaveAlert: Identifiable {
         case .failed(let message):
             message
         }
+    }
+}
+
+/// Avoids `.transformEnvironment` closure allocation (which dirties all descendant
+/// Markdown blocks on every delta) by publishing an Equatable `ChatStreamingTailCoordinator?`.
+private struct ChatMultiBubbleTailCoordinatorModifier: ViewModifier {
+    let disablesCoordinator: Bool
+    @Environment(\.chatStreamingTailCoordinator) private var coordinator
+
+    func body(content: Content) -> some View {
+        content.environment(\.chatStreamingTailCoordinator, disablesCoordinator ? nil : coordinator)
     }
 }
 

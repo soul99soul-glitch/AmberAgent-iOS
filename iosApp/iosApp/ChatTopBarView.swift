@@ -37,7 +37,7 @@ enum ChatTopBarPanel: Equatable {
     }
 }
 
-struct ChatTopBarView: View {
+struct ChatTopBarView<Dialogue: View>: View {
     let presentation: ChatIslandPresentation
     let conversationID: String?
     let hasMessages: Bool
@@ -120,7 +120,7 @@ struct ChatTopBarView: View {
     var onDismissWhisper: (ChatTopBarWhisperCandidate) -> Void = { _ in }
     var onOpenOffscreenArtifact: (ChatTopBarOffscreenArtifact) -> Void = { _ in }
 
-    var dialogue: AnyView? = nil
+    var dialogue: Dialogue? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
@@ -135,6 +135,7 @@ struct ChatTopBarView: View {
     @State private var noticeRowsHeight: CGFloat?
     @State private var avatarDragExceededSlop = false
     @State private var isAvatarPressed = false
+    @State private var chromeWidth: CGFloat = 0
 
     private var arrivalInput: ChatTopBarArrivalState.Input {
         .init(conversationID: conversationID,
@@ -356,10 +357,11 @@ struct ChatTopBarView: View {
                     onExportConversation: onExportConversation
                 )
                 .onGeometryChange(for: CGRect.self) {
+                    [isOpen = panel != nil, isCovered = isUnderlyingSheetPresented || isModalSheetPresented] proxy in
                     ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
-                        $0.frame(in: .global),
-                        isPanelOpen: panel != nil,
-                        isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented
+                        proxy.frame(in: .global),
+                        isPanelOpen: isOpen,
+                        isModalSheetPresented: isCovered
                     )
                 } action: { rect in
                     guard !dockState.isHidden, !rect.isNull else { return }
@@ -371,83 +373,87 @@ struct ChatTopBarView: View {
     }
 
     private func chrome(includesToolbar: Bool) -> some View {
-        GeometryReader { geometry in
-            let width = max(0, geometry.size.width - 2 * ChatTopBarLayout.horizontalInset)
-            ZStack(alignment: .top) {
-                if includesToolbar {
-                    toolbarButtons
-                }
-                island(maxWidth: ChatTopBarLayout.availableIslandWidth(in: width))
-                    .padding(.top, ChatTopBarLayout.islandTopOffset)
-                    .onGeometryChange(for: CGRect.self) {
-                        ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
-                            $0.frame(in: .global),
-                            isPanelOpen: panel != nil,
-                            isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented
-                        )
-                    } action: { rect in
-                        guard !rect.isNull else { return }
-                        tapRegions.island = rect
-                    }
+        let width = chromeWidth > 0
+            ? max(0, chromeWidth - 2 * ChatTopBarLayout.horizontalInset)
+            : ChatTopBarLayout.islandMaxWidth * 1.06 + 2 * ChatTopBarLayout.islandSideGutter
+        let panelWidthBudget = max(0, width - (44 - ChatTopBarLayout.toolbarButtonDiameter))
+        return ZStack(alignment: .top) {
+            if includesToolbar {
+                toolbarButtons
             }
-            .frame(width: width, height: ChatTopBarLayout.controlsHeight, alignment: .top)
-            .overlay(alignment: .topTrailing) {
-                if panel == .shelf || panel == .notices {
-                    panelChrome(dockPanel)
-                        .frame(width: min(340, width - (44 - ChatTopBarLayout.toolbarButtonDiameter)))
-                        .frame(height: shelfHeight, alignment: .top)
-                        .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
-                        .padding(.top, ChatTopBarLayout.controlsHeight + 8)
-                        .transition(panelTransition(anchor: .topTrailing))
-                } else if let panel, panel.dockSignalID != nil {
-                    let maxCardWidth: CGFloat = if case .approval = panel { 344 } else { 316 }
-                    panelChrome(contextualFloatingPanel)
-                        .frame(width: min(maxCardWidth, width - (44 - ChatTopBarLayout.toolbarButtonDiameter)))
-                        .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
-                        .padding(.top, ChatTopBarLayout.controlsHeight + 8)
-                        .transition(panelTransition(anchor: .topTrailing))
-                } else if panel == .shelfCollapsed {
-                    ChatArtifactShelfStrip(
-                        title: locatedArtifactTitle,
-                        onExpand: { panel = .shelf }, onClose: { panel = nil }
+            island(maxWidth: ChatTopBarLayout.availableIslandWidth(in: width))
+                .padding(.top, ChatTopBarLayout.islandTopOffset)
+                .onGeometryChange(for: CGRect.self) {
+                    [isOpen = panel != nil, isCovered = isUnderlyingSheetPresented || isModalSheetPresented] proxy in
+                    ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
+                        proxy.frame(in: .global),
+                        isPanelOpen: isOpen,
+                        isModalSheetPresented: isCovered
                     )
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        onShelfStripHeightChange(height)
-                    }
-                    .onDisappear { onShelfStripHeightChange(0) }
-                    .frame(width: min(340, width - (44 - ChatTopBarLayout.toolbarButtonDiameter)))
-                    .onGeometryChange(for: CGRect.self) {
-                        ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
-                            $0.frame(in: .global),
-                            isPanelOpen: panel != nil,
-                            isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented
-                        )
-                    } action: { rect in
-                        guard !rect.isNull else { return }
-                        tapRegions.panel = rect
-                    }
+                } action: { rect in
+                    guard !rect.isNull else { return }
+                    tapRegions.island = rect
+                }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: ChatTopBarLayout.controlsHeight, alignment: .top)
+        .overlay(alignment: .topTrailing) {
+            if panel == .shelf || panel == .notices {
+                panelChrome(dockPanel)
+                    .frame(width: min(340, panelWidthBudget))
+                    .frame(height: shelfHeight, alignment: .top)
                     .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
                     .padding(.top, ChatTopBarLayout.controlsHeight + 8)
-                    .transition(.opacity)
+                    .transition(panelTransition(anchor: .topTrailing))
+            } else if let panel, panel.dockSignalID != nil {
+                let maxCardWidth: CGFloat = if case .approval = panel { 344 } else { 316 }
+                panelChrome(contextualFloatingPanel)
+                    .frame(width: min(maxCardWidth, panelWidthBudget))
+                    .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
+                    .padding(.top, ChatTopBarLayout.controlsHeight + 8)
+                    .transition(panelTransition(anchor: .topTrailing))
+            } else if panel == .shelfCollapsed {
+                ChatArtifactShelfStrip(
+                    title: locatedArtifactTitle,
+                    onExpand: { panel = .shelf }, onClose: { panel = nil }
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    onShelfStripHeightChange(height)
                 }
-            }
-            .overlay(alignment: .top) {
-                if panel == .recap {
-                    // 与停靠位面板同一套外观；左右与两侧按钮外缘对齐，从岛下方展开。
-                    panelChrome(recapPanel)
-                        .frame(width: width - (44 - ChatTopBarLayout.toolbarButtonDiameter))
-                        .frame(height: shelfHeight, alignment: .top)
-                        .padding(.top, ChatTopBarLayout.controlsHeight + 8)
-                        .transition(panelTransition(anchor: .top))
+                .onDisappear { onShelfStripHeightChange(0) }
+                .frame(width: min(340, panelWidthBudget))
+                .onGeometryChange(for: CGRect.self) {
+                    [isOpen = panel != nil, isCovered = isUnderlyingSheetPresented || isModalSheetPresented] proxy in
+                    ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
+                        proxy.frame(in: .global),
+                        isPanelOpen: isOpen,
+                        isModalSheetPresented: isCovered
+                    )
+                } action: { rect in
+                    guard !rect.isNull else { return }
+                    tapRegions.panel = rect
                 }
+                .padding(.trailing, (44 - ChatTopBarLayout.toolbarButtonDiameter) / 2)
+                .padding(.top, ChatTopBarLayout.controlsHeight + 8)
+                .transition(.opacity)
             }
-            .padding(.horizontal, ChatTopBarLayout.horizontalInset)
         }
-    }
-
-    static func shouldTriggerHorizontalBotSwipe(dx: CGFloat, dy: CGFloat, threshold: CGFloat = 32) -> Int? {
-        guard abs(dx) >= threshold, abs(dx) > abs(dy) else { return nil }
-        return dx < 0 ? 1 : -1
+        .overlay(alignment: .top) {
+            if panel == .recap {
+                // 与停靠位面板同一套外观；左右与两侧按钮外缘对齐，从岛下方展开。
+                panelChrome(recapPanel)
+                    .frame(width: panelWidthBudget)
+                    .frame(height: shelfHeight, alignment: .top)
+                    .padding(.top, ChatTopBarLayout.controlsHeight + 8)
+                    .transition(panelTransition(anchor: .top))
+            }
+        }
+        .padding(.horizontal, ChatTopBarLayout.horizontalInset)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { measuredWidth in
+            if abs(chromeWidth - measuredWidth) > 0.5 {
+                chromeWidth = measuredWidth
+            }
+        }
     }
 
     private func island(maxWidth: CGFloat) -> some View {
@@ -519,7 +525,7 @@ struct ChatTopBarView: View {
                                             let exceeded = avatarDragExceededSlop
                                             avatarDragExceededSlop = false
                                             isAvatarPressed = false
-                                            if let delta = Self.shouldTriggerHorizontalBotSwipe(
+                                            if let delta = ChatTopBarView<AnyView>.shouldTriggerHorizontalBotSwipe(
                                                 dx: value.translation.width,
                                                 dy: value.translation.height
                                             ) {
@@ -994,10 +1000,11 @@ struct ChatTopBarView: View {
             // Blank panel space must not activate the timeline underneath.
             .onTapGesture { }
             .onGeometryChange(for: CGRect.self) {
+                [isOpen = panel != nil, isCovered = isUnderlyingSheetPresented || isModalSheetPresented] proxy in
                 ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
-                    $0.frame(in: .global),
-                    isPanelOpen: panel != nil,
-                    isModalSheetPresented: isUnderlyingSheetPresented || isModalSheetPresented
+                    proxy.frame(in: .global),
+                    isPanelOpen: isOpen,
+                    isModalSheetPresented: isCovered
                 )
             } action: { rect in
                 guard !rect.isNull else { return }
@@ -1141,6 +1148,171 @@ struct ChatTopBarView: View {
     }
 }
 
+extension ChatTopBarView where Dialogue == AnyView {
+    static func shouldTriggerHorizontalBotSwipe(dx: CGFloat, dy: CGFloat, threshold: CGFloat = 32) -> Int? {
+        guard abs(dx) >= threshold, abs(dx) > abs(dy) else { return nil }
+        return dx < 0 ? 1 : -1
+    }
+
+    /// Default compatibility initializer when callers omit `dialogue:` (infers `Dialogue == AnyView`).
+    init(
+        presentation: ChatIslandPresentation,
+        conversationID: String?,
+        hasMessages: Bool,
+        isGenerating: Bool,
+        notices: [ConversationActivityNotice],
+        shelfHeight: CGFloat,
+        onBack: @escaping () -> Void,
+        onIslandTap: @escaping (ChatIslandPresentation) -> Void,
+        onCancel: @escaping () -> Void,
+        onOpenConversation: @escaping (String) async -> Bool,
+        onDismiss: @escaping (String) -> Void,
+        onNewConversation: @escaping () -> Void,
+        loadPreview: @escaping (String) async -> String?,
+        previewRevision: @escaping (String) -> String?,
+        artifacts: ConversationArtifactIndex = ConversationArtifactIndex(images: [], files: [], webPages: []),
+        artifactShelfState: ChatArtifactShelfBox? = nil,
+        onArtifactShelfVisibilityChanged: @escaping (Bool) -> Void = { _ in },
+        backSystemImage: String = "chevron.left",
+        backAccessibilityLabel: String = "返回",
+        showsBackButton: Bool = true,
+        snippets: [IOSPinnedSnippet] = [],
+        adoptedVersions: [String: String] = [:],
+        conversationTitle: String = "对话成果",
+        onExportConversation: @escaping (IOSConversationExportFormat) -> Void = { _ in },
+        onLocateSnippet: @escaping (IOSPinnedSnippet) -> Bool = { _ in false },
+        onUnpinSnippet: @escaping (String) -> Void = { _ in },
+        onAdoptVersion: @escaping (String, String) -> Void = { _, _ in },
+        onContinueArtifact: @escaping (ChatArtifactContinuation) async -> Bool = { _ in false },
+        generativeUiSetting: GenerativeUiSetting? = nil,
+        onOpenMiniApp: @escaping (String) -> Void = { _ in },
+        artifactArrival: ChatArtifactArrival? = nil,
+        onLocateArtifact: @escaping (ConversationArtifactIndex.Source) -> Bool = { _ in false },
+        dismissShelfRevision: Int = 0,
+        onShelfStripHeightChange: @escaping (CGFloat) -> Void = { _ in },
+        tapRegions: ChatDockTapRegions = ChatDockTapRegions(),
+        recapEligible: Bool = false,
+        recap: ConversationRecap? = nil,
+        recapLoading: Bool = false,
+        recapFailure: String? = nil,
+        recapStale: Bool = false,
+        onOpenRecap: @escaping () -> Void = {},
+        onRefreshRecap: @escaping () -> Void = {},
+        onLocateRecapNode: @escaping (ConversationRecap.Node) -> Bool = { _ in false },
+        onRecapNextStep: @escaping (String) -> Bool = { _ in false },
+        backgroundRunningCount: Int = 0,
+        isModalSheetPresented: Bool = false,
+        hasUnreadOtherBots: Bool = false,
+        activeSpecialistBot: SpecialistBot? = nil,
+        botSlotCount: Int = 1,
+        activeBotSlotIndex: Int = 0,
+        onSwipeBot: ((Int) -> Void)? = nil,
+        personaAvatarState: AmberPersonaAvatarRuntimeState? = nil,
+        personaAvatarContext: ChatTopBarPersonaAvatarContext? = nil,
+        onAvatarTap: (() -> Void)? = nil,
+        onAvatarFrameChange: ((CGRect) -> Void)? = nil,
+        dynamicDockContext: ChatTopBarDynamicDockContext? = nil,
+        dynamicDockSignals: ChatTopBarDockSignals? = nil,
+        dismissedDockIDs: Set<String> = [],
+        onDismissDynamicDock: @escaping (String) -> Void = { _ in },
+        onTriggerEmergencyStop: @escaping () -> Void = {},
+        onTriggerFallbackRetry: @escaping () -> Void = {},
+        onFocusLocalAskUser: @escaping () -> Void = {},
+        onAcceptContinuity: @escaping (ChatTopBarContinuityCandidate) -> Void = { _ in },
+        onOpenRemoteScreenPeek: @escaping (String?) -> Void = { _ in },
+        onImportScreenshotDewdrop: @escaping () -> Void = {},
+        onApplyDewdropAction: @escaping (ChatTopBarDewdropCardContent, Bool) -> Void = { _, _ in },
+        onDewdropUnavailable: @escaping (String) -> Void = { _ in },
+        onAfterglowExtractTodos: @escaping (ChatTopBarAfterglowCandidate) -> Void = { _ in },
+        onAfterglowSaveMemory: @escaping (ChatTopBarAfterglowCandidate) -> Void = { _ in },
+        onExpandWhisperToChat: @escaping (ChatTopBarWhisperCandidate) -> Void = { _ in },
+        onAddWhisperToTodo: @escaping (ChatTopBarWhisperCandidate) -> Void = { _ in },
+        onDismissWhisper: @escaping (ChatTopBarWhisperCandidate) -> Void = { _ in },
+        onOpenOffscreenArtifact: @escaping (ChatTopBarOffscreenArtifact) -> Void = { _ in },
+        panel: ChatTopBarPanel? = nil,
+        arrivalState: ChatTopBarArrivalState = ChatTopBarArrivalState()
+    ) {
+        self.init(
+            presentation: presentation,
+            conversationID: conversationID,
+            hasMessages: hasMessages,
+            isGenerating: isGenerating,
+            notices: notices,
+            shelfHeight: shelfHeight,
+            onBack: onBack,
+            onIslandTap: onIslandTap,
+            onCancel: onCancel,
+            onOpenConversation: onOpenConversation,
+            onDismiss: onDismiss,
+            onNewConversation: onNewConversation,
+            loadPreview: loadPreview,
+            previewRevision: previewRevision,
+            artifacts: artifacts,
+            artifactShelfState: artifactShelfState,
+            onArtifactShelfVisibilityChanged: onArtifactShelfVisibilityChanged,
+            backSystemImage: backSystemImage,
+            backAccessibilityLabel: backAccessibilityLabel,
+            showsBackButton: showsBackButton,
+            snippets: snippets,
+            adoptedVersions: adoptedVersions,
+            conversationTitle: conversationTitle,
+            onExportConversation: onExportConversation,
+            onLocateSnippet: onLocateSnippet,
+            onUnpinSnippet: onUnpinSnippet,
+            onAdoptVersion: onAdoptVersion,
+            onContinueArtifact: onContinueArtifact,
+            generativeUiSetting: generativeUiSetting,
+            onOpenMiniApp: onOpenMiniApp,
+            artifactArrival: artifactArrival,
+            onLocateArtifact: onLocateArtifact,
+            dismissShelfRevision: dismissShelfRevision,
+            onShelfStripHeightChange: onShelfStripHeightChange,
+            tapRegions: tapRegions,
+            recapEligible: recapEligible,
+            recap: recap,
+            recapLoading: recapLoading,
+            recapFailure: recapFailure,
+            recapStale: recapStale,
+            onOpenRecap: onOpenRecap,
+            onRefreshRecap: onRefreshRecap,
+            onLocateRecapNode: onLocateRecapNode,
+            onRecapNextStep: onRecapNextStep,
+            backgroundRunningCount: backgroundRunningCount,
+            isModalSheetPresented: isModalSheetPresented,
+            hasUnreadOtherBots: hasUnreadOtherBots,
+            activeSpecialistBot: activeSpecialistBot,
+            botSlotCount: botSlotCount,
+            activeBotSlotIndex: activeBotSlotIndex,
+            onSwipeBot: onSwipeBot,
+            personaAvatarState: personaAvatarState,
+            personaAvatarContext: personaAvatarContext,
+            onAvatarTap: onAvatarTap,
+            onAvatarFrameChange: onAvatarFrameChange,
+            dynamicDockContext: dynamicDockContext,
+            dynamicDockSignals: dynamicDockSignals,
+            dismissedDockIDs: dismissedDockIDs,
+            onDismissDynamicDock: onDismissDynamicDock,
+            onTriggerEmergencyStop: onTriggerEmergencyStop,
+            onTriggerFallbackRetry: onTriggerFallbackRetry,
+            onFocusLocalAskUser: onFocusLocalAskUser,
+            onAcceptContinuity: onAcceptContinuity,
+            onOpenRemoteScreenPeek: onOpenRemoteScreenPeek,
+            onImportScreenshotDewdrop: onImportScreenshotDewdrop,
+            onApplyDewdropAction: onApplyDewdropAction,
+            onDewdropUnavailable: onDewdropUnavailable,
+            onAfterglowExtractTodos: onAfterglowExtractTodos,
+            onAfterglowSaveMemory: onAfterglowSaveMemory,
+            onExpandWhisperToChat: onExpandWhisperToChat,
+            onAddWhisperToTodo: onAddWhisperToTodo,
+            onDismissWhisper: onDismissWhisper,
+            onOpenOffscreenArtifact: onOpenOffscreenArtifact,
+            dialogue: nil,
+            panel: panel,
+            arrivalState: arrivalState
+        )
+    }
+}
+
 extension ConversationActivityNotice.Kind {
     var statusTitle: String {
         switch self {
@@ -1239,10 +1411,11 @@ private struct ChatTopBarTrailingDockLeaf: View {
             onExportConversation: onExportConversation
         )
         .onGeometryChange(for: CGRect.self) {
+            [isOpen = panel != nil, isCovered = isModalSheetPresented] proxy in
             ChatSheetDismissSmoothnessPolicy.effectiveGlobalTapFrame(
-                $0.frame(in: .global),
-                isPanelOpen: panel != nil,
-                isModalSheetPresented: isModalSheetPresented
+                proxy.frame(in: .global),
+                isPanelOpen: isOpen,
+                isModalSheetPresented: isCovered
             )
         } action: { rect in
             guard !state.isHidden, !rect.isNull else { return }

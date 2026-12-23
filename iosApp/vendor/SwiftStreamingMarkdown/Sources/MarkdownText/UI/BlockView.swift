@@ -36,8 +36,11 @@ struct BlockView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: config.blockSpacing) {
       ForEach(renderables) { renderable in
+        // Toggling entrance at completion must not reparent the mounted paragraph.
+        // The modifier itself reads isEnabled and stays inert for ordinary text.
         if animatesSegmentedEntrance {
           SingleBlockView(renderable: renderable)
+            .equatable()
             .modifier(
               SegmentedBlockEntranceModifier(
                 isEnabled: segmentedBlockEntrance,
@@ -46,13 +49,14 @@ struct BlockView: View {
             )
         } else {
           SingleBlockView(renderable: renderable)
+            .equatable()
         }
       }
     }
   }
 }
 
-struct SingleBlockView: View {
+struct SingleBlockView: View, Equatable {
 
   @Environment(\.markdownConfig) var config: MarkdownRenderConfig
   @Environment(\.markdownUsesTextKit1ForAttachmentFreeText) var usesTextKit1ForAttachmentFreeText
@@ -63,6 +67,36 @@ struct SingleBlockView: View {
 
   init(renderable: MarkdownRenderable) {
     self.renderable = renderable
+  }
+
+  nonisolated static func == (lhs: SingleBlockView, rhs: SingleBlockView) -> Bool {
+    switch (lhs.renderable, rhs.renderable) {
+    case let (.paragraph(lid, lContent), .paragraph(rid, rContent)):
+      return lid == rid && (lContent === rContent || lContent == rContent)
+    case let (.coalescedText(lid, lContent), .coalescedText(rid, rContent)):
+      return lid == rid && (lContent === rContent || lContent == rContent)
+    case let (.heading(lid, lLevel, lContent), .heading(rid, rLevel, rContent)):
+      return lid == rid && lLevel == rLevel && (lContent === rContent || lContent == rContent)
+    case let (.table(lid, lHeaders, lRows, lRaw), .table(rid, rHeaders, rRows, rRaw)):
+      guard lid == rid, lRows.count == rRows.count, lHeaders.count == rHeaders.count,
+            lRaw == rRaw, lHeaders == rHeaders else {
+        return false
+      }
+      var rowIdx = lRows.count - 1
+      while rowIdx >= 0 {
+        let lRow = lRows[rowIdx]
+        let rRow = rRows[rowIdx]
+        guard lRow.count == rRow.count else { return false }
+        for col in 0..<lRow.count {
+          if lRow[col].isIdentical(to: rRow[col]) { continue }
+          if lRow[col] != rRow[col] { return false }
+        }
+        rowIdx -= 1
+      }
+      return true
+    default:
+      return lhs.renderable == rhs.renderable
+    }
   }
 
   var body: some View {
@@ -149,6 +183,7 @@ struct SingleBlockView: View {
         TableView(headings: headers,
                   rows: rows,
                   rawMarkdown: rawMarkdown)
+          .equatable()
       case .blockQuote(_, let item):
         BlockQuoteView(item: item)
       }

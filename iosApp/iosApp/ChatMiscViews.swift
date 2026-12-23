@@ -272,12 +272,20 @@ struct ChatReasoningCard: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(AmberTheme.foreground2)
             } else {
-                // Live ticking elapsed counter while the model is thinking.
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(titleText(elapsed: Int(max(0, context.date.timeIntervalSince(startedAt)))))
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(AmberTheme.foreground2)
-                }
+                // Live ticking elapsed counter driven by the shared 1Hz UIKit label
+                // (zero SwiftUI TimelineView / ViewGraph ticks per second).
+                AmberLiveElapsedLabel(
+                    textStyle: .footnote,
+                    weight: .medium,
+                    design: .default,
+                    monospacedDigits: true,
+                    color: AmberTheme.foreground2,
+                    isLive: true,
+                    compressesHorizontally: false,
+                    formatText: { date in
+                        titleText(elapsed: Int(max(0, date.timeIntervalSince(startedAt))))
+                    }
+                )
             }
         } else {
             Text(titleText(elapsed: nil))

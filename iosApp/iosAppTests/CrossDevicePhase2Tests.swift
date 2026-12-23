@@ -2028,4 +2028,202 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertFalse(stale.resolved)
         XCTAssertTrue(store.crossDeviceApprovalErrorsBySourceKey.isEmpty)
     }
+
+    // MARK: - Wave 2A: Foreground 3s Single-Flight Deduplication & Background Poll Classification
+
+    func testForegroundCrossDeviceRefreshSingleFlightCoalescesAndRespectsForce() async throws {
+        let suite = "test.xdev2.singleflight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var now: TimeInterval = 1_000
+            func get() -> TimeInterval { lock.lock(); defer { lock.unlock() }; return now }
+            func advance(_ seconds: TimeInterval) { lock.lock(); now += seconds; lock.unlock() }
+        }
+        final class HitCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var counts: [String: Int] = [:]
+            func record(_ path: String) { lock.lock(); counts[path, default: 0] += 1; lock.unlock() }
+            func count(_ path: String) -> Int { lock.lock(); defer { lock.unlock() }; return counts[path, default: 0] }
+        }
+
+        let clock = ClockBox()
+        let hits = HitCounter()
+        let singleFlight = CrossDeviceRefreshSingleFlight.shared
+        let originalClock = singleFlight.clock
+        let originalCooldown = singleFlight.cooldownSeconds
+        singleFlight.clock = { clock.get() }
+        singleFlight.cooldownSeconds = 3.0
+        defer {
+            singleFlight.clock = originalClock
+            singleFlight.cooldownSeconds = originalCooldown
+            singleFlight.reset()
+        }
+
+        let store = makeStore(defaults: defaults)
+        defer {
+            store.stopForegroundDeviceEventsConsumer()
+            store.stopForegroundCrossDeviceEventStream()
+            singleFlight.reset(for: store)
+        }
+
+        let polledEvents = expectation(description: "device/events consumer connects directly without pre-poll fanout")
+        let client = makeStubClient { request in
+            let path = request.url?.path ?? ""
+            hits.record(path)
+            switch path {
+            case "/v2/approvals/pending", "/v2/relay/items":
+                return (200, Data(#"{"items":[],"serverTimeMs":1000}"#.utf8))
+            case "/v2/handoff/latest":
+                return (200, Data(#"{"items":[],"serverTimeMs":1000}"#.utf8))
+            case "/v2/devices/checkpoints":
+                return (200, Data(#"{"checkpoints":[],"serverTimeMs":1000}"#.utf8))
+            case "/v2/cross-device/inbox":
+                return (200, Data(#"{"now":1000,"approvals":[],"handoffs":[],"relayItems":[],"callReceipts":[]}"#.utf8))
+            case "/v2/devices/self/events":
+                polledEvents.fulfill()
+                return (404, Data())
+            default:
+                return (200, Data(#"{}"#.utf8))
+            }
+        }
+        store.configureForTesting(
+            connection: .init(gatewayId: "gw-sf", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "test-fp", deviceId: "ios-sf"),
+            client: client
+        )
+        store.activeCrossDeviceCardInserter = { _, _ in true }
+
+        var roundtripResumeCalls = 0
+        store.activePendingRoundtripResumer = {
+            roundtripResumeCalls += 1
+        }
+
+        // 1) device/events consumer must NOT issue pre-poll approvals/handoffs/checkpoints/relay fetches before /v2/devices/self/events.
+        store.startForegroundDeviceEventsConsumer()
+        await fulfillment(of: [polledEvents], timeout: 2)
+        store.stopForegroundDeviceEventsConsumer()
+        store.stopForegroundCrossDeviceInboxPolling()
+        XCTAssertEqual(hits.count("/v2/approvals/pending"), 0)
+        XCTAssertEqual(hits.count("/v2/handoff/latest"), 0)
+        XCTAssertEqual(hits.count("/v2/devices/checkpoints"), 0)
+        XCTAssertEqual(hits.count("/v2/relay/items"), 0)
+
+        // 2) Concurrent & repeated foreground refreshes within 3s coalesce into a single request per endpoint.
+        async let r1: Void = store.refreshPendingCrossDeviceApprovals()
+        async let r2: Void = store.refreshPendingCrossDeviceApprovals()
+        async let h1: Bool = store.refreshIncomingHandoffs()
+        async let h2: Bool = store.refreshIncomingHandoffs()
+        async let c1: Void = store.refreshRemoteSessionCheckpoints()
+        async let c2: Void = store.refreshRemoteSessionCheckpoints()
+        async let rt1: Void = store.resumePendingRoundtripsIfNeeded()
+        async let rt2: Void = store.resumePendingRoundtripsIfNeeded()
+        _ = await (r1, r2, h1, h2, c1, c2, rt1, rt2)
+
+        // Subsequent fallback sync & individual calls within 3s must be deduplicated completely.
+        await store.triggerCrossDeviceFallbackSync(includeCloudDialogue: false)
+        await store.refreshPendingCrossDeviceApprovals()
+        _ = await store.refreshIncomingHandoffs()
+        await store.refreshRemoteSessionCheckpoints()
+        await store.refreshRelayInbox()
+        await store.resumePendingRoundtripsIfNeeded()
+
+        XCTAssertEqual(hits.count("/v2/approvals/pending"), 1)
+        XCTAssertEqual(hits.count("/v2/handoff/latest"), 1)
+        XCTAssertEqual(hits.count("/v2/devices/checkpoints"), 1)
+        XCTAssertEqual(hits.count("/v2/relay/items"), 1)
+        XCTAssertEqual(hits.count("/v2/cross-device/inbox"), 0)
+        XCTAssertEqual(roundtripResumeCalls, 1)
+
+        // 3) force: true bypasses the 3s cooldown (used by event hints and stream.reset).
+        await store.refreshPendingCrossDeviceApprovals(force: true)
+        _ = await store.refreshIncomingHandoffs(force: true)
+        await store.refreshRemoteSessionCheckpoints(force: true)
+        await store.refreshRelayInbox(force: true)
+        await store.resumePendingRoundtripsIfNeeded(force: true)
+        XCTAssertEqual(hits.count("/v2/approvals/pending"), 2)
+        XCTAssertEqual(hits.count("/v2/handoff/latest"), 2)
+        XCTAssertEqual(hits.count("/v2/devices/checkpoints"), 2)
+        XCTAssertEqual(hits.count("/v2/relay/items"), 2)
+        XCTAssertEqual(roundtripResumeCalls, 2)
+
+        // 4) Advancing past the 3s window allows fresh non-forced calls.
+        clock.advance(3.1)
+        await store.refreshPendingCrossDeviceApprovals()
+        _ = await store.refreshIncomingHandoffs()
+        await store.refreshRemoteSessionCheckpoints()
+        await store.refreshRelayInbox()
+        await store.resumePendingRoundtripsIfNeeded()
+        XCTAssertEqual(hits.count("/v2/approvals/pending"), 3)
+        XCTAssertEqual(hits.count("/v2/handoff/latest"), 3)
+        XCTAssertEqual(hits.count("/v2/devices/checkpoints"), 3)
+        XCTAssertEqual(hits.count("/v2/relay/items"), 3)
+        XCTAssertEqual(roundtripResumeCalls, 3)
+    }
+
+    func testDeviceEventsPollClassificationSkipsMainActorWorkWhenIdleAndDecodesOffMain() {
+        let streamID = UUID()
+        let idleResponse = IOSDeviceEventsResponse(
+            events: [],
+            latestSeq: 42,
+            serverTimeMs: 1_765_000_000_000,
+            needsSnapshot: false,
+            streamId: streamID.uuidString.lowercased()
+        )
+        let idleBatch = MacGatewayStore.classifyDeviceEventsPollResponse(
+            idleResponse,
+            cursor: 42,
+            currentStreamID: streamID
+        )
+        XCTAssertFalse(idleBatch.hasAnyWork, "Empty long-poll timeout with unchanged cursor/streamId must not wake MainActor")
+
+        let activeResponse = IOSDeviceEventsResponse(
+            events: [
+                IOSDeviceEvent(
+                    seq: 43,
+                    type: "proactive.whisper",
+                    sourceDeviceId: "cloud",
+                    sourceDeviceName: "Cloud",
+                    sourcePlatform: "cloud",
+                    entityId: "sig-43",
+                    createdAtMs: 1_765_000_001_000,
+                    payload: [
+                        "signalId": .string("sig-43"),
+                        "title": .string("提醒"),
+                        "summary": .string("后台已完成")
+                    ]
+                ),
+                IOSDeviceEvent(
+                    seq: 44,
+                    type: "handoff.created",
+                    sourceDeviceId: "mac-1",
+                    sourceDeviceName: "Mac",
+                    sourcePlatform: "macos",
+                    createdAtMs: 1_765_000_002_000
+                )
+            ],
+            latestSeq: 44,
+            serverTimeMs: 1_765_000_002_000,
+            needsSnapshot: false,
+            streamId: streamID.uuidString.lowercased()
+        )
+        let activeBatch = MacGatewayStore.classifyDeviceEventsPollResponse(
+            activeResponse,
+            cursor: 42,
+            currentStreamID: streamID
+        )
+        XCTAssertTrue(activeBatch.hasAnyWork)
+        XCTAssertTrue(activeBatch.needsIncomingHandoffsRefresh)
+        XCTAssertFalse(activeBatch.needsCheckpointsRefresh)
+        XCTAssertTrue(activeBatch.cursorChanged)
+        XCTAssertEqual(activeBatch.nextSeq, 44)
+        XCTAssertEqual(activeBatch.actions.count, 1)
+        if case .proactiveWhisper(let whisper) = activeBatch.actions.first {
+            XCTAssertEqual(whisper.signalId, "sig-43")
+            XCTAssertEqual(whisper.summary, "后台已完成")
+        } else {
+            XCTFail("Expected pre-decoded proactive whisper action")
+        }
+    }
 }

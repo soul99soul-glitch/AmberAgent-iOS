@@ -883,4 +883,117 @@ final class PeerDirectRoutingTests: XCTestCase {
         await s2A.close()
         await s2B.close()
     }
+
+    func testKeepaliveSleepIntervalsMatchIdle15sAndActive500ms() {
+        // Idle with fresh inbound: sleeps full 15s idlePingIntervalMs (not 5s chunks).
+        XCTAssertEqual(
+            PeerDirectSession.nextKeepaliveSleepMs(
+                isActive: false,
+                nowMs: 10_000,
+                lastValidInboundMonoMs: 10_000,
+                outstandingPingSentMonoMs: nil
+            ),
+            PeerDirectNetworkConstants.idlePingIntervalMs
+        )
+        // Idle with partial silence: sleeps exact remaining time to 15s.
+        XCTAssertEqual(
+            PeerDirectSession.nextKeepaliveSleepMs(
+                isActive: false,
+                nowMs: 16_000,
+                lastValidInboundMonoMs: 10_000,
+                outstandingPingSentMonoMs: nil
+            ),
+            9_000
+        )
+        // Idle awaiting pong: sleeps full remaining 5s timeout (not 1s chunks).
+        XCTAssertEqual(
+            PeerDirectSession.nextKeepaliveSleepMs(
+                isActive: false,
+                nowMs: 25_000,
+                lastValidInboundMonoMs: 10_000,
+                outstandingPingSentMonoMs: 25_000
+            ),
+            PeerDirectNetworkConstants.idleNoInboundTimeoutMs
+        )
+        // Active RPC: uses 500ms activePingIntervalMs (not 250ms).
+        XCTAssertEqual(
+            PeerDirectSession.nextKeepaliveSleepMs(
+                isActive: true,
+                nowMs: 10_000,
+                lastValidInboundMonoMs: 10_000,
+                outstandingPingSentMonoMs: nil
+            ),
+            PeerDirectNetworkConstants.activePingIntervalMs
+        )
+        XCTAssertEqual(
+            PeerDirectSession.nextKeepaliveSleepMs(
+                isActive: true,
+                nowMs: 10_500,
+                lastValidInboundMonoMs: 10_000,
+                outstandingPingSentMonoMs: 10_500
+            ),
+            PeerDirectNetworkConstants.activePingIntervalMs
+        )
+    }
+
+    func testSessionManagerStopsBonjourBrowserWhenNoTrustedPeersOrAllPeersReady() async throws {
+        let env = try makeIdentitiesAndTrust()
+        let clockMs: @Sendable () -> Int64 = { 1_800_000_000_000 }
+        let capsA = PeerDirectLocalCapabilities(name: "iPhone", platform: .ios, features: [.rpc, .transfer], tools: [], consent: [:])
+        let capsB = PeerDirectLocalCapabilities(name: "Xiaomi", platform: .android, features: [.rpc, .transfer], tools: [], consent: [:])
+
+        // 1) Zero trusted peers -> NWBrowser must stay off even when foreground active.
+        let emptySuite = "test.pd.empty.\(UUID().uuidString)"
+        let emptyDefaults = UserDefaults(suiteName: emptySuite)!
+        defer { emptyDefaults.removePersistentDomain(forName: emptySuite) }
+        let emptyTrust = PeerDirectTrustStore(defaults: emptyDefaults)
+        let emptyMgr = PeerDirectSessionManager(
+            identityStore: PeerDirectIdentityStore(inMemoryOnly: true),
+            trustStore: emptyTrust,
+            clockMs: clockMs
+        )
+        _ = await emptyMgr.configure(domain: env.domainA)
+        await emptyMgr.setForegroundActive(true)
+        let emptyActive = await emptyMgr.isBrowserActive
+        XCTAssertFalse(emptyActive, "No trusted peers must not start NWBrowser")
+        await emptyMgr.setForegroundActive(false)
+
+        // 2) Trusted unready peer -> NWBrowser starts; once all trusted peers are READY -> NWBrowser stops; on disconnect -> restarts.
+        let mgr = PeerDirectSessionManager(
+            identityStore: PeerDirectIdentityStore(inMemoryOnly: true),
+            trustStore: env.trustA,
+            clockMs: clockMs
+        )
+        await mgr.setCallbacks(localCapabilitiesProvider: { capsA })
+        _ = await mgr.configure(domain: env.domainA)
+        await mgr.setForegroundActive(true)
+        let activeWhileUnready = await mgr.isBrowserActive
+        XCTAssertTrue(activeWhileUnready, "Unready trusted peer in foreground must run NWBrowser")
+
+        let pair = LoopbackTransport.makePair(aIdentity: env.idA, bIdentity: env.idB)
+        let sA = PeerDirectSession(transport: pair.a, localIdentity: env.idA, trustStore: env.trustA, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        let sB = PeerDirectSession(transport: pair.b, localIdentity: env.idB, trustStore: env.trustB, nonceCache: PeerDirectNonceReplayCache(), clockMs: clockMs)
+        async let hsA = sA.performHandshake(localCapabilities: capsA)
+        async let hsB = sB.performHandshake(localCapabilities: capsB)
+        let (infoA, _) = try await (hsA, hsB)
+
+        let adopted = await mgr.adoptAuthenticatedSession(sA, info: infoA)
+        XCTAssertTrue(adopted)
+        let activeWhenAllReady = await mgr.isBrowserActive
+        XCTAssertFalse(activeWhenAllReady, "NWBrowser must stop once all trusted peers are READY")
+
+        // Disconnecting the peer must restart NWBrowser on-demand in foreground.
+        await sA.close(code: 1006)
+        await sB.close(code: 1000)
+        for _ in 0..<20 {
+            if await mgr.isBrowserActive { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let restartedAfterDisconnect = await mgr.isBrowserActive
+        XCTAssertTrue(restartedAfterDisconnect, "Peer disconnect must restart NWBrowser on-demand")
+
+        await mgr.setForegroundActive(false)
+        let activeInBackground = await mgr.isBrowserActive
+        XCTAssertFalse(activeInBackground)
+    }
 }

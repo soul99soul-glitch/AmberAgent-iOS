@@ -34,6 +34,10 @@ final class ChatMessageProjectionTests: ChatMessageProjectionTestCase {
         }
         store.cloudDialogueProgressByWorkItem["legacy"] = .init(workItemId: "legacy", topicId: "old",
             statusLine: "done", processEventCount: 0, lastEventSeq: 99, outcome: .completed, conversationId: "chat")
+        // A timestamp-less turn with a real result still belongs at the beginning of complete history.
+        XCTAssertFalse(store.allUnifiedDelegatedRuns(for: "chat").contains { $0.workItemId == "legacy" })
+        store.cloudDialogueEvents = [.init(seq: 99, id: "old-result", kind: .taskResult, role: "assistant",
+            text: "真实历史结果", topicId: "old", workItemId: "legacy", conversationId: "chat")]
         let rows = UnifiedDelegatedTimelineRow.make(runs: store.allUnifiedDelegatedRuns(for: "chat"), store: store,
             history: ScopedCloudDialogueHistory(), scope: nil, conversationId: "chat", animated: [])
         let legacy = "cloud-work:legacy", morning = "cloud-sub:r10", evening = "mac-sub:r17"
@@ -60,6 +64,96 @@ final class ChatMessageProjectionTests: ChatMessageProjectionTestCase {
     }
 
 
+
+    func testSQLitePageIncludesBoundaryAndLiveDelegationsWithoutLeakingHistory() throws {
+        let message = UIMessage.companion.user(prompt: "last page")
+        let entries = NativeTimelineProjector.build(messages: [message], event: .historyPrepended).entries
+        let boundary = try XCTUnwrap(ChatContextSnapshot.date(from: message.createdAt))
+        let older = boundary.addingTimeInterval(-10)
+        let store = MacGatewayStore(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        for (id, outcome) in [("running", nil), ("approval", MacGatewayCloudDialogueOutcome.blocked),
+                              ("uncertain", .completed), ("empty", .cancelled)] {
+            store.cloudDialogueProgressByWorkItem[id] = .init(workItemId: id, topicId: id, statusLine: "status",
+                processEventCount: 1, lastEventSeq: 1, outcome: outcome, isOutcomeUnknown: id == "uncertain", conversationId: "chat")
+        }
+        // A persisted running badge is not proof of a live request. Model actual in-flight
+        // submissions and a pending approval before simulating missing timestamps.
+        for id in ["running", "uncertain"] {
+            store.cloudDialogueSubmissions.append(.init(gatewayId: "g", deviceId: "d", kind: .mainMessage,
+                requestId: id, workItemId: id, text: "请求", receipt: nil, lastError: nil, updatedAt: Date(), conversationId: "chat"))
+            if id == "running" { store.busyCloudDialogueRequestIds.insert(id) }
+        }
+        let approval = MacGatewayApprovalCardItem(sessionKey: "s", toolCallId: "tool", tool: "search_web",
+            summary: "确认", targetDeviceName: "云端", workItemId: "approval", conversationId: "chat")
+        let active = store.unifiedMacDelegatedRuns(for: "chat", approvals: [approval])
+        XCTAssertEqual(Set(active.map(\.id)), ["cloud-work:running", "cloud-work:approval", "cloud-work:uncertain"])
+        func event(_ id: String, _ date: Date?) -> UnifiedDelegatedTimelineRow {
+            .event(.init(seq: 2, id: id, kind: .assistantReply, role: "assistant",
+                         text: "reply", topicId: id, conversationId: "chat"), date)
+        }
+        let undated = event("undated", nil), history = event("old", older)
+        let same = event("same", boundary), later = event("later", boundary.addingTimeInterval(1))
+        let undatedTurns = active.map { run -> UnifiedDelegatedTimelineRow in
+            var pending = run
+            pending.timelineDate = nil
+            return .turn(pending, attached: [], animate: false)
+        }
+        let live = undatedTurns.filter { $0.id != "cloud-work:uncertain" }
+        XCTAssertEqual(live.count, 2)
+        var stale = try XCTUnwrap(active.first { $0.badge == .running })
+        stale.isBusy = false
+        stale.timelineDate = nil
+        let orphan = UnifiedDelegatedTimelineRow.turn(stale, attached: [], animate: false)
+        stale.timelineDate = older
+        let dated = UnifiedDelegatedTimelineRow.turn(stale, attached: [], animate: false)
+        let rows = [undated, orphan] + undatedTurns + [history, same, later]
+        let oldPage = NativeTimelineDelegatedPlacement(entries: entries, sortedRows: [dated], after: nil, startingAt: boundary)
+        XCTAssertTrue(oldPage.leading.isEmpty && oldPage.afterEntry.isEmpty)
+        XCTAssertEqual(NativeTimelineDelegatedPlacement(entries: entries, sortedRows: [dated], after: nil, startingAt: older).leading, [dated])
+        var awaiting = try XCTUnwrap(active.first { $0.pendingApproval != nil })
+        awaiting.timelineDate = older
+        let oldApproval = UnifiedDelegatedTimelineRow.turn(awaiting, attached: [], animate: false)
+        let hidden = NativeTimelineDelegatedPlacement(entries: entries, sortedRows: [oldApproval], after: nil, startingAt: boundary)
+        XCTAssertTrue(hidden.leading.isEmpty && hidden.afterEntry.isEmpty)
+        XCTAssertEqual(UnifiedDelegatedTimelineProjection.standaloneApprovals([approval], excluding: hidden.approvalIDs), [approval])
+        let revealed = NativeTimelineDelegatedPlacement(entries: entries, sortedRows: [oldApproval], after: nil, startingAt: older)
+        XCTAssertEqual(revealed.leading, [oldApproval])
+        XCTAssertTrue(UnifiedDelegatedTimelineProjection.standaloneApprovals([approval], excluding: revealed.approvalIDs).isEmpty)
+        let page = NativeTimelineDelegatedPlacement(entries: entries, sortedRows: rows, after: nil, startingAt: boundary)
+        XCTAssertEqual(page.leading, live + [same])
+        XCTAssertEqual(page.afterEntry.values.flatMap { $0 }, [later])
+        let expanded = NativeTimelineDelegatedPlacement(entries: entries, sortedRows: rows, after: nil, startingAt: older)
+        XCTAssertEqual(expanded.leading, live + [history, same])
+        XCTAssertEqual(NativeTimelineDelegatedPlacement(entries: entries, sortedRows: rows, after: older).leading, live + [same])
+    }
+
+    func testDelegatedRepliesPreferVisibleTextAndStillSettleEmptyDirectReplies() throws {
+        let store = MacGatewayStore(defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)))
+        let raw = #"< | DSML | calls>< | DSML | invoke name=""></ | DSML | invoke></ | DSML | calls>"#
+        func reply(_ seq: Int64, _ topic: String, _ text: String) -> MacGatewayCloudDialogueEvent {
+            MacGatewayStore.cloudDialogueDisplayEvent(.init(seq: seq, id: "reply-\(seq)",
+                kind: topic == "work" ? .taskResult : .assistantReply, role: "assistant", text: text,
+                topicId: topic, workItemId: topic == "work" ? "work" : nil, outcome: .completed, conversationId: "chat"))
+        }
+        store.cloudDialogueProgressByWorkItem["work"] = .init(workItemId: "work", topicId: "work",
+            statusLine: "done", processEventCount: 1, lastEventSeq: 2, outcome: .completed, conversationId: "chat")
+        for topic in ["direct", "empty"] {
+            let receipt = MacGatewayCloudDialogueReceipt(eventId: "input-\(topic)", requestId: topic,
+                topicId: topic, workItemIds: [], state: .received, replayed: false, soulRevision: nil)
+            store.cloudDialogueSubmissions.append(.init(gatewayId: "cloud", deviceId: "phone",
+                kind: .mainMessage, requestId: topic, workItemId: nil, text: "提问", receipt: receipt,
+                lastError: nil, updatedAt: Date(), conversationId: "chat"))
+        }
+        store.cloudDialogueEvents = [reply(1, "work", "任务结果"), reply(2, "work", raw),
+            reply(3, "direct", "直接回复"), reply(4, "direct", raw), reply(5, "empty", raw)]
+        let runs = store.unifiedMacDelegatedRuns(for: "chat")
+        XCTAssertEqual(runs.first { $0.workItemId == "work" }?.resultText, "任务结果")
+        XCTAssertEqual(runs.first { $0.requestId == "direct" }?.resultText, "直接回复")
+        let empty = try XCTUnwrap(runs.first { $0.requestId == "empty" })
+        XCTAssertEqual(empty.badge, .completed)
+        XCTAssertEqual(empty.statusLine, MacGatewayCloudDialogueOutcome.completed.displayTitle)
+        XCTAssertFalse(empty.statusLine.isEmpty)
+    }
 
     func testNonTailConcurrentTaskKeepsLiveRenderingAndReleasesItOnCompletion() throws {
         let a = UIMessage.companion.assistant(prompt: "A partial")
@@ -1033,5 +1127,196 @@ final class ChatMessageProjectionTests: ChatMessageProjectionTestCase {
         XCTAssertEqual(projection.messageEntry(for: firstVisibleID)?.variantInfo, NativeTimelineVariantInfo(variantCount: 2, selectedIndex: 1))
         XCTAssertEqual(projection.messageEntry(for: trailingID)?.isAssistantContinuation, true)
         XCTAssertNil(projection.messageEntry(for: trailingID)?.variantInfo)
+    }
+
+    func testToolFactsCacheBackgroundWarmAndMetadataEpochInvalidation() async {
+        NativeTimelineToolFactsCache.clearMemoryCache()
+        let plainTool = UIMessagePart.Tool(
+            toolCallId: "warm-1",
+            toolName: "terminal_execute",
+            input: #"{"cmd":"ls"}"#,
+            output: [UIMessagePart.Text(text: #"{"ok":true,"stdout":"hello"}"#, metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let imageTool = UIMessagePart.Tool(
+            toolCallId: "warm-2",
+            toolName: "generate_image",
+            input: #"{"prompt":"sunset"}"#,
+            output: [UIMessagePart.Image(url: "amber-image://1.png", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let message = UIMessage(
+            id: KotlinUuid.companion.random(),
+            role: MessageRole.assistant,
+            parts: [plainTool, imageTool],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+
+        nonisolated(unsafe) let warmMessages = [message]
+        await Task.detached(priority: .userInitiated) {
+            ChatKernelProjection.warmToolFacts(in: warmMessages)
+        }.value
+
+        let plainFacts = NativeTimelineToolFactsCache.facts(for: plainTool)
+        XCTAssertEqual(plainFacts.toolCallId, "warm-1")
+        XCTAssertEqual(plainFacts.toolName, "terminal_execute")
+        XCTAssertFalse(plainFacts.isMediaBearing)
+        XCTAssertFalse(plainFacts.isAutomationScreenshotTool)
+        XCTAssertEqual(plainFacts.partHash, ChatPartSignature.hash(plainTool, exactText: true))
+
+        let imageFacts = NativeTimelineToolFactsCache.facts(for: imageTool)
+        XCTAssertTrue(imageFacts.isGenerateImage)
+        XCTAssertTrue(imageFacts.isMediaBearing)
+        XCTAssertEqual(imageFacts.directImageCount, 1)
+        XCTAssertEqual(imageFacts.partHash, ChatPartSignature.hash(imageTool, exactText: true))
+
+        let epochBefore = plainFacts.metadataMutationEpoch
+        ChatTimelineUpdates.notePartMetadataMutated()
+        let refreshed = NativeTimelineToolFactsCache.facts(for: plainTool)
+        XCTAssertGreaterThan(refreshed.metadataMutationEpoch, epochBefore)
+    }
+
+    func testStatusOnlyToolUpdateBypassPreservesSignalsAndExitsOnMediaOrText() {
+        let updates = ChatTimelineUpdates()
+        let owner = UUID()
+        updates.attach(owner: owner) { _, _ in true }
+        defer { updates.detach(owner: owner) }
+
+        var receivedSignalRevisions: [Int] = []
+        let cancellable = updates.signals.sink { receivedSignalRevisions.append($0.revision) }
+        defer { withExtendedLifetime(cancellable) {} }
+
+        let assistantID = KotlinUuid.companion.random()
+        let user = UIMessage.companion.user(prompt: "检查状态")
+        func statusTool(_ id: String, stdout: String) -> UIMessagePart.Tool {
+            UIMessagePart.Tool(
+                toolCallId: id,
+                toolName: "terminal_execute",
+                input: "{}",
+                output: [UIMessagePart.Text(text: #"{"ok":true,"stdout":"\#(stdout)"}"#, metadata: nil)],
+                approvalState: ToolApprovalState.Auto.shared,
+                streamIndex: nil,
+                metadata: nil
+            )
+        }
+        let sharedTools: [UIMessagePart] = (0..<10).map { statusTool("t-\($0)", stdout: "ok") }
+        func statusAssistant(_ rev: Int) -> UIMessage {
+            UIMessage(
+                id: assistantID,
+                role: MessageRole.assistant,
+                parts: sharedTools + [statusTool("t-10", stdout: "step-\(rev)")],
+                annotations: [],
+                createdAt: chatNowLocalDateTime(),
+                finishedAt: nil,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+        }
+
+        // Initial structural publish establishes tracked messages.
+        let initialMessages = [user, statusAssistant(0)]
+        XCTAssertTrue(updates.publish(.init(revision: 1, reason: .toolCallStarted), messages: initialMessages))
+
+        // Pure status-only tool updates bypass structural timeline re-projection while still emitting signals.
+        let updatedMessages = [user, statusAssistant(1)]
+        XCTAssertFalse(
+            updates.publish(.init(revision: 2, reason: .toolResultAppended), messages: updatedMessages),
+            "更新前后均为 isGlobalStatusOnly 且无新增媒体/正文时必须命中 O(1) 状态旁路"
+        )
+        XCTAssertEqual(receivedSignalRevisions, [1, 2], "命中旁路时 signals 通道仍必须照常送达活动条")
+        XCTAssertNotNil(
+            ChatPreparedMessageIdentityCache.shared.existingIdentity(for: updatedMessages[1]),
+            "旁路必须同步更新 ChatPreparedMessageIdentityCache"
+        )
+
+        XCTAssertTrue(updates.structuralMessages.last === updatedMessages.last,
+                      "An unrelated layout update must not resurrect the previous receipt")
+
+        // Adding a media-bearing tool must exit bypass and publish structurally.
+        let mediaTool = UIMessagePart.Tool(
+            toolCallId: "img-1",
+            toolName: "generate_image",
+            input: #"{"prompt":"sky"}"#,
+            output: [UIMessagePart.Image(url: "amber-image://sky.png", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let withMedia = UIMessage(
+            id: assistantID,
+            role: MessageRole.assistant,
+            parts: sharedTools + [mediaTool],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        XCTAssertTrue(
+            updates.publish(.init(revision: 3, reason: .toolResultAppended), messages: [user, withMedia]),
+            "新增媒体工具必须退出 O(1) 状态旁路并触发结构发布"
+        )
+        XCTAssertEqual(receivedSignalRevisions, [1, 2, 3])
+    }
+
+    func testMessageContentIdentityIncrementalReuseAndEpochMatching() {
+        let id = KotlinUuid.companion.random()
+        let toolA = UIMessagePart.Tool(
+            toolCallId: "a",
+            toolName: "terminal_execute",
+            input: "{}",
+            output: [UIMessagePart.Text(text: "ok-a", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let textB = UIMessagePart.Text(text: "hello", metadata: nil)
+        let msg1 = UIMessage(
+            id: id,
+            role: MessageRole.assistant,
+            parts: [toolA, textB],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let id1 = ChatMessageContentIdentity(msg1, index: 0)
+        XCTAssertEqual(id1.messageId, ChatMessageProjector.messageId(for: msg1))
+        XCTAssertTrue(id1.matches(msg1, trustingMetadataEpoch: true))
+        XCTAssertFalse(id1.hasNonNilMetadata)
+
+        let msg2 = UIMessage(
+            id: id,
+            role: MessageRole.assistant,
+            parts: [toolA, UIMessagePart.Text(text: "hello world", metadata: nil)],
+            annotations: [],
+            createdAt: chatNowLocalDateTime(),
+            finishedAt: nil,
+            modelId: nil,
+            usage: nil,
+            translation: nil
+        )
+        let id2 = ChatMessageContentIdentity(msg2, index: 0, reusingFrom: id1)
+        XCTAssertTrue(id2.matches(msg2, trustingMetadataEpoch: true))
+        XCTAssertFalse(id2.hasNonNilMetadata)
+
+        // Direct in-place metadata mutation is still detected by full `matches`.
+        (toolA.output[0] as! UIMessagePart.Text).metadata = [:]
+        XCTAssertFalse(id2.matches(msg2), "直接原地修改 metadata 仍须被严格 matches 检出")
+        ChatTimelineUpdates.notePartMetadataMutated()
+        XCTAssertFalse(id2.matches(msg2, trustingMetadataEpoch: true), "epoch 推进后 O(1) matches 也必须失效")
     }
 }

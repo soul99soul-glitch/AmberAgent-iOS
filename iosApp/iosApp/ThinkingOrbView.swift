@@ -89,7 +89,7 @@ class AmberDisplayLinkCanvasView: UIView {
     func updateDisplayLinkRunning() {
         let shouldRun = shouldAnimateDisplayLink
             && !isPaused && !isReduceMotion && !isSceneBackgrounded
-            && window != nil && !isHidden && alpha > 0.01
+            && window?.isHidden == false && !isHidden && alpha > 0.01
         if shouldRun {
             if displayLink == nil {
                 let proxy = AmberDisplayLinkProxy(self)

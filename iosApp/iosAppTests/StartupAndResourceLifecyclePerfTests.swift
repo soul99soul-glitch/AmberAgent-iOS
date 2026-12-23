@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 import os
 import Shared
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import XCTest
@@ -810,5 +811,393 @@ final class StartupAndResourceLifecyclePerfTests: XCTestCase {
         XCTAssertEqual(reloadedEvents.records.count, 1)
         let reloadedHealth = IOSMemoryHealthStore(directory: root)
         XCTAssertEqual(reloadedHealth.latestPrompt?.residentChars, 320)
+    }
+
+    // MARK: - 100× Perf Track 2D: Composer Zero-Penetration, ChatView Shell Isolation & Cold-Start Staggering
+
+    func testPermissionStoreSkipsRedundantWriteForCleanExistingPolicies() throws {
+        final class WriteCountingDefaults: UserDefaults {
+            var setObjectCount = 0
+            override func set(_ value: Any?, forKey defaultName: String) {
+                setObjectCount += 1
+                super.set(value, forKey: defaultName)
+            }
+        }
+
+        let suite = "w2d-perm-clean-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(WriteCountingDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let capability = try XCTUnwrap(IOSCapabilityRegistry.capabilities.first { $0.id == "ios.local.ambershell" })
+        let storageKey = "w2d.permissionPolicies"
+        defaults.set([capability.id: IOSAgentPermissionPolicy.askEveryTime.rawValue], forKey: storageKey)
+        defaults.setObjectCount = 0
+
+        _ = IOSPermissionStore(
+            capabilities: [capability],
+            userDefaults: defaults,
+            storageKey: storageKey,
+            taskStore: nil
+        )
+        XCTAssertEqual(
+            defaults.setObjectCount,
+            0,
+            "Clean returning-user policies must not trigger synchronous UserDefaults writes at cold start"
+        )
+
+        // Unknown / dirty key still triggers cleanup persistence.
+        defaults.set([
+            capability.id: IOSAgentPermissionPolicy.askEveryTime.rawValue,
+            "legacy.unknown.capability": IOSAgentPermissionPolicy.askEveryTime.rawValue,
+        ], forKey: storageKey)
+        defaults.setObjectCount = 0
+
+        _ = IOSPermissionStore(
+            capabilities: [capability],
+            userDefaults: defaults,
+            storageKey: storageKey,
+            taskStore: nil
+        )
+        XCTAssertEqual(defaults.setObjectCount, 1, "Dirty policy dictionary must still drop unknown keys and persist once")
+        XCTAssertNil((defaults.dictionary(forKey: storageKey) as? [String: String])?["legacy.unknown.capability"])
+    }
+
+    func testDeferredSubAgentAndMcpStoresHydrateAsyncAndFallbackSafelyOnSyncAccess() async throws {
+        let suite = "w2d-deferred-stores-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1. Seed persisted IOSSubAgentActivityStore terminal item and IOSMcpConfigStore server + credential.
+        let launch = Date(timeIntervalSince1970: 1_000)
+        let tasks = IOSAdvancedTaskStore(userDefaults: defaults)
+        let seedSubAgent = IOSSubAgentActivityStore(
+            tasks: tasks,
+            defaults: defaults,
+            launchedAt: launch,
+            loadRuns: { [] },
+            now: { Date(timeIntervalSince1970: 1_020) }
+        )
+        seedSubAgent.autoDismissDelay = .never
+        let completed = IOSSubAgentActivity(
+            id: "exec-persisted",
+            taskId: "task-persisted",
+            title: "历史子代理",
+            avatarIdentity: "dynamic:history",
+            sourceConversationId: "conv-1",
+            status: .completed,
+            startedAt: Date(timeIntervalSince1970: 1_001),
+            endedAt: Date(timeIntervalSince1970: 1_015)
+        )
+        seedSubAgent.reconcile([completed])
+
+        var credentials: [String: String] = [:]
+        var credentialLoadCount = 0
+        let seedMcp = IOSMcpConfigStore(
+            userDefaults: defaults,
+            loadCredential: { credentials[$0] },
+            storeCredential: { credentials[$0] = $1; return true },
+            deleteCredential: { credentials[$0] = nil; return true }
+        )
+        try seedMcp.upsert(.streamableHTTP(
+            name: "docs",
+            url: "https://example.com/mcp",
+            headers: ["Authorization": "Bearer secret-token"]
+        ))
+
+        // 2. Cold deferred init must NOT eagerly read Keychain or decode DisplayState synchronously.
+        let t0 = ContinuousClock.now
+        let deferredSubAgent = IOSSubAgentActivityStore(
+            tasks: tasks,
+            defaults: defaults,
+            launchedAt: Date(timeIntervalSince1970: 2_000),
+            loadRuns: { [] },
+            now: { Date(timeIntervalSince1970: 2_000) },
+            deferInitialLoad: true
+        )
+        let deferredMcp = IOSMcpConfigStore(
+            userDefaults: defaults,
+            loadCredential: { key in
+                credentialLoadCount += 1
+                return credentials[key]
+            },
+            storeCredential: { credentials[$0] = $1; return true },
+            deleteCredential: { credentials[$0] = nil; return true },
+            deferInitialLoad: true
+        )
+        let elapsed = ContinuousClock.now - t0
+        let elapsedMs = Double(elapsed.components.seconds) * 1_000.0 + Double(elapsed.components.attoseconds) / 1e15
+        XCTAssertLessThan(elapsedMs, 15.0)
+        XCTAssertEqual(credentialLoadCount, 0, "Deferred IOSMcpConfigStore init must not hit Keychain synchronously")
+        XCTAssertTrue(deferredSubAgent.items.isEmpty, "Deferred IOSSubAgentActivityStore starts empty until hydration")
+
+        // 3. Async hydration restores both stores off the first frame.
+        await deferredSubAgent.hydrateAsyncIfNeeded()
+        await deferredMcp.hydrateAsyncIfNeeded()
+        XCTAssertEqual(deferredSubAgent.items.map(\.id), [completed.id])
+        XCTAssertEqual(deferredMcp.servers.count, 1)
+        XCTAssertEqual(deferredMcp.servers.first?.headers["Authorization"], "Bearer secret-token")
+        XCTAssertEqual(credentialLoadCount, 1)
+
+        // 4. Synchronous read / mutation before async hydration safely falls back without losing persisted data.
+        let syncFallbackMcp = IOSMcpConfigStore(
+            userDefaults: defaults,
+            loadCredential: { credentials[$0] },
+            storeCredential: { credentials[$0] = $1; return true },
+            deleteCredential: { credentials[$0] = nil; return true },
+            deferInitialLoad: true
+        )
+        XCTAssertEqual(syncFallbackMcp.servers.map(\.name), ["docs"])
+        XCTAssertEqual(syncFallbackMcp.servers.first?.headers["Authorization"], "Bearer secret-token")
+
+        let syncFallbackSubAgent = IOSSubAgentActivityStore(
+            tasks: tasks,
+            defaults: defaults,
+            launchedAt: Date(timeIntervalSince1970: 2_000),
+            loadRuns: { [] },
+            now: { Date(timeIntervalSince1970: 2_000) },
+            deferInitialLoad: true
+        )
+        let liveActivity = IOSSubAgentActivity(
+            id: "exec-live",
+            taskId: "task-live",
+            title: "新子代理",
+            avatarIdentity: "dynamic:live",
+            sourceConversationId: "conv-1",
+            status: .running,
+            startedAt: Date(timeIntervalSince1970: 2_001),
+            endedAt: nil
+        )
+        syncFallbackSubAgent.reconcile([liveActivity])
+        XCTAssertEqual(
+            Set(syncFallbackSubAgent.items.map(\.id)),
+            [completed.id, liveActivity.id],
+            "Sync reconcile before async hydration must preserve previously persisted terminals"
+        )
+    }
+
+    func testAppShellLazyCouncilHolderAndGatewayBootstrapGate() {
+        var buildCount = 0
+        let defaults = UserDefaults(suiteName: "w2d-lazy-council-\(UUID().uuidString)")!
+        let settings = SettingsStore(userDefaults: defaults)
+        let shared = IOSSharedSettingsStore(userDefaults: defaults)
+        let permissionStore = IOSPermissionStore(userDefaults: defaults, taskStore: nil)
+        let holder = CouncilChatViewModelHolder {
+            buildCount += 1
+            return CouncilChatViewModel(
+                settingsStore: settings,
+                sharedSettings: shared,
+                providerRegistry: nil,
+                permissionStore: permissionStore,
+                transcriptDefaults: defaults
+            )
+        }
+
+        XCTAssertFalse(holder.isLoaded)
+        XCTAssertEqual(buildCount, 0)
+        holder.runtimeWillEnterBackground()
+        XCTAssertEqual(buildCount, 0, "Backgrounding before Council is opened must not instantiate CouncilChatViewModel")
+
+        let first = holder.resolve()
+        let second = holder.resolve()
+        XCTAssertTrue(holder.isLoaded)
+        XCTAssertEqual(buildCount, 1)
+        XCTAssertTrue(first === second)
+
+        XCTAssertFalse(AppShell.shouldStartForegroundGatewayWork(didBootstrapConversations: false, isSceneActive: true))
+        XCTAssertFalse(AppShell.shouldStartForegroundGatewayWork(didBootstrapConversations: true, isSceneActive: false))
+        XCTAssertTrue(AppShell.shouldStartForegroundGatewayWork(didBootstrapConversations: true, isSceneActive: true))
+    }
+
+    func testMarkedDraftReplacementOnSendAndConversationSwitchKeepsNextInput() throws {
+        let controller = ComposerInputController()
+        let editor = UITextView(frame: CGRect(x: 0, y: 0, width: 280, height: 48))
+        controller.textView = editor
+        func input(_ state: ChatConversationRunState) -> ComposerInputTextView {
+            ComposerInputTextView(
+                externalDraftToken: .init(runStateID: ObjectIdentifier(state), revision: state.externalDraftRevision),
+                readDraft: { state.untrackedInputText },
+                writeDraft: { state.updateInputTextFromEditor($0) },
+                height: .constant(40), isFocused: .constant(true), isEnabled: true,
+                sendOnEnter: true, controller: controller, onSubmit: {}
+            )
+        }
+        let first = ChatConversationRunState(conversationId: nil)
+        let second = ChatConversationRunState(conversationId: nil)
+        let coordinator = input(first).makeCoordinator()
+        editor.delegate = coordinator
+        coordinator.applyExternalDraftIfNeeded(to: editor)
+        for state in [first, second] {
+            editor.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
+            XCTAssertNotNil(editor.markedTextRange)
+            coordinator.textViewDidChange(editor)
+            let replacement = state === first ? "" : "另一个草稿"
+            state.inputText = replacement
+            coordinator.parent = input(state)
+            XCTAssertTrue(coordinator.applyExternalDraftIfNeeded(to: editor))
+            XCTAssertNil(editor.markedTextRange)
+            XCTAssertEqual(editor.text, replacement)
+            XCTAssertEqual(state.inputText, replacement)
+            editor.insertText("新")
+            coordinator.textViewDidChange(editor)
+            XCTAssertEqual(state.inputText, replacement + "新")
+        }
+    }
+
+    func testComposerTyping20CharsAndFocusTransitionsAvoidChatViewAndTimelinePenetration() async throws {
+        // 1. Unit-level signal contract on ChatConversationRunState
+        let runState = ChatConversationRunState(conversationId: nil)
+        XCTAssertFalse(runState.hasDraftText)
+        XCTAssertFalse(runState.hasTrimmedDraftText)
+        XCTAssertEqual(runState.externalDraftRevision, 0)
+
+        runState.updateInputTextFromEditor("   ")
+        XCTAssertTrue(runState.hasDraftText)
+        XCTAssertFalse(runState.hasTrimmedDraftText)
+        XCTAssertEqual(runState.externalDraftRevision, 0)
+
+        runState.updateInputTextFromEditor("   hello")
+        XCTAssertTrue(runState.hasDraftText)
+        XCTAssertTrue(runState.hasTrimmedDraftText)
+        XCTAssertEqual(runState.externalDraftRevision, 0, "User editor keystrokes must not bump externalDraftRevision")
+
+        runState.inputText = "programmatic draft"
+        XCTAssertEqual(runState.externalDraftRevision, 1, "External programmatic writes must bump externalDraftRevision")
+        XCTAssertEqual(runState.untrackedInputText, "programmatic draft")
+
+        // 2. Mount real ChatView in simulator UIWindow and verify ChatRenderProbe counts.
+        let suite = "w2d-composer-probe-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+            ChatRenderProbe.enabled = false
+            ChatRenderProbe.reset()
+        }
+
+        let conversations = IOSConversationStore(baseDirectory: directory, subagentConversationIDsProvider: { [] })
+        await conversations.bootstrap()
+        let settings = SettingsStore(userDefaults: defaults)
+        let shared = IOSSharedSettingsStore(userDefaults: defaults)
+        let model = ChatViewModel(settingsStore: settings, sharedSettings: shared, autoGenerateResponses: false)
+        model.conversationStore = conversations
+        model.reloadFromStore()
+        model.messages = [
+            UIMessage.companion.user(prompt: "测试输入栏每键零穿透"),
+            UIMessage.companion.assistant(prompt: "收到，保持时间线和顶层零失效。"),
+        ]
+        model.bumpMessageRevision(reason: .initialLoad)
+
+        let chatView = ChatView(settingsStore: settings, sharedSettings: shared, viewModel: model)
+        let root = chatView
+            .environment(conversations)
+            .environment(ConversationActivityCenter(conversationStore: conversations))
+            .environment(RouterPath())
+
+        let host = UIHostingController(rootView: root)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindows = scene.windows.filter { !$0.isHidden }
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            for prev in previousWindows { prev.isHidden = false }
+            previous?.makeKey()
+        }
+        for prev in previousWindows { prev.isHidden = true }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        try await Task.sleep(for: .milliseconds(450))
+
+        func findComposerTextView(in view: UIView) -> UITextView? {
+            if let tv = view as? UITextView, tv.delegate is ComposerInputTextView.Coordinator {
+                return tv
+            }
+            for child in view.subviews {
+                if let found = findComposerTextView(in: child) { return found }
+            }
+            return nil
+        }
+
+        let textView = try XCTUnwrap(findComposerTextView(in: host.view))
+        let coordinator = try XCTUnwrap(textView.delegate as? ComposerInputTextView.Coordinator)
+
+        // Verify cached font identity in ComposerInputTextView.Coordinator.
+        let fontA = coordinator.resolvedFont(chatFont: IOSChatFont.default.rawValue, fontScale: 1.0, contentSizeCategory: .large)
+        let fontB = coordinator.resolvedFont(chatFont: IOSChatFont.default.rawValue, fontScale: 1.0, contentSizeCategory: .large)
+        XCTAssertTrue(fontA === fontB, "Unchanged font parameters must reuse cached UIFont without recomputing UIFontMetrics")
+        let fontC = coordinator.resolvedFont(chatFont: IOSChatFont.default.rawValue, fontScale: 1.2, contentSizeCategory: .large)
+        XCTAssertFalse(fontA === fontC)
+
+        // Probe A: Raise keyboard -> chat-view-body == 0, timeline == 0.
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        coordinator.textViewDidBeginEditing(textView)
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+        let focusChatBody = ChatRenderProbe.counts["chat-view-body"]?.values.reduce(0, +) ?? 0
+        let focusTimeline = ChatRenderProbe.counts["timeline"]?.values.reduce(0, +) ?? 0
+        print("[W2D_PERF] keyboard_focus chat-view-body=\(focusChatBody) timeline=\(focusTimeline)")
+        XCTAssertEqual(focusChatBody, 0, "Focusing composer must not invalidate ChatView.body")
+        XCTAssertEqual(focusTimeline, 0, "Focusing composer must not penetrate NativeChatTimelineView")
+
+        // Let the simulator's first-launch InputUI keyboard XPC finish presenting before measuring pure keystrokes.
+        try await Task.sleep(for: .milliseconds(600))
+
+        // Probe B: Type 20 characters continuously -> chat-view-body == 0, timeline == 0, composer-body <= 2, dock-row <= 2.
+        ChatRenderProbe.reset()
+        let sample20 = Array("abcdefghijklmnopqrst")
+        var typed = ""
+        for ch in sample20 {
+            typed.append(ch)
+            textView.text = typed
+            coordinator.textViewDidChange(textView)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let typingChatBody = ChatRenderProbe.counts["chat-view-body"]?.values.reduce(0, +) ?? 0
+        let typingTimeline = ChatRenderProbe.counts["timeline"]?.values.reduce(0, +) ?? 0
+        let typingComposerBody = ChatRenderProbe.counts["composer-body"]?.values.reduce(0, +) ?? 0
+        let typingDockRow = ChatRenderProbe.counts["composer-dock-row"]?.values.reduce(0, +) ?? 0
+        print("[W2D_PERF] type_20_chars chat-view-body=\(typingChatBody) timeline=\(typingTimeline) composer-body=\(typingComposerBody) dock-row=\(typingDockRow)")
+        XCTAssertEqual(model.inputText, "abcdefghijklmnopqrst")
+        XCTAssertEqual(model.currentRun.state.externalDraftRevision, 0)
+        XCTAssertEqual(typingChatBody, 0, "Typing 20 chars must produce 0 ChatView.body invalidations")
+        XCTAssertEqual(typingTimeline, 0, "Typing 20 chars must produce 0 timeline invalidations")
+        XCTAssertLessThanOrEqual(typingComposerBody, 2, "Typing 20 chars must produce <= 2 composer-body invalidations")
+        XCTAssertLessThanOrEqual(typingDockRow, 2, "Typing 20 chars must only invalidate dock row at empty->non-empty boundary")
+
+        // Probe C: Programmatic external draft update syncs into UITextView accurately.
+        model.inputText = "外部同步草稿"
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(textView.text, "外部同步草稿")
+        XCTAssertEqual(model.currentRun.state.externalDraftRevision, 1)
+
+        // Probe D: Attach toggle, sub-agent height change, and keyboard dismiss -> chat-view-body == 0, timeline == 0.
+        ChatRenderProbe.reset()
+        chatView.composerState.isAttachExpanded = true
+        try await Task.sleep(for: .milliseconds(80))
+        chatView.composerState.isAttachExpanded = false
+        chatView.composerState.subAgentActivityBarHeight = 44
+        chatView.composerState.isSubAgentBarVisible = true
+        try await Task.sleep(for: .milliseconds(80))
+        coordinator.textViewDidEndEditing(textView)
+        try await Task.sleep(for: .milliseconds(450))
+        let shellChatBody = ChatRenderProbe.counts["chat-view-body"]?.values.reduce(0, +) ?? 0
+        let shellTimeline = ChatRenderProbe.counts["timeline"]?.values.reduce(0, +) ?? 0
+        print("[W2D_PERF] shell_isolation chat-view-body=\(shellChatBody) timeline=\(shellTimeline)")
+        XCTAssertEqual(shellChatBody, 0, "Attach toggle, sub-agent height, and blur must not invalidate ChatView.body")
+        XCTAssertEqual(shellTimeline, 0, "Attach toggle, sub-agent height, and blur must not penetrate NativeChatTimelineView")
+
+        // Probe E: Duet tab switch -> chat-view-body == 0.
+        ChatRenderProbe.reset()
+        chatView.composerState.activeDuetTab = .tasks
+        try await Task.sleep(for: .milliseconds(120))
+        chatView.composerState.activeDuetTab = .chat
+        try await Task.sleep(for: .milliseconds(120))
+        let tabChatBody = ChatRenderProbe.counts["chat-view-body"]?.values.reduce(0, +) ?? 0
+        print("[W2D_PERF] duet_tab_switch chat-view-body=\(tabChatBody)")
+        XCTAssertEqual(tabChatBody, 0, "Switching Duet tabs must not invalidate ChatView.body")
     }
 }

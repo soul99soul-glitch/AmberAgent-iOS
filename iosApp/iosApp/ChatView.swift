@@ -14,14 +14,11 @@ struct ChatView: View {
     let webMountController: IOSWebMountController
     let initialMessageAnchor: ChatMessageAnchor?
     @State var viewModel: ChatViewModel
-    @State var browserState = ChatBrowserLocalState()
-    @State var attachmentPickerState = ChatAttachmentPickerState()
-    @State var composerState = ChatComposerLocalState()
-    @State var composerStopRequestId: String?
-    @State private var observedJevSummaryRunIds: [String: String] = [:]
+    @State var browserState = ChatBrowserStateBox()
+    @State var attachmentPickerState = ChatAttachmentPickerStateBox()
+    @State var composerState: ChatComposerStateBox
+    @State var shellState = ChatViewShellStateBox()
     @State private var personalContextPicker = IOSPersonalContextPickerCoordinator.shared
-    @State private var personalContextPhotoItems: [PhotosPickerItem] = []
-    @State private var personalContextPhotoLoadID: UUID?
     @State private var artifactPinHandler = ChatArtifactPinHandler()
     @State private var toolUndoHandler = ChatToolUndoHandler()
     @Environment(RouterPath.self)  var router
@@ -29,16 +26,7 @@ struct ChatView: View {
     @State var scrollToBottomState = ChatScrollToBottomState()
     @State var timelineScrollActivity = ChatTimelineScrollActivityState()
     @State var latestViewportState = ChatViewportStateBox()
-    @State var scrollToBottomTrigger = 0
-    /// iPhone Duo 外屏右侧竖条是否承载了返回 / 新对话等操作。
-    @State var sideRailActive = false
-    @State var scrollToBottomSource: NativeTimelineBottomIntentSource = .button
-    @State var chatSize: CGSize = .zero
-    @State var requestedMessageAnchor: ChatMessageAnchor?
-    @State var islandPresentation: ChatIslandPresentation?
-    @State var islandHoldToken = 0
     @State var composerInputController = ComposerInputController()
-    @State var chatListSummary = ChatListSummarySnapshot()
     @State var liveSummaryState = ChatLiveSummaryState()
     @State var timelineActivityBox = ChatTimelineActivityBox()
     @State var summaryHistoryCache = ChatListSummaryHistoryCache()
@@ -47,37 +35,159 @@ struct ChatView: View {
     /// 产物架索引的正文图片与生成式 UI 解析缓存；引用类型，命中与淘汰不触发视图刷新。
     @State var artifactContentCache = ConversationArtifactContentCache()
     @State var artifactIndexController = ChatArtifactIndexTaskController()
-    @State var artifactShelfDismissRevision = 0
-    @State var failureNoticeToken = 0
-    @State var showsTaskFailure = false
-    @State var failureMessageID: String?
-    @State var topBarRecoverableFailureReason: String?
     @State var dockTapRegions = ChatDockTapRegions()
-    @State var artifactShelfStripHeight: CGFloat = 0
-    @State var messageEditDraft: ChatMessageEditDraft?
-    @State var pendingDeleteMessageId: String?
-    @State var isPresentingDuetTasks = false
-    @State var isPresentingDuetWorkspace = false
-    @State var isPresentingPersonaStudio = false
-    @State var isPresentingEmbodimentHome = false
-    @State var isPresentingCloudGatewaySettings = false
-    @State var editingSpecialistBot: SpecialistBot? = nil
-    @State var isPresentingCreateSpecialistBot = false
-    @State var multiDeviceSettingsInitialTab: AmberMultiDeviceTab? = nil
-    @State var duetSelectedToolTarget: ToolDetailTarget?
-    @State var selectedVoiceCallSheet: VoiceCallTranscriptSheetTarget?
-    @State var activeMacApprovalCard: MacGatewayApprovalCardItem?
     @State var topBarDynamicSignals = ChatTopBarDynamicSignalController()
-    @State var isPresentingRemoteScreenPeek = false
-    @State var remoteScreenPeekTargetDeviceId: String? = nil
     @State var voiceCallSession = VoiceCallSession.appSession
-    @State private var lastSyncedSwitchRevision: Int?
-    @State private var lastSyncedCurrentRevision: Int?
-    @State private var needsAppearRefreshWhenIdle = false
     @Environment(IOSConversationStore.self)  var conversationStore
     @Environment(ConversationActivityCenter.self) var conversationActivityCenter
     @Environment(\.accessibilityReduceMotion)  var reduceMotion
     @Environment(\.scenePhase)  var scenePhase
+
+    var composerStopRequestId: String? {
+        get { shellState.composerStopRequestId }
+        nonmutating set { shellState.composerStopRequestId = newValue }
+    }
+    var observedJevSummaryRunIds: [String: String] {
+        get { shellState.observedJevSummaryRunIds }
+        nonmutating set { shellState.observedJevSummaryRunIds = newValue }
+    }
+    var personalContextPhotoItems: [PhotosPickerItem] {
+        get { shellState.personalContextPhotoItems }
+        nonmutating set { shellState.personalContextPhotoItems = newValue }
+    }
+    var personalContextPhotoLoadID: UUID? {
+        get { shellState.personalContextPhotoLoadID }
+        nonmutating set { shellState.personalContextPhotoLoadID = newValue }
+    }
+    var scrollToBottomTrigger: Int {
+        get { shellState.scrollToBottomTrigger }
+        nonmutating set { shellState.scrollToBottomTrigger = newValue }
+    }
+    /// iPhone Duo 外屏右侧竖条是否承载了返回 / 新对话等操作。
+    var sideRailActive: Bool {
+        get { shellState.sideRailActive }
+        nonmutating set { shellState.sideRailActive = newValue }
+    }
+    var scrollToBottomSource: NativeTimelineBottomIntentSource {
+        get { shellState.scrollToBottomSource }
+        nonmutating set { shellState.scrollToBottomSource = newValue }
+    }
+    var chatSize: CGSize {
+        get { shellState.chatSize }
+        nonmutating set { shellState.chatSize = newValue }
+    }
+    var requestedMessageAnchor: ChatMessageAnchor? {
+        get { shellState.requestedMessageAnchor }
+        nonmutating set { shellState.requestedMessageAnchor = newValue }
+    }
+    var islandPresentation: ChatIslandPresentation? {
+        get { shellState.islandPresentation }
+        nonmutating set { shellState.islandPresentation = newValue }
+    }
+    var islandHoldToken: Int {
+        get { shellState.islandHoldToken }
+        nonmutating set { shellState.islandHoldToken = newValue }
+    }
+    var chatListSummary: ChatListSummarySnapshot {
+        get { shellState.chatListSummary }
+        nonmutating set { shellState.chatListSummary = newValue }
+    }
+    var artifactShelfDismissRevision: Int {
+        get { shellState.artifactShelfDismissRevision }
+        nonmutating set { shellState.artifactShelfDismissRevision = newValue }
+    }
+    var failureNoticeToken: Int {
+        get { shellState.failureNoticeToken }
+        nonmutating set { shellState.failureNoticeToken = newValue }
+    }
+    var showsTaskFailure: Bool {
+        get { shellState.showsTaskFailure }
+        nonmutating set { shellState.showsTaskFailure = newValue }
+    }
+    var failureMessageID: String? {
+        get { shellState.failureMessageID }
+        nonmutating set { shellState.failureMessageID = newValue }
+    }
+    var topBarRecoverableFailureReason: String? {
+        get { shellState.topBarRecoverableFailureReason }
+        nonmutating set { shellState.topBarRecoverableFailureReason = newValue }
+    }
+    var artifactShelfStripHeight: CGFloat {
+        get { shellState.artifactShelfStripHeight }
+        nonmutating set { shellState.artifactShelfStripHeight = newValue }
+    }
+    var messageEditDraft: ChatMessageEditDraft? {
+        get { shellState.messageEditDraft }
+        nonmutating set { shellState.messageEditDraft = newValue }
+    }
+    var pendingDeleteMessageId: String? {
+        get { shellState.pendingDeleteMessageId }
+        nonmutating set { shellState.pendingDeleteMessageId = newValue }
+    }
+    var isPresentingDuetTasks: Bool {
+        get { shellState.isPresentingDuetTasks }
+        nonmutating set { shellState.isPresentingDuetTasks = newValue }
+    }
+    var isPresentingDuetWorkspace: Bool {
+        get { shellState.isPresentingDuetWorkspace }
+        nonmutating set { shellState.isPresentingDuetWorkspace = newValue }
+    }
+    var isPresentingPersonaStudio: Bool {
+        get { shellState.isPresentingPersonaStudio }
+        nonmutating set { shellState.isPresentingPersonaStudio = newValue }
+    }
+    var isPresentingEmbodimentHome: Bool {
+        get { shellState.isPresentingEmbodimentHome }
+        nonmutating set { shellState.isPresentingEmbodimentHome = newValue }
+    }
+    var isPresentingCloudGatewaySettings: Bool {
+        get { shellState.isPresentingCloudGatewaySettings }
+        nonmutating set { shellState.isPresentingCloudGatewaySettings = newValue }
+    }
+    var editingSpecialistBot: SpecialistBot? {
+        get { shellState.editingSpecialistBot }
+        nonmutating set { shellState.editingSpecialistBot = newValue }
+    }
+    var isPresentingCreateSpecialistBot: Bool {
+        get { shellState.isPresentingCreateSpecialistBot }
+        nonmutating set { shellState.isPresentingCreateSpecialistBot = newValue }
+    }
+    var multiDeviceSettingsInitialTab: AmberMultiDeviceTab? {
+        get { shellState.multiDeviceSettingsInitialTab }
+        nonmutating set { shellState.multiDeviceSettingsInitialTab = newValue }
+    }
+    var duetSelectedToolTarget: ToolDetailTarget? {
+        get { shellState.duetSelectedToolTarget }
+        nonmutating set { shellState.duetSelectedToolTarget = newValue }
+    }
+    var selectedVoiceCallSheet: VoiceCallTranscriptSheetTarget? {
+        get { shellState.selectedVoiceCallSheet }
+        nonmutating set { shellState.selectedVoiceCallSheet = newValue }
+    }
+    var activeMacApprovalCard: MacGatewayApprovalCardItem? {
+        get { shellState.activeMacApprovalCard }
+        nonmutating set { shellState.activeMacApprovalCard = newValue }
+    }
+    var isPresentingRemoteScreenPeek: Bool {
+        get { shellState.isPresentingRemoteScreenPeek }
+        nonmutating set { shellState.isPresentingRemoteScreenPeek = newValue }
+    }
+    var remoteScreenPeekTargetDeviceId: String? {
+        get { shellState.remoteScreenPeekTargetDeviceId }
+        nonmutating set { shellState.remoteScreenPeekTargetDeviceId = newValue }
+    }
+    private var lastSyncedSwitchRevision: Int? {
+        get { shellState.lastSyncedSwitchRevision }
+        nonmutating set { shellState.lastSyncedSwitchRevision = newValue }
+    }
+    private var lastSyncedCurrentRevision: Int? {
+        get { shellState.lastSyncedCurrentRevision }
+        nonmutating set { shellState.lastSyncedCurrentRevision = newValue }
+    }
+    private var needsAppearRefreshWhenIdle: Bool {
+        get { shellState.needsAppearRefreshWhenIdle }
+        nonmutating set { shellState.needsAppearRefreshWhenIdle = newValue }
+    }
 
     init(
         settingsStore: SettingsStore,
@@ -106,7 +216,7 @@ struct ChatView: View {
         self._viewModel = State(
             initialValue: resolvedViewModel
         )
-        self._composerState = State(initialValue: initialComposerState)
+        self._composerState = State(initialValue: ChatComposerStateBox(initialComposerState))
     }
 
     var activeSpecialistBot: SpecialistBot? {
@@ -125,7 +235,7 @@ struct ChatView: View {
         return idx + 1
     }
 
-    private var runningConversationIdSet: Set<String> {
+    fileprivate var runningConversationIdSet: Set<String> {
         var ids = Set<String>()
         for run in viewModel.runRegistry.allRuns where run.hasActiveOrQueuedTask || run.state.isLoading {
             if let hex = run.state.conversationId?.toHexDashString().lowercased() {
@@ -139,508 +249,16 @@ struct ChatView: View {
         activeSpecialistBot == nil && MacGatewayStore.shared.connection != nil && MacGatewayStore.shared.isCloudMainDialogueSelected
     }
 
-    private var topBarContentClearance: CGFloat {
+    var topBarContentClearance: CGFloat {
         ChatTopBarLayout.controlsHeight + ChatTopBarLayout.softEdgeExtension
             + artifactShelfStripHeight - ChatTopBarLayout.toolbarHeight
-    }
-
-    private var chatContent: some View {
-        topBar(wrapping: ZStack {
-            AmberThemePageBackground(surface: .app)
-            ChatDialogueHostContent(isCloudSelected: isCloudHostActive) {
-                messageList
-                    .opacity(composerState.activeDuetTab == .chat ? 1 : 0)
-                    .allowsHitTesting(composerState.activeDuetTab == .chat)
-            } cloud: {
-                AmberInlineCloudMainDialogueView(
-                    store: MacGatewayStore.shared,
-                    topInset: topBarContentClearance,
-                    isInputFocused: composerState.isInputFocused,
-                    onOpenPairingSettings: { isPresentingCloudGatewaySettings = true },
-                    onDismissKeyboard: dismissKeyboard
-                )
-                .opacity(composerState.activeDuetTab == .chat ? 1 : 0)
-                .allowsHitTesting(composerState.activeDuetTab == .chat)
-            }
-            .environment(
-                \.amberIsUnderlyingSheetPresented,
-                isAnyFloatingSheetPresented || composerState.activeDuetTab != .chat
-            )
-
-            // 冷启动：会话历史还没读上来时先顶上与最终页同构的中性骨架，
-            // 不先闪欢迎空态再被真实消息替换。顶栏与输入区照常渲染，
-            // 因此骨架消失时不会发生布局跳动。
-            if awaitsConversationBootstrap {
-                ChatStartupSkeleton(statusText: conversationStore.migrationStatusText)
-                    .padding(.top, topBarContentClearance)
-                    .zIndex(10)
-                    .accessibilityHidden(conversationStore.migrationStatusText == nil)
-            }
-
-            if voiceCallSession.keepsCallSurfaceVisible && voiceCallSession.presentationMode == .inlineTalkBar {
-                VStack {
-                    Spacer()
-                    VoiceCallTimelineBottomGlow(
-                        phase: voiceCallSession.phase,
-                        isMuted: voiceCallSession.isMuted
-                    )
-                }
-                .ignoresSafeArea(edges: .bottom)
-                .allowsHitTesting(false)
-                .transition(.opacity)
-                .zIndex(8)
-            }
-
-            if let record = compactWebMountSession {
-                VStack {
-                    Spacer()
-                    AgentBrowserTaskCompactBar(
-                        record: record,
-                        runSummary: viewModel.isGenerationActiveForCurrentConversation
-                            ? liveSummaryState.browserTaskTitleCandidate
-                            : nil,
-                        showsOnlyShortcut: true,
-                        onExpand: {
-                            browserState.collapsedWebMountSessionId = nil
-                            browserState.expandedWebMountSessionId = record.id
-                        }
-                    )
-                    .padding(.horizontal, ChatLayout.contentHorizontalInset)
-                    // The bottom inset already reserves the composer and activity bar.
-                    .padding(.bottom, 10)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(browserTaskTransition)
-                .zIndex(9)
-            }
-
-            // Tap-outside scrim for the attachment glass panel or inline Argon panels (Tasks / Hubs).
-            if composerState.isAttachExpanded || composerState.activeDuetTab != .chat {
-                (composerState.activeDuetTab != .chat ? AmberTheme.surface : Color.black.opacity(0.06))
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if composerState.activeDuetTab != .chat {
-                            withAnimation(.snappy(duration: 0.22)) {
-                                composerState.activeDuetTab = .chat
-                            }
-                        } else {
-                            withAnimation(.bouncy(duration: 0.38, extraBounce: 0.1)) {
-                                composerState.isAttachExpanded = false
-                            }
-                        }
-                    }
-                    .transition(.opacity)
-            }
-        }
-        .overlay {
-            // The mounted button stays outside the stack's size calculation.
-            ChatScrollToBottomOverlay(
-                state: scrollToBottomState,
-                hasMessages: chatListSummary.hasMessages,
-                sideRailActive: sideRailActive,
-                bottomPadding: scrollToBottomBottomPadding
-            ) {
-                scrollToBottomSource = .button
-                scrollToBottomTrigger &+= 1
-            }
-            PeerScreenPreviewOverlay(
-                controller: MacGatewayStore.shared.peerScreenPreviewController,
-                topExclusionHeight: 56,
-                bottomExclusionHeight: scrollToBottomBottomPadding + 48
-            )
-        })
-        .onGeometryChange(for: ChatGeometrySample.self) { proxy in
-            ChatGeometrySample(
-                size: CGSize(
-                    width: proxy.size.width,
-                    height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom
-                ),
-                safeAreaTop: proxy.safeAreaInsets.top
-            )
-        } action: { sample in
-            if ChatSheetDismissSmoothnessPolicy.shouldAcceptChatGeometryUpdate(
-                currentSize: chatSize,
-                proposedSize: sample.size,
-                safeAreaTop: sample.safeAreaTop,
-                isModalSheetPresented: isAnyModalSheetPresented
-            ) {
-                chatSize = sample.size
-            }
-        }
-        .animation(browserTaskVisibilityAnimation, value: compactWebMountSession?.id)
-        .onChange(of: composerState.activeDuetTab) { oldTab, newTab in
-            ChatPanelSwitchPerfProbe.didSwitch(from: oldTab.rawValue, to: newTab.rawValue)
-            updateSpecialistBotReadState()
-        }
-        .onChange(of: peerPreviewOccluded) { _, _ in updatePeerPreviewVisibility() }
-        .onChange(of: currentConversationIdString) { _, _ in updatePeerPreviewVisibility() }
-        .onChange(of: displayedWebMountSession?.ownerRunId) { _, _ in
-            browserState.expandedWebMountSessionId = nil
-        }
-        // Composer pinned to the bottom safe area via `.safeAreaInset` (NOT `.safeAreaBar`).
-        // safeAreaBar added an adaptive Liquid Glass bar, but it caused two problems: (a) it
-        // flipped to its dark variant over the terracotta backdrop, and (b) its under-bar
-        // scrolling content overlapped the composer, so the expanding model / thinking / context
-        // controls were clipped and the keyboard-dismiss tap could resign the field's focus the
-        // moment it gained it — hiding those controls. safeAreaInset keeps the composer correctly
-        // sized on its own crisp surfaces and does not overlap the scroll content.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                ChatSubAgentActivityBar(
-                    currentConversationId: currentConversationIdString,
-                    isInputFocused: composerState.isInputFocused,
-                    activityStore: activityStore,
-                    onOpenSource: { sourceConversationId in
-                        await openSubAgentSourceConversation(sourceConversationId)
-                    }
-                )
-                .frame(height: collapsesComposerForSiteMemoryApproval ? 0 : nil, alignment: .top)
-                .clipped()
-                .opacity(collapsesComposerForSiteMemoryApproval ? 0 : 1)
-                .allowsHitTesting(!collapsesComposerForSiteMemoryApproval)
-                .accessibilityHidden(collapsesComposerForSiteMemoryApproval)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    if abs(composerState.subAgentActivityBarHeight - height) > 0.5 {
-                        composerState.subAgentActivityBarHeight = height
-                    }
-                    let visible = height > 0
-                    if composerState.isSubAgentBarVisible != visible { composerState.isSubAgentBarVisible = visible }
-                }
-
-                // 不再强制 light:原生 `.glassEffect` 本就按系统外观渲染(深色模式下渲染为深色玻璃),
-                // 若把内容强制成 light,前景图标/文字会按浅色调色板解析成深灰,贴在深色玻璃上发暗。
-                // 让 composer 跟随真实外观(与顶栏一致),图标与玻璃明暗才匹配。
-                if !isCloudHostActive, !collapsesComposerForDuetPanel, !collapsesComposerForSiteMemoryApproval {
-                    unifiedMacDelegationDock
-                }
-                inputBar
-            }
-        }
-        .onChange(of: viewModel.pendingWebMountApproval?.id) { _, id in
-            if composerState.collapsedSiteMemoryComposerRequestId != nil {
-                composerState.collapsedSiteMemoryComposerRequestId = viewModel.pendingWebMountApproval?.siteMemoryChanges == nil ? nil : id
-            }
-        }
-        .task(id: siteMemoryApprovalLayoutSignal) {
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            collapseSiteMemoryComposerIfNeeded()
-        }
-        .task(id: isCloudModelTargetActive) {
-            guard isCloudModelTargetActive else { return }
-            let cloudStore = MacGatewayStore.shared
-            if (cloudStore.cloudConfig == nil || cloudStore.cloudConfigReadIssue != nil), !cloudStore.cloudConfigLoading {
-                await cloudStore.refreshCloudConfig()
-            }
-        }
-        .onChange(of: composerState.isModelSheetPresented && !composerModelPickerEnabled) { _, becameReadOnly in
-            if becameReadOnly { composerState.isModelSheetPresented = false }
-        }
-        .sheet(isPresented: $composerState.isModelSheetPresented) {
-            if isCloudModelTargetActive {
-                CloudConfigSettingsView(sharedSettings: sharedSettings, store: MacGatewayStore.shared)
-                    .environment(router)
-                    .amberFloatingSheet(detents: [.large])
-            } else {
-                ComposerModelSheet(sharedSettings: sharedSettings, currentModel: composerCurrentModelSelection) { model in
-                    sharedSettings.setCurrentAssistantChatModelId(model.id)
-                    sharedSettings.syncLegacySettingsStoreForCurrentChat(settingsStore)
-                    viewModel.reasoningLevel = sharedSettings.currentAssistantReasoningLevel()
-                    viewModel.bumpMessageRevision(reason: .settingsRefresh)
-                    composerState.isModelSheetPresented = false
-                }
-                .amberFloatingSheet(detents: [.medium, .large])
-            }
-        }
-        .sheet(item: $messageEditDraft) { draft in
-            ChatMessageEditSheet(draft: draft) { messageId, newText in
-                viewModel.editMessage(messageId: messageId, newText: newText) {
-                    if messageEditDraft?.messageId == messageId { messageEditDraft = nil }
-                }
-            } onCancel: {
-                messageEditDraft = nil
-            }
-            .alert(item: userVisibleErrorBinding(editingMessage: true), content: userVisibleAlert)
-            .amberFloatingSheet(detents: ChatMessageEditSheet.presentationDetents(for: draft.text))
-        }
-        .sheet(isPresented: $browserState.showWebMountDesktopBackends, onDismiss: {
-            browserState.focusedRemoteWebMountSessionId = nil
-        }) {
-            WebMountDesktopBackendsView(
-                controller: webMountController,
-                focusedSessionId: browserState.focusedRemoteWebMountSessionId
-            )
-            .amberFloatingSheet(detents: [.large])
-        }
-        .fileImporter(
-            isPresented: $attachmentPickerState.isImportingSelectedFile,
-            allowedContentTypes: attachmentPickerState.readingCallId == nil ? [.item] : [.text] +
-                ["md", "markdown", "txt"].compactMap { UTType(filenameExtension: $0) },
-            allowsMultipleSelection: false
-        ) { result in
-            handleSelectedFileImport(result)
-        }
-        .photosPicker(
-            isPresented: $attachmentPickerState.isPhotoPickerPresented,
-            selection: $attachmentPickerState.photoPickerItems,
-            maxSelectionCount: ChatViewModel.maxImagesPerMessage,
-            matching: .any(of: [.images, .videos]),
-            preferredItemEncoding: .compatible
-        )
-        .onChange(of: attachmentPickerState.photoPickerItems) { _, items in
-            handlePhotoPickerSelection(items)
-        }
-        .sheet(isPresented: personalContactPickerPresented) {
-            IOSContactPickerView(
-                onSelect: { personalContextPicker.receiveContacts($0) },
-                onCancel: { personalContextPicker.cancelActiveRequest() }
-            )
-            .ignoresSafeArea()
-        }
-        .photosPicker(
-            isPresented: personalPhotoPickerPresented,
-            selection: $personalContextPhotoItems,
-            maxSelectionCount: personalContextPicker.activeRequest?.maxSelectionCount ?? 4,
-            matching: .images
-        )
-        .onChange(of: personalContextPhotoItems) { _, items in
-            guard !items.isEmpty else { return }
-            let loadID = UUID()
-            personalContextPhotoLoadID = loadID
-            Task { @MainActor in
-                await personalContextPicker.receivePhotos(items)
-                if personalContextPhotoLoadID == loadID {
-                    personalContextPhotoItems = []
-                    personalContextPhotoLoadID = nil
-                }
-            }
-        }
-        .iosPersonalContextJournalingPicker(
-            isPresented: personalJournalingPickerPresented,
-            coordinator: personalContextPicker
-        )
-        .overlay {
-            if personalContextPicker.activeRequest != nil,
-               personalContextPicker.isLoading,
-               personalContextPicker.preview == nil {
-                ZStack {
-                    Color.black.opacity(0.08)
-                        .ignoresSafeArea()
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text("正在准备你选择的内容…")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(AmberTheme.foreground)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("正在准备你选择的内容")
-            }
-        }
-        .sheet(item: personalContextPreviewBinding) { preview in
-            IOSPersonalContextHandoffSheet(
-                preview: preview,
-                isLoading: personalContextPicker.isLoading,
-                onCancel: { personalContextPicker.cancelActiveRequest() },
-                onConfirm: { personalContextPicker.confirmHandoff() }
-            )
-            .amberFloatingSheet(detents: [.medium, .large])
-        }
-        .fullScreenCover(isPresented: $attachmentPickerState.isCameraPresented, onDismiss: {
-            if !attachmentPickerState.isCameraPresented { attachmentPickerState.cameraSelection = nil }
-        }) {
-            let selection = attachmentPickerState.cameraSelection
-            CameraPicker { image in
-                handleCameraImageSelection(image, for: selection)
-            }
-            .ignoresSafeArea()
-        }
-        .sheet(isPresented: $isPresentingDuetTasks) {
-            AmberDuetTaskCenterSheet(
-                gateway: MacGatewayStore.shared,
-                subAgentStore: activityStore,
-                onOpenTask: { task in openUnifiedTask(task) },
-                onFollowupTask: { task in followupTaskInChat(task) },
-                onOpenConversation: { convId in
-                    if MacGatewayStore.shared.isCloudMainDialogueSelected {
-                        MacGatewayStore.shared.setCloudMainDialogueSelected(false)
-                    }
-                    Task { @MainActor in
-                        _ = await openSubAgentSourceConversation(convId)
-                    }
-                },
-                onDelegateSuggestion: { prompt in
-                    await delegatePromptToMainChat(prompt)
-                }
-            )
-            .amberFloatingSheet(detents: [.medium, .large])
-        }
-        .sheet(isPresented: $isPresentingDuetWorkspace) {
-            AmberDuetWorkspaceDrawerSheet(
-                conversationStore: conversationStore,
-                gateway: MacGatewayStore.shared,
-                sharedSettings: sharedSettings,
-                specialistBotStore: SpecialistBotStore.shared,
-                runningConversationIds: runningConversationIdSet,
-                onSelectConversation: { id in
-                    Task { _ = await openSubAgentSourceConversation(id.toHexDashString()) }
-                },
-                onNewConversation: {
-                    startNewChatTopic()
-                },
-                onOpenAllHistory: {
-                    router.navigate(to: .home)
-                },
-                onNavigate: { destination in
-                    router.navigate(to: destination)
-                },
-                onSelectMain: {
-                    Task { await selectMainPersonaConversation() }
-                },
-                onSelectSpecialistBot: { bot in
-                    Task { await selectSpecialistBotConversation(bot) }
-                },
-                onCreateSpecialistBot: {
-                    isPresentingCreateSpecialistBot = true
-                },
-                onOpenEmbodimentHome: {
-                    isPresentingEmbodimentHome = true
-                }
-            )
-            .amberFloatingSheet(detents: AmberDuetWorkspaceDrawerSheet.preferredPresentationDetents)
-        }
-        .sheet(isPresented: $isPresentingCreateSpecialistBot) {
-            SpecialistBotEditorSheet(
-                bot: nil,
-                store: SpecialistBotStore.shared,
-                onSaved: { created in
-                    Task { await selectSpecialistBotConversation(created) }
-                }
-            )
-            .amberFloatingSheet(detents: [.large])
-        }
-        .sheet(item: $editingSpecialistBot) { bot in
-            SpecialistBotEditorSheet(
-                bot: bot,
-                store: SpecialistBotStore.shared,
-                onSaved: { _ in
-                    syncIslandPresentation()
-                },
-                canDelete: {
-                    viewModel.retryMutationRunId == nil && !conversationStore.isImportingConversationDocuments
-                },
-                onDeleted: { removed in
-                    let isViewingRemoved = currentConversationIdString?
-                        .caseInsensitiveCompare(removed.conversationId) == .orderedSame
-                    if isViewingRemoved {
-                        Task { await selectMainPersonaConversation(excluding: removed.conversationId) }
-                    }
-                }
-            )
-            .amberFloatingSheet(detents: [.large])
-        }
-        .sheet(isPresented: $isPresentingEmbodimentHome) {
-            // 顶部形象点击 → 形象人设（人设/记忆/灵感）；「更换形象」二级进原有配置页。
-            AgentEmbodimentHomeSheet(
-                sharedSettings: sharedSettings,
-                onStartConversation: { prompt in
-                    viewModel.inputText = prompt
-                    viewModel.sendMessage()
-                }
-            )
-            .amberFloatingSheet(detents: [.large])
-        }
-        .sheet(isPresented: $isPresentingPersonaStudio) {
-            AmberPersonaStudioSheet(
-                sharedSettings: sharedSettings
-            )
-            .amberFloatingSheet(detents: [.large])
-        }
-        .sheet(isPresented: $isPresentingCloudGatewaySettings) {
-            NavigationStack {
-                AmberMultiDeviceSettingsView(
-                    sharedSettings: sharedSettings,
-                    conversationStore: conversationStore,
-                    initialTab: multiDeviceSettingsInitialTab,
-                    onOpenCloudDialogue: {
-                        isPresentingCloudGatewaySettings = false
-                        selectMainDialogueHost(useCloud: true)
-                    }
-                )
-            }
-            .amberFloatingSheet(detents: [.large])
-        }
-        .onChange(of: isPresentingCloudGatewaySettings && !router.path.isEmpty) { _, shouldDismissSheet in
-            if shouldDismissSheet {
-                isPresentingCloudGatewaySettings = false
-            }
-        }
-        .sheet(item: $duetSelectedToolTarget) { target in
-            ChatToolDetailSheet(
-                tool: target.initialTool,
-                live: target.initialTool.toolName.contains("subagent_dispatch")
-                    ? SubAgentLiveRegistry.shared.model(forToolCallId: target.toolCallId)
-                    : nil,
-                onOpenSubagentConversation: { threadId in
-                    router.navigate(to: .subAgentConversation(id: threadId))
-                }
-            )
-            .amberFloatingSheet(detents: [.medium, .large])
-        }
-        .sheet(item: $selectedVoiceCallSheet) { target in
-            VoiceCallTranscriptSheetView(target: target, viewModel: viewModel)
-                .amberFloatingSheet(detents: [.medium, .large])
-        }
-        .overlay {
-            if voiceCallSession.isActive && voiceCallSession.presentationMode == .immersiveOrb {
-                VoiceCallImmersiveOverlayView(
-                    session: voiceCallSession,
-                    ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
-                    onPickFile: presentReadingFileImporter,
-                    onTakePhoto: presentCamera,
-                    onPickPhoto: presentPhotosPicker
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                .zIndex(40)
-            }
-        }
-        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: voiceCallSession.presentationMode)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: voiceCallSession.isActive)
-        .onAppear {
-            IOSTTSPlayer.shared.attachSettingsStore(sharedSettings)
-            topBarDynamicSignals.startObservingScreenshots()
-        }
-        .onDisappear {
-            topBarDynamicSignals.stopObservingScreenshots()
-        }
-        .sheet(isPresented: $isPresentingRemoteScreenPeek) {
-            IOSRemoteScreenPeekSheet(
-                store: MacGatewayStore.shared,
-                targetDeviceId: remoteScreenPeekTargetDeviceId
-            )
-            .amberFloatingSheet(detents: [.large])
-        }
-        .sheet(item: $activeMacApprovalCard) { approval in
-            MacReadOnlyDiffApprovalSheet(
-                item: approval,
-                store: MacGatewayStore.shared.slot(for: approval.endpointRole),
-                onRequestModification: { card in
-                    beginMacModificationFromApproval(card)
-                }
-            )
-            .amberFloatingSheet(detents: [.medium, .large])
-        }
     }
 
     var isAnyModalSheetPresented: Bool {
         isAnyFloatingSheetPresented
     }
 
-    private var isAnyFloatingSheetPresented: Bool {
+    var isAnyFloatingSheetPresented: Bool {
         composerState.isModelSheetPresented
             || messageEditDraft != nil
             || browserState.showWebMountDesktopBackends
@@ -661,178 +279,24 @@ struct ChatView: View {
     var body: some View {
         let _ = ChatRenderProbe.record("chat-view-body")
         let _ = { toolUndoHandler.viewModel = viewModel }()
-        chatContent
-            .environment(\.chatToolUndoHandler, toolUndoHandler)
-            .environment(\.amberIsUnderlyingSheetPresented, isAnyFloatingSheetPresented)
-        // Measure the parent's proposal, before the bottom inset can grow to its ideal height.
-        .onGeometryChange(for: ChatGeometrySample.self) { proxy in
-            ChatGeometrySample(size: proxy.size, safeAreaTop: proxy.safeAreaInsets.top)
-        } action: { sample in
-            if ChatSheetDismissSmoothnessPolicy.shouldAcceptApprovalContainerHeightUpdate(
-                currentHeight: composerState.approvalContainerHeight,
-                proposedHeight: sample.size.height,
-                safeAreaTop: sample.safeAreaTop,
-                isModalSheetPresented: isAnyModalSheetPresented
-            ) {
-                composerState.approvalContainerHeight = sample.size.height
-            }
+        let _ = { artifactPinHandler.action = pinArtifactSnippet }()
+        ChatTopBarShellLeaf(owner: self) {
+            ChatDialogueCanvasLeaf(owner: self)
         }
-        .simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { tap in
-            // Observe taps alongside the existing controls/scroll views; do not
-            // place a full-screen hit-test layer over the timeline.
-            if dockTapRegions.isPanelOpen, !dockTapRegions.contains(tap.location) {
-                artifactShelfDismissRevision &+= 1
-            }
-        })
-        .amberSideRail(isActive: $sideRailActive, top: sideRailTopItems, bottom: sideRailBottomItems)
+        .modifier(ChatGeometryAndTapModifier(owner: self))
+        .modifier(ChatBottomComposerInsetModifier(owner: self))
+        .modifier(ChatSheetsAndPickersModifier(owner: self))
+        .modifier(ChatUnderlyingSheetEnvironmentModifier(owner: self))
+        .environment(\.chatToolUndoHandler, toolUndoHandler)
+        .modifier(ChatSideRailModifier(owner: self))
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .onDisappear {
-            artifactIndexController.cancel()
-            personalContextPicker.cancelActiveRequest()
-            SpecialistBotStore.shared.clearActiveViewedConversation(currentConversationIdString)
-            MacGatewayStore.shared.peerScreenPreviewController.updateVisibility(
-                conversationId: nil, isChatTabVisible: false, isAppForeground: scenePhase == .active
-            )
-        }
-        .alert(item: userVisibleErrorBinding(editingMessage: false), content: userVisibleAlert)
-        .confirmationDialog(
-            "删除这条消息？",
-            isPresented: pendingDeleteMessageBinding,
-            titleVisibility: .visible
-        ) {
-            Button("删除", role: .destructive) {
-                if let id = pendingDeleteMessageId {
-                    viewModel.deleteMessage(messageId: id)
-                }
-                pendingDeleteMessageId = nil
-            }
-            Button("取消", role: .cancel) { pendingDeleteMessageId = nil }
-        } message: {
-            Text("删除后不可恢复。")
-        }
-        .onAppear {
-            handleChatAppear()
-            rememberJevSummaryRun(viewModel.currentConversationRunId)
-        }
-        .task(id: "\(currentConversationIdString ?? ""): \(viewModel.isGenerationActive)") {
-            await viewModel.observeIdleMailboxResults(conversationId: viewModel.currentConversationId)
-        }
-        // 仅观察 store 的「切会话」修订号——它只在真正切到另一个会话时 +1，
-        // 不受同会话落盘（生成中 tool start/result/complete）影响。
-        // 这样落盘不再触发重灌历史 + 重建 ScrollView，消除抖动和「上滑看历史被甩回锚点」。
-        // 消息内容同步由 generation 链路的 setMessages 负责，不靠这里。
-        .onChange(of: router.phoneAutomationChatPresentationRevision) { _, _ in
-            composerState.activeDuetTab = .chat
-        }
-        .onChange(of: router.localTaskPresentationRevision) { _, _ in
-            composerState.scopedCloudReply = nil
-            _ = composerState.takeUnifiedMacTarget()
-            composerState.activeDuetTab = .chat
-        }
-        .onChange(of: router.sharePrefillRevision) { _, _ in
-            _ = composerState.takeUnifiedMacTarget()
-            composerState.activeDuetTab = .chat
-            composerState.sharePrefillNotice = MacGatewayStore.shared.hasAnyPairedEndpoint
-                ? macGatewayL("来自系统分享 · 可直接发送或切换底栏去向")
-                : macGatewayL("已预填来自系统分享的内容")
-            composerState.isInputFocused = true
-        }
-        .onChange(of: router.duetTabSelectionRevision, initial: true) { _, _ in
-            guard let targetTab = router.consumePendingDuetTab() else { return }
-            if targetTab != .chat {
-                dismissKeyboard()
-                composerState.isAttachExpanded = false
-            }
-            composerState.activeDuetTab = targetTab
-        }
-        .onChange(of: router.shortcutSubmissionRevision, initial: true) { _, _ in
-            guard router.consumePendingShortcutSubmission() else { return }
-            composerState.activeDuetTab = .chat
-            sendComposerMessage()
-        }
-        .onChange(of: conversationStore.conversationSwitchedRevision) { _, _ in
-            handleConversationSwitch()
-        }
-        .onChange(of: MacGatewayStore.shared.suggestionHostKey, initial: true) { _, host in
-            viewModel.setSuggestionHost(host)
-            viewModel.refreshCloudSuggestions(gateway: MacGatewayStore.shared)
-        }
-        .onChange(of: MacGatewayStore.shared.cloudSuggestionReplyID) { _, _ in
-            viewModel.refreshCloudSuggestions(gateway: MacGatewayStore.shared)
-        }
-        .onChange(of: MacGatewayStore.shared.selectedCloudDialogueWorkItemId) { _, _ in
-            viewModel.invalidateSuggestionRequest()
-        }
-        .onChange(of: viewModel.currentConversationRunId) { _, runId in
-            rememberJevSummaryRun(runId)
-        }
-        .onChange(of: conversationStore.backgroundContentRevision) { _, _ in
-            handleBackgroundContentLanded()
-        }
-        .onChange(of: isHistoryRefreshBlocked) { _, isBlocked in
-            if !isBlocked { handleBackgroundContentLanded() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobDidTerminate)) { notification in
-            guard let event = notification.object as? IOSChatBackgroundJobTerminalEvent else { return }
-            handleBackgroundJobTerminated(event)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobStateDidChange)) { notification in
-            guard let event = notification.object as? IOSChatBackgroundJobStateEvent,
-                  event.conversationId == currentConversationIdString else { return }
-            syncIslandPresentation()
-        }
-        .onChange(of: composerState.isInputFocused) { wasFocused, isFocused in
-            guard !wasFocused, isFocused else { return }
-            handleComposerFocusStarted()
-        }
         .background {
-            ChatViewSignalObservers(
-                viewModel: viewModel,
-                onArtifactSignal: { signal in
-                    refreshArtifactShelf(reason: signal.reason, messageRevision: signal.revision)
-                },
-                onRunActivityChange: {
-                    refreshChatListSummary()
-                    syncIslandPresentation()
-                }
-            )
-            ChatTimelineActivityObserver(activityBox: timelineActivityBox) {
-                currentTimelineActivity
-            }
-        }
-        .onChange(of: sharedSettings.revision) { _, _ in
-            handleSharedSettingsRevisionChange()
-        }
-        .onChange(of: viewModel.isGenerationActive) { _, generating in
-            if generating { topBarDynamicSignals.clearAfterglow() }
-            refreshChatListSummary()
-            syncIslandPresentation()
-        }
-        .onChange(of: viewModel.isLoading) { _, _ in
-            refreshChatListSummary()
-            syncIslandPresentation()
-        }
-        .onChange(of: viewModel.selectedFollowupRunId) { _, _ in
-            refreshChatListSummary()
-            syncIslandPresentation()
-        }
-        .onChange(of: ChatEpisodeStore.shared.mutationRevision) { _, _ in
-            refreshChatListSummary()
-            syncIslandPresentation()
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            updateSpecialistBotReadState()
-            syncIslandPresentation()
-            if newPhase == .background {
-                topBarDynamicSignals.noteEnteredBackground()
-            } else if newPhase == .active {
-                topBarDynamicSignals.noteReturnedToForeground(isUserTyping: !viewModel.inputText.isEmpty)
-            }
+            ChatLifecycleObserversLeaf(owner: self)
         }
     }
 
-    private var personalContactPickerPresented: Binding<Bool> {
+    fileprivate var personalContactPickerPresented: Binding<Bool> {
         Binding(
             get: {
                 personalContextPicker.activeRequest?.kind == .contacts &&
@@ -848,7 +312,7 @@ struct ChatView: View {
         )
     }
 
-    private var personalPhotoPickerPresented: Binding<Bool> {
+    fileprivate var personalPhotoPickerPresented: Binding<Bool> {
         Binding(
             get: {
                 personalContextPicker.activeRequest?.kind == .photos &&
@@ -867,7 +331,7 @@ struct ChatView: View {
         )
     }
 
-    private var personalJournalingPickerPresented: Binding<Bool> {
+    fileprivate var personalJournalingPickerPresented: Binding<Bool> {
         Binding(
             get: {
                 personalContextPicker.activeRequest?.kind == .journaling &&
@@ -885,7 +349,7 @@ struct ChatView: View {
         )
     }
 
-    private var personalContextPreviewBinding: Binding<IOSPersonalContextPreview?> {
+    fileprivate var personalContextPreviewBinding: Binding<IOSPersonalContextPreview?> {
         Binding(
             get: { personalContextPicker.preview },
             set: { preview in
@@ -897,7 +361,7 @@ struct ChatView: View {
         )
     }
 
-    private func handleChatAppear() {
+    fileprivate func handleChatAppear() {
         // 绑定 store（@Environment 在 init 里不可用，故在 onAppear 注入）。
         let storeChanged = viewModel.conversationStore !== conversationStore
         if storeChanged {
@@ -960,11 +424,11 @@ struct ChatView: View {
         refreshChatListSummary(resetTitleSeed: reason != .branchChange)
     }
 
-    private var isHistoryRefreshBlocked: Bool {
+    fileprivate var isHistoryRefreshBlocked: Bool {
         viewModel.isGenerationActive || viewModel.isLoading || viewModel.currentRun.state.routingTail != nil
     }
 
-    private func updateSpecialistBotReadState() {
+    fileprivate func updateSpecialistBotReadState() {
         let store = SpecialistBotStore.shared
         store.rememberMainConversationIfApplicable(currentConversationIdString)
         let isViewingChat = scenePhase == .active && composerState.activeDuetTab == .chat
@@ -972,11 +436,11 @@ struct ChatView: View {
         updatePeerPreviewVisibility()
     }
 
-    private var peerPreviewOccluded: Bool {
+    fileprivate var peerPreviewOccluded: Bool {
         isAnyModalSheetPresented || browserState.expandedWebMountSessionId != nil || isCloudHostActive || composerState.isAttachExpanded
     }
 
-    private func updatePeerPreviewVisibility() {
+    fileprivate func updatePeerPreviewVisibility() {
         MacGatewayStore.shared.peerScreenPreviewController.updateVisibility(
             conversationId: currentConversationIdString,
             isChatTabVisible: composerState.activeDuetTab == .chat && !isCloudHostActive,
@@ -1060,7 +524,7 @@ struct ChatView: View {
         }
     }
 
-    private func handleBackgroundJobTerminated(_ event: IOSChatBackgroundJobTerminalEvent) {
+    fileprivate func handleBackgroundJobTerminated(_ event: IOSChatBackgroundJobTerminalEvent) {
         guard let currentConversationId = currentConversationIdString,
               event.conversationId == currentConversationId else { return }
         handleBackgroundContentLanded(forceReload: true)
@@ -1069,7 +533,7 @@ struct ChatView: View {
 
     /// 后台生成/工具回填落盘后的定向上屏:三重门控,绝不打扰进行中的前台流式,
     /// 也绝不因别的会话的后台完成而重灌当前会话。
-    private func handleBackgroundContentLanded(forceReload: Bool = false) {
+    fileprivate func handleBackgroundContentLanded(forceReload: Bool = false) {
         guard lastSyncedSwitchRevision == conversationStore.conversationSwitchedRevision,
               let currentId = conversationStore.currentConversation?.id else { return }
         let idString = String(describing: currentId)
@@ -1144,24 +608,29 @@ struct ChatView: View {
         if signal.event != .assistantStreamDelta { syncIslandPresentation() }
     }
 
-    private func handleComposerFocusStarted() {
+    fileprivate func handleComposerFocusStarted() {
         guard Self.shouldFollowBottomOnComposerFocus(viewportState: latestViewportState.value) else { return }
-        scrollToBottomSource = .composerFocus
-        scrollToBottomTrigger &+= 1
+        // Route to the mounted timeline without invalidating the entire chat on keyboard focus.
+        if let focus = viewModel.timelineUpdates.onComposerFocus {
+            focus()
+        } else {
+            scrollToBottomSource = .composerFocus
+            scrollToBottomTrigger &+= 1
+        }
     }
 
     static func shouldFollowBottomOnComposerFocus(viewportState: ChatViewportState) -> Bool {
         viewportState.isAtBottom && !viewportState.followPaused
     }
 
-    private func handleSharedSettingsRevisionChange() {
+    fileprivate func handleSharedSettingsRevisionChange() {
         repairCurrentChatModelIfNeeded()
         viewModel.bumpMessageRevision(reason: .settingsRefresh)
         // 关闭/开启生成式 UI 后，产物架与气泡同步增减 HTML 条目。
         refreshArtifactShelf(reason: .settingsRefresh)
     }
 
-    private func userVisibleAlert(_ error: IOSUserVisibleError) -> Alert {
+    fileprivate func userVisibleAlert(_ error: IOSUserVisibleError) -> Alert {
         Alert(
             title: Text(error.title),
             message: Text(error.message),
@@ -1169,7 +638,7 @@ struct ChatView: View {
         )
     }
 
-    private func userVisibleErrorBinding(editingMessage: Bool) -> Binding<IOSUserVisibleError?> {
+    fileprivate func userVisibleErrorBinding(editingMessage: Bool) -> Binding<IOSUserVisibleError?> {
         Binding(
             get: { (messageEditDraft != nil) == editingMessage ? conversationStore.lastUserVisibleError : nil },
             set: { newValue in
@@ -1180,7 +649,7 @@ struct ChatView: View {
         )
     }
 
-    private var pendingDeleteMessageBinding: Binding<Bool> {
+    fileprivate var pendingDeleteMessageBinding: Binding<Bool> {
         Binding(
             get: { pendingDeleteMessageId != nil },
             set: { if !$0 { pendingDeleteMessageId = nil } }
@@ -1197,7 +666,7 @@ struct ChatView: View {
         return observedJevSummaryRunIds[conversationId]
     }
 
-    private func rememberJevSummaryRun(_ runId: String?) {
+    fileprivate func rememberJevSummaryRun(_ runId: String?) {
         guard let runId, let conversationId = currentConversationIdString else { return }
         observedJevSummaryRunIds[conversationId] = runId
     }
@@ -1276,7 +745,7 @@ struct ChatView: View {
         }
     }
 
-    private var sideRailTopItems: [AmberSideRailItem] {
+    fileprivate var sideRailTopItems: [AmberSideRailItem] {
         [
             AmberSideRailItem(id: "back", systemImage: hasSidebarAtRoot ? "sidebar.left" : "line.3.horizontal",
                               accessibilityLabel: hasSidebarAtRoot ? "显示会话列表" : "空间与历史") {
@@ -1289,7 +758,7 @@ struct ChatView: View {
     }
 
     /// 竖条底部放拇指最常用的一个动作：生成中可停止，否则在离开底部时回到最新。
-    private var sideRailBottomItems: [AmberSideRailItem] {
+    fileprivate var sideRailBottomItems: [AmberSideRailItem] {
         if viewModel.isGenerationActive {
             return [AmberSideRailItem(id: "stop", systemImage: "stop.fill", accessibilityLabel: "停止生成",
                                       tint: AmberTheme.accentRed) { viewModel.cancelGeneration() }]
@@ -1306,7 +775,7 @@ struct ChatView: View {
 
     /// 启动引导尚未走完（历史未读上来）且当前无可见内容：用骨架占位。
     /// 一旦 `isBootstrapped` 为真（成功或失败都算结束）就立即让位给真实时线。
-    private var awaitsConversationBootstrap: Bool {
+    fileprivate var awaitsConversationBootstrap: Bool {
         !conversationStore.isBootstrapped
             && !viewModel.isLoading
             && !chatListSummary.hasMessages
@@ -1337,7 +806,7 @@ struct ChatView: View {
         }
     }
 
-    private func topBar(wrapping dialogue: some View) -> some View {
+    fileprivate func topBar(wrapping dialogue: some View) -> some View {
         let generating = viewModel.isGenerationActive || viewModel.completionFeedback.hasActiveOrDrainingRun
         let currentIslandState = topIslandState
         let recap = generating ? nil : currentRecap
@@ -1479,17 +948,18 @@ struct ChatView: View {
             onAddWhisperToTodo: handleTopBarAddWhisperToTodo,
             onDismissWhisper: handleTopBarDismissWhisper,
             onOpenOffscreenArtifact: handleTopBarOpenOffscreenArtifact,
-            dialogue: AnyView(dialogue)
+            dialogue: dialogue
         )
             .onAppear { syncIslandPresentation() }
             .onChange(of: topIslandState) { _, _ in syncIslandPresentation() }
     }
 
     @ViewBuilder
-    private var unifiedMacDelegationDock: some View {
+    fileprivate var unifiedMacDelegationDock: some View {
         let macGateway = MacGatewayStore.shared
         if macGateway.hasAnyPairedEndpoint {
             UnifiedMacStandaloneApprovalDock(
+                timelineUpdates: viewModel.timelineUpdates,
                 conversationId: currentConversationIdString,
                 onOpenApproval: { approval in
                     activeMacApprovalCard = approval
@@ -1501,7 +971,7 @@ struct ChatView: View {
 
     // MARK: - Message List
 
-    private var messageList: some View {
+    fileprivate var messageList: some View {
         let _ = artifactPinHandler.action = pinArtifactSnippet
         return ChatTimelineSignalHost(viewModel: viewModel, onSignalChange: handleMessageUpdateSignal) { signal in
             NativeChatTimelineView(
@@ -1557,12 +1027,1192 @@ struct ChatView: View {
             .environment(\.chatMessageEditingAllowed, !viewModel.isIntelligentUISubmissionInFlight)
             .environment(\.chatArtifactPinAction, artifactPinHandler)
             .environment(\.chatCompletionFeedback, viewModel.completionFeedback)
-            .modifier(ChatCompletionFeedbackVisibility(
-                owner: viewModel.completionFeedback,
-                isVisible: scenePhase == .active && composerState.activeDuetTab == .chat && !isCloudHostActive
-            ))
+            .modifier(ChatCompletionFeedbackVisibilityLeaf(owner: self))
             .id(NativeChatTimelineSessionIdentity.viewID(conversationId: conversationStore.currentConversationID))
         }
+    }
+}
+
+// MARK: - Narrow-Observation State Boxes & Leaf Containers
+
+/// Fine-grained `@Observable` holder for `ChatComposerLocalState` so mutating `isInputFocused`,
+/// `isAttachExpanded`, `activeDuetTab`, or `subAgentActivityBarHeight` only invalidates the
+/// specific leaf view reading that property — never `ChatView.body` or `NativeChatTimelineView`.
+@MainActor
+@Observable
+final class ChatComposerStateBox {
+    var activeComposerPanel: ComposerPanel?
+    var isModelSheetPresented = false
+    var isAttachExpanded = false
+    var isInputFocused = false
+    var gateHighlightRequest: UUID?
+    var composerInputHeight: CGFloat = 40
+    var approvalContainerHeight: CGFloat = 0
+    var composerAuxiliaryHeight: CGFloat = 0
+    var subAgentActivityBarHeight: CGFloat = 0
+    var siteMemoryApprovalMinimumHeights: [String: CGFloat] = [:]
+    var collapsedSiteMemoryComposerRequestId: String?
+    var isSubAgentBarVisible = false
+
+    var activeDuetTab: AmberDuetModeTab = .chat
+    var isBackgroundHandoffMode = false
+    var handoffExecutionTarget: AmberHandoffExecutionTarget = .cloud
+    var handoffSelectedCloudAgentId: String = "main"
+    var activeHandoffRequestId: String?
+    var activeHandoffCloudTaskId: UUID?
+    var lastHandoffFingerprint: String?
+    var isSubmittingHandoff = false
+    var handoffNeedsRetry = false
+    var handoffErrorMessage: String?
+    var handoffFollowupTask: AmberUnifiedTaskItem?
+    var isSubmittingCloudDialogue = false
+    var cloudDialogueErrorMessage: String?
+    var cloudDialogueTaskNotice: String?
+    var cloudDialogueBypassedAutoTargetWorkItemId: String?
+    @ObservationIgnored var activeCloudDialogueRequestId = UUID().uuidString.lowercased()
+    @ObservationIgnored var lastCloudDialogueFingerprint: String?
+    @ObservationIgnored var cloudDialogueSubmitGeneration = 0
+    @ObservationIgnored var preparedDialogueAttachments: (requestId: String, items: [MacGatewayDialogueAttachmentInput])?
+
+    var unifiedMacFollowupWorkItemId: String? = nil
+    var unifiedFollowupTargetRole: MacGatewayEndpointRole? = nil
+    var sharePrefillNotice: String? = nil
+    var localPendingReplyTo: MacGatewayCloudDialogueReplyTo? = nil
+    var scopedCloudReply: ScopedCloudReplyDraft?
+
+    init(_ initial: ChatComposerLocalState = ChatComposerLocalState()) {
+        apply(from: initial)
+    }
+
+    var localStateSnapshot: ChatComposerLocalState {
+        var state = ChatComposerLocalState()
+        state.activeComposerPanel = activeComposerPanel
+        state.isModelSheetPresented = isModelSheetPresented
+        state.isAttachExpanded = isAttachExpanded
+        state.isInputFocused = isInputFocused
+        state.gateHighlightRequest = gateHighlightRequest
+        state.composerInputHeight = composerInputHeight
+        state.approvalContainerHeight = approvalContainerHeight
+        state.composerAuxiliaryHeight = composerAuxiliaryHeight
+        state.subAgentActivityBarHeight = subAgentActivityBarHeight
+        state.siteMemoryApprovalMinimumHeights = siteMemoryApprovalMinimumHeights
+        state.collapsedSiteMemoryComposerRequestId = collapsedSiteMemoryComposerRequestId
+        state.isSubAgentBarVisible = isSubAgentBarVisible
+        state.activeDuetTab = activeDuetTab
+        state.isBackgroundHandoffMode = isBackgroundHandoffMode
+        state.handoffExecutionTarget = handoffExecutionTarget
+        state.handoffSelectedCloudAgentId = handoffSelectedCloudAgentId
+        state.activeHandoffRequestId = activeHandoffRequestId
+        state.activeHandoffCloudTaskId = activeHandoffCloudTaskId
+        state.lastHandoffFingerprint = lastHandoffFingerprint
+        state.isSubmittingHandoff = isSubmittingHandoff
+        state.handoffNeedsRetry = handoffNeedsRetry
+        state.handoffErrorMessage = handoffErrorMessage
+        state.handoffFollowupTask = handoffFollowupTask
+        state.isSubmittingCloudDialogue = isSubmittingCloudDialogue
+        state.cloudDialogueErrorMessage = cloudDialogueErrorMessage
+        state.cloudDialogueTaskNotice = cloudDialogueTaskNotice
+        state.cloudDialogueBypassedAutoTargetWorkItemId = cloudDialogueBypassedAutoTargetWorkItemId
+        state.activeCloudDialogueRequestId = activeCloudDialogueRequestId
+        state.lastCloudDialogueFingerprint = lastCloudDialogueFingerprint
+        state.cloudDialogueSubmitGeneration = cloudDialogueSubmitGeneration
+        state.preparedDialogueAttachments = preparedDialogueAttachments
+        state.unifiedMacFollowupWorkItemId = unifiedMacFollowupWorkItemId
+        state.unifiedFollowupTargetRole = unifiedFollowupTargetRole
+        state.sharePrefillNotice = sharePrefillNotice
+        state.localPendingReplyTo = localPendingReplyTo
+        state.scopedCloudReply = scopedCloudReply
+        return state
+    }
+
+    private func apply(from state: ChatComposerLocalState) {
+        if activeComposerPanel != state.activeComposerPanel { activeComposerPanel = state.activeComposerPanel }
+        if isModelSheetPresented != state.isModelSheetPresented { isModelSheetPresented = state.isModelSheetPresented }
+        if isAttachExpanded != state.isAttachExpanded { isAttachExpanded = state.isAttachExpanded }
+        if isInputFocused != state.isInputFocused { isInputFocused = state.isInputFocused }
+        if gateHighlightRequest != state.gateHighlightRequest { gateHighlightRequest = state.gateHighlightRequest }
+        if composerInputHeight != state.composerInputHeight { composerInputHeight = state.composerInputHeight }
+        if approvalContainerHeight != state.approvalContainerHeight { approvalContainerHeight = state.approvalContainerHeight }
+        if composerAuxiliaryHeight != state.composerAuxiliaryHeight { composerAuxiliaryHeight = state.composerAuxiliaryHeight }
+        if subAgentActivityBarHeight != state.subAgentActivityBarHeight { subAgentActivityBarHeight = state.subAgentActivityBarHeight }
+        if siteMemoryApprovalMinimumHeights != state.siteMemoryApprovalMinimumHeights {
+            siteMemoryApprovalMinimumHeights = state.siteMemoryApprovalMinimumHeights
+        }
+        if collapsedSiteMemoryComposerRequestId != state.collapsedSiteMemoryComposerRequestId {
+            collapsedSiteMemoryComposerRequestId = state.collapsedSiteMemoryComposerRequestId
+        }
+        if isSubAgentBarVisible != state.isSubAgentBarVisible { isSubAgentBarVisible = state.isSubAgentBarVisible }
+        if activeDuetTab != state.activeDuetTab { activeDuetTab = state.activeDuetTab }
+        if isBackgroundHandoffMode != state.isBackgroundHandoffMode { isBackgroundHandoffMode = state.isBackgroundHandoffMode }
+        if handoffExecutionTarget != state.handoffExecutionTarget { handoffExecutionTarget = state.handoffExecutionTarget }
+        if handoffSelectedCloudAgentId != state.handoffSelectedCloudAgentId { handoffSelectedCloudAgentId = state.handoffSelectedCloudAgentId }
+        if activeHandoffRequestId != state.activeHandoffRequestId { activeHandoffRequestId = state.activeHandoffRequestId }
+        if activeHandoffCloudTaskId != state.activeHandoffCloudTaskId { activeHandoffCloudTaskId = state.activeHandoffCloudTaskId }
+        if lastHandoffFingerprint != state.lastHandoffFingerprint { lastHandoffFingerprint = state.lastHandoffFingerprint }
+        if isSubmittingHandoff != state.isSubmittingHandoff { isSubmittingHandoff = state.isSubmittingHandoff }
+        if handoffNeedsRetry != state.handoffNeedsRetry { handoffNeedsRetry = state.handoffNeedsRetry }
+        if handoffErrorMessage != state.handoffErrorMessage { handoffErrorMessage = state.handoffErrorMessage }
+        if handoffFollowupTask != state.handoffFollowupTask { handoffFollowupTask = state.handoffFollowupTask }
+        if isSubmittingCloudDialogue != state.isSubmittingCloudDialogue { isSubmittingCloudDialogue = state.isSubmittingCloudDialogue }
+        if cloudDialogueErrorMessage != state.cloudDialogueErrorMessage { cloudDialogueErrorMessage = state.cloudDialogueErrorMessage }
+        if cloudDialogueTaskNotice != state.cloudDialogueTaskNotice { cloudDialogueTaskNotice = state.cloudDialogueTaskNotice }
+        if cloudDialogueBypassedAutoTargetWorkItemId != state.cloudDialogueBypassedAutoTargetWorkItemId {
+            cloudDialogueBypassedAutoTargetWorkItemId = state.cloudDialogueBypassedAutoTargetWorkItemId
+        }
+        activeCloudDialogueRequestId = state.activeCloudDialogueRequestId
+        lastCloudDialogueFingerprint = state.lastCloudDialogueFingerprint
+        cloudDialogueSubmitGeneration = state.cloudDialogueSubmitGeneration
+        preparedDialogueAttachments = state.preparedDialogueAttachments
+        if unifiedMacFollowupWorkItemId != state.unifiedMacFollowupWorkItemId {
+            unifiedMacFollowupWorkItemId = state.unifiedMacFollowupWorkItemId
+        }
+        if unifiedFollowupTargetRole != state.unifiedFollowupTargetRole {
+            unifiedFollowupTargetRole = state.unifiedFollowupTargetRole
+        }
+        if sharePrefillNotice != state.sharePrefillNotice { sharePrefillNotice = state.sharePrefillNotice }
+        if localPendingReplyTo != state.localPendingReplyTo { localPendingReplyTo = state.localPendingReplyTo }
+        if scopedCloudReply != state.scopedCloudReply { scopedCloudReply = state.scopedCloudReply }
+    }
+
+    func switchCloudDialogueToNewMessage(
+        currentTargetWorkItemId: String?,
+        selectedWorkItemId: inout String?
+    ) {
+        var copy = localStateSnapshot
+        copy.switchCloudDialogueToNewMessage(
+            currentTargetWorkItemId: currentTargetWorkItemId,
+            selectedWorkItemId: &selectedWorkItemId
+        )
+        apply(from: copy)
+    }
+
+    func takeUnifiedRemoteTarget(
+        executionTarget: AmberComposerExecutionTarget = .local
+    ) -> (workItemId: String?, role: MacGatewayEndpointRole?) {
+        var copy = localStateSnapshot
+        let result = copy.takeUnifiedRemoteTarget(executionTarget: executionTarget)
+        apply(from: copy)
+        return result
+    }
+
+    func takeUnifiedMacTarget() -> String? {
+        takeUnifiedRemoteTarget().workItemId
+    }
+
+    func beginCloudDialogueSubmit(
+        text: String,
+        targetWorkItemId: String?,
+        reply: MacGatewayMessageOriginRef? = nil,
+        context: String? = nil
+    ) -> (requestId: String, generation: Int, fingerprint: String) {
+        var copy = localStateSnapshot
+        let result = copy.beginCloudDialogueSubmit(
+            text: text,
+            targetWorkItemId: targetWorkItemId,
+            reply: reply,
+            context: context
+        )
+        apply(from: copy)
+        return result
+    }
+
+    func finishCloudDialogueSubmit(
+        generation: Int,
+        submittedText: String,
+        submittedTargetWorkItemId: String?,
+        submittedFingerprint: String,
+        currentReply: MacGatewayMessageOriginRef? = nil,
+        currentContext: String? = nil,
+        isSubmittedTargetStillActive: Bool = true,
+        currentInputText: inout String,
+        selectedWorkItemId: inout String?,
+        result: Result<MacGatewayCloudDialogueReceipt, Error>
+    ) {
+        var copy = localStateSnapshot
+        copy.finishCloudDialogueSubmit(
+            generation: generation,
+            submittedText: submittedText,
+            submittedTargetWorkItemId: submittedTargetWorkItemId,
+            submittedFingerprint: submittedFingerprint,
+            currentReply: currentReply,
+            currentContext: currentContext,
+            isSubmittedTargetStillActive: isSubmittedTargetStillActive,
+            currentInputText: &currentInputText,
+            selectedWorkItemId: &selectedWorkItemId,
+            result: result
+        )
+        apply(from: copy)
+    }
+
+    func exitBackgroundHandoffModePreservingDraft() {
+        isBackgroundHandoffMode = false
+        isSubmittingHandoff = false
+        handoffNeedsRetry = false
+        handoffErrorMessage = nil
+        handoffFollowupTask = nil
+    }
+}
+
+@MainActor
+@Observable
+final class ChatBrowserStateBox {
+    var showWebMountDesktopBackends = false
+    var focusedRemoteWebMountSessionId: String?
+    var collapsedWebMountSessionId: String?
+    var expandedWebMountSessionId: String?
+}
+
+@MainActor
+@Observable
+final class ChatAttachmentPickerStateBox {
+    typealias ImageSelection = ChatAttachmentPickerState.ImageSelection
+
+    var isImportingSelectedFile = false
+    var isCameraPresented = false
+    var cameraSelection: ImageSelection?
+    @ObservationIgnored var imageAttachmentTask: Task<Void, Never>?
+    var isPhotoPickerPresented = false
+    var photoPickerItems: [PhotosPickerItem] = []
+    @ObservationIgnored var fileImporterConversationId: String?
+    var readingCallId: String?
+    var isProcessingSelectedFile = false
+    @ObservationIgnored var photoSelection: ImageSelection?
+}
+
+@MainActor
+@Observable
+final class ChatViewShellStateBox {
+    var composerStopRequestId: String?
+    var personalContextPhotoItems: [PhotosPickerItem] = []
+    var scrollToBottomTrigger = 0
+    var sideRailActive = false
+    var scrollToBottomSource: NativeTimelineBottomIntentSource = .button
+    var chatSize: CGSize = .zero
+    var requestedMessageAnchor: ChatMessageAnchor?
+    var islandPresentation: ChatIslandPresentation?
+    var chatListSummary = ChatListSummarySnapshot()
+    var artifactShelfDismissRevision = 0
+    var showsTaskFailure = false
+    var failureMessageID: String?
+    var topBarRecoverableFailureReason: String?
+    var artifactShelfStripHeight: CGFloat = 0
+    var messageEditDraft: ChatMessageEditDraft?
+    var pendingDeleteMessageId: String?
+    var isPresentingDuetTasks = false
+    var isPresentingDuetWorkspace = false
+    var isPresentingPersonaStudio = false
+    var isPresentingEmbodimentHome = false
+    var isPresentingCloudGatewaySettings = false
+    var editingSpecialistBot: SpecialistBot? = nil
+    var isPresentingCreateSpecialistBot = false
+    var multiDeviceSettingsInitialTab: AmberMultiDeviceTab? = nil
+    var duetSelectedToolTarget: ToolDetailTarget?
+    var selectedVoiceCallSheet: VoiceCallTranscriptSheetTarget?
+    var activeMacApprovalCard: MacGatewayApprovalCardItem?
+    var isPresentingRemoteScreenPeek = false
+    var remoteScreenPeekTargetDeviceId: String? = nil
+
+    @ObservationIgnored var observedJevSummaryRunIds: [String: String] = [:]
+    @ObservationIgnored var personalContextPhotoLoadID: UUID?
+    @ObservationIgnored var islandHoldToken = 0
+    @ObservationIgnored var failureNoticeToken = 0
+    @ObservationIgnored var lastSyncedSwitchRevision: Int?
+    @ObservationIgnored var lastSyncedCurrentRevision: Int?
+    @ObservationIgnored var needsAppearRefreshWhenIdle = false
+}
+
+private struct ChatTopBarShellLeaf<Dialogue: View>: View {
+    let owner: ChatView
+    let dialogue: Dialogue
+
+    init(owner: ChatView, @ViewBuilder dialogue: () -> Dialogue) {
+        self.owner = owner
+        self.dialogue = dialogue()
+    }
+
+    var body: some View {
+        owner.topBar(wrapping: dialogue)
+    }
+}
+
+private struct ChatDialogueCanvasLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        ZStack {
+            AmberThemePageBackground(surface: .app)
+            ChatDialogueHostLeaf(owner: owner)
+            ChatStartupSkeletonLeaf(owner: owner)
+            ChatVoiceCallBottomGlowLeaf(owner: owner)
+            ChatCompactWebMountOverlayLeaf(owner: owner)
+            ChatAttachAndPanelScrimLeaf(owner: owner)
+        }
+        .overlay {
+            ChatFloatingOverlaysLeaf(owner: owner)
+        }
+    }
+}
+
+private struct ChatDialogueHostLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        ChatDialogueHostContent(isCloudSelected: owner.isCloudHostActive) {
+            ChatLocalMessageListLeaf(owner: owner)
+                .modifier(ChatDuetTabVisibilityModifier(composerState: owner.composerState))
+        } cloud: {
+            ChatCloudDialogueLeaf(owner: owner)
+                .modifier(ChatDuetTabVisibilityModifier(composerState: owner.composerState))
+        }
+        .modifier(ChatDialogueUnderlyingSheetModifier(owner: owner))
+    }
+}
+
+private struct ChatLocalMessageListLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        owner.messageList
+    }
+}
+
+private struct ChatCloudDialogueLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        AmberInlineCloudMainDialogueView(
+            store: MacGatewayStore.shared,
+            topInset: owner.topBarContentClearance,
+            isInputFocused: owner.composerState.isInputFocused,
+            onOpenPairingSettings: { owner.isPresentingCloudGatewaySettings = true },
+            onDismissKeyboard: owner.dismissKeyboard
+        )
+    }
+}
+
+private struct ChatDuetTabVisibilityModifier: ViewModifier {
+    let composerState: ChatComposerStateBox
+
+    func body(content: Content) -> some View {
+        let isChatTab = composerState.activeDuetTab == .chat
+        content
+            .opacity(isChatTab ? 1 : 0)
+            .allowsHitTesting(isChatTab)
+    }
+}
+
+private struct ChatDialogueUnderlyingSheetModifier: ViewModifier {
+    let owner: ChatView
+
+    func body(content: Content) -> some View {
+        let composerState = owner.composerState
+        let isAnyFloatingSheetPresented = owner.isAnyFloatingSheetPresented
+        content.environment(
+            \.amberIsUnderlyingSheetPresented,
+            isAnyFloatingSheetPresented || composerState.activeDuetTab != .chat
+        )
+    }
+}
+
+private struct ChatUnderlyingSheetEnvironmentModifier: ViewModifier {
+    let owner: ChatView
+
+    func body(content: Content) -> some View {
+        let isAnyFloatingSheetPresented = owner.isAnyFloatingSheetPresented
+        content
+            .environment(\.amberIsUnderlyingSheetPresented, isAnyFloatingSheetPresented)
+    }
+}
+
+private struct ChatCompletionFeedbackVisibilityLeaf: ViewModifier {
+    let owner: ChatView
+
+    func body(content: Content) -> some View {
+        content.modifier(ChatCompletionFeedbackVisibility(
+            owner: owner.viewModel.completionFeedback,
+            isVisible: owner.scenePhase == .active && owner.composerState.activeDuetTab == .chat && !owner.isCloudHostActive
+        ))
+    }
+}
+
+private struct ChatStartupSkeletonLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        // 冷启动：会话历史还没读上来时先顶上与最终页同构的中性骨架，
+        // 不先闪欢迎空态再被真实消息替换。顶栏与输入区照常渲染，
+        // 因此骨架消失时不会发生布局跳动。
+        if owner.awaitsConversationBootstrap {
+            ChatStartupSkeleton(statusText: owner.conversationStore.migrationStatusText)
+                .padding(.top, owner.topBarContentClearance)
+                .zIndex(10)
+                .accessibilityHidden(owner.conversationStore.migrationStatusText == nil)
+        }
+    }
+}
+
+private struct ChatVoiceCallBottomGlowLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        if owner.voiceCallSession.keepsCallSurfaceVisible && owner.voiceCallSession.presentationMode == .inlineTalkBar {
+            VStack {
+                Spacer()
+                VoiceCallTimelineBottomGlow(
+                    phase: owner.voiceCallSession.phase,
+                    isMuted: owner.voiceCallSession.isMuted
+                )
+            }
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+            .zIndex(8)
+        }
+    }
+}
+
+private struct ChatCompactWebMountOverlayLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        let record = owner.compactWebMountSession
+        Group {
+            if let record {
+                VStack {
+                    Spacer()
+                    AgentBrowserTaskCompactBar(
+                        record: record,
+                        runSummary: owner.viewModel.isGenerationActiveForCurrentConversation
+                            ? owner.liveSummaryState.browserTaskTitleCandidate
+                            : nil,
+                        showsOnlyShortcut: true,
+                        onExpand: {
+                            owner.browserState.collapsedWebMountSessionId = nil
+                            owner.browserState.expandedWebMountSessionId = record.id
+                        }
+                    )
+                    .padding(.horizontal, ChatLayout.contentHorizontalInset)
+                    // The bottom inset already reserves the composer and activity bar.
+                    .padding(.bottom, 10)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(owner.browserTaskTransition)
+                .zIndex(9)
+            }
+        }
+        .animation(owner.browserTaskVisibilityAnimation, value: record?.id)
+    }
+}
+
+private struct ChatAttachAndPanelScrimLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        // Tap-outside scrim for the attachment glass panel or inline Argon panels (Tasks / Hubs).
+        if owner.composerState.isAttachExpanded || owner.composerState.activeDuetTab != .chat {
+            (owner.composerState.activeDuetTab != .chat ? AmberTheme.surface : Color.black.opacity(0.06))
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if owner.composerState.activeDuetTab != .chat {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            owner.composerState.activeDuetTab = .chat
+                        }
+                    } else {
+                        withAnimation(.bouncy(duration: 0.38, extraBounce: 0.1)) {
+                            owner.composerState.isAttachExpanded = false
+                        }
+                    }
+                }
+                .transition(.opacity)
+        }
+    }
+}
+
+private struct ChatFloatingOverlaysLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        // The mounted button stays outside the stack's size calculation.
+        ChatScrollToBottomOverlay(
+            state: owner.scrollToBottomState,
+            hasMessages: owner.chatListSummary.hasMessages,
+            sideRailActive: owner.sideRailActive,
+            bottomPadding: owner.scrollToBottomBottomPadding
+        ) {
+            owner.scrollToBottomSource = .button
+            owner.scrollToBottomTrigger &+= 1
+        }
+        PeerScreenPreviewOverlay(
+            controller: MacGatewayStore.shared.peerScreenPreviewController,
+            topExclusionHeight: 56,
+            bottomExclusionHeight: owner.scrollToBottomBottomPadding + 48
+        )
+    }
+}
+
+private struct ChatGeometryAndTapModifier: ViewModifier {
+    let owner: ChatView
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: ChatGeometrySample.self) { proxy in
+                ChatGeometrySample(
+                    size: CGSize(
+                        width: proxy.size.width,
+                        height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom
+                    ),
+                    safeAreaTop: proxy.safeAreaInsets.top
+                )
+            } action: { sample in
+                if ChatSheetDismissSmoothnessPolicy.shouldAcceptChatGeometryUpdate(
+                    currentSize: owner.chatSize,
+                    proposedSize: sample.size,
+                    safeAreaTop: sample.safeAreaTop,
+                    isModalSheetPresented: owner.isAnyModalSheetPresented
+                ) {
+                    owner.chatSize = sample.size
+                }
+            }
+            // Measure the parent's proposal, before the bottom inset can grow to its ideal height.
+            .onGeometryChange(for: ChatGeometrySample.self) { proxy in
+                ChatGeometrySample(size: proxy.size, safeAreaTop: proxy.safeAreaInsets.top)
+            } action: { sample in
+                if ChatSheetDismissSmoothnessPolicy.shouldAcceptApprovalContainerHeightUpdate(
+                    currentHeight: owner.composerState.approvalContainerHeight,
+                    proposedHeight: sample.size.height,
+                    safeAreaTop: sample.safeAreaTop,
+                    isModalSheetPresented: owner.isAnyModalSheetPresented
+                ) {
+                    owner.composerState.approvalContainerHeight = sample.size.height
+                }
+            }
+            .simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { tap in
+                // Observe taps alongside the existing controls/scroll views; do not
+                // place a full-screen hit-test layer over the timeline.
+                if owner.dockTapRegions.isPanelOpen, !owner.dockTapRegions.contains(tap.location) {
+                    owner.artifactShelfDismissRevision &+= 1
+                }
+            })
+    }
+}
+
+private struct ChatBottomComposerInsetModifier: ViewModifier {
+    let owner: ChatView
+
+    func body(content: Content) -> some View {
+        // Composer pinned to the bottom safe area via `.safeAreaInset` (NOT `.safeAreaBar`).
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            ChatBottomComposerDockLeaf(owner: owner)
+        }
+    }
+}
+
+private struct ChatBottomComposerDockLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ChatSubAgentActivityBarLeaf(owner: owner)
+            ChatUnifiedMacDelegationDockLeaf(owner: owner)
+            owner.inputBar
+        }
+    }
+}
+
+private struct ChatSubAgentActivityBarLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        let collapsed = owner.collapsesComposerForSiteMemoryApproval
+        ChatSubAgentActivityBar(
+            currentConversationId: owner.currentConversationIdString,
+            isInputFocused: owner.composerState.isInputFocused,
+            activityStore: owner.activityStore,
+            onOpenSource: { sourceConversationId in
+                await owner.openSubAgentSourceConversation(sourceConversationId)
+            }
+        )
+        .frame(height: collapsed ? 0 : nil, alignment: .top)
+        .clipped()
+        .opacity(collapsed ? 0 : 1)
+        .allowsHitTesting(!collapsed)
+        .accessibilityHidden(collapsed)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if abs(owner.composerState.subAgentActivityBarHeight - height) > 0.5 {
+                owner.composerState.subAgentActivityBarHeight = height
+            }
+            let visible = height > 0
+            if owner.composerState.isSubAgentBarVisible != visible {
+                owner.composerState.isSubAgentBarVisible = visible
+            }
+        }
+    }
+}
+
+private struct ChatUnifiedMacDelegationDockLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        // 不再强制 light:原生 `.glassEffect` 本就按系统外观渲染(深色模式下渲染为深色玻璃),
+        // 若把内容强制成 light,前景图标/文字会按浅色调色板解析成深灰,贴在深色玻璃上发暗。
+        // 让 composer 跟随真实外观(与顶栏一致),图标与玻璃明暗才匹配。
+        if !owner.isCloudHostActive, !owner.collapsesComposerForDuetPanel, !owner.collapsesComposerForSiteMemoryApproval {
+            owner.unifiedMacDelegationDock
+        }
+    }
+}
+
+private struct ChatSideRailModifier: ViewModifier {
+    let owner: ChatView
+
+    func body(content: Content) -> some View {
+        @Bindable var shellState = owner.shellState
+        content.amberSideRail(
+            isActive: $shellState.sideRailActive,
+            top: owner.sideRailTopItems,
+            bottom: owner.sideRailBottomItems
+        )
+    }
+}
+
+private struct ChatSheetsAndPickersModifier: ViewModifier {
+    let owner: ChatView
+
+    func body(content: Content) -> some View {
+        @Bindable var composerState = owner.composerState
+        @Bindable var browserState = owner.browserState
+        @Bindable var attachmentPickerState = owner.attachmentPickerState
+        @Bindable var shellState = owner.shellState
+        let personalContextPicker = IOSPersonalContextPickerCoordinator.shared
+        content
+            .sheet(isPresented: $composerState.isModelSheetPresented) {
+                if owner.isCloudModelTargetActive {
+                    CloudConfigSettingsView(sharedSettings: owner.sharedSettings, store: MacGatewayStore.shared)
+                        .environment(owner.router)
+                        .amberFloatingSheet(detents: [.large])
+                } else {
+                    ComposerModelSheet(sharedSettings: owner.sharedSettings, currentModel: owner.composerCurrentModelSelection) { model in
+                        owner.sharedSettings.setCurrentAssistantChatModelId(model.id)
+                        owner.sharedSettings.syncLegacySettingsStoreForCurrentChat(owner.settingsStore)
+                        owner.viewModel.reasoningLevel = owner.sharedSettings.currentAssistantReasoningLevel()
+                        owner.viewModel.bumpMessageRevision(reason: .settingsRefresh)
+                        owner.composerState.isModelSheetPresented = false
+                    }
+                    .amberFloatingSheet(detents: [.medium, .large])
+                }
+            }
+            .sheet(item: $shellState.messageEditDraft) { draft in
+                ChatMessageEditSheet(draft: draft) { messageId, newText in
+                    owner.viewModel.editMessage(messageId: messageId, newText: newText) {
+                        if owner.messageEditDraft?.messageId == messageId { owner.messageEditDraft = nil }
+                    }
+                } onCancel: {
+                    owner.messageEditDraft = nil
+                }
+                .alert(item: owner.userVisibleErrorBinding(editingMessage: true), content: owner.userVisibleAlert)
+                .amberFloatingSheet(detents: ChatMessageEditSheet.presentationDetents(for: draft.text))
+            }
+            .sheet(isPresented: $browserState.showWebMountDesktopBackends, onDismiss: {
+                owner.browserState.focusedRemoteWebMountSessionId = nil
+            }) {
+                WebMountDesktopBackendsView(
+                    controller: owner.webMountController,
+                    focusedSessionId: owner.browserState.focusedRemoteWebMountSessionId
+                )
+                .amberFloatingSheet(detents: [.large])
+            }
+            .fileImporter(
+                isPresented: $attachmentPickerState.isImportingSelectedFile,
+                allowedContentTypes: owner.attachmentPickerState.readingCallId == nil ? [.item] : [.text] +
+                    ["md", "markdown", "txt"].compactMap { UTType(filenameExtension: $0) },
+                allowsMultipleSelection: false
+            ) { result in
+                owner.handleSelectedFileImport(result)
+            }
+            .photosPicker(
+                isPresented: $attachmentPickerState.isPhotoPickerPresented,
+                selection: $attachmentPickerState.photoPickerItems,
+                maxSelectionCount: ChatViewModel.maxImagesPerMessage,
+                matching: .any(of: [.images, .videos]),
+                preferredItemEncoding: .compatible
+            )
+            .onChange(of: owner.attachmentPickerState.photoPickerItems) { _, items in
+                owner.handlePhotoPickerSelection(items)
+            }
+            .sheet(isPresented: owner.personalContactPickerPresented) {
+                IOSContactPickerView(
+                    onSelect: { personalContextPicker.receiveContacts($0) },
+                    onCancel: { personalContextPicker.cancelActiveRequest() }
+                )
+                .ignoresSafeArea()
+            }
+            .photosPicker(
+                isPresented: owner.personalPhotoPickerPresented,
+                selection: $shellState.personalContextPhotoItems,
+                maxSelectionCount: personalContextPicker.activeRequest?.maxSelectionCount ?? 4,
+                matching: .images
+            )
+            .onChange(of: owner.personalContextPhotoItems) { _, items in
+                guard !items.isEmpty else { return }
+                let loadID = UUID()
+                owner.personalContextPhotoLoadID = loadID
+                Task { @MainActor in
+                    await personalContextPicker.receivePhotos(items)
+                    if owner.personalContextPhotoLoadID == loadID {
+                        owner.personalContextPhotoItems = []
+                        owner.personalContextPhotoLoadID = nil
+                    }
+                }
+            }
+            .iosPersonalContextJournalingPicker(
+                isPresented: owner.personalJournalingPickerPresented,
+                coordinator: personalContextPicker
+            )
+            .overlay {
+                if personalContextPicker.activeRequest != nil,
+                   personalContextPicker.isLoading,
+                   personalContextPicker.preview == nil {
+                    ZStack {
+                        Color.black.opacity(0.08)
+                            .ignoresSafeArea()
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在准备你选择的内容…")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("正在准备你选择的内容")
+                }
+            }
+            .sheet(item: owner.personalContextPreviewBinding) { preview in
+                IOSPersonalContextHandoffSheet(
+                    preview: preview,
+                    isLoading: personalContextPicker.isLoading,
+                    onCancel: { personalContextPicker.cancelActiveRequest() },
+                    onConfirm: { personalContextPicker.confirmHandoff() }
+                )
+                .amberFloatingSheet(detents: [.medium, .large])
+            }
+            .fullScreenCover(isPresented: $attachmentPickerState.isCameraPresented, onDismiss: {
+                if !owner.attachmentPickerState.isCameraPresented { owner.attachmentPickerState.cameraSelection = nil }
+            }) {
+                let selection = owner.attachmentPickerState.cameraSelection
+                CameraPicker { image in
+                    owner.handleCameraImageSelection(image, for: selection)
+                }
+                .ignoresSafeArea()
+            }
+            .sheet(isPresented: $shellState.isPresentingDuetTasks) {
+                AmberDuetTaskCenterSheet(
+                    gateway: MacGatewayStore.shared,
+                    subAgentStore: owner.activityStore,
+                    onOpenTask: { task in owner.openUnifiedTask(task) },
+                    onFollowupTask: { task in owner.followupTaskInChat(task) },
+                    onOpenConversation: { convId in
+                        if MacGatewayStore.shared.isCloudMainDialogueSelected {
+                            MacGatewayStore.shared.setCloudMainDialogueSelected(false)
+                        }
+                        Task { @MainActor in
+                            _ = await owner.openSubAgentSourceConversation(convId)
+                        }
+                    },
+                    onDelegateSuggestion: { prompt in
+                        await owner.delegatePromptToMainChat(prompt)
+                    }
+                )
+                .amberFloatingSheet(detents: [.medium, .large])
+            }
+            .sheet(isPresented: $shellState.isPresentingDuetWorkspace) {
+                AmberDuetWorkspaceDrawerSheet(
+                    conversationStore: owner.conversationStore,
+                    gateway: MacGatewayStore.shared,
+                    sharedSettings: owner.sharedSettings,
+                    specialistBotStore: SpecialistBotStore.shared,
+                    runningConversationIds: owner.runningConversationIdSet,
+                    onSelectConversation: { id in
+                        Task { _ = await owner.openSubAgentSourceConversation(id.toHexDashString()) }
+                    },
+                    onNewConversation: {
+                        owner.startNewChatTopic()
+                    },
+                    onOpenAllHistory: {
+                        owner.router.navigate(to: .home)
+                    },
+                    onNavigate: { destination in
+                        owner.router.navigate(to: destination)
+                    },
+                    onSelectMain: {
+                        Task { await owner.selectMainPersonaConversation() }
+                    },
+                    onSelectSpecialistBot: { bot in
+                        Task { await owner.selectSpecialistBotConversation(bot) }
+                    },
+                    onCreateSpecialistBot: {
+                        owner.isPresentingCreateSpecialistBot = true
+                    },
+                    onOpenEmbodimentHome: {
+                        owner.isPresentingEmbodimentHome = true
+                    }
+                )
+                .amberFloatingSheet(detents: AmberDuetWorkspaceDrawerSheet.preferredPresentationDetents)
+            }
+            .sheet(isPresented: $shellState.isPresentingCreateSpecialistBot) {
+                SpecialistBotEditorSheet(
+                    bot: nil,
+                    store: SpecialistBotStore.shared,
+                    onSaved: { created in
+                        Task { await owner.selectSpecialistBotConversation(created) }
+                    }
+                )
+                .amberFloatingSheet(detents: [.large])
+            }
+            .sheet(item: $shellState.editingSpecialistBot) { bot in
+                SpecialistBotEditorSheet(
+                    bot: bot,
+                    store: SpecialistBotStore.shared,
+                    onSaved: { _ in
+                        owner.syncIslandPresentation()
+                    },
+                    canDelete: {
+                        owner.viewModel.retryMutationRunId == nil && !owner.conversationStore.isImportingConversationDocuments
+                    },
+                    onDeleted: { removed in
+                        let isViewingRemoved = owner.currentConversationIdString?
+                            .caseInsensitiveCompare(removed.conversationId) == .orderedSame
+                        if isViewingRemoved {
+                            Task { await owner.selectMainPersonaConversation(excluding: removed.conversationId) }
+                        }
+                    }
+                )
+                .amberFloatingSheet(detents: [.large])
+            }
+            .modifier(ChatPersonaAndGatewaySheetsModifier(
+                owner: owner,
+                isPresentingEmbodimentHome: $shellState.isPresentingEmbodimentHome,
+                isPresentingPersonaStudio: $shellState.isPresentingPersonaStudio,
+                isPresentingCloudGatewaySettings: $shellState.isPresentingCloudGatewaySettings
+            ))
+            .sheet(item: $shellState.duetSelectedToolTarget) { target in
+                ChatToolDetailSheet(
+                    tool: target.initialTool,
+                    live: target.initialTool.toolName.contains("subagent_dispatch")
+                        ? SubAgentLiveRegistry.shared.model(forToolCallId: target.toolCallId)
+                        : nil,
+                    onOpenSubagentConversation: { threadId in
+                        owner.router.navigate(to: .subAgentConversation(id: threadId))
+                    }
+                )
+                .amberFloatingSheet(detents: [.medium, .large])
+            }
+            .sheet(item: $shellState.selectedVoiceCallSheet) { target in
+                VoiceCallTranscriptSheetView(target: target, viewModel: owner.viewModel)
+                    .amberFloatingSheet(detents: [.medium, .large])
+            }
+            .overlay {
+                ChatVoiceCallImmersiveOverlayLeaf(owner: owner)
+            }
+            .sheet(isPresented: $shellState.isPresentingRemoteScreenPeek) {
+                IOSRemoteScreenPeekSheet(
+                    store: MacGatewayStore.shared,
+                    targetDeviceId: owner.remoteScreenPeekTargetDeviceId
+                )
+                .amberFloatingSheet(detents: [.large])
+            }
+            .sheet(item: $shellState.activeMacApprovalCard) { approval in
+                MacReadOnlyDiffApprovalSheet(
+                    item: approval,
+                    store: MacGatewayStore.shared.slot(for: approval.endpointRole),
+                    onRequestModification: { card in
+                        owner.beginMacModificationFromApproval(card)
+                    }
+                )
+                .amberFloatingSheet(detents: [.medium, .large])
+            }
+            .alert(item: owner.userVisibleErrorBinding(editingMessage: false), content: owner.userVisibleAlert)
+            .confirmationDialog(
+                "删除这条消息？",
+                isPresented: owner.pendingDeleteMessageBinding,
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    if let id = owner.pendingDeleteMessageId {
+                        owner.viewModel.deleteMessage(messageId: id)
+                    }
+                    owner.pendingDeleteMessageId = nil
+                }
+                Button("取消", role: .cancel) { owner.pendingDeleteMessageId = nil }
+            } message: {
+                Text("删除后不可恢复。")
+            }
+    }
+}
+
+private struct ChatPersonaAndGatewaySheetsModifier: ViewModifier {
+    let owner: ChatView
+    @Binding var isPresentingEmbodimentHome: Bool
+    @Binding var isPresentingPersonaStudio: Bool
+    @Binding var isPresentingCloudGatewaySettings: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $isPresentingEmbodimentHome) {
+                // 顶部形象点击 → 形象人设（人设/记忆/灵感）；「更换形象」二级进原有配置页。
+                AgentEmbodimentHomeSheet(
+                    sharedSettings: owner.sharedSettings,
+                    onStartConversation: { prompt in
+                        owner.viewModel.inputText = prompt
+                        owner.viewModel.sendMessage()
+                    }
+                )
+                .amberFloatingSheet(detents: [.large])
+            }
+            .sheet(isPresented: $isPresentingPersonaStudio) {
+                AmberPersonaStudioSheet(
+                    sharedSettings: owner.sharedSettings
+                )
+                .amberFloatingSheet(detents: [.large])
+            }
+            .sheet(isPresented: $isPresentingCloudGatewaySettings) {
+                NavigationStack {
+                    AmberMultiDeviceSettingsView(
+                        sharedSettings: owner.sharedSettings,
+                        conversationStore: owner.conversationStore,
+                        initialTab: owner.multiDeviceSettingsInitialTab,
+                        onOpenCloudDialogue: {
+                            isPresentingCloudGatewaySettings = false
+                            owner.selectMainDialogueHost(useCloud: true)
+                        }
+                    )
+                }
+                .amberFloatingSheet(detents: [.large])
+            }
+    }
+}
+
+private struct ChatVoiceCallImmersiveOverlayLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        Group {
+            if owner.voiceCallSession.isActive && owner.voiceCallSession.presentationMode == .immersiveOrb {
+                VoiceCallImmersiveOverlayView(
+                    session: owner.voiceCallSession,
+                    ttsLevelMeter: IOSTTSPlayer.shared.levelMeter,
+                    onPickFile: owner.presentReadingFileImporter,
+                    onTakePhoto: owner.presentCamera,
+                    onPickPhoto: owner.presentPhotosPicker
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .zIndex(40)
+            }
+        }
+        .animation(owner.reduceMotion ? nil : .snappy(duration: 0.24), value: owner.voiceCallSession.presentationMode)
+        .animation(owner.reduceMotion ? nil : .snappy(duration: 0.22), value: owner.voiceCallSession.isActive)
+    }
+}
+
+private struct ChatLifecycleObserversLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        ZStack {
+            ChatComposerFocusObserverLeaf(owner: owner)
+            ChatRouterAndStoreObserverLeaf(owner: owner)
+            ChatGenerationObserverLeaf(owner: owner)
+            ChatViewSignalObservers(
+                viewModel: owner.viewModel,
+                onArtifactSignal: { signal in
+                    owner.refreshArtifactShelf(reason: signal.reason, messageRevision: signal.revision)
+                },
+                onRunActivityChange: {
+                    owner.refreshChatListSummary()
+                    owner.syncIslandPresentation()
+                }
+            )
+            ChatTimelineActivityObserver(activityBox: owner.timelineActivityBox) {
+                owner.currentTimelineActivity
+            }
+        }
+        .frame(width: 0, height: 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ChatComposerFocusObserverLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        Color.clear
+            .onChange(of: owner.composerState.isInputFocused) { wasFocused, isFocused in
+                guard !wasFocused, isFocused else { return }
+                owner.handleComposerFocusStarted()
+            }
+            .onChange(of: owner.composerState.activeDuetTab) { oldTab, newTab in
+                ChatPanelSwitchPerfProbe.didSwitch(from: oldTab.rawValue, to: newTab.rawValue)
+                owner.updateSpecialistBotReadState()
+            }
+            .onChange(of: owner.composerState.isModelSheetPresented && !owner.composerModelPickerEnabled) { _, becameReadOnly in
+                if becameReadOnly { owner.composerState.isModelSheetPresented = false }
+            }
+            .onChange(of: owner.peerPreviewOccluded) { _, _ in owner.updatePeerPreviewVisibility() }
+            .task(id: owner.siteMemoryApprovalLayoutSignal) {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                owner.collapseSiteMemoryComposerIfNeeded()
+            }
+            .task(id: owner.isCloudModelTargetActive) {
+                guard owner.isCloudModelTargetActive else { return }
+                let cloudStore = MacGatewayStore.shared
+                if (cloudStore.cloudConfig == nil || cloudStore.cloudConfigReadIssue != nil), !cloudStore.cloudConfigLoading {
+                    await cloudStore.refreshCloudConfig()
+                }
+            }
+    }
+}
+
+private struct ChatRouterAndStoreObserverLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        Color.clear
+            .onAppear {
+                IOSTTSPlayer.shared.attachSettingsStore(owner.sharedSettings)
+                owner.topBarDynamicSignals.startObservingScreenshots()
+                owner.handleChatAppear()
+                owner.rememberJevSummaryRun(owner.viewModel.currentConversationRunId)
+            }
+            .onDisappear {
+                owner.topBarDynamicSignals.stopObservingScreenshots()
+                owner.artifactIndexController.cancel()
+                IOSPersonalContextPickerCoordinator.shared.cancelActiveRequest()
+                SpecialistBotStore.shared.clearActiveViewedConversation(owner.currentConversationIdString)
+                MacGatewayStore.shared.peerScreenPreviewController.updateVisibility(
+                    conversationId: nil, isChatTabVisible: false, isAppForeground: owner.scenePhase == .active
+                )
+            }
+            .onChange(of: owner.isPresentingCloudGatewaySettings && !owner.router.path.isEmpty) { _, shouldDismissSheet in
+                if shouldDismissSheet {
+                    owner.isPresentingCloudGatewaySettings = false
+                }
+            }
+            // 仅观察 store 的「切会话」修订号——它只在真正切到另一个会话时 +1，
+            // 不受同会话落盘（生成中 tool start/result/complete）影响。
+            .onChange(of: owner.router.phoneAutomationChatPresentationRevision) { _, _ in
+                owner.composerState.activeDuetTab = .chat
+            }
+            .onChange(of: owner.router.localTaskPresentationRevision) { _, _ in
+                owner.composerState.scopedCloudReply = nil
+                _ = owner.composerState.takeUnifiedMacTarget()
+                owner.composerState.activeDuetTab = .chat
+            }
+            .onChange(of: owner.router.sharePrefillRevision) { _, _ in
+                _ = owner.composerState.takeUnifiedMacTarget()
+                owner.composerState.activeDuetTab = .chat
+                owner.composerState.sharePrefillNotice = MacGatewayStore.shared.hasAnyPairedEndpoint
+                    ? macGatewayL("来自系统分享 · 可直接发送或切换底栏去向")
+                    : macGatewayL("已预填来自系统分享的内容")
+                owner.composerState.isInputFocused = true
+            }
+            .onChange(of: owner.router.duetTabSelectionRevision, initial: true) { _, _ in
+                guard let targetTab = owner.router.consumePendingDuetTab() else { return }
+                if targetTab != .chat {
+                    owner.dismissKeyboard()
+                    owner.composerState.isAttachExpanded = false
+                }
+                owner.composerState.activeDuetTab = targetTab
+            }
+            .onChange(of: owner.router.shortcutSubmissionRevision, initial: true) { _, _ in
+                guard owner.router.consumePendingShortcutSubmission() else { return }
+                owner.composerState.activeDuetTab = .chat
+                owner.sendComposerMessage()
+            }
+            .onChange(of: owner.conversationStore.conversationSwitchedRevision) { _, _ in
+                owner.handleConversationSwitch()
+            }
+            .onChange(of: owner.currentConversationIdString) { _, _ in owner.updatePeerPreviewVisibility() }
+            .onChange(of: MacGatewayStore.shared.suggestionHostKey, initial: true) { _, host in
+                owner.viewModel.setSuggestionHost(host)
+                owner.viewModel.refreshCloudSuggestions(gateway: MacGatewayStore.shared)
+            }
+            .onChange(of: MacGatewayStore.shared.cloudSuggestionReplyID) { _, _ in
+                owner.viewModel.refreshCloudSuggestions(gateway: MacGatewayStore.shared)
+            }
+            .onChange(of: MacGatewayStore.shared.selectedCloudDialogueWorkItemId) { _, _ in
+                owner.viewModel.invalidateSuggestionRequest()
+            }
+            .onChange(of: owner.conversationStore.backgroundContentRevision) { _, _ in
+                owner.handleBackgroundContentLanded()
+            }
+            .onChange(of: owner.displayedWebMountSession?.ownerRunId) { _, _ in
+                owner.browserState.expandedWebMountSessionId = nil
+            }
+            .onChange(of: owner.sharedSettings.revision) { _, _ in
+                owner.handleSharedSettingsRevisionChange()
+            }
+            .onChange(of: ChatEpisodeStore.shared.mutationRevision) { _, _ in
+                owner.refreshChatListSummary()
+                owner.syncIslandPresentation()
+            }
+            .onChange(of: owner.scenePhase) { _, newPhase in
+                owner.updateSpecialistBotReadState()
+                owner.syncIslandPresentation()
+                if newPhase == .background {
+                    owner.topBarDynamicSignals.noteEnteredBackground()
+                } else if newPhase == .active {
+                    owner.topBarDynamicSignals.noteReturnedToForeground(isUserTyping: owner.viewModel.hasDraftText)
+                }
+            }
+    }
+}
+
+private struct ChatGenerationObserverLeaf: View {
+    let owner: ChatView
+
+    var body: some View {
+        Color.clear
+            .task(id: "\(owner.currentConversationIdString ?? ""): \(owner.viewModel.isGenerationActive)") {
+                await owner.viewModel.observeIdleMailboxResults(conversationId: owner.viewModel.currentConversationId)
+            }
+            .onChange(of: owner.viewModel.pendingWebMountApproval?.id) { _, id in
+                if owner.composerState.collapsedSiteMemoryComposerRequestId != nil {
+                    owner.composerState.collapsedSiteMemoryComposerRequestId = owner.viewModel.pendingWebMountApproval?.siteMemoryChanges == nil ? nil : id
+                }
+            }
+            .onChange(of: owner.viewModel.currentConversationRunId) { _, runId in
+                owner.rememberJevSummaryRun(runId)
+            }
+            .onChange(of: owner.isHistoryRefreshBlocked) { _, isBlocked in
+                if !isBlocked { owner.handleBackgroundContentLanded() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobDidTerminate)) { notification in
+                guard let event = notification.object as? IOSChatBackgroundJobTerminalEvent else { return }
+                owner.handleBackgroundJobTerminated(event)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .amberChatBackgroundJobStateDidChange)) { notification in
+                guard let event = notification.object as? IOSChatBackgroundJobStateEvent,
+                      event.conversationId == owner.currentConversationIdString else { return }
+                owner.syncIslandPresentation()
+            }
+            .onChange(of: owner.viewModel.isGenerationActive) { _, generating in
+                if generating { owner.topBarDynamicSignals.clearAfterglow() }
+                owner.refreshChatListSummary()
+                owner.syncIslandPresentation()
+            }
+            .onChange(of: owner.viewModel.isLoading) { _, _ in
+                owner.refreshChatListSummary()
+                owner.syncIslandPresentation()
+            }
+            .onChange(of: owner.viewModel.selectedFollowupRunId) { _, _ in
+                owner.refreshChatListSummary()
+                owner.syncIslandPresentation()
+            }
     }
 }
 

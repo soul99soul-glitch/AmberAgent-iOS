@@ -117,9 +117,12 @@ class ChatNativeTimelineReplayTestCase: XCTestCase {
         }
 
         func tearDown() {
-            if let restoreWindow { restoreWindow(); return }
             window.isHidden = true
             window.rootViewController = nil
+            window.windowScene = nil
+            restoreWindow?()
+            ChatTimelineRowLayoutInvalidation.resetDebugGeometry()
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }
     }
 
@@ -368,13 +371,12 @@ class ChatNativeTimelineReplayTestCase: XCTestCase {
         var restoreWindow: (() -> Void)?
         if let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene }).first {
+            // Keep the app's hosting controller attached. Replacing it on every iteration
+            // starts overlapping appearance transitions and re-runs foreground work.
+            window = UIWindow(windowScene: scene)
             if exclusiveWindow, let existing = scene.windows.first(where: \.isKeyWindow) {
-                let root = existing.rootViewController
-                let frame = existing.frame
-                window = existing
-                restoreWindow = { existing.rootViewController = root; existing.frame = frame }
-            } else {
-                window = UIWindow(windowScene: scene)
+                existing.isHidden = true
+                restoreWindow = { existing.makeKeyAndVisible() }
             }
             window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
         } else {

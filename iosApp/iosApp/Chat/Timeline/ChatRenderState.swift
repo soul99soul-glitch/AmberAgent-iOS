@@ -20,7 +20,8 @@ final class ChatPreparedMessageIdentityCache {
 
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var order: [ObjectIdentifier] = []
-    private static let capacity = 96
+    private var orderHead = 0
+    private static let capacity = 128
 
     var countForTesting: Int {
         entries.count
@@ -28,14 +29,22 @@ final class ChatPreparedMessageIdentityCache {
 
     func store(_ identity: ChatMessageContentIdentity) {
         guard let message = identity.message else { return }
-        compactReleasedEntriesIfNeeded()
         let key = identity.messageObjectID
         let epoch = ChatTimelineUpdates.partMetadataMutationEpoch
         if entries[key] == nil {
             order.append(key)
-            while order.count > Self.capacity {
-                let evicted = order.removeFirst()
-                entries.removeValue(forKey: evicted)
+            if entries.count >= Self.capacity {
+                while entries.count >= Self.capacity, orderHead < order.count {
+                    let evicted = order[orderHead]
+                    orderHead += 1
+                    if evicted != key {
+                        entries.removeValue(forKey: evicted)
+                    }
+                }
+                if orderHead >= Self.capacity {
+                    order.removeFirst(orderHead)
+                    orderHead = 0
+                }
             }
         }
         entries[key] = Entry(message: message, identity: identity, metadataEpoch: epoch)
@@ -43,9 +52,7 @@ final class ChatPreparedMessageIdentityCache {
 
     func evict(objectID: ObjectIdentifier) {
         guard entries.removeValue(forKey: objectID) != nil else { return }
-        if let idx = order.firstIndex(of: objectID) {
-            order.remove(at: idx)
-        }
+        if let index = order[orderHead...].firstIndex(of: objectID) { order.remove(at: index) }
     }
 
     func evict(_ message: UIMessage) {
@@ -86,20 +93,7 @@ final class ChatPreparedMessageIdentityCache {
     func removeAll() {
         entries.removeAll(keepingCapacity: false)
         order.removeAll(keepingCapacity: false)
-    }
-
-    private func compactReleasedEntriesIfNeeded() {
-        guard !entries.isEmpty else { return }
-        var compactedOrder: [ObjectIdentifier] = []
-        compactedOrder.reserveCapacity(order.count)
-        for key in order {
-            if let entry = entries[key], entry.message != nil {
-                compactedOrder.append(key)
-            } else {
-                entries.removeValue(forKey: key)
-            }
-        }
-        order = compactedOrder
+        orderHead = 0
     }
 }
 
@@ -141,7 +135,10 @@ final class ChatLiveTailModel: ObservableObject {
            self.renderState == renderState {
             return
         }
+        // A new revision without a prepared snapshot may carry in-place metadata changes.
+        // Only collapse identical references when the render inputs are known.
         if self.message === message,
+           sourceRevision == nil || (contentIdentity != nil && displayTexts != nil),
            self.isGenerationActive == isGenerationActive,
            self.renderState == renderState,
            (displayTexts == nil || self.displayTexts == displayTexts!) {

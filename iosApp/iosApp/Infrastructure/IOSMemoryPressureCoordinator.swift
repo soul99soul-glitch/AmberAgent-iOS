@@ -19,6 +19,7 @@ final class IOSMemoryPressureCoordinator {
                     ParagraphUIViewCache.clearRecycledViews()
                     AmberMarkdownAstCache.shared.clearMemoryCache()
                     ChatPreparedMessageIdentityCache.shared.removeAll()
+                    NativeTimelineToolFactsCache.clearMemoryCache()
                     chatToolOutputAnalysisCache.clearMemoryCache()
                     IOSToolImageRequestBudget.clearMemoryCache()
                     IOSGenerativeSandboxHTMLCache.shared.clearMemoryCache()

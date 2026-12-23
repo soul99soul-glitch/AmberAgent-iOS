@@ -14,6 +14,7 @@ enum ChatTimelineRowLayoutInvalidation {
     nonisolated(unsafe) private static var isHookInstalled = false
     nonisolated(unsafe) private static var unscopedGeneration: UInt64 = 0
     nonisolated(unsafe) private static var rowGenerations: [String: RowGeneration] = [:]
+    nonisolated(unsafe) private static var hasAnyRemeasureOnChildUpdate = false
     #if DEBUG
     nonisolated(unsafe) static var placedRowBounds: [String: CGRect] = [:]
     nonisolated(unsafe) static var placedSubAgentCardSizes: [String: CGSize] = [:]
@@ -50,14 +51,7 @@ enum ChatTimelineRowLayoutInvalidation {
         guard !isHookInstalled else { return }
         isHookInstalled = true
         ParagraphLayoutInvalidationHook.onInvalidate = { messageID in
-            if messageID == graphHostContainedID {
-                return
-            }
-            if let messageID, !messageID.isEmpty {
-                rowGenerations[messageID, default: RowGeneration()].count &+= 1
-            } else {
-                unscopedGeneration &+= 1
-            }
+            markRowDirty(messageID)
         }
     }
 
@@ -72,21 +66,29 @@ enum ChatTimelineRowLayoutInvalidation {
         }
         if rowGenerations.count > 4_096, rowGenerations[messageID] == nil {
             rowGenerations.removeAll(keepingCapacity: true)
+            hasAnyRemeasureOnChildUpdate = false
             unscopedGeneration &+= 1
         }
         rowGenerations[messageID, default: RowGeneration()].count &+= 1
         if remeasureOnChildUpdate {
             rowGenerations[messageID, default: RowGeneration()].remeasureOnChildUpdate = true
+            hasAnyRemeasureOnChildUpdate = true
         }
     }
 
     static func remeasuresOnChildUpdate(_ messageID: String) -> Bool {
         // A native disclosure can change its measured height after the first invalidated pass.
         // Honor subsequent SwiftUI child updates for its row and containing history chunk.
-        rowGenerations[messageID]?.remeasureOnChildUpdate == true
+        guard hasAnyRemeasureOnChildUpdate else { return false }
+        return rowGenerations[messageID]?.remeasureOnChildUpdate == true
     }
 
-    static func currentToken(for messageID: String, layoutSignature: Int) -> Int {
+    static func chunkRemeasuresOnChildUpdate(_ orderedMessageIDs: [String]) -> Bool {
+        guard hasAnyRemeasureOnChildUpdate else { return false }
+        return orderedMessageIDs.contains { rowGenerations[$0]?.remeasureOnChildUpdate == true }
+    }
+
+    static func currentToken(for messageID: String, layoutSignature: Int?) -> Int {
         installHookIfNeeded()
         let prefs = IOSChatRenderPreferences.shared
         var hasher = Hasher()
@@ -101,7 +103,7 @@ enum ChatTimelineRowLayoutInvalidation {
         return hasher.finalize()
     }
 
-    static func currentChunkToken(orderedMessageIDs: [String], layoutSignature: Int) -> Int {
+    static func currentChunkToken(orderedMessageIDs: [String], layoutSignature: Int?) -> Int {
         installHookIfNeeded()
         let prefs = IOSChatRenderPreferences.shared
         var hasher = Hasher()
@@ -126,7 +128,7 @@ struct ChatTimelineChunkLayout: Layout {
     var chunkID: String
     var orderedMessageIDs: [String]
     var tracksChunkInvalidation: Bool = true
-    var layoutSignature: Int = 0
+    var layoutSignature: Int?
 
     struct Proposal: Hashable {
         let widthKey: Int?
@@ -158,8 +160,18 @@ struct ChatTimelineChunkLayout: Layout {
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        // A row can reflow without a new message token. The enclosing chunk must
-        // negotiate its new height before placing the next chunk.
+        // Without a supplied signature, only the child can tell us its height changed.
+        if tracksChunkInvalidation, layoutSignature != nil {
+            let token = ChatTimelineRowLayoutInvalidation.currentChunkToken(
+                orderedMessageIDs: orderedMessageIDs,
+                layoutSignature: layoutSignature
+            )
+            if cache.invalidationToken == token, !cache.sizes.isEmpty,
+               !ChatTimelineRowLayoutInvalidation.chunkRemeasuresOnChildUpdate(orderedMessageIDs) {
+                return
+            }
+            cache.invalidationToken = token
+        }
         cache.sizes.removeAll(keepingCapacity: true)
         cache.lastFiniteSize = nil
     }
@@ -238,7 +250,7 @@ struct ChatTimelineChunkLayout: Layout {
 struct ChatTimelineRowLayout: Layout {
     var messageID: String = "all"
     var tracksRowInvalidation: Bool = false
-    var layoutSignature: Int = 0
+    var layoutSignature: Int?
     var liveTailModel: ChatLiveTailModel?
 
     struct Proposal: Hashable {
@@ -271,9 +283,7 @@ struct ChatTimelineRowLayout: Layout {
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        // Only the active streaming host reports its own line wraps. Once it
-        // finishes, a late child reflow can change height without a new token.
-        if tracksRowInvalidation, liveTailModel?.isGenerationActive == true {
+        if tracksRowInvalidation, layoutSignature != nil {
             let token = ChatTimelineRowLayoutInvalidation.currentToken(
                 for: messageID,
                 layoutSignature: layoutSignature

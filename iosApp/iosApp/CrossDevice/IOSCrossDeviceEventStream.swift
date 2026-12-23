@@ -205,6 +205,13 @@ extension MacGatewayStore {
         startForegroundDeviceEventsConsumer()
         guard cloudFeatureAvailability.eventStreamSupported else {
             crossDeviceEventStreamState = .fallbackPolling
+            let generation = crossDeviceEventStreamGeneration
+            Task { @MainActor [weak self] in
+                guard let self, self.client === client, self.crossDeviceEventStreamGeneration == generation else { return }
+                await self.refreshRemoteSessionCheckpoints()
+                guard self.client === client, self.crossDeviceEventStreamGeneration == generation else { return }
+                await self.refreshRelayInbox()
+            }
             startForegroundCrossDeviceInboxPolling()
             startCloudDialoguePollingIfNeeded()
             startCloudTaskPollingIfNeeded()
@@ -243,19 +250,25 @@ extension MacGatewayStore {
     }
 
     /// One-shot fallback catch-up (used on foreground resume, push wake, and `stream.reset`).
-    func triggerCrossDeviceFallbackSync(includeCloudDialogue: Bool = true) async {
+    func triggerCrossDeviceFallbackSync(includeCloudDialogue: Bool = true, force: Bool = false) async {
         guard endpointRole == .cloud, client != nil else { return }
         if cloudFeatureAvailability.crossDeviceInboxSupported {
-            _ = await pollCrossDeviceInboxOnce()
+            let needsInboxPoll = force
+                || !CrossDeviceRefreshSingleFlight.shared.hasRecentCompletion(.approvals, for: self)
+                || !CrossDeviceRefreshSingleFlight.shared.hasRecentCompletion(.handoffs, for: self)
+            if needsInboxPoll {
+                _ = await pollCrossDeviceInboxOnce()
+            }
         } else {
-            await refreshPendingCrossDeviceApprovals()
-            await refreshIncomingHandoffs()
+            await refreshPendingCrossDeviceApprovals(force: force)
+            await refreshIncomingHandoffs(force: force)
         }
-        await refreshRemoteSessionCheckpoints()
+        await refreshRemoteSessionCheckpoints(force: force)
+        await refreshRelayInbox(force: force)
         if includeCloudDialogue && (isCloudMainDialogueSelected || hasActiveCloudDialogueWork) {
             _ = await pollCloudDialogueEvents(reconcileSubmissions: false)
         }
-        await resumePendingRoundtripsIfNeeded()
+        await resumePendingRoundtripsIfNeeded(force: force)
     }
 
     private func runCrossDeviceEventStreamLoop(
@@ -318,11 +331,8 @@ extension MacGatewayStore {
                 cloudFeatureAvailability.eventStreamSupported = false
                 crossDeviceEventStreamFallbackTimerTask?.cancel()
                 crossDeviceEventStreamFallbackTimerTask = nil
-                crossDeviceEventStreamState = .fallbackPolling
-                deviceToolLoop.setLongPollPaused(false)
-                startForegroundCrossDeviceInboxPolling()
-                startCloudDialoguePollingIfNeeded()
-                startCloudTaskPollingIfNeeded()
+                // Use the same fallback startup (including checkpoints and relay) on first 404.
+                startForegroundCrossDeviceEventStream()
                 return
             } catch MacGatewayError.unauthorized {
                 guard crossDeviceEventStreamGeneration == generation, self.client === client else { return }
@@ -528,7 +538,7 @@ extension MacGatewayStore {
             let payload = try? JSONSerialization.jsonObject(with: envelope.payloadData) as? [String: Any]
             guard payload?["expiresAtMs"] is NSNumber,
                   var item = try? decoder.decode(IOSHandoffItem.self, from: envelope.payloadData) else {
-                await refreshIncomingHandoffs()
+                await refreshIncomingHandoffs(force: true)
                 return
             }
             item.endpointRole = endpointRole
@@ -662,6 +672,9 @@ extension MacGatewayStore {
                     )
                 if current.outcome == nil && !current.isStopRequested {
                     current.statusLine = trimmed
+                    let millis = [process.updatedAtMs, envelope.occurredAtMs].compactMap { $0 }.first { $0 > 0 }
+                    let timestamp = millis.map { Date(timeIntervalSince1970: Double($0) / 1_000) } ?? Date()
+                    current.lastStreamActivityAt = max(current.lastStreamActivityAt ?? .distantPast, timestamp)
                     current.processEventCount += 1
                     cloudDialogueProgressByWorkItem[workItemId] = current
                 }
@@ -695,7 +708,7 @@ extension MacGatewayStore {
             chatSync.schedule(self)
             lastCrossDeviceInboxCursorMs = 0
             crossDeviceEventStreamReconnectRevision &+= 1
-            await triggerCrossDeviceFallbackSync(includeCloudDialogue: true)
+            await triggerCrossDeviceFallbackSync(includeCloudDialogue: true, force: true)
 
         default:
             break

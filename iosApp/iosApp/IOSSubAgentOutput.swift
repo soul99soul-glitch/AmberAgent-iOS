@@ -147,21 +147,45 @@ enum IOSSubAgentOutputProjection {
     static let emptyRunPlaceholder = "[run ended without assistant output]"
 
     private static let dsmlTag = try! NSRegularExpression(
-        pattern: #"<(/?)(?:[|｜]DSML[|｜]([A-Za-z_][A-Za-z_0-9-]*)|(calls|tool_calls|function_calls|invoke|parameter)\b)([^<>]*)(?:>|\z)|</?[|｜]DSML[|｜]?(?:>|\z)"#
+        pattern: #"<\s*(/?)\s*(?:([|｜]\s*DSML\s*(?:[|｜]|(?=>|\z)))\s*(?:>\s*<\s*(/?)\s*(?=[A-Za-z_]))?([A-Za-z_][A-Za-z_0-9-]*)?|(calls|tool_calls|function_calls|invoke|parameter)\b)([^<>]*)(?:>|\z)"#
     )
     private static let dsmlName = try! NSRegularExpression(pattern: #"\bname\s*=\s*["']([^"']+)["']"#)
     private static let jsonString = try! NSRegularExpression(pattern: #""(?:[^"\\]|\\.)*""#)
 
     /// Recover the public text from literal DeepSeek tags, even when the response ends mid-block.
     static func restoringDSMLReportText(_ raw: String) -> String {
+        // Ordinary streamed prose should not enter the protocol or Markdown parsers.
+        if raw.utf8.withContiguousStorageIfAvailable({ bytes in
+            guard let start = bytes.baseAddress else { return true }
+            return memchr(start, Int32(UInt8(ascii: "<")), bytes.count) == nil
+        }) == true { return raw }
         guard raw.contains("DSML") else { return raw }
-        let text = raw.replacingOccurrences(
-            of: #"<(/?)[|｜]DSML[|｜]>\s*<(/?)(?=[A-Za-z_])"#,
-            with: "<$1$2|DSML|",
-            options: .regularExpression
-        ) as NSString
-        let tags = dsmlTag.matches(in: text as String, range: NSRange(location: 0, length: text.length))
-        guard tags.contains(where: { text.substring(with: $0.range).contains("DSML") }) else { return raw }
+        let text = raw as NSString
+        let matches = dsmlTag.matches(in: raw, range: NSRange(location: 0, length: text.length))
+        guard matches.contains(where: { $0.range(at: 2).length > 0 }) else { return raw }
+
+        // Read code ranges from the same Markdown grammar as the renderer. Use a local
+        // AST because display snapshots may be prepared on a background thread.
+        var code: [NSRange] = []
+        if raw.contains("`") || raw.contains("~~~") || raw.contains("    ") || raw.contains("\t") {
+            guard let data = MarkdownBridge.parse(raw), let root = PackedAstReader(data: data)?.root() else { return raw }
+            var pending = [root]
+            while let node = pending.popLast() {
+                if node.type == .codeBlock || node.type == .inlineCode {
+                    let bytes = raw.utf8
+                    guard node.startOffset >= 0, node.endOffset >= node.startOffset,
+                          let start = bytes.index(bytes.startIndex, offsetBy: node.startOffset, limitedBy: bytes.endIndex),
+                          let end = bytes.index(bytes.startIndex, offsetBy: node.endOffset, limitedBy: bytes.endIndex)
+                    else { return raw }
+                    code.append(NSRange(start..<end, in: raw))
+                } else {
+                    pending.append(contentsOf: node.children)
+                }
+            }
+        }
+        let tags = matches.filter { match in !code.contains { NSIntersectionRange(match.range, $0).length > 0 } }
+        guard tags.contains(where: { $0.range(at: 2).length > 0 }) else { return raw }
+        var insideCalls = false
         var output = ""
         var cursor = 0
         var invocation: String?
@@ -171,7 +195,7 @@ enum IOSSubAgentOutputProjection {
         func consumeText(until end: Int) {
             let fragment = text.substring(with: NSRange(location: cursor, length: end - cursor))
             if invocation == nil {
-                output += fragment
+                if !insideCalls || !fragment.allSatisfy(\.isWhitespace) { output += fragment }
             } else if invocation == "subagent_report", let parameter {
                 fields[parameter, default: ""] += fragment
             }
@@ -191,20 +215,21 @@ enum IOSSubAgentOutputProjection {
         }
 
         for match in tags {
+            guard match.range(at: 2).length > 0 || insideCalls || invocation != nil else { continue }
             consumeText(until: match.range.location)
             cursor = NSMaxRange(match.range)
-            let prefixedName = match.range(at: 2)
-            let nameRange = prefixedName.location != NSNotFound ? prefixedName : match.range(at: 3)
-            guard nameRange.location != NSNotFound else { continue }
-            let closing = match.range(at: 1).length != 0
-            switch text.substring(with: nameRange) {
+            let closing = match.range(at: 1).length > 0 || match.range(at: 3).length > 0
+            let name = match.range(at: 4).length > 0 ? match.range(at: 4) : match.range(at: 5)
+            guard name.location != NSNotFound else { continue } // standalone marker
+            switch text.substring(with: name) {
             case "invoke":
                 finishInvocation()
-                if !closing { invocation = dsmlAttributeName(in: text, range: match.range(at: 4)) ?? "" }
+                if !closing { invocation = dsmlAttributeName(in: text, range: match.range(at: 6)) ?? "" }
             case "parameter":
-                let name = closing ? nil : dsmlAttributeName(in: text, range: match.range(at: 4))
+                let name = closing ? nil : dsmlAttributeName(in: text, range: match.range(at: 6))
                 parameter = (name == "summary" || name == "findings") ? name : nil
             case "calls", "tool_calls", "function_calls":
+                insideCalls = !closing
                 if closing { finishInvocation() }
             default:
                 break
@@ -350,35 +375,76 @@ enum IOSSubAgentOutputProjection {
     }
 
     static func sanitizeAssistantDisplayTextIfEnvelope(_ text: String) -> String {
-        guard isKnownSubAgentResultEnvelope(text) else { return text }
+        guard isKnownSubAgentResultEnvelope(text) else { return restoringDSMLReportText(text) }
         return extractUserFacingResult(from: text) ?? ""
     }
 
+    // Only suppress an assistant row when protocol text was its sole content.
+    static func isDSMLOnly(_ parts: [UIMessagePart], projected: [Int: String]? = nil) -> Bool {
+        if let projected, projected.isEmpty || projected.values.contains(where: { !$0.isEmpty }) { return false }
+        var found = false
+        for (index, part) in parts.enumerated() {
+            guard let text = part as? UIMessagePart.Text else { return false }
+            let raw = text.text
+            if raw.isEmpty { continue }
+            guard raw.utf8.contains(0x3C), raw.contains("DSML"),
+                  (projected?[index] ?? restoringDSMLReportText(raw)).isEmpty else { return false }
+            found = true
+        }
+        return found
+    }
+
     /// Non-decoding fallback for previews or a renderer that has not received its first event.
-    static func unpreparedDisplayTexts(in message: UIMessage) -> [Int: String] {
+    static func unpreparedDisplayTexts(
+        in message: UIMessage,
+        cachedParts: [UIMessagePart]? = nil,
+        hasTopLevelTextMetadata: Bool? = nil
+    ) -> [Int: String] {
         var texts: [Int: String] = [:]
-        for (index, part) in message.parts.enumerated() {
+        let parts = cachedParts ?? message.parts
+        let role = message.role
+        let skipMetadataBridge = hasTopLevelTextMetadata == false
+        for (index, part) in parts.enumerated() {
             guard let text = part as? UIMessagePart.Text else { continue }
-            if message.role == MessageRole.assistant && ChatTaskCommentaryCoalescer.isOrdinaryWaitingText(text.text) {
-                texts[index] = ""
-                continue
-            }
-            let base = IosMailboxMessageBridge.shared.displayText(part: text)
-            let isFinal = IosToolOutputJsonBridge.shared.metadataString(part: text, key: "kind") == "FINAL_ANSWER"
-            texts[index] = isFinal || isKnownSubAgentResultEnvelope(base) ? "" : base
+            texts[index] = unpreparedDisplayText(text, role: role, skipMetadataBridge: skipMetadataBridge)
         }
         return texts
     }
 
+    static func unpreparedDisplayText(_ part: UIMessagePart.Text, role: MessageRole, skipMetadataBridge: Bool) -> String {
+        let raw = part.text
+        if role == .assistant && ChatTaskCommentaryCoalescer.isOrdinaryWaitingText(raw) { return "" }
+        let base = skipMetadataBridge ? raw : IosMailboxMessageBridge.shared.displayText(part: part)
+        let isFinal = !skipMetadataBridge &&
+            IosToolOutputJsonBridge.shared.metadataString(part: part, key: "kind") == "FINAL_ANSWER"
+        if isFinal || isKnownSubAgentResultEnvelope(base) { return "" }
+        return role == .assistant ? restoringDSMLReportText(base) : base
+    }
+
     /// Immutable display snapshot prepared by the existing message-event owner before publication.
     /// Raw message parts stay untouched for persistence and model uploads.
-    static func displayTexts(in message: UIMessage) -> [Int: String] {
+    static func displayTexts(
+        in message: UIMessage,
+        cachedParts: [UIMessagePart]? = nil,
+        hasTopLevelTextMetadata: Bool? = nil
+    ) -> [Int: String] {
         var texts: [Int: String] = [:]
-        for (index, part) in message.parts.enumerated() {
+        let parts = cachedParts ?? message.parts
+        let isAssistant = message.role == MessageRole.assistant
+        let skipMetadataBridge = hasTopLevelTextMetadata == false
+        for (index, part) in parts.enumerated() {
             guard let text = part as? UIMessagePart.Text else { continue }
-            texts[index] = message.role == MessageRole.assistant
-                ? (ChatTaskCommentaryCoalescer.isOrdinaryWaitingText(text.text) ? "" : sanitizeAssistantDisplayTextIfEnvelope(text.text))
-                : userFacingMailboxDisplayText(part: text)
+            if isAssistant {
+                let raw = text.text
+                texts[index] = ChatTaskCommentaryCoalescer.isOrdinaryWaitingText(raw)
+                    ? ""
+                    : sanitizeAssistantDisplayTextIfEnvelope(raw)
+            } else if skipMetadataBridge {
+                let raw = text.text
+                texts[index] = isKnownSubAgentResultEnvelope(raw) ? (extractUserFacingResult(from: raw) ?? "") : raw
+            } else {
+                texts[index] = userFacingMailboxDisplayText(part: text)
+            }
         }
         return texts
     }
@@ -392,9 +458,9 @@ enum IOSSubAgentOutputProjection {
         return base
     }
 
-    static func mailboxPixelNickname(in message: UIMessage) -> String? {
+    static func mailboxPixelNickname(in message: UIMessage, cachedParts: [UIMessagePart]? = nil) -> String? {
         guard IosMailboxMessageBridge.shared.kind(message: message) == "FINAL_ANSWER" else { return nil }
-        for case let part as UIMessagePart.Text in message.parts {
+        for case let part as UIMessagePart.Text in (cachedParts ?? message.parts) {
             if let split = splitHostMarker(in: part.text),
                let name = parseHostTrailerJSON(from: split.trailerBody)?["pixel_nickname"] as? String,
                ChatSubAgentPixelSpriteLibrary.spriteIndex(forName: name) != nil {
@@ -404,9 +470,9 @@ enum IOSSubAgentOutputProjection {
         return nil
     }
 
-    static func mailboxReportReference(in message: UIMessage) -> ReportReference? {
+    static func mailboxReportReference(in message: UIMessage, cachedParts: [UIMessagePart]? = nil) -> ReportReference? {
         guard IosMailboxMessageBridge.shared.kind(message: message) == "FINAL_ANSWER" else { return nil }
-        for case let part as UIMessagePart.Text in message.parts {
+        for case let part as UIMessagePart.Text in (cachedParts ?? message.parts) {
             guard let split = splitHostMarker(in: part.text),
                   split.marker == childResultExcerptMarker,
                   let trailer = parseHostTrailerJSON(from: split.trailerBody),

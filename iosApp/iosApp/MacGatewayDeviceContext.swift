@@ -312,6 +312,8 @@ extension MacGatewayStore {
             }
             await refreshPendingCrossDeviceApprovals()
             await refreshIncomingHandoffs(allowAutoReply: true)
+            await refreshRemoteSessionCheckpoints()
+            await refreshRelayInbox()
             await resumePendingRoundtripsIfNeeded()
             await pollCloudDialogueCatchUp()
         }

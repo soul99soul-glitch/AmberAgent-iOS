@@ -111,6 +111,43 @@ final class IOSSubAgentOutputTests: XCTestCase {
         XCTAssertEqual(IOSSubAgentOutputProjection.userFacingMailboxDisplayText(part: part), expected)
     }
 
+    func testSpacedDSMLIsHiddenAcrossLocalAndCloudHistoryWithoutChangingMarkdown() {
+        let raw = #"< | DSML | calls> < | DSML | invoke name=""> < ｜ DSML ｜ parameter name="tool">local_</ | DSML | parameter> < / | DSML | invoke> </ | DSML | calls>"#
+        XCTAssertEqual(IOSSubAgentOutputProjection.restoringDSMLReportText("完成<|DSML|>"), "完成")
+        let assistant = message(role: .assistant, parts: [UIMessagePart.Text(text: raw, metadata: nil)])
+        XCTAssertEqual(IOSSubAgentOutputProjection.displayTexts(in: assistant)[0], "")
+        XCTAssertEqual(IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: assistant)[0], "")
+        XCTAssertFalse(ChatMessageProjector.isVisibleInTimeline(assistant))
+        let timeline = NativeTimelineProjector.build(messages: [assistant], event: .historyPrepended)
+        XCTAssertFalse(timeline.entries.contains { $0.kind == .message })
+        XCTAssertEqual((assistant.parts.first as? UIMessagePart.Text)?.text, raw)
+        var event = MacGatewayCloudDialogueEvent(seq: 1, id: "output", kind: .assistantReply, role: "assistant",
+                                                  text: raw, topicId: "test")
+        XCTAssertTrue(MacGatewayStore.cloudDialogueDisplayEvent(event).isEmptyAssistantReply)
+        event.kind = .userMessage
+        XCTAssertEqual(MacGatewayStore.cloudDialogueDisplayEvent(event).text, raw)
+        let markdown = "示例 `< | DSML | calls>`\n\n~~~xml\n\(raw)\n~~~\n\n| DSML | 值 |\n|---|---|\n| a | b |"
+        XCTAssertEqual(IOSSubAgentOutputProjection.sanitizeAssistantDisplayTextIfEnvelope(markdown), markdown)
+        XCTAssertEqual(IOSSubAgentOutputProjection.sanitizeAssistantDisplayTextIfEnvelope(markdown + "\n" + raw), markdown)
+        XCTAssertEqual(IOSSubAgentOutputProjection.sanitizeAssistantDisplayTextIfEnvelope("前\(raw)后"), "前后")
+        let overlapping = "示例 < | DSML | invoke `name=示例>` 后文"
+        XCTAssertEqual(IOSSubAgentOutputProjection.restoringDSMLReportText(overlapping), overlapping)
+        let report = #"< ｜ DSML ｜ invoke name="subagent_report">< | DSML | parameter name="summary">结论</ | DSML | parameter></ ｜ DSML ｜ invoke>"#
+        XCTAssertEqual(IOSSubAgentOutputProjection.restoringDSMLReportText(report), "结论")
+    }
+
+    func testReasoningAndProtocolOnlyTextRemainStatusOnly() {
+        let reasoning = UIMessagePart.Reasoning(reasoning: "内部推理",
+            createdAt: KotlinInstant.companion.fromEpochMilliseconds(epochMilliseconds: 0),
+            finishedAt: nil, metadata: nil)
+        let text = UIMessagePart.Text(text: #"< | DSML | calls>< | DSML | invoke name="tool"></ | DSML | invoke></ | DSML | calls>"#, metadata: nil)
+        let assistant = message(role: .assistant, parts: [reasoning, text])
+        let facts = NativeTimelineMessageFacts(message: assistant)
+        XCTAssertTrue(facts.isGlobalStatusOnly)
+        XCTAssertFalse(facts.containsVisibleText)
+        XCTAssertTrue(facts.hasRenderableReasoning)
+    }
+
     func testTruncatedDSMLReportKeepsCompletedFindingsAndReadableSummary() {
         let raw = #"<|DSML|invoke name="subagent_report"><|DSML|parameter name="summary">已经核查</|DSML|parameter><|DSML|parameter name="findings">["第一项","残缺"#
         XCTAssertEqual(

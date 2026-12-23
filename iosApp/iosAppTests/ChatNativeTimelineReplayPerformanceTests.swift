@@ -77,7 +77,7 @@ final class ChatNativeTimelineReplayPerformanceTests: ChatNativeTimelineReplayTe
     }
 
     func testToolDenseSessionUpdatesAndUserSendThroughNativeTimeline() throws {
-        let fixture = makeFixture()
+        let fixture = makeFixture(exclusiveWindow: true)
         defer { fixture.tearDown() }
         let assistantID = KotlinUuid.companion.random()
         let output = String(repeating: "remote command output ", count: 550)
@@ -620,5 +620,68 @@ final class ChatNativeTimelineReplayPerformanceTests: ChatNativeTimelineReplayTe
         XCTAssertLessThan(elapsedMs, 25.0, "1.5MB data URL 去重键不得做全字节 SHA256")
     }
 
+    func testStatusOnlyToolDenseBypassStaysSubMillisecond() {
+        let updates = ChatTimelineUpdates()
+        let owner = UUID()
+        updates.attach(owner: owner) { _, _ in true }
+        defer { updates.detach(owner: owner) }
+
+        let assistantID = KotlinUuid.companion.random()
+        let output = String(repeating: "remote command output ", count: 550)
+        func tool(_ index: Int, revision: Int = 0) -> UIMessagePart.Tool {
+            UIMessagePart.Tool(
+                toolCallId: "ssh-\(index)",
+                toolName: "terminal_execute",
+                input: "{}",
+                output: [UIMessagePart.Text(
+                    text: "{\"ok\":true,\"status\":\"running\",\"exit_code\":0,\"stdout\":\"\(revision) \(output)\"}",
+                    metadata: nil
+                )],
+                approvalState: ToolApprovalState.Auto.shared,
+                streamIndex: nil,
+                metadata: nil
+            )
+        }
+        let completedTools: [UIMessagePart] = (0..<40).map { tool($0) }
+        func statusAssistant(_ revision: Int) -> UIMessage {
+            UIMessage(
+                id: assistantID,
+                role: MessageRole.assistant,
+                parts: completedTools + [tool(40, revision: revision)],
+                annotations: [],
+                createdAt: chatNowLocalDateTime(),
+                finishedAt: nil,
+                modelId: nil,
+                usage: nil,
+                translation: nil
+            )
+        }
+
+        var messages = longConversation(turns: 4) + [makeUserMessage("检查远端状态"), statusAssistant(0)]
+        XCTAssertTrue(updates.publish(.init(revision: 1, reason: .toolCallStarted), messages: messages))
+
+        ChatRenderProbe.reset()
+        ChatRenderProbe.enabled = true
+        let startNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        var structuralPublishes = 0
+        for step in 1...20 {
+            messages[messages.count - 1] = statusAssistant(step)
+            if updates.publish(.init(revision: 1 + step, reason: .toolResultAppended), messages: messages) {
+                structuralPublishes += 1
+            }
+        }
+        let totalMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - startNs) / 1_000_000.0
+        let bypassHits = ChatRenderProbe.counts["tool-status-fastpath:hit"]?.values.reduce(0, +) ?? 0
+        ChatRenderProbe.enabled = false
+        ChatRenderProbe.reset()
+
+        print(String(
+            format: "[PERF-TOOLS-STATUS-BYPASS] tools=41 updates=20 totalCpu=%.3fms perUpdate=%.3fms hits=%d structural=%d",
+            totalMs, totalMs / 20.0, bypassHits, structuralPublishes
+        ))
+        XCTAssertEqual(structuralPublishes, 0)
+        XCTAssertEqual(bypassHits, 20)
+        XCTAssertLessThan(totalMs / 20.0, 2.0, "纯状态型 41 工具更新应由 O(1) 旁路压到亚毫秒级")
+    }
 
 }

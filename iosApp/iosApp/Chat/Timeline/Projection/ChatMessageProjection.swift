@@ -180,7 +180,7 @@ enum ChatTimelinePlanner {
         return "\(row.messageId):\(row.role.name):\(row.isStreaming):\(row.hasEverStreamed):\(row.isAssistantContinuation):\(partTokens)"
     }
 
-    private static func compactRenderToken(for part: UIMessagePart) -> String {
+    static func compactRenderToken(for part: UIMessagePart) -> String {
         switch part {
         case let text as UIMessagePart.Text:
             // utf16.count 而非 count:Character 计数是 O(n) 字素簇遍历,流式尾行
@@ -196,11 +196,26 @@ enum ChatTimelinePlanner {
         case let miniApp as UIMessagePart.MiniApp:
             return "mini_app:\(miniApp.appId):\(miniApp.version):\(miniApp.htmlHash ?? ""):\(miniApp.title)"
         case let tool as UIMessagePart.Tool:
-            let outputToken = tool.output.last.map { compactRenderToken(for: $0) } ?? "empty"
-            return "tool:\(tool.toolCallId):\(tool.toolName):\(tool.isExecuted):\(tool.output.count):\(outputToken)"
+            let outputs = NativeTimelineToolFactsCache.outputs(for: tool)
+            return toolRenderToken(
+                toolCallId: tool.toolCallId,
+                toolName: tool.toolName,
+                isExecuted: tool.isExecuted,
+                outputs: outputs
+            )
         default:
             return "\(type(of: part)):\(ChatPartSignature.hash(part, exactText: false))"
         }
+    }
+
+    static func toolRenderToken(
+        toolCallId: String,
+        toolName: String,
+        isExecuted: Bool,
+        outputs: [UIMessagePart]
+    ) -> String {
+        let outputToken = outputs.last.map { compactRenderToken(for: $0) } ?? "empty"
+        return "tool:\(toolCallId):\(toolName):\(isExecuted):\(outputs.count):\(outputToken)"
     }
 }
 
@@ -494,7 +509,46 @@ enum ChatVoiceCallMetadata {
     }
 }
 
+/// Thread-safe monotonic epoch bumped whenever any part metadata is mutated in place
+/// on an existing `UIMessage`. Readable from background warming tasks and MainActor alike.
+enum ChatPartMetadataEpoch {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var value: UInt64 = 0
+
+    static func current() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    @discardableResult
+    static func bump() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        value &+= 1
+        return value
+    }
+}
+
 enum ChatMessageProjector {
+    private struct MessageIDCacheEntry {
+        weak var message: UIMessage?
+        let id: String
+    }
+
+    private static let messageIDLock = NSLock()
+    nonisolated(unsafe) private static var messageIDCache: [ObjectIdentifier: MessageIDCacheEntry] = [:]
+    nonisolated(unsafe) private static var messageIDOrder: [ObjectIdentifier] = []
+    nonisolated(unsafe) private static var messageIDOrderHead = 0
+    private static let messageIDCapacity = 512
+
+    static func clearMessageIDCache() {
+        messageIDLock.lock()
+        defer { messageIDLock.unlock() }
+        messageIDCache.removeAll(keepingCapacity: true)
+        messageIDOrder.removeAll(keepingCapacity: true)
+        messageIDOrderHead = 0
+    }
     static func isVoiceDelegationTrigger(_ message: UIMessage) -> Bool {
         guard message.role == MessageRole.user else { return false }
         return message.parts.contains { part in
@@ -523,6 +577,13 @@ enum ChatMessageProjector {
         if isVoiceCallTranscript(message) {
             return false
         }
+        if message.role == .assistant {
+            let parts = message.parts
+            return !IOSSubAgentOutputProjection.isDSMLOnly(parts) || !message.annotations.isEmpty ||
+                ChatVoiceCallMetadata.summaryCard(for: message) != nil ||
+                ChatCrossDeviceCardMetadata.card(for: message) != nil ||
+                ChatExecutionCardMetadata.decode(from: message, parts: parts) != nil
+        }
         guard message.role == MessageRole.user else { return true }
         if isVoiceDelegationTrigger(message) {
             return false
@@ -546,7 +607,37 @@ enum ChatMessageProjector {
         // String(describing:) 走桥接 description 路径(单次 ~25µs,逐行×每 delta);
         // toHexDashString() 是直接访问器,产出同样的 8-4-4-4-12 字符串
         // (格式等价由 ChatMessageProjectionTests 的 canary 锁定)。
-        message.id.toHexDashString()
+        // UIMessage.id 在 KMP 侧为不可变 val，按对象身份弱验证缓存，彻底消除重复跨边界桥接。
+        let key = ObjectIdentifier(message)
+        messageIDLock.lock()
+        if let entry = messageIDCache[key], entry.message === message {
+            let cached = entry.id
+            messageIDLock.unlock()
+            return cached
+        }
+        messageIDLock.unlock()
+
+        let resolved = message.id.toHexDashString()
+        messageIDLock.lock()
+        if messageIDCache[key] == nil {
+            messageIDOrder.append(key)
+            if messageIDCache.count >= messageIDCapacity {
+                while messageIDCache.count >= messageIDCapacity, messageIDOrderHead < messageIDOrder.count {
+                    let evicted = messageIDOrder[messageIDOrderHead]
+                    messageIDOrderHead += 1
+                    if evicted != key {
+                        messageIDCache.removeValue(forKey: evicted)
+                    }
+                }
+                if messageIDOrderHead >= messageIDCapacity {
+                    messageIDOrder.removeFirst(messageIDOrderHead)
+                    messageIDOrderHead = 0
+                }
+            }
+        }
+        messageIDCache[key] = MessageIDCacheEntry(message: message, id: resolved)
+        messageIDLock.unlock()
+        return resolved
     }
 
     static func isAssistantContinuation(at index: Int, in messages: [UIMessage]) -> Bool {
@@ -692,18 +783,17 @@ enum ChatPartSignature {
             hasher.combine(document.fileName)
             hasher.combine(document.mime)
         case let tool as UIMessagePart.Tool:
-            hasher.combine(6)
-            hasher.combine(tool.toolCallId)
-            hasher.combine(tool.toolName)
-            combineText(tool.input, into: &hasher)
-            combineApproval(tool.approvalState, into: &hasher)
-            hasher.combine(tool.streamIndex?.intValue ?? -1)
-            let output = tool.output
-            hasher.combine(output.count)
-            for outputPart in output {
-                // Tool output text is exact up to textExactLimit; media/base64 is sampled.
-                combine(outputPart, exactText: false, into: &hasher)
-            }
+            let outputs = NativeTimelineToolFactsCache.outputs(for: tool)
+            combineTool(
+                tool,
+                toolCallId: tool.toolCallId,
+                toolName: tool.toolName,
+                approvalState: tool.approvalState,
+                outputs: outputs,
+                toolMetadata: tool.metadata,
+                into: &hasher
+            )
+            return
         default:
             // MiniApp and future part kinds carry no bulk payload (MiniApp stores
             // only an html hash), so their description is small.
@@ -711,6 +801,29 @@ enum ChatPartSignature {
             hasher.combine(String(describing: part))
         }
         combineMetadata(part.metadata, into: &hasher)
+    }
+
+    static func combineTool(
+        _ tool: UIMessagePart.Tool,
+        toolCallId: String,
+        toolName: String,
+        approvalState: ToolApprovalState,
+        outputs: [UIMessagePart],
+        toolMetadata: Metadata?,
+        into hasher: inout Hasher
+    ) {
+        hasher.combine(6)
+        hasher.combine(toolCallId)
+        hasher.combine(toolName)
+        combineText(tool.input, into: &hasher)
+        combineApproval(approvalState, into: &hasher)
+        hasher.combine(tool.streamIndex?.intValue ?? -1)
+        hasher.combine(outputs.count)
+        for outputPart in outputs {
+            // Tool output text is exact up to textExactLimit; media/base64 is sampled.
+            combine(outputPart, exactText: false, into: &hasher)
+        }
+        combineMetadata(toolMetadata, into: &hasher)
     }
 
     static func combineApproval(_ state: ToolApprovalState, into hasher: inout Hasher) {

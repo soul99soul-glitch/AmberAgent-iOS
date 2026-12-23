@@ -232,6 +232,7 @@ extension MacGatewayStore {
     /// Returns the latest live, stoppable workItemId delegated from `conversationId` on this endpoint slot.
     func latestStoppableUnifiedWorkItemId(for conversationId: String?) -> String? {
         guard let targetConversationId = Self.nonEmptyTrimmed(conversationId) else { return nil }
+        let inactive = dialogueInactivity()
         return cloudDialogueProgressByWorkItem.values
             .filter { progress in
                 guard progress.isLive,
@@ -242,7 +243,7 @@ extension MacGatewayStore {
                     return false
                 }
                 return progressConvId.caseInsensitiveCompare(targetConversationId) == .orderedSame
-                    && cloudDialogueWorkItemAcceptsInput(progress.workItemId)
+                    && cloudDialogueWorkItemAcceptsInput(progress.workItemId, excluding: inactive.work)
             }
             .max(by: { $0.lastEventSeq < $1.lastEventSeq })?
             .workItemId
@@ -409,6 +410,10 @@ extension MacGatewayStore {
         if targetSlot !== self {
             return targetSlot.dismissUnifiedDelegatedRun(run)
         }
+        // The displayed timeout may predate a new server update.
+        if run.badge == .trackingEnded, let conversationId = run.conversationId,
+           let current = unifiedMacDelegatedRuns(for: conversationId, includeDismissed: true).first(where: { $0.id == run.id }),
+           !current.canDismissCard { return false }
         var keys = [run.id]
         if let workKey = singleWorkKey(forSubmissionCard: run) { keys.append(workKey) }
         recordDismissedUnifiedRunKeys(keys)
@@ -588,9 +593,20 @@ extension MacGatewayStore {
         _ = dismissedUnifiedMacRunIds
         guard let targetConversationId = Self.nonEmptyTrimmed(conversationId) else { return [] }
         let approvals = suppliedApprovals ?? activeMacApprovalCardItems(for: targetConversationId)
+        let inactive = dialogueInactivity()
         var runs: [MacDelegatedTimelineRun] = []
         var coveredWorkItemIds = Set<String>()
         var coveredRequestIds = Set<String>()
+
+        // An empty protocol receipt can settle a turn, but must not replace its visible reply.
+        func preferredReply(matching matches: (MacGatewayCloudDialogueEvent) -> Bool) -> MacGatewayCloudDialogueEvent? {
+            var latestEmpty: MacGatewayCloudDialogueEvent?
+            for event in cloudDialogueEvents.reversed() where matches(event) {
+                if !event.isEmptyAssistantReply { return event }
+                if latestEmpty == nil { latestEmpty = event }
+            }
+            return latestEmpty
+        }
 
         let matchingProgresses = cloudDialogueProgressByWorkItem.values.filter { progress in
             guard let progressConvId = Self.nonEmptyTrimmed(progress.conversationId) else { return false }
@@ -599,34 +615,37 @@ extension MacGatewayStore {
 
         for progress in matchingProgresses {
             coveredWorkItemIds.insert(progress.workItemId)
+            let isInactiveWork = inactive.work.contains(progress.workItemId)
             let relatedSubmission = cloudDialogueSubmissions.first { submission in
                 submission.kind == .mainMessage && (
                     submission.workItemId == progress.workItemId ||
                     submission.receipt?.workItemIds.contains(progress.workItemId) == true ||
-                    (submission.receipt?.topicId == progress.topicId && submission.receipt?.workItemIds.isEmpty == true)
+                    ((!isInactiveWork || inactive.requests.contains(submission.requestId)) &&
+                        submission.receipt?.topicId == progress.topicId && submission.receipt?.workItemIds.isEmpty == true)
                 )
             }
             if let relatedSubmission { coveredRequestIds.insert(relatedSubmission.requestId) }
             let initialUserEvent = cloudDialogueEvents.first { event in
                 event.kind == .userMessage && (
                     event.workItemId == progress.workItemId ||
-                    (event.workItemId == nil && !progress.topicId.isEmpty && event.topicId == progress.topicId) ||
-                    (relatedSubmission != nil && event.causedByRequestId == relatedSubmission?.requestId)
+                    (!isInactiveWork && event.workItemId == nil && !progress.topicId.isEmpty && event.topicId == progress.topicId) ||
+                    (!isInactiveWork && relatedSubmission != nil && event.causedByRequestId == relatedSubmission?.requestId)
                 )
             }
             let relatedUserEvent = cloudDialogueEvents.last { event in
                 (event.kind == .userMessage || event.kind == .followup) && (
                     event.workItemId == progress.workItemId ||
-                    (event.workItemId == nil && !progress.topicId.isEmpty && event.topicId == progress.topicId)
+                    (!isInactiveWork && event.workItemId == nil && !progress.topicId.isEmpty && event.topicId == progress.topicId)
                 )
             }
-            let relatedResultEvent = cloudDialogueEvents.last { event in
+            let relatedResultEvent = preferredReply { event in
                 (event.kind == .taskResult || (event.kind == .assistantReply && !event.isUpfrontAcknowledgement)) && (
                     event.workItemId == progress.workItemId ||
-                    (event.workItemId == nil && !progress.topicId.isEmpty && event.topicId == progress.topicId)
+                    (!isInactiveWork && event.workItemId == nil && !progress.topicId.isEmpty && event.topicId == progress.topicId)
                 )
             }
             let matchedApproval = approvals.first { $0.workItemId == progress.workItemId }
+            let expired = matchedApproval == nil && progress.isLive && isInactiveWork
 
             let promptText = Self.nonEmptyTrimmed(relatedSubmission?.text)
                 ?? Self.nonEmptyTrimmed(relatedUserEvent?.text)
@@ -642,7 +661,7 @@ extension MacGatewayStore {
                 badge = .outcomeUnknown
             } else if progress.outcomeUnknownResolution == .retried {
                 badge = .retried
-            } else if progress.outcomeUnknownResolution == .abandoned {
+            } else if progress.outcomeUnknownResolution == .abandoned || expired {
                 badge = .trackingEnded
             } else if progress.outcome == .cancelled {
                 badge = .cancelled
@@ -661,13 +680,20 @@ extension MacGatewayStore {
                 return cloudDialogueDisplayText(for: event)
             }()
 
+            // A terminal receipt can outlive both sides of its turn in the bounded ledger.
+            if relatedSubmission == nil, relatedUserEvent == nil, resultText == nil,
+               (progress.outcome?.isTerminal == true || inactive.orphans.contains(progress.workItemId)), progress.outcome != .blocked,
+               matchedApproval == nil, !progress.needsOutcomeUnknownAction, sources.isEmpty {
+                continue
+            }
+
             let isBusy = relatedSubmission.map { busyCloudDialogueRequestIds.contains($0.requestId) } ?? false
             let resolvedRequestId = relatedSubmission?.requestId
                 ?? Self.nonEmptyTrimmed(relatedResultEvent?.causedByRequestId)
                 ?? (relatedUserEvent?.kind == .userMessage ? Self.nonEmptyTrimmed(relatedUserEvent?.causedByRequestId) : nil)
             let firstEvent = initialUserEvent ?? cloudDialogueEvents.first { $0.workItemId == progress.workItemId }
             let taskDate = cloudTasks.first { $0.workItemId == progress.workItemId }?.createdAt
-            let timelineDate = delegatedTurnDate(submission: relatedSubmission, event: firstEvent, taskDate: taskDate)
+            let timelineDate = delegatedTurnDate(submission: relatedSubmission, event: firstEvent, taskDate: taskDate) ?? progress.lastStreamActivityAt
             runs.append(
                 MacDelegatedTimelineRun(
                     id: "\(endpointRole.rawValue)-work:\(progress.workItemId)",
@@ -678,7 +704,7 @@ extension MacGatewayStore {
                     conversationId: targetConversationId,
                     promptText: promptText,
                     badge: badge,
-                    statusLine: progress.displaySingleLine,
+                    statusLine: expired ? localized("长时间未收到进展，已停止跟踪") : progress.displaySingleLine,
                     resultText: resultText,
                     sourceAnnotations: sources,
                     isReceiptUnconfirmed: false,
@@ -686,8 +712,8 @@ extension MacGatewayStore {
                     pendingApproval: matchedApproval,
                     lastError: relatedSubmission?.lastError,
                     isBusy: isBusy,
-                    canFollowup: progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
-                    canStop: progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
+                    canFollowup: !expired && progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
+                    canStop: !expired && progress.isLive && !progress.isStopRequested && !progress.needsOutcomeUnknownAction && !progress.workItemId.hasPrefix("topic:"),
                     sortSeq: initialUserEvent?.seq ?? max(progress.lastEventSeq, relatedResultEvent?.seq ?? 0),
                     timelineDate: timelineDate
                 )
@@ -710,6 +736,8 @@ extension MacGatewayStore {
 
         for (index, submission) in matchingSubmissions.enumerated() {
             let workItemId = submission.workItemId ?? submission.receipt?.workItemIds.first
+            let matchedApproval = endpointRole == .cloud
+                ? workItemId.flatMap { id in approvals.first { $0.workItemId == id } } : nil
             let isBusy = busyCloudDialogueRequestIds.contains(submission.requestId)
             let isUnconfirmed = submission.isAwaitingReceiptConfirmation && !isBusy
             let matchedUserEvent = cloudDialogueEvents.first { event in
@@ -720,7 +748,7 @@ extension MacGatewayStore {
             }
             let directReply = submission.receipt.flatMap { receipt -> MacGatewayCloudDialogueEvent? in
                 guard submission.kind == .mainMessage, receipt.workItemIds.isEmpty else { return nil }
-                return cloudDialogueEvents.last { event in
+                return preferredReply { event in
                     event.kind == .assistantReply && !event.isUpfrontAcknowledgement && event.workItemId == nil
                         && event.topicId == receipt.topicId
                         && (event.causedByRequestId == nil || event.causedByRequestId == submission.requestId)
@@ -734,7 +762,7 @@ extension MacGatewayStore {
                 statusLine = localized("已停止跟踪回执，\(endpointRole.displayName) 执行结果未确认")
             } else if let directReply {
                 badge = directReply.outcome == .failed ? .failed : .completed
-                statusLine = directReply.text
+                statusLine = Self.nonEmptyTrimmed(directReply.text) ?? (directReply.outcome ?? .completed).displayTitle
             } else if submission.isOutcomeUnknown {
                 badge = .outcomeUnknown
                 statusLine = localized("结果待确认")
@@ -744,6 +772,12 @@ extension MacGatewayStore {
             } else if submission.kind == .followupInput, let followup = cloudDialogueFollowups.first(where: { $0.requestId == submission.requestId }) {
                 badge = .followup
                 statusLine = followup.deliveryStatus(isSending: isBusy)
+            } else if let matchedApproval {
+                badge = .awaitingMacApproval
+                statusLine = matchedApproval.summary
+            } else if inactive.requests.contains(submission.requestId) {
+                badge = .trackingEnded
+                statusLine = localized("长时间未收到进展，已停止跟踪")
             } else if isUnconfirmed {
                 badge = .running
                 statusLine = submission.lastError ?? localized("弱网待确认回执 · 不会静默回退本机")
@@ -769,11 +803,11 @@ extension MacGatewayStore {
                     sourceAnnotations: directReply?.displaySourceAnnotations ?? [],
                     isReceiptUnconfirmed: !submission.isAbandoned && (isUnconfirmed || (submission.isOutcomeUnknown && workItemId == nil)),
                     isOutcomeUnknown: submission.isOutcomeUnknown,
-                    pendingApproval: nil,
+                    pendingApproval: matchedApproval,
                     lastError: submission.lastError,
                     isBusy: isBusy,
-                    canFollowup: submission.kind == .mainMessage && workItemId != nil && !submission.isAbandoned && !submission.isConfirmedNotExecuted,
-                    canStop: submission.kind == .mainMessage && !submission.isAbandoned && !submission.isConfirmedNotExecuted,
+                    canFollowup: badge != .trackingEnded && submission.kind == .mainMessage && workItemId != nil && !submission.isAbandoned && !submission.isConfirmedNotExecuted,
+                    canStop: badge != .trackingEnded && submission.kind == .mainMessage && !submission.isAbandoned && !submission.isConfirmedNotExecuted,
                     // `cloudDialogueSubmissions` stores newest-first (`insert(..., at: 0)`). Prefer real server seq
                     // so completed direct replies stay aligned with workItem events; reverse index for inflight items.
                     sortSeq: matchedUserEvent?.seq ?? directReply?.seq ?? Int64(1_000_000 + (matchingSubmissions.count - 1 - index)),
@@ -946,7 +980,7 @@ final class ScopedCloudDialogueHistory {
     func mainTimeline(publicEvents: [MacGatewayCloudDialogueEvent], scope: MacGatewayDialogueReadScope?) -> [MacGatewayCloudDialogueEvent] {
         let scoped = rows(in: scope)
         guard !scoped.isEmpty else { return publicEvents }
-        return (publicEvents + scoped).sorted { lhs, rhs in
+        return (publicEvents + scoped.filter { !$0.isEmptyAssistantReply }).sorted { lhs, rhs in
             lhs.seq != rhs.seq ? lhs.seq < rhs.seq : lhs.timelineOrigin.canonicalKey < rhs.timelineOrigin.canonicalKey
         }
     }

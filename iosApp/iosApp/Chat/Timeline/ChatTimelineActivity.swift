@@ -10,12 +10,19 @@ final class ChatTimelineActivityBox {
     /// Changes only when the anchor message ID changes (at most once per turn),
     /// keeping `NativeChatTimelineView.body` quiet across status/tool ticks.
     private(set) var anchorMessageID: String?
-    /// Observed only by the narrow active-chunk / anchor-chunk host view.
+    /// Structural layout key observed by `ChatTimelineActiveChunkHost` (excludes
+    /// high-frequency `presentation.title` / `tool?.toolCallId` / `liveReasoningSummary`).
+    private(set) var structuralKey: ChatTimelineActivityStructuralKey?
+    /// Observed only by the narrow 1-line `ChatTimelineLiveActivityRowLeaf`.
     private(set) var activity: ChatTimelineActivity?
 
     func update(_ next: ChatTimelineActivity?) {
         if anchorMessageID != next?.anchorMessageID {
             anchorMessageID = next?.anchorMessageID
+        }
+        let nextKey = next?.structuralKey
+        if structuralKey != nextKey {
+            structuralKey = nextKey
         }
         if activity != next {
             activity = next
@@ -36,6 +43,87 @@ struct ChatTimelineActivityObserver: View {
             .onChange(of: next, initial: true) { _, updated in
                 activityBox.update(updated)
             }
+    }
+}
+
+/// Layout-structural identity of a timeline activity slot. Excludes high-frequency
+/// single-line text/tool mutations (`presentation.title`, `presentation.detail`,
+/// `liveReasoningSummary`, `tool?.toolCallId`) so updating the status label never
+/// busts `ChatTimelineChunkView` equality or `ChatTimelineChunkLayout` height caches.
+struct ChatTimelineActivityStructuralKey: Equatable, Hashable {
+    let anchorMessageID: String
+    let isGeneratingKind: Bool
+    let currentRoundAssistantMessageID: String?
+}
+
+/// Fine-grained observable carrier owned per chunk host so only the 1-line
+/// `ChatTimelineLiveActivityRowLeaf` re-renders when tool titles or thinking summaries tick.
+@MainActor
+@Observable
+final class ChatTimelineChunkActivityCarrier: Equatable {
+    nonisolated static func == (
+        lhs: ChatTimelineChunkActivityCarrier,
+        rhs: ChatTimelineChunkActivityCarrier
+    ) -> Bool {
+        lhs === rhs
+    }
+
+    var activity: ChatTimelineActivity?
+
+    init(activity: ChatTimelineActivity? = nil) {
+        self.activity = activity
+    }
+
+    func update(_ next: ChatTimelineActivity?) {
+        if activity != next {
+            activity = next
+        }
+    }
+}
+
+/// Narrow observer leaf for the single-line activity card inside a chunk.
+/// Observes `activitySource?.activity` (or `carrier?.activity`) directly so high-frequency
+/// title/tool ticks never re-evaluate `ChatTimelineActiveChunkHost` or `ChatTimelineChunkView`.
+/// Only marks the anchor row dirty when the activity card's measured height actually changes (>0.5pt).
+struct ChatTimelineLiveActivityRowLeaf: View {
+    let activitySource: ChatTimelineActivityBox?
+    let carrier: ChatTimelineChunkActivityCarrier?
+    let fallbackActivity: ChatTimelineActivity?
+    let anchorMessageID: String?
+    let showAgentName: Bool
+    let onAction: (ChatListAction) -> Void
+    @State private var lastMeasuredHeight: CGFloat = 0
+
+    var body: some View {
+        let resolved: ChatTimelineActivity? = {
+            if let live = carrier?.activity {
+                return live
+            }
+            if let boxActivity = activitySource?.activity {
+                if let anchorMessageID, boxActivity.anchorMessageID == anchorMessageID {
+                    return boxActivity
+                }
+                if anchorMessageID == nil {
+                    return boxActivity
+                }
+            }
+            return fallbackActivity
+        }()
+        if let activity = resolved {
+            ChatTimelineActivityRowView(
+                activity: activity,
+                showAgentName: showAgentName,
+                onAction: onAction
+            )
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                guard height.isFinite, height > 0 else { return }
+                let previous = lastMeasuredHeight
+                lastMeasuredHeight = height
+                if previous > 0, abs(height - previous) > 0.5 {
+                    ChatTimelineRowLayoutInvalidation.markRowDirty(activity.anchorMessageID)
+                }
+            }
+        }
     }
 }
 
@@ -95,6 +183,15 @@ struct ChatTimelineActivity: Equatable {
     }
 
     @MainActor
+    var structuralKey: ChatTimelineActivityStructuralKey {
+        ChatTimelineActivityStructuralKey(
+            anchorMessageID: anchorMessageID,
+            isGeneratingKind: resolvedPresentation(at: ProcessInfo.processInfo.systemUptime).kind == .generating,
+            currentRoundAssistantMessageID: taskSlot?.currentRoundAssistantMessageId
+        )
+    }
+
+    @MainActor
     func shouldDisplayBelow(_ entry: NativeTimelineEntry, at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         if entry.role == MessageRole.user || !entry.hasVisibleBodyText || entry.isAwaitingSegmentedFirstBlock { return true }
         guard resolvedPresentation(at: uptime).kind == .generating else { return true }
@@ -131,17 +228,10 @@ struct ChatTimelineActivityRowView: View {
         .task(id: activity.tracksTaskLiveness) {
             guard activity.tracksTaskLiveness else { return }
             now = ProcessInfo.processInfo.systemUptime
-            var previousTitle = activity.resolvedPresentation(at: now).title
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS))
                 guard !Task.isCancelled else { return }
-                let nextNow = ProcessInfo.processInfo.systemUptime
-                now = nextNow
-                let nextTitle = activity.resolvedPresentation(at: nextNow).title
-                if nextTitle != previousTitle {
-                    previousTitle = nextTitle
-                    ChatTimelineRowLayoutInvalidation.markRowDirty(activity.anchorMessageID)
-                }
+                now = ProcessInfo.processInfo.systemUptime
             }
         }
     }

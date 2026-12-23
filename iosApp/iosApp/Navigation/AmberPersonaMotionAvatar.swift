@@ -849,7 +849,7 @@ struct AmberPersonaMotionAvatarView: View {
     }
 
     static func targetPixelSize(diameter: CGFloat, displayScale: CGFloat) -> Int {
-        max(64, min(Int(ceil(diameter * max(displayScale, 1))), 240))
+        max(96, min(Int(ceil(diameter * max(displayScale, 1))), 240))
     }
 
     var body: some View {

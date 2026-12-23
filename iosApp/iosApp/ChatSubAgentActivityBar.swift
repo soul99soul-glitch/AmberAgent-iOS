@@ -530,36 +530,45 @@ private struct ActivityStatusLine: View {
     @Environment(\.amberIsUnderlyingSheetPresented) private var isUnderlyingSheetPresented
 
     var body: some View {
-        Group {
-            if activity.canDismiss {
-                statusText(at: activity.endedAt ?? Date())
-            } else if isUnderlyingSheetPresented || scenePhase != .active {
-                statusText(at: Date())
-            } else {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    statusText(at: context.date)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func statusText(at date: Date) -> some View {
         let phrase = ChatSubAgentHumanStatus.phrase(for: activity)
-        let elapsedCompact = ChatSubAgentActivityDuration.compactText(seconds: activity.elapsed(at: date))
-        let elapsedAccessible = ChatSubAgentActivityDuration.text(seconds: activity.elapsed(at: date))
+        let isLive = !activity.canDismiss && !isUnderlyingSheetPresented && scenePhase == .active
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Circle()
                 .fill(activity.status.activityColor)
                 .frame(width: 5, height: 5)
                 .accessibilityHidden(true)
 
-            Text(activity.status == .completed ? phrase : "\(phrase) · \(elapsedCompact)")
-                .monospacedDigit()
-                .lineLimit(1)
-                .truncationMode(.tail)
+            if isLive {
+                AmberLiveElapsedLabel(
+                    textStyle: .caption2,
+                    weight: .medium,
+                    design: .rounded,
+                    monospacedDigits: true,
+                    color: AmberTheme.muted,
+                    isLive: true,
+                    compressesHorizontally: true,
+                    formatText: { date in
+                        let elapsedCompact = ChatSubAgentActivityDuration.compactText(seconds: activity.elapsed(at: date))
+                        return activity.status == .completed ? phrase : "\(phrase) · \(elapsedCompact)"
+                    },
+                    formatAccessibilityLabel: { date in
+                        let elapsedAccessible = ChatSubAgentActivityDuration.text(seconds: activity.elapsed(at: date))
+                        return "\(phrase)，用时 \(elapsedAccessible)"
+                    }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("\(phrase)，用时 \(elapsedAccessible)")
+            } else {
+                let referenceDate = activity.canDismiss ? (activity.endedAt ?? Date()) : Date()
+                let elapsedCompact = ChatSubAgentActivityDuration.compactText(seconds: activity.elapsed(at: referenceDate))
+                let elapsedAccessible = ChatSubAgentActivityDuration.text(seconds: activity.elapsed(at: referenceDate))
+                Text(activity.status == .completed ? phrase : "\(phrase) · \(elapsedCompact)")
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("\(phrase)，用时 \(elapsedAccessible)")
+            }
         }
         .font(.system(.caption2, design: .rounded).weight(.medium))
         .foregroundStyle(AmberTheme.muted)
@@ -841,13 +850,18 @@ private struct ActivityDurationLabel: View {
             .font(.footnote.monospacedDigit())
             .foregroundStyle(AmberTheme.muted)
         } else {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(ChatSubAgentActivityDuration.text(
-                    seconds: activity.elapsed(at: context.date)
-                ))
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(AmberTheme.muted)
-            }
+            AmberLiveElapsedLabel(
+                textStyle: .footnote,
+                weight: .regular,
+                design: .default,
+                monospacedDigits: true,
+                color: AmberTheme.muted,
+                isLive: true,
+                compressesHorizontally: false,
+                formatText: { date in
+                    ChatSubAgentActivityDuration.text(seconds: activity.elapsed(at: date))
+                }
+            )
         }
     }
 }

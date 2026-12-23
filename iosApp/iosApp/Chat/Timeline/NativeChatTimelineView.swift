@@ -57,6 +57,7 @@ struct NativeChatTimelineView: View {
     @State private var delegatedTimeline = UnifiedDelegatedTimeline()
     @State private var chunkCallbacks = ChatTimelineChunkCallbacks()
     @State private var scrollMotionBox = ChatTimelineScrollMotionBox()
+    @State private var scrollQuietWindow = NativeTimelineScrollQuietWindow()
     @State private var timelineStreamOwner = UUID()
     @State private var viewportStateBox = ChatViewportStateBox()
     @State private var bottomPinState = ChatSizeChangesPinState()
@@ -118,6 +119,7 @@ struct NativeChatTimelineView: View {
     @State private var historyBoundaryIDs: Set<String> = []
     @State private var laidOutHistoryFirstMessageID: String?
     @State private var progressiveBackfill = NativeTimelineProgressiveBackfillController()
+    @State private var frontendHintCache = NativeTimelineFrontendHintCache()
     @State private var expandedPhoneToolGroupIDs = ChatPhoneToolGroupExpansionStore.shared.expandedIDs
     @State private var phoneToolGroupToggleHandler = ChatPhoneToolGroupToggleHandler()
     private var fontScale: Double { IOSChatRenderPreferences.shared.fontScale }
@@ -127,7 +129,11 @@ struct NativeChatTimelineView: View {
     var body: some View {
         let _ = ChatRenderProbe.record("timeline")
         let _ = phoneToolGroupToggleHandler.action = togglePhoneToolGroup
-        let _ = timelineUpdates?.attach(owner: timelineStreamOwner, consume: consumeTimelineStream)
+        let _ = timelineUpdates?.attach(
+            owner: timelineStreamOwner,
+            onComposerFocus: { requestBottom(source: .composerFocus, keyboardToken: nil) },
+            consume: consumeTimelineStream
+        )
         let messages = timelineUpdates?.structuralMessages ?? messagesProvider()
         let _ = resetConversationCachesIfNeeded(event: signal.event, revision: signal.revision)
         let startIndex = resolvedHistoryStartIndex(messages: messages)
@@ -188,26 +194,40 @@ struct NativeChatTimelineView: View {
         let delegatedRows = delegatedTimeline.rows(in: delegatedScope)
         let hiddenThrough = !delegatedRows.isEmpty && startIndex > 0
             ? projectionCache.createdAtDate(for: messages[startIndex - 1]) : nil
-        let placement = NativeTimelineDelegatedPlacement(entries: projection.entries, sortedRows: delegatedRows, after: hiddenThrough)
-        let inlineApprovalIDs: Set<String> = !presentsInlineApprovals || isUnderlyingSheetPresented ? [] : Set(projection.entries.compactMap { entry in
-            guard let card = entry.crossDeviceCard, card.kind == .approval, card.status == .pending else { return nil }
-            return card.payload.requestId
-        })
+        let hasOlderInStorage = timelineUpdates?.hasOlderProvider?() ?? false
+        // Index zero can be the start of a SQLite page, not the start of the conversation.
+        let pageStart = hasOlderInStorage && startIndex == 0 && !delegatedRows.isEmpty
+            ? messages.lazy.compactMap { projectionCache.createdAtDate(for: $0) }.first : nil
+        let placement = NativeTimelineDelegatedPlacement(entries: projection.entries, sortedRows: delegatedRows,
+                                                        after: hiddenThrough, startingAt: pageStart)
+        let inlineApprovalIDs: Set<String> = {
+            guard presentsInlineApprovals && !isUnderlyingSheetPresented else { return [] }
+            var ids: Set<String> = []
+            for entry in projection.entries {
+                if let card = entry.crossDeviceCard, card.kind == .approval, card.status == .pending,
+                   let requestId = card.payload.requestId {
+                    ids.insert(requestId)
+                }
+            }
+            return ids
+        }()
         let firstLocalEntryID = placement.leading.isEmpty ? projection.entries.first?.id : nil
         let firstHistoryMessageEntry = projection.entries.first(where: { $0.kind == .message })
-        let hasOlderInStorage = timelineUpdates?.hasOlderProvider?() ?? false
         let canLoadEarlier = startIndex > 0 || hasOlderInStorage
         let historyLoadTriggerID = canLoadEarlier ? firstHistoryMessageEntry?.id : nil
         let tracksInitialHistoryPosition = startIndex > max(0, messages.count - Self.historyPageSize)
         let activityAnchorID = activity?.anchorMessageID ?? activitySource?.anchorMessageID
         let hasActivityAnchor = activityAnchorID.map { anchorID in
-            projection.entries.contains { $0.messageId == anchorID }
+            projection.entries.reversed().contains { $0.messageId == anchorID }
         } ?? true
         let entryContext = EntryRenderContext(
             turnStageAnchorID: effectiveStage?.anchorMessageID,
             displaySettingSignature: displaySettingSignature,
             generativeUiSettingSignature: generativeUiSettingSignature,
-            streamingFrontendHint: streamingFrontendHint(in: messages),
+            streamingFrontendHint: streamingFrontendHint(
+                in: messages,
+                generativeSignature: generativeUiSettingSignature
+            ),
             liveRenderingFarFromBottom: false,
             consumedMessageAnchor: consumedMessageAnchor,
             imageAccessibilityFocusToolCallID: imageAccessibilityFocusToolCallID,
@@ -306,7 +326,8 @@ struct NativeChatTimelineView: View {
                                 historyLoadTriggerID: historyLoadTriggerID,
                                 tracksInitialHistoryPosition: tracksInitialHistoryPosition,
                                 historyBoundaryIDs: historyBoundaryIDs,
-                                hasActivityAnchor: hasActivityAnchor,
+                                // A missing anchor routes exclusively to the bottom decoration.
+                                hasActivityAnchor: true,
                                 contextCompactState: contextCompactState,
                                 callbacks: chunkCallbacks,
                                 delegatedAfterEntry: historySectionMeta.delegatedAfterEntry,
@@ -582,6 +603,7 @@ struct NativeChatTimelineView: View {
                     )
                     let nextViewportState = rawViewportState
                     let viewportChanged = nextViewportState != viewportState
+                    let distanceBandChanged = previousQuantized.distanceBand != quantized.distanceBand
                     publishViewportState(nextViewportState)
                     // Actual visibility and signal changes have their own update paths.
                     // Pixel-by-pixel bottom tracking must not bridge/copy all messages.
@@ -590,10 +612,28 @@ struct NativeChatTimelineView: View {
                         driverPausedForUser: scrollDriver.isPausedForUser,
                         isMeasuredNearBottom: isNativeMeasuredNearBottom(geometry)
                     ) {
-                        let latestMessages = messagesProvider()
-                        unfreezeVisibleLiveTailIfNeeded(messages: latestMessages, viewportState: nextViewportState)
-                        resumeNativeBottomFollowFromGeometryIfNeeded(geometry: geometry,
-                            viewportState: nextViewportState, messages: latestMessages)
+                        if distanceBandChanged && !nextViewportState.isAtBottom {
+                            // Cross-band scroll sweep (including programmatic offset sweeps):
+                            // defer tail unfreeze until the scroll settles for the quiet window
+                            // so rapid back-and-forth sweeps do not hitch mid-scroll.
+                            scrollQuietWindow.recordBandSweep {
+                                flushQuietWindowUnfreeze()
+                            }
+                        } else if distanceBandChanged && scrollQuietWindow.isInQuietWindow {
+                            scrollQuietWindow.recordBandSweep {
+                                flushQuietWindowUnfreeze()
+                            }
+                            let latestMessages = messagesProvider()
+                            resumeNativeBottomFollowFromGeometryIfNeeded(geometry: geometry,
+                                viewportState: nextViewportState, messages: latestMessages)
+                        } else {
+                            let latestMessages = messagesProvider()
+                            unfreezeVisibleLiveTailIfNeeded(messages: latestMessages, viewportState: nextViewportState)
+                            resumeNativeBottomFollowFromGeometryIfNeeded(geometry: geometry,
+                                viewportState: nextViewportState, messages: latestMessages)
+                        }
+                    } else if distanceBandChanged {
+                        scrollQuietWindow.markBandSweepTimestamp()
                     }
                     reanchorAfterViewportShrinkIfNeeded(
                         previous: previousGeometry,
@@ -616,6 +656,9 @@ struct NativeChatTimelineView: View {
                 consumeExternalScrollToBottomTriggerIfNeeded()
                 scrollToMessageAnchorIfAvailable(using: historyScrollProxy)
                 scheduleProgressiveHistoryBackfillIfNeeded(messages: messages, revision: signal.revision)
+            }
+            .onChange(of: placement.approvalIDs, initial: true) { _, ids in
+                timelineUpdates?.setPlacedDelegatedApprovalIDs(ids, owner: timelineStreamOwner)
             }
             .onChange(of: inlineApprovalIDs) { _, ids in
                 timelineUpdates?.setInlineApprovalRequestIDs(ids, owner: timelineStreamOwner)
@@ -642,6 +685,7 @@ struct NativeChatTimelineView: View {
                 highlightedMessageAnchor = nil
                 isNativeScrollSurfaceVisible = false
                 scrollMotionBox.reset()
+                scrollQuietWindow.reset()
                 timelineScrollActivity?.setScrolling(false)
                 timelineGrowth.reset()
                 timelineUpdates?.detach(owner: timelineStreamOwner)
@@ -685,6 +729,9 @@ struct NativeChatTimelineView: View {
                 } else if newSignal.event == .historyPrepended, newSignal.prependedCount > 0 {
                     historyStartIndex = max(0, newSignal.prependedCount - Self.historyPageSize)
                     historyPrependRevision = newSignal.revision
+                    activeTailStartBlockIndex = activeStartBlock
+                }
+                if activeTailStartBlockIndex != activeStartBlock {
                     activeTailStartBlockIndex = activeStartBlock
                 }
                 updateRendererMemory(event: newSignal.event, messages: latestMessages)
@@ -863,7 +910,22 @@ struct NativeChatTimelineView: View {
            signal.event == .historyPrepended {
             return tailBlock
         }
-        return activeTailStartBlockIndex ?? tailBlock
+        let current = activeTailStartBlockIndex ?? tailBlock
+        // Moving an active block into the history section reparents its rows. Keep the
+        // preceding two blocks across settle and never migrate on a completion frame.
+        guard tailBlock - current > 2, viewportState.isAtBottom, !viewportState.followPaused,
+              !nativeUserScrollActive, !scrollMotionBox.isScrolling, historyRevealAnchor == nil,
+              signal.event == .toolCallStarted || signal.event == .toolResultAppended ||
+                signal.event == .userMessageAppended else { return current }
+        var boundary = tailBlock - 2
+        for chunk in chunks {
+            guard let block = chunk.blockIndex, block >= current, block < boundary else { continue }
+            if !liveTaskTailIDs.isDisjoint(with: chunk.messageIDs) ||
+                chunk.entries.contains(where: { $0.isStreaming || $0.isTaskLive }) {
+                boundary = block
+            }
+        }
+        return boundary
     }
 
     private struct HistorySectionMeta {
@@ -1420,13 +1482,19 @@ struct NativeChatTimelineView: View {
         }
     }
 
-    private func streamingFrontendHint(in messages: [UIMessage]) -> IOSStreamingFrontendArtifact? {
+    private func streamingFrontendHint(
+        in messages: [UIMessage],
+        generativeSignature: Int
+    ) -> IOSStreamingFrontendArtifact? {
         guard isGenerationActive, let lastUser = messages.last(where: { $0.role == MessageRole.user }) else {
             return nil
         }
-        if ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil { return .miniApp }
-        let requirement = GenerativeUiPlanner.shared.widgetRequirement(setting: generativeUiSetting, messages: [lastUser])
-        return requirement.expectSlides ? .presentation : nil
+        return frontendHintCache.resolve(
+            lastUser: lastUser,
+            messages: messages,
+            generativeUiSetting: generativeUiSetting,
+            generativeSignature: generativeSignature
+        )
     }
 
     private func chunkPresentationSignature(_ chunk: NativeTimelineChunk, firstEntryID: String?,
@@ -1446,7 +1514,7 @@ struct NativeChatTimelineView: View {
             hash.combine(activity.taskSlot?.currentRoundAssistantMessageId)
         }
         for entry in chunk.entries {
-            if entry.isLastMessage { hash.combine(streamingFrontendHint) }
+            if entry.isLastMessage, let streamingFrontendHint { hash.combine(streamingFrontendHint) }
             hash.combine(entry.id == firstEntryID)
             hash.combine(entry.id == historyLoadTriggerID)
             hash.combine(historyBoundaryIDs.contains(entry.id))
@@ -1823,15 +1891,27 @@ struct NativeChatTimelineView: View {
     }
 
     private func unfreezeVisibleLiveTailIfNeeded(messages: [UIMessage], viewportState: ChatViewportState) {
-        guard let lastAssistantID = latestAssistantMessageID(messages: messages) else { return }
+        guard let lastAssistantIndex = messages.lastIndex(where: { $0.role == MessageRole.assistant }) else { return }
+        let lastAssistant = messages[lastAssistantIndex]
+        let lastAssistantID = ChatMessageProjector.messageId(for: lastAssistant)
         guard !NativeTimelineStreamingDeferralPolicy.shouldDeferLiveTailRender(
             messageID: lastAssistantID,
             isUserScrollingOrDecelerating: scrollMotionBox.isScrolling || nativeUserScrollActive,
             isFarFromBottom: viewportState.liveRenderingFarFromBottom,
             visibility: nativeStreamingTailVisibility
         ) else { return }
+        let hadDeferredTail = scrollMotionBox.deferredTail != nil
         scrollMotionBox.clearDeferredTail()
         markRenderVisible(lastAssistantID)
+        // O(1) short-circuit: when no tail delta was deferred and the existing live tail model
+        // already holds this exact message instance & active live state, skip rebuilding row models.
+        if !hadDeferredTail,
+           let existing = renderStateStore.existingLiveTailModel(messageID: lastAssistantID),
+           existing.message === lastAssistant,
+           existing.isGenerationActive == isGenerationActive,
+           existing.renderState.liveRenderingEnabled {
+            return
+        }
         var liveViewportState = viewportState
         // A tail row can intersect the viewport even when its bottom is far away
         // (for example, the user is reading the top of a very long response).
@@ -1840,12 +1920,25 @@ struct NativeChatTimelineView: View {
         updateNativeLiveTailModelIfNeeded(messages: messages, viewportState: liveViewportState)
     }
 
+    private func flushQuietWindowUnfreeze() {
+        guard isNativeScrollSurfaceVisible,
+              !scrollMotionBox.isScrolling,
+              !nativeUserScrollActive else { return }
+        unfreezeVisibleLiveTailIfNeeded(messages: messagesProvider(), viewportState: viewportState)
+    }
+
     private func updateNativeStreamingTailVisibility(messageID: String, isVisible: Bool) {
         if isVisible {
             let next = ChatSwiftUIStreamingTailVisibilityState(messageID: messageID, isVisible: true)
             guard next != nativeStreamingTailVisibility else { return }
             nativeStreamingTailVisibility = next
-            unfreezeVisibleLiveTailIfNeeded(messages: messagesProvider(), viewportState: viewportState)
+            if scrollQuietWindow.isInQuietWindow || scrollMotionBox.isScrolling || nativeUserScrollActive {
+                scrollQuietWindow.scheduleFlush {
+                    flushQuietWindowUnfreeze()
+                }
+            } else {
+                unfreezeVisibleLiveTailIfNeeded(messages: messagesProvider(), viewportState: viewportState)
+            }
         } else if nativeStreamingTailVisibility.messageID == messageID {
             guard nativeStreamingTailVisibility.isVisible != false else { return }
             nativeStreamingTailVisibility.isVisible = false
@@ -1894,6 +1987,7 @@ struct NativeChatTimelineView: View {
     }
 
     private func flushDeferredStreamingTailIfNeeded() {
+        scrollQuietWindow.cancelPendingFlush()
         guard !scrollMotionBox.isScrolling, !nativeUserScrollActive,
               let deferred = scrollMotionBox.deferredTail else { return }
         guard timelineUpdates?.latestSignal.revision == deferred.signal.revision else {
@@ -1923,12 +2017,15 @@ struct NativeChatTimelineView: View {
         let isLast = assistantIndex == messages.lastIndex(where: ChatMessageProjector.isVisibleInTimeline)
         let currentSignal = timelineUpdates?.latestSignal ?? signal
         let isStreaming = currentSignal.event == .assistantStreamDelta && isLast && assistantIndex == messages.count - 1
+        let cachedIdentity = ChatPreparedMessageIdentityCache.shared.identity(for: message, index: assistantIndex)
+        let isContinuation = projectionCache.latestProjectionEntries().last(where: { $0.messageId == messageID })?.isAssistantContinuation
+            ?? ChatMessageProjector.isAssistantContinuation(at: assistantIndex, in: messages)
         let row = ChatMessageRowModel(
             rowId: messageID, messageId: messageID, message: message, role: message.role,
-            parts: message.parts, index: assistantIndex, isLast: isLast, isStreaming: isStreaming,
+            parts: cachedIdentity.cachedParts, index: assistantIndex, isLast: isLast, isStreaming: isStreaming,
             hasEverStreamed: isStreaming || streamedMessageIDs.contains(messageID),
             canAnimateInsertion: false,
-            isAssistantContinuation: ChatMessageProjector.isAssistantContinuation(at: assistantIndex, in: messages)
+            isAssistantContinuation: isContinuation
         )
         let renderState = renderStateStore.stateForRow(
             row, isLiveRenderingFarFromBottom: viewportState.liveRenderingFarFromBottom
@@ -1940,7 +2037,8 @@ struct NativeChatTimelineView: View {
         liveTailModel?.update(
             message: row.message, isGenerationActive: isGenerationActive,
             renderState: renderState, sourceRevision: currentSignal.revision,
-            displayTexts: projectionCache.displayTexts(for: row.message)
+            displayTexts: projectionCache.displayTexts(for: row.message),
+            contentIdentity: cachedIdentity
         )
     }
 
@@ -1978,6 +2076,7 @@ struct NativeChatTimelineView: View {
 
     private func resumeNativeBottomFollowAfterUserReturn() {
         guard followGeneration else { return }
+        scrollQuietWindow.reset()
         let messages = messagesProvider()
         var next = viewportState
         next.followPaused = false
@@ -1985,6 +2084,7 @@ struct NativeChatTimelineView: View {
         next.isAtBottom = true
         next.liveRenderingFarFromBottom = false
         next.showScrollToBottom = false
+        scrollQuietWindow.reset()
         publishViewportState(next)
         unfreezeVisibleLiveTailIfNeeded(messages: messages, viewportState: next)
         if isGenerationActive || isLoading {
@@ -2011,7 +2111,11 @@ struct NativeChatTimelineView: View {
         let currentTrigger = trigger ?? scrollToBottomTrigger
         guard currentTrigger != lastScrollToBottomTrigger else { return }
         lastScrollToBottomTrigger = currentTrigger
-        if scrollToBottomSource == .composerFocus {
+        requestBottom(source: scrollToBottomSource, keyboardToken: UInt64(currentTrigger))
+    }
+
+    private func requestBottom(source: NativeTimelineBottomIntentSource, keyboardToken: UInt64?) {
+        if source == .composerFocus {
             let isPausedInHistory = viewportState.followPaused ||
                 !viewportState.isAtBottom ||
                 (isNativeScrollDriverActive && (scrollDriver.isPausedForUser || !scrollDriver.isAtBottomNow()))
@@ -2023,14 +2127,15 @@ struct NativeChatTimelineView: View {
         next.isAtBottom = true
         next.liveRenderingFarFromBottom = false
         next.showScrollToBottom = false
+        scrollQuietWindow.reset()
         publishViewportState(next)
         unfreezeVisibleLiveTailIfNeeded(messages: messagesProvider(), viewportState: next)
         guard !isNativeScrollDriverActive else {
             scrollDriver.submit(
                 .explicitBottom(
-                    source: scrollToBottomSource,
-                    animated: scrollToBottomSource != .composerFocus,
-                    keyboardToken: UInt64(currentTrigger)
+                    source: source,
+                    animated: source != .composerFocus,
+                    keyboardToken: keyboardToken
                 )
             )
             return
@@ -2168,6 +2273,7 @@ struct NativeChatTimelineView: View {
         next.isAtBottom = true
         next.liveRenderingFarFromBottom = false
         next.showScrollToBottom = false
+        scrollQuietWindow.reset()
         publishViewportState(next)
     }
 }
@@ -2211,6 +2317,52 @@ private struct ChatConfigurationNoticeCard: View {
 }
 
 private struct HistoryRevealAnchor { let id: String; let position: UnitPoint }
+
+/// Non-observable scroll quiet window controller that coalesces cross-band unfreeze
+/// bursts while the user or scroll driver is actively sweeping across viewport distance bands.
+@MainActor
+private final class NativeTimelineScrollQuietWindow {
+    static let quietIntervalSeconds: TimeInterval = 0.12
+
+    private var lastBandChangeUptime: TimeInterval = 0
+    private var pendingFlushWorkItem: DispatchWorkItem?
+
+    var isInQuietWindow: Bool {
+        guard lastBandChangeUptime > 0 else { return false }
+        return (ProcessInfo.processInfo.systemUptime - lastBandChangeUptime) < Self.quietIntervalSeconds
+    }
+
+    func markBandSweepTimestamp() {
+        lastBandChangeUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    func recordBandSweep(_ flush: @escaping @MainActor () -> Void) {
+        lastBandChangeUptime = ProcessInfo.processInfo.systemUptime
+        scheduleFlush(flush)
+    }
+
+    func scheduleFlush(_ flush: @escaping @MainActor () -> Void) {
+        pendingFlushWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingFlushWorkItem = nil
+            flush()
+        }
+        pendingFlushWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.quietIntervalSeconds, execute: work)
+    }
+
+    func cancelPendingFlush() {
+        pendingFlushWorkItem?.cancel()
+        pendingFlushWorkItem = nil
+    }
+
+    func reset() {
+        lastBandChangeUptime = 0
+        pendingFlushWorkItem?.cancel()
+        pendingFlushWorkItem = nil
+    }
+}
 
 private struct UncheckedTimelineSendableBox<Value>: @unchecked Sendable {
     let value: Value
@@ -2285,6 +2437,69 @@ private struct QuantizedScrollGeometry: Equatable {
             topInset: CGFloat(topInsetBucket) / 2,
             bottomInset: CGFloat(bottomInsetBucket) / 2
         )
+    }
+}
+
+@MainActor
+private final class NativeTimelineFrontendHintCache {
+    private weak var previousUser: UIMessage?
+    private var previousCount: Int?
+    private var previousTurnSignature: Int?
+    private var previousEpoch: UInt64?
+    private var lastGenerativeSignature: Int?
+    private var lastResult: IOSStreamingFrontendArtifact?
+
+    func resolve(
+        lastUser: UIMessage,
+        messages: [UIMessage],
+        generativeUiSetting: GenerativeUiSetting,
+        generativeSignature: Int
+    ) -> IOSStreamingFrontendArtifact? {
+        // MiniApp continuation depends on the previous turn and tool use since the last user.
+        // Ordinary text/output deltas do not change this decision.
+        var turn = Hasher()
+        var foundUser = false
+        for message in messages.reversed() {
+            if message === lastUser {
+                foundUser = true
+            } else if foundUser {
+                turn.combine(ObjectIdentifier(message))
+                if message.role == .user { break }
+            } else {
+                let parts = ChatPreparedMessageIdentityCache.shared.existingIdentity(for: message)?.cachedParts ?? message.parts
+                for case let tool as UIMessagePart.Tool in parts {
+                    let name = tool.toolName
+                    if IOSMiniAppTools.names.contains(name) || name == BotCollaborationToolCatalog.sendMessageToolName
+                        || name == BotCollaborationToolCatalog.createToolName {
+                        turn.combine(name)
+                    }
+                }
+            }
+        }
+        let signature = turn.finalize()
+        let epoch = ChatTimelineUpdates.partMetadataMutationEpoch
+        if previousUser === lastUser, previousCount == messages.count, previousEpoch == epoch,
+           previousTurnSignature == signature,
+           lastGenerativeSignature == generativeSignature {
+            return lastResult
+        }
+        let result: IOSStreamingFrontendArtifact?
+        if ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil {
+            result = .miniApp
+        } else {
+            let requirement = GenerativeUiPlanner.shared.widgetRequirement(
+                setting: generativeUiSetting,
+                messages: [lastUser]
+            )
+            result = requirement.expectSlides ? .presentation : nil
+        }
+        previousUser = lastUser
+        previousCount = messages.count
+        previousTurnSignature = signature
+        previousEpoch = epoch
+        lastGenerativeSignature = generativeSignature
+        lastResult = result
+        return result
     }
 }
 

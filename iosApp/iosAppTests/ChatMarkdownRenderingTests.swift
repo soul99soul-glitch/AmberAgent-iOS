@@ -940,7 +940,9 @@ final class ChatMarkdownRenderingTests: ChatMessageProjectionTestCase {
         )
 
         XCTAssertTrue(
-            bubbleSource.contains("isStreaming: (isGenerating && isLastMessage) || isPacingReveal"),
+            bubbleSource.contains("let isTextPartStreaming = isGenerating && isLastMessage && !hasFollowingPart(after: partIndex)")
+                && bubbleSource.contains("let isActivelyStreaming = isTextPartStreaming || isPacingReveal")
+                && bubbleSource.contains("isStreaming: isActivelyStreaming && isTailBubble"),
             "ChatStreamingRevealPacer 尾段排空期间必须继续向 ChatAssistantMarkdownView 传递流式态。"
         )
         XCTAssertTrue(

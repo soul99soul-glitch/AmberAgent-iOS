@@ -21,6 +21,29 @@ struct StartupBackgroundJobSweep: ViewModifier {
 }
 
 @MainActor
+final class CouncilChatViewModelHolder {
+    private let factory: @MainActor () -> CouncilChatViewModel
+    private(set) var existing: CouncilChatViewModel?
+
+    init(factory: @escaping @MainActor () -> CouncilChatViewModel) {
+        self.factory = factory
+    }
+
+    var isLoaded: Bool { existing != nil }
+
+    func resolve() -> CouncilChatViewModel {
+        if let existing { return existing }
+        let created = factory()
+        existing = created
+        return created
+    }
+
+    func runtimeWillEnterBackground() {
+        existing?.runtimeWillEnterBackground()
+    }
+}
+
+@MainActor
 struct AppShell: View {
     private static let coldStartSignposter = OSSignposter(
         subsystem: "app.amber.ios",
@@ -40,7 +63,7 @@ struct AppShell: View {
     @State private var conversationStore: IOSConversationStore
     @State private var chatViewModel: ChatViewModel
     @State private var conversationActivityCenter: ConversationActivityCenter
-    @State private var councilChatViewModel: CouncilChatViewModel
+    @State private var councilChatViewModel: CouncilChatViewModelHolder
     @State private var memoryPressureCoordinator: IOSMemoryPressureCoordinator?
     @State private var storeCoordinator = IOSStoreCoordinator()
     @State private var rootRouter = RouterPath()
@@ -113,13 +136,15 @@ struct AppShell: View {
         )
         chatViewModel.conversationStore = conversationStore
         let backgroundToolRuntime = chatViewModel.makeBackgroundToolRuntime()
-        let councilChatViewModel = CouncilChatViewModel(
-            settingsStore: effectiveSettingsStore,
-            sharedSettings: sharedSettingsStore,
-            providerRegistry: providerRegistry,
-            permissionStore: permissionStore,
-            durableRunStore: chatViewModel.runStore
-        )
+        let councilChatViewModel = CouncilChatViewModelHolder {
+            CouncilChatViewModel(
+                settingsStore: effectiveSettingsStore,
+                sharedSettings: sharedSettingsStore,
+                providerRegistry: providerRegistry,
+                permissionStore: permissionStore,
+                durableRunStore: chatViewModel.runStore
+            )
+        }
         self.settingsStore = effectiveSettingsStore
         self._permissionStore = State(initialValue: permissionStore)
         self._documentAccessStore = State(initialValue: documentAccessStore)
@@ -704,9 +729,14 @@ struct AppShell: View {
                     conversationStore: conversationStore,
                     sessionStore: localToolExecutor.webMountController.sessionStore
                 ) { [chatViewModel, councilChatViewModel] in
-                    chatViewModel.runRegistry.activeMarkdownMessageIDs
+                    var activeIDs = chatViewModel.runRegistry.activeMarkdownMessageIDs
                         .union(IOSChatBackgroundGenerationCoordinator.shared.activeMarkdownMessageIDs)
-                        .union(councilChatViewModel.messages.filter(\.isStreamingMarkdown).map(\.markdownRenderCacheNamespace))
+                    if let council = councilChatViewModel.existing {
+                        activeIDs.formUnion(
+                            council.messages.filter(\.isStreamingMarkdown).map(\.markdownRenderCacheNamespace)
+                        )
+                    }
+                    return activeIDs
                 }
             }
             IOSDeepLinkInbox.shared.installHandler { url in
@@ -719,7 +749,10 @@ struct AppShell: View {
                 await startAgentVoiceCall(conversationID: id)
             }
             bindWave2HandoffProvider()
-            if scenePhase == .active {
+            if Self.shouldStartForegroundGatewayWork(
+                didBootstrapConversations: didBootstrapConversations,
+                isSceneActive: scenePhase == .active
+            ) {
                 MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
             }
         }
@@ -760,33 +793,32 @@ struct AppShell: View {
             }
         }
         .onChange(of: MacGatewayStore.shared.client.map(ObjectIdentifier.init)) { _, _ in
-            if scenePhase == .active { MacGatewayStore.shared.startForegroundCrossDeviceEventStream() }
+            if Self.shouldStartForegroundGatewayWork(
+                didBootstrapConversations: didBootstrapConversations,
+                isSceneActive: scenePhase == .active
+            ) {
+                MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
+            }
+        }
+        .task(id: Self.shouldStartForegroundGatewayWork(
+            didBootstrapConversations: didBootstrapConversations,
+            isSceneActive: scenePhase == .active
+        ), priority: .utility) {
+            guard didBootstrapConversations, scenePhase == .active else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            startForegroundGatewayAndOAuthActivities()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             MacGatewayStore.shared.setDeviceToolAppActive(phase == .active)
-            if phase == .active {
-                for provider in sharedSettings.snapshot.providers {
-                    guard provider.enabled, IOSCodexProviderResolver.isChatGptSiwcProvider(provider) else { continue }
-                    let client = IOSChatGptSiwcOAuthClient(providerId: provider.id.description())
-                    Task(priority: .utility) { await client.refreshOnActivation() }
-                }
-                MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
-                MacGatewayStore.shared.chatSync.schedule(.shared)
-                if !MacGatewayStore.shared.deviceEventsPollSupported {
-                    Task {
-                        await MacGatewayStore.shared.refreshIncomingHandoffs()
-                        await MacGatewayStore.shared.macSlot?.refreshIncomingHandoffs()
-                    }
-                }
-            } else {
+            if phase != .active {
                 MacGatewayStore.shared.stopForegroundCrossDeviceEventStream()
                 MacGatewayStore.shared.stopForegroundCrossDeviceInboxPolling()
-            }
-            if phase == .active || phase == .background {
-                let state = phase == .active ? "active" : "background"
-                let capturedAt = Date()
-                Task {
-                    _ = await MacGatewayStore.shared.reportLiveDevicePresence(foregroundState: state, trigger: .foreground, now: capturedAt)
+                if phase == .background {
+                    let capturedAt = Date()
+                    Task {
+                        _ = await MacGatewayStore.shared.reportLiveDevicePresence(foregroundState: "background", trigger: .foreground, now: capturedAt)
+                    }
                 }
             }
         }
@@ -801,9 +833,11 @@ struct AppShell: View {
                     Task { await IOSWakeScheduler.shared.applicationBecameActive() }
                 }
                 resumeMemoryMaintenanceIfNeeded()
-                MacGatewayStore.shared.boundSharedSettings = sharedSettings
-                if shouldRunColdStartDeduplicated(&lastGatewayForegroundSyncAt) {
-                    Task { await MacGatewayStore.shared.handleForegroundBecameActive() }
+                if didBootstrapConversations {
+                    MacGatewayStore.shared.boundSharedSettings = sharedSettings
+                    if shouldRunColdStartDeduplicated(&lastGatewayForegroundSyncAt) {
+                        Task { await MacGatewayStore.shared.handleForegroundBecameActive() }
+                    }
                 }
             }
         }
@@ -880,6 +914,9 @@ struct AppShell: View {
             // Post-first-frame background hydrations & one-time migrations (non-blocking).
             IOSMemoryPersistence.shared.startAsyncHydrationIfNeeded()
             Task(priority: .utility) { @MainActor in
+                await mcpConfigStore.hydrateAsyncIfNeeded()
+            }
+            Task(priority: .utility) { @MainActor in
                 await IOSWorkspaceStore.shared.hydrateAsyncIfNeeded()
             }
             Task(priority: .utility) { @MainActor in
@@ -893,12 +930,19 @@ struct AppShell: View {
             }
 
             await IOSAdvancedTaskStore.shared.hydrateAsyncIfNeeded()
+            await IOSSubAgentActivityStore.shared.hydrateAsyncIfNeeded()
             let interruptedCouncilTaskIds = IOSAdvancedTaskStore.shared.markInterruptedCouncilTasks()
             IOSAdvancedTaskStore.shared.markInterruptedRemoteCommandTasks()
             IOSAdvancedTaskStore.shared.markInterruptedEmbeddedIshTasks()
             CouncilRoomArchiveStore.shared.markInterrupted(taskIds: interruptedCouncilTaskIds)
-            councilChatViewModel.recoverInterruptedTasks(interruptedCouncilTaskIds)
-            await councilChatViewModel.reconcileDurableRuns()
+            if !interruptedCouncilTaskIds.isEmpty {
+                councilChatViewModel.resolve().recoverInterruptedTasks(interruptedCouncilTaskIds)
+            }
+            if let councilRecoverableRuns = try? await chatViewModel.runStore.recoverableRuns(
+                descriptorIds: [IOSDurableRunStore.Descriptor.council]
+            ), !councilRecoverableRuns.isEmpty {
+                await councilChatViewModel.resolve().reconcileDurableRuns()
+            }
             await IOSMiniAppRepository.shared.hydrateAsyncIfNeeded()
             await IOSMiniAppAIRunRecovery.reconcile()
             let backgroundRunIds = IOSChatBackgroundGenerationCoordinator.shared.restorableRunIds
@@ -1084,7 +1128,8 @@ struct AppShell: View {
     }
 
     private var conversationsList: some View {
-        ConversationsView(
+        let councilChatViewModel = councilChatViewModel.resolve()
+        return ConversationsView(
             sharedSettings: sharedSettings,
             chatViewModel: chatViewModel,
             councilChatViewModel: councilChatViewModel
@@ -1174,6 +1219,33 @@ struct AppShell: View {
         IOSMemoryConsolidationCoordinator.shared.resume()
     }
 
+    static func shouldStartForegroundGatewayWork(
+        didBootstrapConversations: Bool,
+        isSceneActive: Bool
+    ) -> Bool {
+        didBootstrapConversations && isSceneActive
+    }
+
+    private func startForegroundGatewayAndOAuthActivities() {
+        for provider in sharedSettings.snapshot.providers {
+            guard provider.enabled, IOSCodexProviderResolver.isChatGptSiwcProvider(provider) else { continue }
+            let client = IOSChatGptSiwcOAuthClient(providerId: provider.id.description())
+            Task(priority: .utility) { await client.refreshOnActivation() }
+        }
+        MacGatewayStore.shared.startForegroundCrossDeviceEventStream()
+        MacGatewayStore.shared.chatSync.schedule(.shared)
+        if !MacGatewayStore.shared.deviceEventsPollSupported {
+            Task {
+                await MacGatewayStore.shared.refreshIncomingHandoffs()
+                await MacGatewayStore.shared.macSlot?.refreshIncomingHandoffs()
+            }
+        }
+        let capturedAt = Date()
+        Task {
+            _ = await MacGatewayStore.shared.reportLiveDevicePresence(foregroundState: "active", trigger: .foreground, now: capturedAt)
+        }
+    }
+
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         IOSBackgroundLifecycleLog.record(
             "scenePhase=\(String(describing: phase))",
@@ -1197,9 +1269,11 @@ struct AppShell: View {
             )
             IOSChatBackgroundGenerationCoordinator.shared.resumeDetachedResponsesIfNeeded()
             IOSChatBackgroundGenerationCoordinator.shared.resumeRecoverableJobsIfNeeded()
-            Task {
-                await MacGatewayStore.shared.resumePendingRoundtripsIfNeeded()
-                await MacGatewayStore.shared.macSlot?.resumePendingRoundtripsIfNeeded()
+            if didBootstrapConversations {
+                Task {
+                    await MacGatewayStore.shared.resumePendingRoundtripsIfNeeded()
+                    await MacGatewayStore.shared.macSlot?.resumePendingRoundtripsIfNeeded()
+                }
             }
             consumePendingShareInboxIfAvailable()
         case .inactive:
@@ -1923,7 +1997,7 @@ struct AppDestinationDependencies {
     let systemPermissionCoordinator: IOSSystemPermissionCoordinator
     let localToolExecutor: IOSLocalToolExecutor
     let chatViewModel: ChatViewModel
-    let councilChatViewModel: CouncilChatViewModel
+    let councilChatViewModel: CouncilChatViewModelHolder
     let storeCoordinator: IOSStoreCoordinator
     let router: RouterPath
 }
@@ -1960,13 +2034,14 @@ private extension View {
         systemPermissionCoordinator: IOSSystemPermissionCoordinator,
         localToolExecutor: IOSLocalToolExecutor,
         chatViewModel: ChatViewModel,
-        councilChatViewModel: CouncilChatViewModel,
+        councilChatViewModel: CouncilChatViewModelHolder,
         storeCoordinator: IOSStoreCoordinator,
         router: RouterPath
     ) -> some View {
         navigationDestination(for: Route.self) { route in
             switch route {
             case .home:
+                let councilChatViewModel = councilChatViewModel.resolve()
                 ConversationsView(
                     sharedSettings: sharedSettings,
                     chatViewModel: chatViewModel,
@@ -2181,6 +2256,7 @@ private extension View {
             case .memory:
                 MemoryOverviewView(sharedSettings: sharedSettings)
             case .council:
+                let councilChatViewModel = councilChatViewModel.resolve()
                 CouncilChatRuntimeView(
                     settingsStore: settingsStore,
                     sharedSettings: sharedSettings,

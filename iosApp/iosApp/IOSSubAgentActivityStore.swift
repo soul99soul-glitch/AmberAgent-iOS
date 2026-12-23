@@ -51,7 +51,7 @@ enum IOSSubAgentAutoDismissDelay: Int, CaseIterable, Identifiable {
 final class IOSSubAgentActivityStore {
     static let shared: IOSSubAgentActivityStore = {
         let launch = Date()
-        return IOSSubAgentActivityStore(tasks: .shared, launchedAt: launch)
+        return IOSSubAgentActivityStore(tasks: .shared, launchedAt: launch, deferInitialLoad: true)
     }()
     private static let database = IosDatabaseFactory.shared.createDatabase()
 
@@ -86,7 +86,9 @@ final class IOSSubAgentActivityStore {
     @ObservationIgnored private var lastPersistedState: DisplayState?
     @ObservationIgnored private var needsRefresh = false
     @ObservationIgnored private var started = false
-    private static let persistQueue = DispatchQueue(label: "app.amber.ios.subagent-activity-persist", qos: .utility)
+    @ObservationIgnored private var isHydrated: Bool
+    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
+    private nonisolated static let persistQueue = DispatchQueue(label: "app.amber.ios.subagent-activity-persist", qos: .utility)
     @ObservationIgnored private var autoDismissTask: Task<Void, Never>?
     @ObservationIgnored private var viewingCounts: [String: Int] = [:]
 
@@ -105,7 +107,8 @@ final class IOSSubAgentActivityStore {
         storageKey: String = "app.amber.ios.subAgentActivity.v1",
         launchedAt: Date = Date(),
         loadRuns: (@MainActor () async throws -> [IOSSubAgentActivity])? = nil,
-        now: @escaping @MainActor () -> Date = { Date() }
+        now: @escaping @MainActor () -> Date = { Date() },
+        deferInitialLoad: Bool = false
     ) {
         self.tasks = tasks
         self.defaults = defaults
@@ -116,16 +119,76 @@ final class IOSSubAgentActivityStore {
         isEnabled = defaults.object(forKey: storageKey + ".enabled") as? Bool ?? true
         autoDismissDelay = (defaults.object(forKey: storageKey + ".autoDismissSeconds") as? Int)
             .flatMap(IOSSubAgentAutoDismissDelay.init(rawValue:)) ?? .after30Seconds
-        Self.persistQueue.sync {}
-        let saved = defaults.data(forKey: storageKey).flatMap {
+        if deferInitialLoad {
+            lastPersistedState = nil
+            retained = [:]
+            dismissed = []
+            items = []
+            isHydrated = false
+        } else {
+            let saved = Self.loadDisplayState(from: defaults, key: storageKey)
+            lastPersistedState = saved
+            retained = Dictionary((saved?.retained ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            dismissed = saved?.dismissed ?? []
+            isHydrated = true
+            // Retained terminals are intentional. Cached active rows must wait for
+            // startup recovery and a fresh authoritative read before becoming visible.
+            items = Self.sorted(retained.values.filter(\.canDismiss))
+            rescheduleAutoDismiss()
+        }
+    }
+
+    private nonisolated static func loadDisplayState(from defaults: UserDefaults, key: String) -> DisplayState? {
+        persistQueue.sync {}
+        return defaults.data(forKey: key).flatMap {
             try? JSONDecoder().decode(DisplayState.self, from: $0)
         }
+    }
+
+    func hydrateAsyncIfNeeded() async {
+        guard !isHydrated else { return }
+        if let existing = hydrationTask {
+            await existing.value
+            return
+        }
+        let defaultsBox = UncheckedUserDefaultsBox(defaults: defaults)
+        let key = storageKey
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                Self.loadDisplayState(from: defaultsBox.defaults, key: key)
+            }.value
+            guard let self else { return }
+            defer { self.hydrationTask = nil }
+            guard !self.isHydrated else { return }
+            self.mergeHydratedDisplayState(loaded)
+        }
+        hydrationTask = task
+        await task.value
+    }
+
+    private func ensureHydratedSyncIfNeeded() {
+        guard !isHydrated else { return }
+        hydrationTask?.cancel()
+        hydrationTask = nil
+        let loaded = Self.loadDisplayState(from: defaults, key: storageKey)
+        mergeHydratedDisplayState(loaded)
+    }
+
+    private func mergeHydratedDisplayState(_ saved: DisplayState?) {
+        isHydrated = true
         lastPersistedState = saved
-        retained = Dictionary((saved?.retained ?? []).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        dismissed = saved?.dismissed ?? []
-        // Retained terminals are intentional. Cached active rows must wait for
-        // startup recovery and a fresh authoritative read before becoming visible.
-        items = Self.sorted(retained.values.filter(\.canDismiss))
+        if let saved {
+            dismissed.formUnion(saved.dismissed)
+            for item in saved.retained where retained[item.id] == nil && !dismissed.contains(item.id) {
+                retained[item.id] = item
+            }
+        }
+        let next = Self.sorted(retained.values.filter {
+            $0.canDismiss || verifiedLiveIDs.contains($0.id)
+        })
+        if items != next {
+            items = next
+        }
         rescheduleAutoDismiss()
     }
 
@@ -212,6 +275,7 @@ final class IOSSubAgentActivityStore {
     }
 
     func refresh() async {
+        await hydrateAsyncIfNeeded()
         do {
             let durable: [IOSSubAgentActivity]
             if let loadRuns {
@@ -228,12 +292,14 @@ final class IOSSubAgentActivityStore {
     }
 
     func dismiss(_ id: String) {
+        ensureHydratedSyncIfNeeded()
         guard let item = items.first(where: { $0.id == id }), item.canDismiss else { return }
         dismissFinished(ids: [id])
         rescheduleAutoDismiss()
     }
 
     func dismissAllFinished() {
+        ensureHydratedSyncIfNeeded()
         dismissFinished(ids: Set(items.filter(\.canDismiss).map(\.id)))
         rescheduleAutoDismiss()
     }
@@ -248,11 +314,13 @@ final class IOSSubAgentActivityStore {
     }
 
     func beginViewing(_ id: String) {
+        ensureHydratedSyncIfNeeded()
         viewingCounts[id, default: 0] += 1
         rescheduleAutoDismiss()
     }
 
     func endViewing(_ id: String) {
+        ensureHydratedSyncIfNeeded()
         let count = viewingCounts[id, default: 0]
         if count > 1 { viewingCounts[id] = count - 1 }
         else { viewingCounts.removeValue(forKey: id) }
@@ -262,6 +330,7 @@ final class IOSSubAgentActivityStore {
     /// One app-owned wakeup for the nearest deadline. No per-second UI state
     /// publication, no dependency on the selected conversation or chat view.
     func rescheduleAutoDismiss() {
+        guard isHydrated else { return }
         autoDismissTask?.cancel()
         autoDismissTask = nil
         guard autoDismissDelay != .never else { return }
@@ -292,6 +361,7 @@ final class IOSSubAgentActivityStore {
     /// All candidates use per-execution timestamps, including the very first
     /// observation of a task that completed between two notifications.
     func reconcile(_ candidates: [IOSSubAgentActivity]) {
+        ensureHydratedSyncIfNeeded()
         for candidate in Array(retained.values) + candidates {
             if let previous = latestExecutions[candidate.taskId], Self.isNewer(previous, than: candidate) { continue }
             latestExecutions[candidate.taskId] = candidate

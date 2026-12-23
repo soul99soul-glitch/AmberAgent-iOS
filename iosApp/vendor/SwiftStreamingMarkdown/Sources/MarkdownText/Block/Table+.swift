@@ -31,18 +31,14 @@ extension Markdown.Table: BlockConvertible {
         let cells = row.children.compactMap { $0 as? Cell }
         return cells.map { $0.convert(attributeContainer: bodyContainer, config: config) }
       }
-    // swift-markdown's MarkupFormatter.visitTable crashes with an array index
-    // out of bounds when any body row has fewer columns than the header
-    // (https://github.com/swiftlang/swift-markdown/issues/238).
-    // Guard against this by only calling format() when the table is well-formed.
-    let headerColumnCount = self.head.childCount
-    let isWellFormed = self.body.children.allSatisfy { $0.childCount == headerColumnCount }
-    let rawMarkdown = isWellFormed ? self.format() : ""
+    // Avoid eagerly formatting the whole Markdown table on every streaming delta.
+    // `TableView` reconstructs clean GFM Markdown lazily only if the user taps
+    // Copy or Download.
     return .table(
       id: self.id,
       headers: headerCells.map { AttributedString($0) },
       rows: rows.map { $0.map(RowContent.init) },
-      rawMarkdown: rawMarkdown
+      rawMarkdown: ""
     )
   }
 }

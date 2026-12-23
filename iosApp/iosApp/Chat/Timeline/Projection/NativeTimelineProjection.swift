@@ -18,6 +18,407 @@ enum ChatAssistantTurnTrailingSignal: Equatable {
     case replyText
 }
 
+/// Thread-safe, weak-verified cache of immutable `UIMessagePart.Tool` media/output facts.
+/// Prevents O(tools × outputJSON) redundant bridging & JSON scans on completed historical
+/// tools across repeated tool-dense updates and projection passes.
+enum NativeTimelineToolFactsCache {
+    struct Facts: Sendable {
+        let toolCallId: String
+        let toolName: String
+        let isGenerateImage: Bool
+        let isPhoneTool: Bool
+        let isRenderTool: Bool
+        let isMediaBearing: Bool
+        let hasGenUISurface: Bool
+        let hasDirectVideo: Bool
+        let isAutomationScreenshotTool: Bool
+        let isPendingApproval: Bool
+        let outputCount: Int
+        let outputIsEmpty: Bool
+        let isExecuted: Bool
+        let directImageCount: Int
+        let hasAnyMetadata: Bool
+        let renderToken: String
+        let approvalAndMetadataSignature: Int
+        let partHash: Int?
+        let turnGroupHash: Int
+        let metadataMutationEpoch: UInt64
+    }
+
+    private struct OutputRef {
+        weak var part: UIMessagePart?
+    }
+
+    private struct Entry {
+        let outputs: [OutputRef]
+        weak var tool: UIMessagePart.Tool?
+        let facts: Facts
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [ObjectIdentifier: Entry] = [:]
+    nonisolated(unsafe) private static var order: [ObjectIdentifier] = []
+    nonisolated(unsafe) private static var orderHead = 0
+    nonisolated(unsafe) private static var lastEpoch: UInt64 = 0
+    private static let maxEntries = 768
+
+    static func clearMemoryCache() {
+        lock.lock()
+        lastEpoch &+= 1
+        cache.removeAll(keepingCapacity: true)
+        order.removeAll(keepingCapacity: true)
+        orderHead = 0
+        lock.unlock()
+        ChatMessageProjector.clearMessageIDCache()
+    }
+
+    static func invalidate(_ tool: UIMessagePart.Tool) {
+        let key = ObjectIdentifier(tool)
+        lock.lock()
+        if cache.removeValue(forKey: key) != nil {
+            // Invalidation can repeatedly reinsert one tool while the cache stays below capacity.
+            if let index = order[orderHead...].firstIndex(of: key) { order.remove(at: index) }
+            lastEpoch &+= 1
+        }
+        lock.unlock()
+    }
+
+    /// Precomputes immutable `Facts` (including `partHash`) for newly arrived tools off the
+    /// main thread so the main-actor projection hits hot cache (~1 µs) with zero JSON scanning.
+    static func warm(_ tools: [UIMessagePart.Tool]) {
+        guard !tools.isEmpty else { return }
+        let currentMetadataEpoch = ChatPartMetadataEpoch.current()
+        var uncached: [UIMessagePart.Tool] = []
+        lock.lock()
+        let effectiveEpoch = lastEpoch
+        for tool in tools {
+            let key = ObjectIdentifier(tool)
+            if let existing = cache[key],
+               existing.tool === tool,
+               existing.facts.metadataMutationEpoch == currentMetadataEpoch,
+               existing.facts.partHash != nil {
+                continue
+            }
+            uncached.append(tool)
+        }
+        lock.unlock()
+        guard !uncached.isEmpty else { return }
+        var computedPairs: [(ObjectIdentifier, UIMessagePart.Tool, [UIMessagePart], Facts)] = []
+        computedPairs.reserveCapacity(uncached.count)
+        for tool in uncached {
+            guard !Task.isCancelled else { return }
+            let (outputs, computed) = computeFacts(
+                for: tool,
+                metadataEpoch: currentMetadataEpoch,
+                includePartHash: true
+            )
+            computedPairs.append((ObjectIdentifier(tool), tool, outputs, computed))
+        }
+        lock.lock()
+        if effectiveEpoch == lastEpoch {
+            for (key, tool, outputs, computed) in computedPairs {
+                storeLocked(key: key, tool: tool, outputs: outputs, facts: computed)
+            }
+        }
+        lock.unlock()
+    }
+
+    static func warm(message: UIMessage) {
+        let tools = message.parts.compactMap { $0 as? UIMessagePart.Tool }
+        warm(tools)
+    }
+
+    static func warm(_ messages: [UIMessage]) {
+        guard !messages.isEmpty else { return }
+        var tools: [UIMessagePart.Tool] = []
+        for message in messages where message.role == MessageRole.assistant {
+            for part in message.parts {
+                if let tool = part as? UIMessagePart.Tool {
+                    tools.append(tool)
+                }
+            }
+        }
+        warm(tools)
+    }
+
+    /// Batch lookup that acquires the lock once for all cached tools in a message/turn,
+    /// computing only uncached tools outside the lock.
+    static func facts(for tools: [UIMessagePart.Tool]) -> [Facts] {
+        guard !tools.isEmpty else { return [] }
+        let currentMetadataEpoch = ChatPartMetadataEpoch.current()
+        var results = [Facts?](repeating: nil, count: tools.count)
+        var missingIndices: [Int] = []
+        lock.lock()
+        let effectiveEpoch = lastEpoch
+        for (index, tool) in tools.enumerated() {
+            let key = ObjectIdentifier(tool)
+            if let existing = cache[key],
+               existing.tool === tool,
+               existing.facts.metadataMutationEpoch == currentMetadataEpoch {
+                results[index] = existing.facts
+            } else {
+                missingIndices.append(index)
+            }
+        }
+        lock.unlock()
+
+        guard !missingIndices.isEmpty else {
+            return results.compactMap { $0 }
+        }
+
+        var computedPairs: [(ObjectIdentifier, UIMessagePart.Tool, [UIMessagePart], Facts)] = []
+        computedPairs.reserveCapacity(missingIndices.count)
+        for index in missingIndices {
+            let tool = tools[index]
+            let (outputs, computed) = computeFacts(
+                for: tool,
+                metadataEpoch: currentMetadataEpoch,
+                includePartHash: false
+            )
+            results[index] = computed
+            computedPairs.append((ObjectIdentifier(tool), tool, outputs, computed))
+        }
+
+        lock.lock()
+        if effectiveEpoch == lastEpoch {
+            for (key, tool, outputs, computed) in computedPairs {
+                storeLocked(key: key, tool: tool, outputs: outputs, facts: computed)
+            }
+        }
+        lock.unlock()
+        return results.compactMap { $0 }
+    }
+
+    // Reuse the KMP wrappers held by the previous message identity without retaining media.
+    static func outputs(for tool: UIMessagePart.Tool) -> [UIMessagePart] {
+        lock.lock()
+        let entry = cache[ObjectIdentifier(tool)]
+        lock.unlock()
+        if let entry, entry.tool === tool {
+            let outputs = entry.outputs.compactMap(\.part)
+            if outputs.count == entry.outputs.count { return outputs }
+        }
+        return tool.output
+    }
+
+    static func facts(for tool: UIMessagePart.Tool) -> Facts {
+        let key = ObjectIdentifier(tool)
+        let currentMetadataEpoch = ChatPartMetadataEpoch.current()
+        lock.lock()
+        let effectiveEpoch = lastEpoch
+        if let existing = cache[key],
+           existing.tool === tool,
+           existing.facts.metadataMutationEpoch == currentMetadataEpoch {
+            let result = existing.facts
+            lock.unlock()
+            return result
+        }
+        lock.unlock()
+
+        let (outputs, computed) = computeFacts(
+            for: tool,
+            metadataEpoch: currentMetadataEpoch,
+            includePartHash: false
+        )
+
+        lock.lock()
+        if effectiveEpoch == lastEpoch {
+            storeLocked(key: key, tool: tool, outputs: outputs, facts: computed)
+        }
+        lock.unlock()
+        return computed
+    }
+
+    /// Returns the cached `ChatPartSignature.hash(tool, exactText: true)`, precomputed off-main
+    /// by `warm(_:)` or lazily computed once on demand for structural projection / content hashing.
+    static func partHash(for tool: UIMessagePart.Tool) -> Int {
+        let key = ObjectIdentifier(tool)
+        let currentMetadataEpoch = ChatPartMetadataEpoch.current()
+        lock.lock()
+        let effectiveEpoch = lastEpoch
+        if let existing = cache[key],
+           existing.tool === tool,
+           existing.facts.metadataMutationEpoch == currentMetadataEpoch,
+           let cachedHash = existing.facts.partHash {
+            lock.unlock()
+            return cachedHash
+        }
+        lock.unlock()
+
+        let (outputs, computed) = computeFacts(
+            for: tool,
+            metadataEpoch: currentMetadataEpoch,
+            includePartHash: true
+        )
+        let resolved = computed.partHash ?? ChatPartSignature.hash(tool, exactText: true)
+        lock.lock()
+        if effectiveEpoch == lastEpoch {
+            storeLocked(key: key, tool: tool, outputs: outputs, facts: computed)
+        }
+        lock.unlock()
+        return resolved
+    }
+
+    private static func storeLocked(
+        key: ObjectIdentifier,
+        tool: UIMessagePart.Tool,
+        outputs: [UIMessagePart],
+        facts: Facts
+    ) {
+        if cache[key] == nil {
+            order.append(key)
+        }
+        cache[key] = Entry(outputs: outputs.map { OutputRef(part: $0) }, tool: tool, facts: facts)
+        if cache.count > maxEntries {
+            while cache.count > maxEntries, orderHead < order.count {
+                let evicted = order[orderHead]
+                orderHead += 1
+                if evicted != key {
+                    cache.removeValue(forKey: evicted)
+                }
+            }
+            if orderHead >= maxEntries {
+                order.removeFirst(orderHead)
+                orderHead = 0
+            }
+        }
+    }
+
+    private static func computeFacts(
+        for tool: UIMessagePart.Tool,
+        metadataEpoch: UInt64,
+        includePartHash: Bool
+    ) -> ([UIMessagePart], Facts) {
+        let toolCallId = tool.toolCallId
+        let toolName = tool.toolName
+        let outputs = tool.output
+        let outputCount = outputs.count
+        let outputIsEmpty = outputCount == 0
+        let isExecuted = tool.isExecuted
+        let approvalState = tool.approvalState
+        let isPendingApproval = approvalState is ToolApprovalState.Pending
+        let toolMetadata = tool.metadata
+        let isGenerateImage = toolName == "generate_image"
+        let isPhoneTool = ChatPhoneToolGrouping.isPhoneTool(toolName)
+        let isRenderTool = toolName == GenUINativeSurface.renderNativeToolName
+
+        var directImageCount = 0
+        var hasDirectVideo = false
+        var hasGenUISurface = false
+        var hasImageMetadata = false
+        var hasAnyMetadata = toolMetadata != nil
+
+        var approvalSignature = Hasher()
+        ChatPartSignature.combineApproval(approvalState, into: &approvalSignature)
+        ChatPartSignature.combineMetadata(toolMetadata, into: &approvalSignature)
+
+        for item in outputs {
+            if item is UIMessagePart.Image {
+                directImageCount += 1
+            } else if item is UIMessagePart.Video {
+                hasDirectVideo = true
+            }
+            let itemMeta = item.metadata
+            if let itemMeta {
+                hasAnyMetadata = true
+                ChatPartSignature.combineMetadata(itemMeta, into: &approvalSignature)
+                if !hasGenUISurface,
+                   let textPart = item as? UIMessagePart.Text,
+                   itemMeta[GenUINativeSurface.metadataKey] != nil,
+                   let raw = IosToolOutputJsonBridge.shared.metadataRawJson(
+                       part: textPart,
+                       key: GenUINativeSurface.metadataKey
+                   ),
+                   !raw.isEmpty {
+                    hasGenUISurface = true
+                }
+                if !hasImageMetadata,
+                   directImageCount == 0,
+                   itemMeta["app.amber.media.images"] != nil,
+                   !ChatMediaItem.toolImages([item]).isEmpty {
+                    hasImageMetadata = true
+                }
+            } else {
+                ChatPartSignature.combineMetadata(nil, into: &approvalSignature)
+            }
+            if let nestedTool = item as? UIMessagePart.Tool {
+                let nestedMeta = ChatMessageContentIdentity.metadata(in: nestedTool.output)
+                for meta in nestedMeta {
+                    if meta != nil { hasAnyMetadata = true }
+                    ChatPartSignature.combineMetadata(meta, into: &approvalSignature)
+                }
+            }
+        }
+
+        let mediaBearing = isGenerateImage
+            || (isRenderTool && outputIsEmpty)
+            || hasGenUISurface
+            || directImageCount > 0
+            || hasDirectVideo
+            || hasImageMetadata
+        // With `allowDiskLookup == false`, `isAutomationScreenshotTool` can only return true
+        // when the tool contains at least one direct `UIMessagePart.Image`.
+        let autoShot = directImageCount > 0
+            ? ChatAutomationScreenshotGrouping.isAutomationScreenshotTool(tool, allowDiskLookup: false)
+            : false
+        let renderToken = ChatTimelinePlanner.toolRenderToken(
+            toolCallId: toolCallId,
+            toolName: toolName,
+            isExecuted: isExecuted,
+            outputs: outputs
+        )
+        let approvalAndMetadataSignature = approvalSignature.finalize()
+
+        let partHash: Int?
+        if includePartHash {
+            var partHasher = Hasher()
+            ChatPartSignature.combineTool(
+                tool,
+                toolCallId: toolCallId,
+                toolName: toolName,
+                approvalState: approvalState,
+                outputs: outputs,
+                toolMetadata: toolMetadata,
+                into: &partHasher
+            )
+            partHash = partHasher.finalize()
+        } else {
+            partHash = nil
+        }
+
+        var turnHasher = Hasher()
+        turnHasher.combine(toolCallId)
+        turnHasher.combine(outputCount)
+        turnHasher.combine(renderToken)
+        turnHasher.combine(approvalAndMetadataSignature)
+        let turnGroupHash = turnHasher.finalize()
+
+        let computed = Facts(
+            toolCallId: toolCallId,
+            toolName: toolName,
+            isGenerateImage: isGenerateImage,
+            isPhoneTool: isPhoneTool,
+            isRenderTool: isRenderTool,
+            isMediaBearing: mediaBearing,
+            hasGenUISurface: hasGenUISurface,
+            hasDirectVideo: hasDirectVideo,
+            isAutomationScreenshotTool: autoShot,
+            isPendingApproval: isPendingApproval,
+            outputCount: outputCount,
+            outputIsEmpty: outputIsEmpty,
+            isExecuted: isExecuted,
+            directImageCount: directImageCount,
+            hasAnyMetadata: hasAnyMetadata,
+            renderToken: renderToken,
+            approvalAndMetadataSignature: approvalAndMetadataSignature,
+            partHash: partHash,
+            turnGroupHash: turnGroupHash,
+            metadataMutationEpoch: metadataEpoch
+        )
+        return (outputs, computed)
+    }
+}
+
 struct NativeTimelineMessageFacts {
     let identity: ChatMessageContentIdentity
     let displayTexts: [Int: String]
@@ -43,7 +444,12 @@ struct NativeTimelineMessageFacts {
     let isGlobalStatusOnly: Bool
     let contentObservesGenerationState: Bool
     let contentHasVisibleBodyText: Bool
-    let partTokensBody: String
+    private let storedPartTokensBody: String?
+    var partTokensBody: String {
+        if let storedPartTokensBody { return storedPartTokensBody }
+        guard isVisibleInTimeline else { return "" }
+        return ChatTimelinePlanner.partTokensBody(for: parts)
+    }
     let phoneMembership: ChatPhoneToolGrouping.Membership
     let phoneTools: [UIMessagePart.Tool]
     let automationScreenshotMembership: ChatAutomationScreenshotGrouping.Membership
@@ -60,50 +466,87 @@ struct NativeTimelineMessageFacts {
         self.init(message: message, identity: identity)
     }
 
-    init(message: UIMessage, identity: ChatMessageContentIdentity, displayTexts: [Int: String]? = nil) {
+    init(
+        message: UIMessage,
+        identity: ChatMessageContentIdentity,
+        displayTexts: [Int: String]? = nil,
+        reusingFrom previous: NativeTimelineMessageFacts? = nil,
+        computePartTokens: Bool = true
+    ) {
         self.identity = identity
         self.hasPreparedDisplayTexts = displayTexts != nil
-        self.displayTexts = displayTexts ?? IOSSubAgentOutputProjection.unpreparedDisplayTexts(in: message)
-        self.messageId = ChatMessageProjector.messageId(for: message)
-        self.createdAtDate = ChatContextSnapshot.date(from: message.createdAt)
         let parts = identity.cachedParts
+        self.displayTexts = displayTexts ?? IOSSubAgentOutputProjection.unpreparedDisplayTexts(
+            in: message,
+            cachedParts: parts,
+            hasTopLevelTextMetadata: identity.hasNonNilTopLevelTextMetadata
+        )
+        let resolvedMessageId = identity.messageId
+        self.messageId = resolvedMessageId
+        if let previous, previous.messageId == resolvedMessageId {
+            self.createdAtDate = previous.createdAtDate
+        } else {
+            self.createdAtDate = ChatContextSnapshot.date(from: message.createdAt)
+        }
         let rawRole = message.role
         self.rawRole = rawRole
-        self.assistantSource = rawRole == .assistant ? (ChatCrossDeviceAttributionMetadata.sourceLabel(for: message) ?? "") : ""
-        let mailboxKind: String? = rawRole == MessageRole.user
-            ? IosMailboxMessageBridge.shared.kind(message: message)
-            : nil
-        let isVoiceCallTranscript = ChatMessageProjector.isVoiceCallTranscript(message)
-        let isVoiceDelegationTrigger = rawRole == MessageRole.user
-            && ChatMessageProjector.isVoiceDelegationTrigger(message)
-        let visible = !isVoiceCallTranscript
-            && (rawRole != MessageRole.user || (mailboxKind != "MESSAGE" && !isVoiceDelegationTrigger))
-        let subAgentResult = rawRole == MessageRole.user && mailboxKind == "FINAL_ANSWER"
-        let effectiveRole = subAgentResult ? MessageRole.assistant : rawRole
-        let annotationsEmpty = message.annotations.isEmpty
+        let protocolOnly = rawRole == .assistant &&
+            IOSSubAgentOutputProjection.isDSMLOnly(parts, projected: self.displayTexts) && message.annotations.isEmpty
+        let hasTextMetadata = identity.hasNonNilTopLevelTextMetadata
+        if hasTextMetadata {
+            self.assistantSource = rawRole == .assistant ? (ChatCrossDeviceAttributionMetadata.sourceLabel(for: message) ?? "") : ""
+            let mailboxKind: String? = rawRole == MessageRole.user
+                ? IosMailboxMessageBridge.shared.kind(message: message)
+                : nil
+            let isVoiceCallTranscript = ChatMessageProjector.isVoiceCallTranscript(message)
+            let isVoiceDelegationTrigger = rawRole == MessageRole.user
+                && ChatMessageProjector.isVoiceDelegationTrigger(message)
+            let visible = !isVoiceCallTranscript
+                && (rawRole != MessageRole.user || (mailboxKind != "MESSAGE" && !isVoiceDelegationTrigger))
+            let subAgentResult = rawRole == MessageRole.user && mailboxKind == "FINAL_ANSWER"
+            let effectiveRole = subAgentResult ? MessageRole.assistant : rawRole
 
-        self.isVisibleInTimeline = visible
-        self.isSubAgentResult = subAgentResult
-        if subAgentResult {
-            self.mailboxSender = IosMailboxMessageBridge.shared.sender(message: message)
-            self.mailboxPixelNickname = IOSSubAgentOutputProjection.mailboxPixelNickname(in: message)
-            self.mailboxReportReference = IOSSubAgentOutputProjection.mailboxReportReference(in: message)
+            self.isSubAgentResult = subAgentResult
+            if subAgentResult {
+                self.mailboxSender = IosMailboxMessageBridge.shared.sender(message: message)
+                self.mailboxPixelNickname = IOSSubAgentOutputProjection.mailboxPixelNickname(in: message, cachedParts: parts)
+                self.mailboxReportReference = IOSSubAgentOutputProjection.mailboxReportReference(in: message, cachedParts: parts)
+            } else {
+                self.mailboxSender = nil
+                self.mailboxPixelNickname = nil
+                self.mailboxReportReference = nil
+            }
+            self.voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message)
+            self.crossDeviceCard = ChatCrossDeviceCardMetadata.card(for: message)
+            let decodedExecutionCard = rawRole == MessageRole.assistant
+                ? ChatExecutionCardMetadata.decode(from: message, parts: parts)
+                : nil
+            self.executionCard = decodedExecutionCard
+            self.isVisibleInTimeline = visible && (!protocolOnly || voiceCallCard != nil ||
+                crossDeviceCard != nil || decodedExecutionCard != nil)
+            self.executionCardConclusionText = decodedExecutionCard != nil ? message.plainDisplayText() : nil
+            self.botRelayCard = rawRole == MessageRole.user
+                ? ChatBotRelayCardModel.decode(from: message, parts: parts)
+                : nil
+            self.effectiveRole = effectiveRole
         } else {
+            self.assistantSource = ""
+            self.isVisibleInTimeline = !protocolOnly
+            self.isSubAgentResult = false
             self.mailboxSender = nil
             self.mailboxPixelNickname = nil
             self.mailboxReportReference = nil
+            self.voiceCallCard = nil
+            self.crossDeviceCard = nil
+            self.executionCard = nil
+            self.executionCardConclusionText = nil
+            self.botRelayCard = nil
+            self.effectiveRole = rawRole
         }
-        self.voiceCallCard = ChatVoiceCallMetadata.summaryCard(for: message)
-        self.crossDeviceCard = ChatCrossDeviceCardMetadata.card(for: message)
-        let decodedExecutionCard = rawRole == MessageRole.assistant
-            ? ChatExecutionCardMetadata.decode(from: message, parts: parts)
-            : nil
-        self.executionCard = decodedExecutionCard
-        self.executionCardConclusionText = decodedExecutionCard != nil ? message.plainDisplayText() : nil
-        self.botRelayCard = rawRole == MessageRole.user
-            ? ChatBotRelayCardModel.decode(from: message, parts: parts)
-            : nil
-        self.effectiveRole = effectiveRole
+        let visible = self.isVisibleInTimeline
+        let subAgentResult = self.isSubAgentResult
+        let effectiveRole = self.effectiveRole
+        let annotationsEmpty = message.annotations.isEmpty
 
         var observesGen = false
         var visibleText = false
@@ -118,58 +561,79 @@ struct NativeTimelineMessageFacts {
         var turnTools: [UIMessagePart.Tool] = []
         var hasPendingTool = false
         var trailingSignal: ChatAssistantTurnTrailingSignal = .none
+        var partTokens: [String] = []
+        let buildPartTokens = visible && computePartTokens
+        if buildPartTokens {
+            partTokens.reserveCapacity(parts.count)
+        }
 
+        // Batch-resolve all tool facts under a single lock acquisition.
+        var orderedTools: [UIMessagePart.Tool] = []
         for part in parts {
+            if let tool = part as? UIMessagePart.Tool {
+                orderedTools.append(tool)
+            }
+        }
+        let batchedToolFacts = orderedTools.isEmpty ? [] : NativeTimelineToolFactsCache.facts(for: orderedTools)
+        var toolFactsCursor = 0
+
+        for (partIndex, part) in parts.enumerated() {
             switch part {
             case let text as UIMessagePart.Text:
-                let hasRawNonWhitespace = text.text.contains(where: { !$0.isWhitespace })
-                if hasRawNonWhitespace {
-                    screenshotEligible = false
+                let raw = text.text
+                if buildPartTokens {
+                    partTokens.append("text:\(raw.utf16.count):\(String(raw.suffix(16)))")
                 }
-                let suppressWaiting = rawRole == MessageRole.assistant &&
-                    ChatTaskCommentaryCoalescer.isOrdinaryWaitingText(text.text)
-                let hasNonWhitespace = !suppressWaiting && hasRawNonWhitespace
-                if hasNonWhitespace {
+                let visibleTextSource = rawRole == .assistant ? (self.displayTexts[partIndex] ?? raw) : raw
+                if visibleTextSource.contains(where: { !$0.isWhitespace }) {
+                    screenshotEligible = false
                     visibleText = true
                     phoneEligible = false
                     allCollapsibleParts = false
                     trailingSignal = .replyText
-                }
-                if hasNonWhitespace {
                     allStatusOnlyParts = false
                 }
             case let reasoning as UIMessagePart.Reasoning:
+                if buildPartTokens {
+                    partTokens.append("reasoning:\(reasoning.reasoning.utf16.count):\(reasoning.finishedAt != nil)")
+                }
                 if !ReasoningMetadataKt.isEmptyProtocolReasoning(reasoning: reasoning) {
                     renderableReasoning = true
                     trailingSignal = .thinking
                 }
             case let tool as UIMessagePart.Tool:
                 turnTools.append(tool)
-                if tool.output.isEmpty {
+                let toolFacts = batchedToolFacts[toolFactsCursor]
+                toolFactsCursor += 1
+                if buildPartTokens {
+                    partTokens.append(toolFacts.renderToken)
+                }
+                if toolFacts.outputIsEmpty {
                     hasPendingTool = true
                 }
-                if tool.toolName == "generate_image" {
+                if toolFacts.isGenerateImage {
                     observesGen = true
                 }
-                let mediaBearing = ChatTaskStreamGrouping.isMediaBearing(tool)
+                let mediaBearing = toolFacts.isMediaBearing
                 if mediaBearing {
                     allStatusOnlyParts = false
                     allCollapsibleParts = false
                 }
                 if screenshotEligible {
-                    let shots = ChatAutomationScreenshotGrouping.screenshotItems(
-                        for: tool,
-                        messageID: self.messageId,
-                        allowDiskLookup: false
-                    )
-                    if !shots.isEmpty {
-                        collectedScreenshots.append(contentsOf: shots)
-                    } else if mediaBearing,
-                              !ChatAutomationScreenshotGrouping.isAutomationScreenshotTool(tool, allowDiskLookup: false) {
+                    if toolFacts.isAutomationScreenshotTool {
+                        let shots = ChatAutomationScreenshotGrouping.screenshotItems(
+                            for: tool,
+                            messageID: resolvedMessageId,
+                            allowDiskLookup: false
+                        )
+                        if !shots.isEmpty {
+                            collectedScreenshots.append(contentsOf: shots)
+                        }
+                    } else if mediaBearing {
                         screenshotEligible = false
                     }
                 }
-                if ChatPhoneToolGrouping.isPhoneTool(tool.toolName) {
+                if toolFacts.isPhoneTool {
                     hasPhoneTool = true
                     if phoneEligible {
                         phoneTools.append(tool)
@@ -179,12 +643,18 @@ struct NativeTimelineMessageFacts {
                 }
                 trailingSignal = .tool
             case is UIMessagePart.MiniApp:
+                if buildPartTokens {
+                    partTokens.append(ChatTimelinePlanner.partTokensBody(for: [part]))
+                }
                 observesGen = true
                 allStatusOnlyParts = false
                 allCollapsibleParts = false
                 phoneEligible = false
                 screenshotEligible = false
             default:
+                if buildPartTokens {
+                    partTokens.append(ChatTimelinePlanner.partTokensBody(for: [part]))
+                }
                 allStatusOnlyParts = false
                 allCollapsibleParts = false
                 phoneEligible = false
@@ -198,7 +668,7 @@ struct NativeTimelineMessageFacts {
             (isQueuedPlaceholder || allStatusOnlyParts)
         self.contentObservesGenerationState = observesGen
         self.contentHasVisibleBodyText = effectiveRole != MessageRole.user && visibleText
-        self.partTokensBody = visible ? ChatTimelinePlanner.partTokensBody(for: parts) : ""
+        self.storedPartTokensBody = buildPartTokens ? partTokens.joined(separator: "|") : (visible ? nil : "")
         if phoneEligible {
             self.phoneMembership = hasPhoneTool ? .phone : .neutral
             self.phoneTools = hasPhoneTool ? phoneTools : []
@@ -327,14 +797,17 @@ struct NativeTimelineEntry: Identifiable, Equatable {
             return false
         }
         let isActiveSegmentedTurn = isGenerating
-            || (ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageId) && hasVisibleBodyText)
+            || (hasEverStreamed
+                && ChatSegmentedBubbleReadiness.shared.isSegmentedPacingActive(messageID: messageId)
+                && hasVisibleBodyText)
         guard isActiveSegmentedTurn else {
             return false
         }
-        let hasNonTextVisiblePart = message.parts.contains { part in
+        let parts = ChatPreparedMessageIdentityCache.shared.existingIdentity(for: message)?.cachedParts ?? message.parts
+        let hasNonTextVisiblePart = parts.contains { part in
             if part is UIMessagePart.Text || part is UIMessagePart.Reasoning { return false }
             if let tool = part as? UIMessagePart.Tool {
-                return ChatTaskStreamGrouping.isMediaBearing(tool)
+                return NativeTimelineToolFactsCache.facts(for: tool).isMediaBearing
             }
             return true
         }
@@ -658,6 +1131,7 @@ enum NativeTimelineProjector {
 
         let tailFacts = factsByObjectID?[ObjectIdentifier(message)] ??
             NativeTimelineMessageFacts(message: message, index: messages.count - 1)
+        guard tailFacts.isVisibleInTimeline else { return nil }
         let messageID = tailFacts.messageId
         guard liveTaskTailIDs.isEmpty || liveTaskTailIDs.contains(messageID) else { return nil }
         guard let entryIndex = previous.entries.lastIndex(where: { $0.messageId == messageID }) else {
@@ -885,10 +1359,19 @@ enum NativeTimelineProjector {
             let plannerContinuation = messageFacts.rawRole == MessageRole.assistant && (previousVisibleWasRawAssistant == true)
             previousVisibleWasRawAssistant = messageFacts.rawRole == MessageRole.assistant
 
-            if !unchangedMessageIDs.contains(id),
-               old.isGlobalStatusOnly != messageFacts.isGlobalStatusOnly ||
-                (old.message.flatMap { ChatCrossDeviceAttributionMetadata.sourceLabel(for: $0) } ?? "") != messageFacts.assistantSource {
-                return nil
+            if !unchangedMessageIDs.contains(id) {
+                let source = old.message.flatMap { ChatCrossDeviceAttributionMetadata.sourceLabel(for: $0) } ?? ""
+                guard source == messageFacts.assistantSource else { return nil }
+                // A status-only backfill inside the same visible assistant chain leaves
+                // the next row's header intact. A change at the head requires a rebuild.
+                if old.isGlobalStatusOnly != messageFacts.isGlobalStatusOnly {
+                    // A coalesced text delta can also advance the active render snapshot.
+                    // Rebuild its full window when a historical row changes visibility.
+                    guard event == .toolResultAppended, old.isAssistantContinuation, !old.hasMultipleVariants,
+                          !messageFacts.isVoiceCallSummaryCard, !messageFacts.isSubAgentResult,
+                          previousAssistantSourceBefore(index: index, in: messages, factsAt: resolvedFacts) == source
+                    else { return nil }
+                }
             }
             let isResult = messageFacts.isSubAgentResult
             let isLast = index == lastVisibleIndex
@@ -1764,7 +2247,7 @@ enum NativeTimelineProjector {
                 return text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             if part is UIMessagePart.Reasoning { return true }
-            if let tool = part as? UIMessagePart.Tool { return !ChatTaskStreamGrouping.isMediaBearing(tool) }
+            if let tool = part as? UIMessagePart.Tool { return !NativeTimelineToolFactsCache.facts(for: tool).isMediaBearing }
             return false
         }
     }
@@ -1801,10 +2284,11 @@ enum NativeTimelineProjector {
                 hasher.combine(reasoning.reasoning.utf16.count)
                 hasher.combine(reasoning.finishedAt != nil)
             case let tool as UIMessagePart.Tool:
+                let toolFacts = NativeTimelineToolFactsCache.facts(for: tool)
                 hasher.combine("tool")
-                hasher.combine(tool.toolCallId)
-                hasher.combine(tool.output.count)
-                hasher.combine(tool.isExecuted)
+                hasher.combine(toolFacts.toolCallId)
+                hasher.combine(toolFacts.outputCount)
+                hasher.combine(toolFacts.isExecuted)
             default:
                 hasher.combine(String(describing: type(of: part)))
             }

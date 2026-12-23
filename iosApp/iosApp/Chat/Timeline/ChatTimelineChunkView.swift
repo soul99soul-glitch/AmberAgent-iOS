@@ -21,6 +21,9 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
     let tracksInitialHistoryPosition: Bool
     let historyBoundaryIDs: Set<String>
     let activity: ChatTimelineActivity?
+    let activityStructuralKey: ChatTimelineActivityStructuralKey?
+    let activitySource: ChatTimelineActivityBox?
+    let activityCarrier: ChatTimelineChunkActivityCarrier?
     let hasActivityAnchor: Bool
     let contextCompactState: ChatContextCompactState
     let callbacks: ChatTimelineChunkCallbacks
@@ -28,14 +31,140 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
     let delegatedRowView: (UnifiedDelegatedTimelineRow) -> DelegatedContent
     let entryView: (NativeTimelineEntry) -> EntryContent
 
+    init(
+        chunk: NativeTimelineChunk,
+        presentationSignature: Int,
+        firstEntryID: String?,
+        historyLoadTriggerID: String?,
+        tracksInitialHistoryPosition: Bool,
+        historyBoundaryIDs: Set<String>,
+        activity: ChatTimelineActivity?,
+        activityStructuralKey: ChatTimelineActivityStructuralKey? = nil,
+        activitySource: ChatTimelineActivityBox? = nil,
+        activityCarrier: ChatTimelineChunkActivityCarrier? = nil,
+        hasActivityAnchor: Bool,
+        contextCompactState: ChatContextCompactState,
+        callbacks: ChatTimelineChunkCallbacks,
+        delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]],
+        delegatedRowView: @escaping (UnifiedDelegatedTimelineRow) -> DelegatedContent,
+        entryView: @escaping (NativeTimelineEntry) -> EntryContent
+    ) {
+        self.chunk = chunk
+        self.presentationSignature = presentationSignature
+        self.firstEntryID = firstEntryID
+        self.historyLoadTriggerID = historyLoadTriggerID
+        self.tracksInitialHistoryPosition = tracksInitialHistoryPosition
+        self.historyBoundaryIDs = historyBoundaryIDs
+        self.activity = activity
+        self.activityStructuralKey = activityStructuralKey ?? activity?.structuralKey
+        self.activitySource = activitySource
+        self.activityCarrier = activityCarrier
+        self.hasActivityAnchor = hasActivityAnchor
+        self.contextCompactState = contextCompactState
+        self.callbacks = callbacks
+        self.delegatedAfterEntry = delegatedAfterEntry
+        self.delegatedRowView = delegatedRowView
+        self.entryView = entryView
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         ChatRenderProbe.record("chunk-compare", id: lhs.chunk.id)
-        return lhs.chunk.signature == rhs.chunk.signature &&
-            lhs.presentationSignature == rhs.presentationSignature &&
+        let activityMatches: Bool
+        if lhs.activityCarrier != nil || rhs.activityCarrier != nil
+            || lhs.activitySource != nil || rhs.activitySource != nil {
+            activityMatches = lhs.activityCarrier === rhs.activityCarrier
+                && lhs.activitySource === rhs.activitySource
+                && lhs.activityStructuralKey == rhs.activityStructuralKey
+        } else {
+            activityMatches = lhs.activity == rhs.activity
+        }
+        return lhs.presentationSignature == rhs.presentationSignature &&
             lhs.tracksInitialHistoryPosition == rhs.tracksInitialHistoryPosition &&
-            lhs.activity == rhs.activity &&
+            activityMatches &&
             lhs.delegatedAfterEntry == rhs.delegatedAfterEntry &&
-            lhs.hasActivityAnchor == rhs.hasActivityAnchor
+            lhs.hasActivityAnchor == rhs.hasActivityAnchor &&
+            (lhs.chunk.signature == rhs.chunk.signature || sameVisibleToolTurn(lhs.chunk, rhs.chunk))
+    }
+
+    // Only suppress the SwiftUI subtree update. The projection, tool sheet and activity
+    // owners still receive every receipt, including output-only changes of the same size.
+    private static func sameVisibleToolTurn(_ lhs: NativeTimelineChunk, _ rhs: NativeTimelineChunk) -> Bool {
+        func hasVisibleTool(_ turn: ChatAssistantTurnRole) -> Bool {
+            turn.progress?.tools.contains { tool in
+                let facts = NativeTimelineToolFactsCache.facts(for: tool)
+                return facts.isMediaBearing || facts.isPendingApproval || facts.isPhoneTool
+                    || facts.isAutomationScreenshotTool
+            } ?? false
+        }
+        // Isolated active streaming tail chunk: when an earlier tool message in the same turn
+        // receives a non-media tool output, `assistantTurn?.signature` changes even though the
+        // streaming reply message itself (`a.message === b.message`) and its media tools did not.
+        if lhs.entries.count == 1, rhs.entries.count == 1,
+           let a = lhs.entries.first, let b = rhs.entries.first,
+           a.id == b.id, a.index == b.index,
+           a.kind == .message, b.kind == .message,
+           let msgA = a.message, let msgB = b.message, msgA === msgB,
+           a.isStreaming == b.isStreaming,
+           a.isLastMessage == b.isLastMessage,
+           a.hasEverStreamed == b.hasEverStreamed,
+           a.isAssistantContinuation == b.isAssistantContinuation,
+           a.isGlobalStatusOnly == b.isGlobalStatusOnly,
+           a.isCompactedHistory == b.isCompactedHistory,
+           a.isTaskLive == b.isTaskLive,
+           a.renderState == b.renderState,
+           a.canAnimateInsertion == b.canAnimateInsertion,
+           a.variantInfo == b.variantInfo,
+           a.displayTexts == b.displayTexts,
+           a.phoneToolGroup == b.phoneToolGroup,
+           a.automationScreenshotGroup == b.automationScreenshotGroup,
+           a.executionCard == b.executionCard,
+           a.botRelayCard == b.botRelayCard,
+           a.crossDeviceCard == b.crossDeviceCard,
+           a.voiceCallCard == b.voiceCallCard,
+           let left = a.assistantTurn, let right = b.assistantTurn,
+           let base = a.baseRenderDigest, base == b.baseRenderDigest,
+           left.isCollapsedMember == right.isCollapsedMember,
+           left.progress?.isComposingReply == right.progress?.isComposingReply,
+           left.progress?.isLive == right.progress?.isLive,
+           left.progress?.hasPendingToolCall == right.progress?.hasPendingToolCall,
+           !hasVisibleTool(left), !hasVisibleTool(right) {
+            return true
+        }
+        func composingMessage(_ entry: NativeTimelineEntry) -> UIMessage? {
+            guard entry.isLastMessage, entry.role == .assistant,
+                  let turn = entry.assistantTurn, turn.progress?.isComposingReply == true,
+                  !hasVisibleTool(turn),
+                  !entry.isStreaming, !entry.isTaskLive, !entry.isCompactedHistory, !entry.isGlobalStatusOnly,
+                  !entry.displayTexts.isEmpty, entry.phoneToolGroup == nil, entry.automationScreenshotGroup == nil,
+                  entry.executionCard == nil, entry.botRelayCard == nil, entry.crossDeviceCard == nil,
+                  entry.voiceCallCard == nil, let message = entry.message, message.role == .assistant,
+                  message.finishedAt == nil, message.annotations.isEmpty else { return nil }
+            return message
+        }
+        guard let a = lhs.entries.last, let b = rhs.entries.last, a.id == b.id, a.index == b.index,
+              let old = composingMessage(a), let new = composingMessage(b), old !== new,
+              a.isAssistantContinuation == b.isAssistantContinuation,
+              a.hasEverStreamed == b.hasEverStreamed, a.renderState == b.renderState,
+              a.canAnimateInsertion == b.canAnimateInsertion, a.variantInfo == b.variantInfo,
+              a.displayTexts == b.displayTexts,
+              lhs.entries.dropLast().elementsEqual(rhs.entries.dropLast()) else { return false }
+        let before = ChatPreparedMessageIdentityCache.shared.identity(for: old).cachedParts
+        let after = ChatPreparedMessageIdentityCache.shared.identity(for: new).cachedParts
+        return before.elementsEqual(after) { left, right in
+            switch (left, right) {
+            case let (x as UIMessagePart.Text, y as UIMessagePart.Text):
+                return x.metadata == nil && y.metadata == nil && x.text == y.text
+            case let (x as UIMessagePart.Tool, y as UIMessagePart.Tool):
+                let first = NativeTimelineToolFactsCache.facts(for: x)
+                let last = NativeTimelineToolFactsCache.facts(for: y)
+                return !first.isMediaBearing && !last.isMediaBearing &&
+                    !first.isPhoneTool && !last.isPhoneTool &&
+                    first.toolCallId == last.toolCallId && x.toolName == y.toolName &&
+                    first.outputIsEmpty == last.outputIsEmpty &&
+                    first.approvalAndMetadataSignature == last.approvalAndMetadataSignature
+            default: return false
+            }
+        }
     }
 
     private var chunkLayoutSignature: Int {
@@ -43,15 +172,13 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
         hash.combine(chunk.layoutSignature)
         hash.combine(presentationSignature)
         hash.combine(hasActivityAnchor)
-        if let activity {
+        // Strip high-frequency `presentation.title` / `tool?.toolCallId` / `liveReasoningSummary`
+        // from chunk layout invalidation; live text updates are isolated in `ChatTimelineLiveActivityRowLeaf`.
+        if let key = activityStructuralKey {
             hash.combine(true)
-            hash.combine(activity.anchorMessageID)
-            hash.combine(activity.presentation.kind)
-            hash.combine(activity.presentation.title)
-            hash.combine(activity.presentation.detail)
-            hash.combine(activity.showsThought)
-            hash.combine(activity.liveReasoningSummary)
-            hash.combine(activity.tool?.toolCallId)
+            hash.combine(key.anchorMessageID)
+            hash.combine(key.isGeneratingKind)
+            hash.combine(key.currentRoundAssistantMessageID)
         } else {
             hash.combine(false)
         }
@@ -78,7 +205,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                 }
             }
         }
-        if let anchorID = activity?.anchorMessageID, !chunk.messageIDs.contains(anchorID) {
+        if let anchorID = activityStructuralKey?.anchorMessageID, !chunk.messageIDs.contains(anchorID) {
             ids.append(anchorID)
         }
         return ids
@@ -162,7 +289,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
               delegatedAfterEntry[entry.id] == nil else {
             return false
         }
-        if let messageId = entry.messageId, messageId == activity?.anchorMessageID {
+        if let messageId = entry.messageId, messageId == activityStructuralKey?.anchorMessageID {
             return false
         }
         if !allowHistoryBoundary,
@@ -204,7 +331,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                     let isCollapsedSubAgentBatchMember = subAgentBatches.collapsedMemberIDs.contains(entry.id)
                     let observesHistoryBoundary = entry.id == historyLoadTriggerID
                     let hasHistoryBoundaryAnchor = observesHistoryBoundary || historyBoundaryIDs.contains(entry.id)
-                    let activityHere = entry.messageId != nil && entry.messageId == activity?.anchorMessageID
+                    let activityHere = entry.messageId != nil && entry.messageId == activityStructuralKey?.anchorMessageID
                     let awaitingSegmentedFirstBlock = entry.isAwaitingSegmentedFirstBlock
                     let statusReplacesEntry = activityHere && entry.isGlobalStatusOnly
                     let isHiddenStatus = isCollapsedSubAgentBatchMember ||
@@ -237,8 +364,8 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                             }
                             .padding(.top, topSpacing)
                     }
-                    if entry.kind == .bottomAnchor, let activity, !hasActivityAnchor {
-                        ChatTimelineActivityRowView(activity: activity, showAgentName: true, onAction: { callbacks.action($0) })
+                    if entry.kind == .bottomAnchor, activityStructuralKey != nil, !hasActivityAnchor {
+                        activityLeafView(showAgentName: true)
                             .padding(.top, entry.id == firstEntryID ? 0 : 14)
                     }
                     let suppressesEntryTopSpacing = hasHistoryBoundaryAnchor ||
@@ -251,8 +378,8 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                                 .environment(\.markdownLayoutInvalidationID, entry.messageId ?? entry.id)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .id(entry.id)
-                        } else if let activity, statusReplacesEntry {
-                            ChatTimelineActivityRowView(activity: activity, showAgentName: !entry.isAssistantContinuation, onAction: { callbacks.action($0) })
+                        } else if activityStructuralKey != nil, statusReplacesEntry {
+                            activityLeafView(showAgentName: !entry.isAssistantContinuation)
                                 .id(entry.id)
                         } else if entry.kind == .message,
                                   let executionCard = entry.executionCard {
@@ -271,7 +398,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                         }
                     }
                     .padding(.top, suppressesEntryTopSpacing ? 0 : topSpacing)
-                    if let activity, activityHere, !statusReplacesEntry, activity.shouldDisplayBelow(entry) {
+                    if let key = activityStructuralKey, activityHere, !statusReplacesEntry, shouldDisplayActivityBelow(entry, key: key) {
                         // 仅当当前轮气泡正在吐正文时收起进度行（防流式结束 28pt 下坠）；工具执行与次轮思考仍展示在首轮气泡下方。
                         let isAfterUserMessage = entry.role == MessageRole.user
                         let showHeaderOnActivity = isAfterUserMessage || (awaitingSegmentedFirstBlock && !entry.isAssistantContinuation)
@@ -280,7 +407,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                             : (awaitingSegmentedFirstBlock
                                 ? (hasHistoryBoundaryAnchor ? 0 : topSpacing)
                                 : ChatLayout.assistantPartSpacing)
-                        ChatTimelineActivityRowView(activity: activity, showAgentName: showHeaderOnActivity, onAction: { callbacks.action($0) })
+                        activityLeafView(showAgentName: showHeaderOnActivity)
                             .padding(.top, activityTopSpacing)
                     }
                     if let rows = delegatedAfterEntry[entry.id] {
@@ -291,10 +418,42 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
             .scrollTargetLayout()
         }
     }
+
+    private func shouldDisplayActivityBelow(
+        _ entry: NativeTimelineEntry,
+        key: ChatTimelineActivityStructuralKey
+    ) -> Bool {
+        if entry.role == MessageRole.user || !entry.hasVisibleBodyText || entry.isAwaitingSegmentedFirstBlock {
+            return true
+        }
+        guard key.isGeneratingKind else { return true }
+        return key.currentRoundAssistantMessageID.map { $0 != entry.messageId } ?? false
+    }
+
+    @ViewBuilder
+    private func activityLeafView(showAgentName: Bool) -> some View {
+        if activityCarrier != nil || activitySource != nil {
+            ChatTimelineLiveActivityRowLeaf(
+                activitySource: activitySource,
+                carrier: activityCarrier,
+                fallbackActivity: activity,
+                anchorMessageID: activityStructuralKey?.anchorMessageID,
+                showAgentName: showAgentName,
+                onAction: { callbacks.action($0) }
+            )
+        } else if let activity {
+            ChatTimelineActivityRowView(
+                activity: activity,
+                showAgentName: showAgentName,
+                onAction: { callbacks.action($0) }
+            )
+        }
+    }
 }
 
 /// Narrow observer leaf for an active chunk (or history section when anchored there)
-/// so reading `activitySource.activity` never invalidates `NativeChatTimelineView.body`.
+/// so reading `activitySource.structuralKey` never invalidates `NativeChatTimelineView.body`
+/// or triggers `ChatTimelineChunkView` rebuilds when tool titles/summaries tick.
 struct ChatTimelineActiveChunkHost<EntryContent: View, DelegatedContent: View>: View {
     let chunk: NativeTimelineChunk
     let staticActivity: ChatTimelineActivity?
@@ -310,20 +469,36 @@ struct ChatTimelineActiveChunkHost<EntryContent: View, DelegatedContent: View>: 
     let delegatedAfterEntry: [String: [UnifiedDelegatedTimelineRow]]
     let delegatedRowView: (UnifiedDelegatedTimelineRow) -> DelegatedContent
     let entryView: (NativeTimelineEntry) -> EntryContent
+    @State private var staticActivityCarrier = ChatTimelineChunkActivityCarrier()
+
+    private func belongsToChunk(anchorMessageID: String) -> Bool {
+        chunk.messageIDs.contains(anchorMessageID) ||
+            (!hasActivityAnchor && chunk.entries.contains { $0.kind == .bottomAnchor })
+    }
 
     var body: some View {
-        let resolvedActivity = staticActivity ?? activitySource?.activity
-        let chunkActivity = resolvedActivity.flatMap { value in
-            chunk.messageIDs.contains(value.anchorMessageID) ||
-                (!hasActivityAnchor && chunk.entries.contains { $0.kind == .bottomAnchor }) ? value : nil
-        }
+        let resolvedStatic = staticActivity.flatMap { belongsToChunk(anchorMessageID: $0.anchorMessageID) ? $0 : nil }
+        // Dynamic Observation: only read `activitySource?.structuralKey` (never `.activity`),
+        // so high-frequency title/tool ticks bypass `ChatTimelineActiveChunkHost` completely.
+        let structuralKey: ChatTimelineActivityStructuralKey? = {
+            if let resolvedStatic {
+                return resolvedStatic.structuralKey
+            }
+            if staticActivity == nil, let key = activitySource?.structuralKey, belongsToChunk(anchorMessageID: key.anchorMessageID) {
+                return key
+            }
+            return nil
+        }()
         let effectivePresentationSignature: Int = {
-            guard let chunkActivity else { return basePresentationSignature }
+            guard let structuralKey else { return basePresentationSignature }
             var hasher = Hasher()
             hasher.combine(basePresentationSignature)
-            hasher.combine(chunkActivity.taskSlot?.currentRoundAssistantMessageId)
+            hasher.combine(structuralKey.currentRoundAssistantMessageID)
             return hasher.finalize()
         }()
+        let chunkHasBottomAnchor = chunk.entries.contains { $0.kind == .bottomAnchor }
+        let usesLiveSource = staticActivity == nil && structuralKey != nil
+        let usesStaticCarrier = resolvedStatic != nil
         ChatTimelineChunkView(
             chunk: chunk,
             presentationSignature: effectivePresentationSignature,
@@ -331,14 +506,20 @@ struct ChatTimelineActiveChunkHost<EntryContent: View, DelegatedContent: View>: 
             historyLoadTriggerID: historyLoadTriggerID,
             tracksInitialHistoryPosition: tracksInitialHistoryPosition,
             historyBoundaryIDs: historyBoundaryIDs,
-            activity: chunkActivity,
-            hasActivityAnchor: hasActivityAnchor,
+            activity: resolvedStatic,
+            activityStructuralKey: structuralKey,
+            activitySource: usesLiveSource ? activitySource : nil,
+            activityCarrier: usesStaticCarrier ? staticActivityCarrier : nil,
+            hasActivityAnchor: chunkHasBottomAnchor ? hasActivityAnchor : true,
             contextCompactState: contextCompactState,
             callbacks: callbacks,
             delegatedAfterEntry: delegatedAfterEntry,
             delegatedRowView: delegatedRowView,
             entryView: entryView
         ).equatable()
+        .onChange(of: resolvedStatic, initial: true) { _, next in
+            staticActivityCarrier.update(next)
+        }
     }
 }
 
