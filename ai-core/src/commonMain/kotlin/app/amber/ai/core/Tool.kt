@@ -2092,15 +2092,18 @@ fun createSkillEnableToolDeclaration(): Tool = Tool(
  * `IOS_RESIDENT_TOOL_NAMES` → default-deferred (discovered via `tool_search`).
  */
 private val recipeManifestContract = """
-        Recipe file contract: write one standalone JSON object matching `amber.recipe.v1`.
-        Required top-level fields are `schema`, `name`, `version`, `description`, `inputs`, `steps`, and `outputs`.
-        `inputs` maps each input name to the literal string `string`, `number`, or `boolean` (do not use `{"type":...}`).
-        Each step requires `id`, an exact published primitive `tool` name, and an `arguments` object; `timeoutSeconds` is optional.
-        A binding must be a complete string such as `${'$'}{input.query}` or `${'$'}{step.list.output.total}`; outputs must bind a step output.
-        This is a Recipe manifest, not `plugin.json`: do not wrap it in `manifest` or add top-level `type`, `id`, or `tools` fields.
+        Write one standalone JSON object using amber.recipe.v2 (legacy amber.recipe.v1 remains supported).
+        Required fields are schema, name, version, description, inputs, steps, outputs. Inputs accept string,
+        number, boolean, object, array or {"type":"boolean","default":false}. Use up to 24 sequential steps
+        with id, static tool ID from the current catalog (including enabled plugin__, recipe__, script__ tools),
+        arguments and optional timeoutSeconds. Use scripts for loops. Arguments and outputs accept JSON,
+        whole typed bindings or string interpolation, e.g. "${'$'}{input.targets[0]}", "${'$'}{step.list.output}",
+        "${'$'}{step.list.output[0].deviceId}" or "Found ${'$'}{step.list.output.devices[0].name}".
+        Optional when accepts "${'$'}{input.verbose}", {"eq":["${'$'}{input.mode}","all"]} or {"nonEmpty":"${'$'}{input.targets}"}.
+        onError defaults to stop. Use continue for ordinary failures and inspect partial results, skipped and errors.
         Minimal valid example:
         {
-          "schema": "amber.recipe.v1",
+          "schema": "amber.recipe.v2",
           "name": "catalog_probe",
           "version": "1.0.0",
           "description": "列出当前工具目录并返回总数。",
@@ -2113,7 +2116,7 @@ private val recipeManifestContract = """
 fun createRecipeImportToolDeclaration(): Tool = Tool(
     name = "recipe_import",
     description = """
-        Prepare a read-only import preview for a recipe.json under /workspace (amber.recipe.v1 manifest).
+        Prepare a read-only import preview for a recipe.json under /workspace (amber.recipe.v2 or legacy v1 manifest).
         The host asks once unless high-risk auto-approve is on, then rechecks the previewed base and
         candidate hashes (CAS) before atomically applying the recipe package. The promoted recipe
         becomes searchable via tool_search (recipe__<name>) from the next model round.

@@ -842,36 +842,8 @@ extension ChatToolRuntime {
         if name == "ask_user" { return .askUser }
         if ["session_search", "session_read", "history_search", "history_fetch", ChatEpisodeRecallTool.name].contains(name) { return .sessionRead }
         if name == "runtime_status" { return .runtimeStatus }
-        var advancedNames: Set<String> = Set([
-            "mcp_call", "subagent_dispatch", "model_council_run",
-            IOSSoulToolCatalog.toolName,
-            "phone_add_app",
-            IOSPhoneControlToolCatalog.preflightToolName,
-            "spawn_agent", "list_agents", "interrupt_agent",
-            "send_message", "followup_task", "wait_agent",
-        ])
-        .union(IOSAppleAgentToolCatalog.toolNames)
-        .union(AgentSoulToolCatalog.toolNames)
-        .union(BotCollaborationToolCatalog.toolNames)
-        .union(IOSMiniAppTools.names)
-        .union([IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name])
-        .union(IOSCurrentTimeToolCatalog.supportedToolNames)
-        .union([CurrentLocationTool.name])
-        .union(PersonalTodoToolCatalog.toolNames)
-        .union([LeaveNoteToolCatalog.toolName])
-        .union(IOSRelayToolCatalog.toolNames)
-        .union(IOSWakeToolCatalog.toolNames)
-        .union(IOSShortcutAuthoringToolCatalog.toolNames)
-        .union(IOSShortcutRunnerToolCatalog.toolNames)
-        .union(IOSSkillToolCatalog.toolNames)
-        .union(IOSMcpManagementToolCatalog.toolNames)
-        .union(IOSEditableTool.names)
-        .union(IOSProviderConfigToolCatalog.toolNames)
-        .union(IOSThemePackToolCatalog.toolNames)
-        .union(IOSSSHProfileToolCatalog.toolNames)
-        .union(IOSSSHKeyToolCatalog.toolNames)
-        .union(IOSRecipeToolCatalog.toolNames)
-        .union(IOSPluginToolCatalog.toolNames)
+        var advancedNames = IOSRecipePrimitiveCatalog.advancedNames
+        advancedNames.insert(IOSPhoneControlToolCatalog.preflightToolName)
         if IOSDynamicToolRegistry.isDynamicWorkflowToolName(name) { return .advanced }
         if executionPolicy?.execJavaScriptEnabled ?? effectiveExecJavaScriptEnabled {
             advancedNames.formUnion(["exec", "wait"])

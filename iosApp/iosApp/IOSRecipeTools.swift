@@ -123,20 +123,20 @@ struct IOSPreparedRecipeImport: Equatable {
 
 enum IOSRecipeToolCatalog {
     static let toolNames: Set<String> = [
-        "recipes_list",
+        "recipes_list", "scripts_list", "script_read",
         "recipe_validate",
         "recipe_import",
         "recipe_enable",
         "recipe_disable",
-        "recipe_delete",
+        "recipe_delete", "script_write", "script_delete",
     ]
     static let mutatingToolNames: Set<String> = [
         "recipe_import",
         "recipe_enable",
         "recipe_disable",
-        "recipe_delete",
+        "recipe_delete", "script_write", "script_delete",
     ]
-    static let highRiskToolNames: Set<String> = ["recipe_import", "recipe_delete"]
+    static let highRiskToolNames: Set<String> = ["recipe_import", "recipe_delete", "script_write", "script_delete"]
 }
 
 // MARK: - Execution checkpoint (durable pending-approval state, §13.2 / W1)
@@ -257,6 +257,8 @@ struct IOSRecipeToolService {
         let args = ChatToolCallParsing.jsonObject(arguments) ?? [:]
         do {
             switch toolName {
+            case let name where IOSScriptManifest.managementNames.contains(name):
+                return try await scriptOperation(name, args: args)
             case "recipes_list":
                 return recipesListJSON()
             case "recipe_validate":
@@ -396,6 +398,7 @@ struct IOSRecipeToolService {
                 "description": recipe.manifest.description,
                 "hash": recipe.package.hash,
                 "enabled": recipe.isEnabled,
+                "allow_remote": recipe.manifest.allow_remote == true,
                 "valid": validation.isValid,
                 "permission_summary": validation.permissionEnvelope
                     .map(IOSDynamicToolRegistry.permissionSummary(for:)) ?? "validation failed",
@@ -521,7 +524,7 @@ struct IOSRecipeToolService {
             kind: preparation.kind,
             baseHash: preparation.base?.hash,
             candidateHash: preparation.candidate.hash,
-            description: manifest.description,
+            description: manifest.description + (manifest.allow_remote == true ? "（允许已授权的配对设备调用）" : ""),
             effectClassRawValue: envelope.rawValue,
             permissionSummary: permissionSummary,
             inputsSummary: inputsSummary,
@@ -912,6 +915,7 @@ struct IOSPluginToolService {
 
     private func implementationSummary(_ implementation: IOSPluginToolImplementation) -> String {
         switch implementation {
+        case .script: "Script"
         case .recipe: "Recipe"
         case .javascript(_, let hostTools):
             hostTools.isEmpty ? "受限 JS" : "受限 JS（\(hostTools.sorted().joined(separator: "、"))）"
@@ -943,6 +947,7 @@ struct IOSPluginToolService {
                     "hash": item.package.hash,
                     "enabled": item.isEnabled,
                     "tools": item.package.tools.map(\.toolId),
+                    "tool_ids": item.package.tools.map(\.toolId),
                     "permission_summary": IOSDynamicToolRegistry.permissionSummary(for: item.package.permissionEnvelope),
                     "historyRead": item.package.manifest.capabilities.historyRead,
                     "background_allowed": item.package.manifest.backgroundAllowed,
@@ -951,7 +956,7 @@ struct IOSPluginToolService {
                               tool.effectClass == .pure || tool.effectClass == .networkRead else { return false }
                         switch tool.implementation {
                         case .recipe, .remote: return true
-                        case .javascript, .command: return false
+                        case .script, .javascript, .command: return false
                         }
                     }.map(\.toolId),
                 ] as [String: Any]

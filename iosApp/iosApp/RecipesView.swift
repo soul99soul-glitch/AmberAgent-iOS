@@ -1297,6 +1297,7 @@ private func pluginStatusColor(_ plugin: IOSInstalledPlugin) -> Color {
 private func pluginHandlerText(_ implementation: IOSPluginToolImplementation) -> String {
     switch implementation {
     case .recipe: return "Recipe"
+    case .script: return "Script"
     case .javascript: return "受限 JS"
     case .command(let source): return source.manifest.runtime.title
     case .remote(let remote): return remote.kind == .mcp ? "MCP" : "OpenAPI"

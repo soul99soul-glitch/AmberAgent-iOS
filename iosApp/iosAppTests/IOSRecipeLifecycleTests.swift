@@ -15,23 +15,16 @@ final class IOSRecipeLifecycleTests: IOSRecipeIntegrationTestCase {
             "ios_shell_execute",
             "mcp_call",
             "provider_config_status",
-            "theme_pack_status",
+            "theme_pack_status", "theme_pack_import", "recipe_import", "skill_import",
+            "generate_image", "wm_site_memory", "plugins_list", "plugin_validate",
+            "device_call", "device_list", "recipes_list", "scripts_list"
         ] {
-            XCTAssertNotNil(
-                IOSDynamicToolRegistry.primitiveCatalogEntry(for: supported),
-                "\(supported) has a real recipe adapter"
-            )
+            XCTAssertNotNil(IOSDynamicToolRegistry.primitiveCatalogEntry(for: supported), supported)
         }
 
         for rejected in [
-            "skill_import",
-            "provider_config_apply",
-            "theme_pack_import",
-            "recipe_import",
-            "generate_image",
             "mcp__unknown__missing",
             "wm_eval",
-            "wm_site_memory",
         ] {
             XCTAssertNil(
                 IOSDynamicToolRegistry.primitiveCatalogEntry(for: rejected),
@@ -123,8 +116,10 @@ final class IOSRecipeLifecycleTests: IOSRecipeIntegrationTestCase {
         XCTAssertEqual(IOSRecipeToolCatalog.toolNames, [
             "recipes_list", "recipe_validate", "recipe_import",
             "recipe_enable", "recipe_disable", "recipe_delete",
+            "scripts_list", "script_read", "script_write", "script_delete",
         ])
-        for name in IOSRecipeToolCatalog.toolNames {
+        XCTAssertEqual(Set(IOSScriptManifest.declarations.map(\.name)), IOSScriptManifest.managementNames)
+        for name in IOSRecipeToolCatalog.toolNames.subtracting(IOSScriptManifest.managementNames) {
             XCTAssertNotNil(ToolKt.iosToolDeclaration(name: name), "missing declaration for \(name)")
         }
         XCTAssertEqual(IOSToolEffectClassMapping.forToolName("recipes_list", input: "{}"), .pure)

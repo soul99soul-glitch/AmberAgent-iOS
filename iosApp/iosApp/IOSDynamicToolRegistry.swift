@@ -2,9 +2,8 @@ import CryptoKit
 import Foundation
 @preconcurrency import Shared
 
-/// The recipe validator and executor share this routing oracle. A primitive is
-/// admitted only when the recipe path has a real adapter with matching
-/// semantics; direct-chat-only preview/try-on flows stay out of recipes.
+/// Direct adapters for legacy hosts with no nested kernel, including restricted
+/// background plugins. Foreground workflows dispatch through the run's kernel.
 enum IOSRecipePrimitiveRoute {
     case workspace
     case search
@@ -20,6 +19,38 @@ enum IOSRecipePrimitiveRoute {
 }
 
 enum IOSRecipePrimitiveCatalog {
+    static let advancedNames: Set<String> = Set([
+            "mcp_call", "subagent_dispatch", "model_council_run",
+            IOSSoulToolCatalog.toolName,
+            "phone_add_app",
+            "spawn_agent", "list_agents", "interrupt_agent",
+            "send_message", "followup_task", "wait_agent",
+        ])
+        .union(IOSAppleAgentToolCatalog.toolNames)
+        .union(AgentSoulToolCatalog.toolNames)
+        .union(BotCollaborationToolCatalog.toolNames)
+        .union(IOSMiniAppTools.names)
+        .union([IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name])
+        .union(IOSCurrentTimeToolCatalog.supportedToolNames)
+        .union([CurrentLocationTool.name])
+        .union(PersonalTodoToolCatalog.toolNames)
+        .union([LeaveNoteToolCatalog.toolName])
+        .union(IOSRelayToolCatalog.toolNames)
+        .union(IOSWakeToolCatalog.toolNames)
+        .union(IOSShortcutAuthoringToolCatalog.toolNames)
+        .union(IOSShortcutRunnerToolCatalog.toolNames)
+        .union(IOSSkillToolCatalog.toolNames)
+        .union(IOSMcpManagementToolCatalog.toolNames)
+        .union(IOSEditableTool.names)
+        .union(IOSProviderConfigToolCatalog.toolNames)
+        .union(IOSThemePackToolCatalog.toolNames)
+        // SSH profile & key CRUD（读写同一 SettingsStore：见 IOSSSHProfileTools / IOSSSHKeyTools）。
+        .union(IOSSSHProfileToolCatalog.toolNames)
+        .union(IOSSSHKeyToolCatalog.toolNames)
+        // Wave B2: recipe_import & plugin management tools（deferred 池）。
+        .union(IOSRecipeToolCatalog.toolNames)
+        .union(IOSPluginToolCatalog.toolNames)
+
     static func route(for tool: String) -> IOSRecipePrimitiveRoute {
         if IOSWorkspaceToolCatalog.supportedToolNames.contains(tool) { return .workspace }
         if IOSSearchExecutor.supportedToolNames.contains(tool) { return .search }
@@ -65,7 +96,12 @@ enum IOSRecipePrimitiveCatalog {
     static func catalogEntry(for tool: String) -> IOSRecipeCatalogEntry? {
         switch route(for: tool) {
         case .recipeImport, .unsupported:
-            return nil
+            guard advancedNames.contains(tool) || PeerDirectExecutionArbiter.iosCallableTools.contains(tool)
+                    || IOSAgentTerminalToolCatalog.supportedToolNames.contains(tool)
+                    || IOSWebMountToolCatalog.supportedToolNames.contains(tool)
+                    || IOSPhoneControlToolCatalog.toolNames.contains(tool)
+                    || ["generate_image", "ask_user"].contains(tool) else { return nil }
+            return IOSRecipeCatalogEntry(exists: true, minVersion: nil, effectClass: IOSToolEffectClassMapping.forToolName(tool, input: "{}"))
         default:
             return IOSRecipeCatalogEntry(
                 exists: true,
@@ -174,9 +210,17 @@ struct IOSDynamicToolCatalogSnapshot: Sendable, Equatable {
     /// at the bridge seam (MainActor) so the actor never transports KMP
     /// objects; the declarations are a pure function of the descriptors, i.e.
     /// of the same snapshot that carries the manifests (§16.1).
-    func recipeDeclarations() -> [Tool] {
-        recipeTools.map { descriptor in
-            IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+    func entry(for tool: String) -> IOSRecipeCatalogEntry? {
+        guard let descriptor = recipeTools.first(where: { $0.toolId == tool }) else { return nil }
+        return .init(exists: true, minVersion: descriptor.version,
+                     effectClass: IOSToolEffectClass(rawValue: descriptor.effectClassRawValue) ?? .sideEffect)
+    }
+
+    func recipeDeclarations(available: Set<String>? = nil) -> [Tool] {
+        recipeTools.compactMap { descriptor in
+            if let available, case .script(let script) = descriptor.implementation,
+               !available.contains(script.runtime == "js" ? "exec" : "ios_ish_execute") { return nil }
+            return IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
                 toolId: descriptor.toolId,
                 version: descriptor.version,
                 description: descriptor.description,
@@ -206,7 +250,7 @@ extension IOSDynamicRecipeToolDescriptor {
         switch implementation {
         case .recipe, .remote:
             return true
-        case .javascript, .command:
+        case .script, .javascript, .command:
             return false
         }
     }
@@ -376,7 +420,7 @@ actor IOSDynamicToolRegistry {
             names = []
         }
 
-        var descriptors: [IOSDynamicRecipeToolDescriptor] = []
+        var recipes: [(IOSRecipeManifest, String)] = []
         for name in names {
             guard IOSRecipeNames.isValidRecipeName(name) else { continue }
             guard store.isRecipeEnabled(name: name) else { continue }
@@ -385,41 +429,10 @@ actor IOSDynamicToolRegistry {
                 NSLog("[IOSDynamicToolRegistry] active recipe \(name) unreadable; not declared.")
                 continue
             }
-            let validation = IOSRecipeValidator.validate(manifest: manifest, catalog: Self.primitiveCatalogEntry)
-            guard validation.isValid, let envelope = validation.permissionEnvelope else {
-                NSLog("[IOSDynamicToolRegistry] active recipe \(name) fails semantic validation; not declared: \(validation.issues.map { $0.code.rawValue })")
-                continue
-            }
-            let toolId = "recipe__\(manifest.name)"
-            let permissionSummary = Self.permissionSummary(for: envelope)
-            guard let inputsJSON = Self.inputsJSON(from: manifest.inputs),
-                  let searchInfoJSON = Self.recipeSearchInfoJSON(
-                      version: manifest.version,
-                      permissionSummary: permissionSummary
-                  ) else {
-                NSLog("[IOSDynamicToolRegistry] active recipe \(name) skipped (search/schema payload not encodable).")
-                continue
-            }
-            descriptors.append(IOSDynamicRecipeToolDescriptor(
-                toolId: toolId,
-                recipeName: manifest.name,
-                pluginId: nil,
-                capabilityBroker: nil,
-                version: manifest.version,
-                manifestHash: package.hash,
-                permissionSummary: permissionSummary,
-                effectClassRawValue: envelope.rawValue,
-                inputsJSON: inputsJSON,
-                description: manifest.description,
-                implementation: .recipe(manifest),
-                outputType: .json,
-                timeoutMs: 30_000,
-                maxOutputChars: 32_000,
-                backgroundAllowed: false,
-                searchInfoJSON: searchInfoJSON
-            ))
+            guard manifest.name == name else { continue }
+            recipes.append((manifest, package.hash))
         }
-
+        var descriptors = store.installedScripts().map(\.descriptor)
         if let pluginStore {
             var seen = Set(descriptors.map(\.toolId))
             for installed in pluginStore.listInstalledPlugins() where installed.isEnabled {
@@ -434,6 +447,62 @@ actor IOSDynamicToolRegistry {
                     }
                 }
             }
+        }
+        // Resolve against all declarations, independent of directory order. An invalid
+        // dependency removes its callers too. Cycles are path-dependent at execution.
+        let installed = IOSDynamicToolCatalogSnapshot(revision: 0, recipeTools: descriptors, contentHash: "")
+        let declared = Set(recipes.map { "recipe__" + $0.0.name })
+        let lookup: IOSRecipeCatalogLookup = { tool in
+            if declared.contains(tool) { return .init(exists: true, minVersion: nil, effectClass: .sideEffect) }
+            if tool.hasPrefix("mcp__") { return .init(exists: true, minVersion: nil, effectClass: .sideEffect) }
+            return installed.entry(for: tool) ?? IOSRecipePrimitiveCatalog.catalogEntry(for: tool)
+        }
+        for (manifest, hash) in recipes {
+            let validation = IOSRecipeValidator.validate(manifest: manifest, catalog: lookup)
+            guard validation.isValid, let envelope = validation.permissionEnvelope else {
+                NSLog("[IOSDynamicToolRegistry] active recipe \(manifest.name) fails semantic validation; not declared: \(validation.issues.map { $0.code.rawValue })")
+                continue
+            }
+            let toolId = "recipe__\(manifest.name)"
+            let permissionSummary = Self.permissionSummary(for: envelope)
+            guard let inputsJSON = (manifest.isV2 ? IOSPluginJSONSchema.legacyInputSchema(from: manifest.inputs).canonicalJSONString : Self.inputsJSON(from: manifest.inputs)),
+                  let searchInfoJSON = Self.recipeSearchInfoJSON(
+                      version: manifest.version,
+                      permissionSummary: permissionSummary
+                  ) else {
+                NSLog("[IOSDynamicToolRegistry] active recipe \(manifest.name) skipped (search/schema payload not encodable).")
+                continue
+            }
+            descriptors.append(IOSDynamicRecipeToolDescriptor(
+                toolId: toolId,
+                recipeName: manifest.name,
+                pluginId: nil,
+                capabilityBroker: nil,
+                version: manifest.version,
+                manifestHash: hash,
+                permissionSummary: permissionSummary,
+                effectClassRawValue: envelope.rawValue,
+                inputsJSON: inputsJSON,
+                description: manifest.description,
+                implementation: .recipe(manifest),
+                outputType: .json,
+                timeoutMs: 30_000,
+                maxOutputChars: 32_000,
+                backgroundAllowed: false,
+                searchInfoJSON: searchInfoJSON
+            ))
+        }
+
+        var ids = Set(descriptors.map(\.toolId))
+        while true {
+            descriptors.removeAll { descriptor in
+                if let broker = descriptor.capabilityBroker,
+                   broker.primitiveTools.contains(where: { isDynamicWorkflowToolName($0) && !ids.contains($0) }) { return true }
+                guard case .recipe(let manifest) = descriptor.implementation else { return false }
+                return manifest.steps.contains { isDynamicWorkflowToolName($0.tool) && !ids.contains($0.tool) }
+            }
+            if descriptors.count == ids.count { break }
+            ids = Set(descriptors.map(\.toolId))
         }
         return CatalogContent(recipeTools: descriptors, contentHash: Self.contentHash(of: descriptors))
     }
@@ -480,8 +549,17 @@ actor IOSDynamicToolRegistry {
     /// Existence + effect-class oracle for recipe validation. This is the same
     /// routing oracle used by execution, so a declared static tool with no
     /// recipe adapter cannot pass validation and fail only at runtime.
+    // A package can be installed before its recipe dependency. Only the second
+    // registry pass may publish it, once the target is enabled and valid.
+    static func pluginDependency(_ toolName: String) -> IOSRecipeCatalogEntry? {
+        if isRecipeToolName(toolName), IOSRecipeNames.isValidRecipeName(String(toolName.dropFirst(8))) {
+            return .init(exists: true, minVersion: nil, effectClass: .sideEffect)
+        }
+        return IOSRecipePrimitiveCatalog.catalogEntry(for: toolName)
+    }
+
     static func primitiveCatalogEntry(for toolName: String) -> IOSRecipeCatalogEntry? {
-        if isDynamicWorkflowToolName(toolName) { return nil }
+        if isDynamicWorkflowToolName(toolName) { return shared.currentSnapshot?.entry(for: toolName) }
         return IOSRecipePrimitiveCatalog.catalogEntry(for: toolName)
     }
 
@@ -496,7 +574,7 @@ actor IOSDynamicToolRegistry {
     }
 
     static func isDynamicWorkflowToolName(_ toolName: String) -> Bool {
-        isRecipeToolName(toolName) || isPluginToolName(toolName)
+        isRecipeToolName(toolName) || isPluginToolName(toolName) || toolName.hasPrefix("script__")
     }
 
     static func permissionSummary(for effectClass: IOSToolEffectClass) -> String {
@@ -584,7 +662,7 @@ enum IOSDynamicToolBridgeRebuilder {
         let staticTools = bridge.fullToolDeclarations()
             .filter { !IOSDynamicToolRegistry.isDynamicWorkflowToolName($0.name) }
         bridge.replaceFullCatalog(
-            tools: staticTools + snapshot.recipeDeclarations(),
+            tools: staticTools + snapshot.recipeDeclarations(available: Set(staticTools.map(\.name))),
             recipeSearchInfo: snapshot.searchInfoByName
         )
     }
@@ -600,7 +678,7 @@ enum IOSDynamicToolBridgeRebuilder {
         let oldStatic = (oldBridge?.fullToolDeclarations() ?? [])
             .filter { !IOSDynamicToolRegistry.isDynamicWorkflowToolName($0.name) }
         let bridge = IosToolExposureBridge(
-            tools: oldStatic + snapshot.recipeDeclarations(),
+            tools: oldStatic + snapshot.recipeDeclarations(available: Set(oldStatic.map(\.name))),
             recipeSearchInfo: snapshot.searchInfoByName
         )
         bridge.exposeToolNames(names: oldBridge?.visibleTools().map(\.name) ?? [])

@@ -535,7 +535,7 @@ enum IOSRelayToolCatalog {
     }
 
     nonisolated static func deviceCallDeclaration(onlineDevices: [IOSPairedDeviceCapabilitiesSnapshot]) -> Tool {
-        let baseDescription = "仅用于调用另一台在线已配对设备声明的确定性底层能力（如 device_status、读写剪贴板、查询邮件或日历等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。当需要多步跨设备编排时，可传相同的 orchestrationTaskId 与 plannedSteps/stepTitle，本机会在当前对话原地更新单张编排进度卡片。"
+        let baseDescription = "仅用于调用另一台在线已配对设备声明的确定性底层能力（如 device_status、miniapp_list、miniapp_read、miniapp_data_write；block_run(name, inputs) 仅运行目标端已授权的命名积木，不传源码）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。当需要多步跨设备编排时，可传相同的 orchestrationTaskId 与 plannedSteps/stepTitle，本机会在当前对话原地更新单张编排进度卡片。"
         let specsSection = formattedOnlineToolSpecs(onlineDevices: onlineDevices)
         let fullDescription = specsSection.isEmpty ? baseDescription : "\(baseDescription)\n\n\(specsSection)"
         return makeTool(

@@ -182,7 +182,7 @@ struct IOSPluginFileStore {
     init(
         baseDirectory: URL,
         fileManager: FileManager = .default,
-        catalog: @escaping IOSRecipeCatalogLookup = IOSDynamicToolRegistry.primitiveCatalogEntry
+        catalog: @escaping IOSRecipeCatalogLookup = IOSDynamicToolRegistry.pluginDependency
     ) {
         self.baseDirectory = baseDirectory
         self.fileManager = fileManager

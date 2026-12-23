@@ -1002,7 +1002,7 @@ enum IOSToolEffectClassMapping {
         if toolName == "skills_list"
             || toolName == "use_skill"
             || toolName == "skill_validate"
-            || toolName == "recipes_list"
+            || toolName == "recipes_list" || toolName == "scripts_list" || toolName == "script_read"
             || toolName == "recipe_validate"
             || toolName == "mcp_list"
             || toolName == "mcp_describe_tool" {

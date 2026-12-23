@@ -1,49 +1,10 @@
 import Foundation
 
-// MARK: - amber.recipe.v1 manifest model, canonical encoding and validator
-//
-// Declarative Recipe plugin model (§10 of
-// the iOS Recipe runtime contract).
-//
-// Wire format decision: the manifest is JSON (Codable), not YAML. §10.2 of the
-// plan shows a YAML example, but that is only a semantic illustration — a
-// recipe package is a single `recipe.json` file, and its canonical bytes are
-// the JSON produced by `canonicalJSONData()` (deterministically re-encoded,
-// keys sorted at every level), so "executed = stored = hashed" (invariant 5)
-// holds across preview, apply, rollback and execution.
-//
-// Grammar / budget decisions (documented here, enforced below):
-// - recipe `name`: `^[a-z][a-z0-9_]{1,31}$` (2..32 chars). It will later be
-//   exposed to the model as the tool `recipe__<name>` (§13.2), so the charset
-//   excludes characters that cannot appear in a ToolId.
-// - input names / step ids / output names: `^[a-z][a-z0-9_]{1,32}$` — the
-//   same conservative charset keeps binding syntax unambiguous.
-// - step-output JSON fields referenced by bindings: `^[A-Za-z_][A-Za-z0-9_]*$`
-//   (a JSON key may be anything, but only identifier-like keys can be bound).
-// - binding grammar: `"${input.<name>}"` or `"${step.<id>.output.<field>}"`.
-//   A binding must be the ENTIRE argument string; there is no string
-//   interpolation. A string that starts with `${` but does not match the
-//   grammar is a syntax error (rejected), so a typo cannot silently become a
-//   literal.
-// - steps ≤ 8 (§18.3 "artifact 文件数/总字节/step 数上限" budget spirit; the
-//   exact cap is a budget constant, not a schema rule).
-// - per-step timeout: default 60s, cap 600s (`IOSRecipeLimits`).
-// - numbers in argument literals decode to Double; integers beyond 2^53 may
-//   lose exactness on re-encode (documented limitation, deterministic hash).
-//
-// Invariants this file participates in:
-// - I-5 (executed = stored = hashed): the store hashes the canonical bytes
-//   this file produces; the runner executes the same decoded manifest.
-// - I-10 (permission does not silently widen): `permissionEnvelope` is the
-//   conservative union (upper bound) of every step's effect class.
-// - No loops / recursion / dynamic code / recipe-calling-recipe (§10.1): the
-//   validator rejects any step whose tool starts with `recipe__`.
-
+// Both schema versions hash the canonical Codable representation.
 // MARK: - Limits and naming rules
 
 enum IOSRecipeLimits {
-    /// §18.3 budget spirit: at most 8 sequential steps per recipe.
-    static let maxSteps = 8
+    static let maxSteps = 24
     /// Every step has a timeout; this applies when the manifest omits one.
     static let defaultStepTimeoutSeconds = 60
     /// Upper cap for an explicitly declared step timeout.
@@ -231,25 +192,36 @@ extension IOSRecipeValue: Codable {
 
 // MARK: - Manifest
 
-enum IOSRecipeInputType: String, Codable, Equatable, Sendable {
-    case string
-    case number
-    case boolean
-}
-
 struct IOSRecipeStep: Codable, Equatable, Sendable {
     let id: String
-    /// Production ToolId of an App-shipped primitive (§5.3: recipes may only
-    /// reference already-published ToolIds).
+    /// Static ToolId. The execution catalog is scoped to the calling run.
     let tool: String
     let arguments: [String: IOSRecipeValue]
     /// Optional; `IOSRecipeLimits.defaultStepTimeoutSeconds` applies when nil.
     let timeoutSeconds: Int?
+    let when: IOSRecipeJSONValue?
+    let onError: String?
+
+    enum CodingKeys: String, CodingKey { case id, tool, arguments, timeoutSeconds, when, onError }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        tool = try fields.decode(String.self, forKey: .tool)
+        arguments = try fields.decode([String: IOSRecipeValue].self, forKey: .arguments)
+        timeoutSeconds = try fields.decodeIfPresent(Int.self, forKey: .timeoutSeconds)
+        // Null must never silently turn a guarded write into an unconditional one.
+        when = fields.contains(.when) ? try fields.decode(IOSRecipeJSONValue.self, forKey: .when) : nil
+        onError = fields.contains(.onError) ? try fields.decode(String.self, forKey: .onError) : nil
+    }
 }
 
 struct IOSRecipeManifest: Codable, Equatable, Sendable {
     static let schemaVersion = "amber.recipe.v1"
 
+    static let v2 = "amber.recipe.v2"
+    var isV2: Bool { schema == Self.v2 }
+    var allow_remote: Bool? = nil
     let schema: String
     let name: String
     let version: String
@@ -282,7 +254,14 @@ struct IOSRecipeManifest: Codable, Equatable, Sendable {
     /// violations) are reported by `IOSRecipeValidator`, which needs a catalog.
     static func decode(_ data: Data) throws -> IOSRecipeManifest {
         do {
-            return try JSONDecoder().decode(IOSRecipeManifest.self, from: data)
+            let manifest = try JSONDecoder().decode(IOSRecipeManifest.self, from: data)
+            // v1 treated anything other than the three scalar names as a wire error.
+            if manifest.schema == schemaVersion,
+               let key = manifest.inputs.keys.sorted().first(where: { manifest.inputs[$0]?.isLegacy == false }) {
+                throw IOSRecipeValidationIssue(code: .invalidManifestJSON, path: "inputs.\(key)",
+                                               message: "结构化输入需要 amber.recipe.v2。")
+            }
+            return manifest
         } catch let error as DecodingError {
             let keys: [CodingKey]
             let message: String
@@ -398,9 +377,9 @@ enum IOSRecipeValidator {
     ) -> IOSRecipeValidationResult {
         var issues: [IOSRecipeValidationIssue] = []
 
-        if manifest.schema != IOSRecipeManifest.schemaVersion {
+        if !manifest.isV2 && manifest.schema != IOSRecipeManifest.schemaVersion {
             issues.append(issue(.schemaMismatch, path: "schema",
-                                 "不支持的 schema「\(manifest.schema)」，需要 \(IOSRecipeManifest.schemaVersion)。"))
+                                 "不支持的 schema「\(manifest.schema)」，需要 amber.recipe.v1 或 amber.recipe.v2。"))
         }
         if !IOSRecipeNames.isValidRecipeName(manifest.name) {
             issues.append(issue(.invalidName, path: "name",
@@ -415,7 +394,10 @@ enum IOSRecipeValidator {
             issues.append(issue(.emptyDescription, path: "description", "description 不能为空。"))
         }
 
-        for (name, _) in manifest.inputs.sorted(by: { $0.key < $1.key }) {
+        for (name, type) in manifest.inputs.sorted(by: { $0.key < $1.key }) {
+            if !manifest.isV2 && !type.isLegacy {
+                issues.append(issue(.invalidInputType, path: "inputs.\(name)", "结构化输入需要 amber.recipe.v2。"))
+            }
             if !IOSRecipeNames.isValidMemberName(name) {
                 issues.append(issue(.invalidInputName, path: "inputs.\(name)",
                                      "输入名必须匹配 ^[a-z][a-z0-9_]{1,31}$。"))
@@ -446,11 +428,8 @@ enum IOSRecipeValidator {
             if trimmedTool.isEmpty || trimmedTool != step.tool || trimmedTool.contains(where: { $0.isWhitespace }) {
                 issues.append(issue(.invalidToolName, path: "\(stepPath).tool",
                                      "tool 必须是 App 已发布的 ToolId 字符串（无空白）。"))
-            } else if trimmedTool.hasPrefix("recipe__") || trimmedTool.hasPrefix("plugin__") {
-                // §10.1: no recipe-calling-recipe; recipes only compose
-                // primitives, defense in depth even before catalog lookup.
-                issues.append(issue(.recipeToolReference, path: "\(stepPath).tool",
-                                     "工作流不能引用 Recipe 或插件工具（tool「\(trimmedTool)」）。"))
+            } else if trimmedTool.contains("$") {
+                issues.append(issue(.invalidToolName, path: "\(stepPath).tool", "工具名必须是静态 ToolId。"))
             } else if let entry = catalog(trimmedTool) {
                 if !entry.exists {
                     issues.append(issue(.unknownTool, path: "\(stepPath).tool",
@@ -458,7 +437,7 @@ enum IOSRecipeValidator {
                 }
             } else {
                 issues.append(issue(.unknownTool, path: "\(stepPath).tool",
-                                     "工具「\(trimmedTool)」不在当前 primitive 目录中。"))
+                                     "工具「\(trimmedTool)」不在当前工具目录中。"))
             }
 
             if let timeout = step.timeoutSeconds {
@@ -468,6 +447,22 @@ enum IOSRecipeValidator {
                 }
             }
 
+            if !manifest.isV2 && (step.when != nil || step.onError != nil) {
+                issues.append(issue(.schemaMismatch, path: stepPath, "when / onError 需要 amber.recipe.v2。"))
+            }
+            if let policy = step.onError, !["stop", "continue"].contains(policy) {
+                issues.append(issue(.invalidManifestJSON, path: stepPath, "onError 仅支持 stop 或 continue。"))
+            }
+            if manifest.isV2 {
+                let bindings = IOSRecipeBindings(validating: manifest.inputs, prior: seenStepIds.subtracting([step.id]))
+                do {
+                    if let condition = step.when { _ = try bindings.matches(condition) }
+                    for value in step.arguments.values { _ = try bindings.resolve(value.json) }
+                } catch {
+                    issues.append(issue(.invalidBindingSyntax, path: stepPath, error.localizedDescription))
+                }
+                continue
+            }
             for (key, value) in step.arguments.sorted(by: { $0.key < $1.key }) {
                 let argPath = "\(stepPath).arguments.\(key)"
                 switch value {
@@ -487,6 +482,12 @@ enum IOSRecipeValidator {
             if !IOSRecipeNames.isValidMemberName(name) {
                 issues.append(issue(.invalidOutputName, path: "outputs.\(name)",
                                      "输出名必须匹配 ^[a-z][a-z0-9_]{1,31}$。"))
+            }
+            if manifest.isV2 {
+                let bindings = IOSRecipeBindings(validating: manifest.inputs, prior: seenStepIds)
+                do { _ = try bindings.resolve(value.json) }
+                catch { issues.append(issue(.invalidBindingSyntax, path: "outputs.\(name)", error.localizedDescription)) }
+                continue
             }
             switch value {
             case .binding(let binding):
@@ -867,6 +868,7 @@ struct IOSPluginManifest: Codable, Equatable, Sendable {
 }
 
 enum IOSPluginToolImplementation: Equatable, Sendable {
+    case script(IOSScriptManifest)
     case recipe(IOSRecipeManifest)
     case javascript(source: String, hostTools: Set<String>)
     case remote(IOSPluginRemoteManifest)
@@ -1218,7 +1220,8 @@ enum IOSPluginValidator {
     static func isAllowedPublicPluginPrimitive(_ tool: String) -> Bool {
         let pathScopedWorkspace = IOSWorkspaceToolCatalog.supportedToolNames
             .subtracting(["workspace_artifact_read", "workspace_artifact_delete"])
-        return pathScopedWorkspace.contains(tool)
+        return IOSDynamicToolRegistry.isRecipeToolName(tool)
+            || pathScopedWorkspace.contains(tool)
             || tool == "scrape_web"
             || IOSWebMountToolCatalog.supportedToolNames.contains(tool)
             || tool == "tool_search" || tool == "tools_list"

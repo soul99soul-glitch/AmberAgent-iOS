@@ -641,9 +641,11 @@ final class ChatRunKernelAdapter {
             callbacks.onMessagesUpdated(result.messages)
 
             if let approval = result.pendingApproval {
+                var approvalRequest = request
+                approvalRequest.recipeCatalogSnapshot = recipeCatalog.snapshot()
                 let didContinue = await handleApproval(
                     approval,
-                    request: request,
+                    request: approvalRequest,
                     params: effectiveParams,
                     promptBox: promptBox
                 )
@@ -911,14 +913,14 @@ final class ChatRunKernelAdapter {
             guard let self else {
                 return Self.nestedExecToolUnavailable(name: name)
             }
-            guard self.toolOutcomeUnknownSignal == nil else {
+            guard !Task.isCancelled, !self.isStoppedByHost, self.toolOutcomeUnknownSignal == nil else {
                 return Self.nestedExecToolUnavailable(name: name)
             }
             return await self.runNestedExecTool(
                 name: name,
                 arguments: arguments,
                 request: request,
-                recipeCatalogSnapshot: recipeCatalog.snapshot()
+                recipeCatalogSnapshot: IOSBlockCall.current.snapshot ?? recipeCatalog.snapshot()
             )
         }
     }
@@ -938,9 +940,13 @@ final class ChatRunKernelAdapter {
         request: RunRequest,
         recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?
     ) async -> String {
-        let whitelist = ChatToolRuntime.execNestedToolWhitelist(
-            visibleToolNames: Set(request.toolExposureBridge.visibleTools().map(\.name))
-        )
+        if name == "interrupt_agent" || name == "wait_agent",
+           let target = ChatToolCallParsing.jsonObject(arguments)?["target"] as? String,
+           ["self", "/root", request.runId, request.conversationId?.toHexDashString()].contains(target) {
+            return IOSBlockCall.failure("cycle_detected")
+        }
+        let catalog = request.toolExposureBridge.fullToolDeclarations()
+        let whitelist = Set(catalog.map(\.name)).subtracting(IOSSecretArgumentRedaction.credentialToolNames)
         let toolCall = UIMessagePart.Tool(
             toolCallId: "exec-nested-\(UUID().uuidString)",
             toolName: name,
@@ -969,7 +975,7 @@ final class ChatRunKernelAdapter {
             return Self.nestedExecToolUnavailable(name: name)
         }
         let effectiveParams = request.params.replacingTools(
-            request.toolExposureBridge.visibleTools()
+            catalog
         )
         let pending = ChatPendingToolApproval(
             toolCall: toolCall,
@@ -979,8 +985,8 @@ final class ChatRunKernelAdapter {
             startedAt: request.startedAt,
             inputDigest: request.inputDigest,
             conversationId: request.conversationId,
-            baseMessages: [syntheticMessage],
-            executionPolicy: request.executionPolicy,
+            baseMessages: working + [syntheticMessage],
+            executionPolicy: IOSExecutionPolicyContext.snapshot ?? request.executionPolicy,
             recentUserTexts: working.filter { $0.role == MessageRole.user }.suffix(3).map { $0.toText() }
         )
         // forChatKind 只按粗粒度 kind 分类；工具名可再细分（如 ssh_profile_list
@@ -993,18 +999,16 @@ final class ChatRunKernelAdapter {
             argsDigest: chatInputDigest(for: arguments),
             effectClass: effectClass
         ) else {
-            return ChatToolOutputFormatter.toolFailureJSON(
-                toolName: name,
-                reason: "无法保存工具执行前状态，请检查存储空间后重试。",
-                status: "failed"
-            )
+            markDurabilityFailure()
+            return IOSBlockCall.failure("ledger_write_failed")
         }
 
         switch await runtime.execute(
             pendingToolCall,
             context: pending,
             toolExposureBridge: request.toolExposureBridge,
-            nestedToolRunner: request.nestedToolRunner,
+            nestedToolRunner: request.nestedToolRunner ?? makeNestedExecToolRunner(
+                request: request, recipeCatalog: KernelRecipeCatalogSnapshotBox(recipeCatalogSnapshot)),
             recipeCatalogSnapshot: recipeCatalogSnapshot
         ) {
         case .completed(let messages):
@@ -1013,7 +1017,10 @@ final class ChatRunKernelAdapter {
                 toolCallId: toolCall.toolCallId,
                 outcome: "completed",
                 messages: messages
-            ) else { return Self.nestedExecToolUnavailable(name: name) }
+            ) else {
+                markDurabilityFailure()
+                return IOSBlockCall.failure("ledger_write_failed")
+            }
             return Self.nestedExecToolOutputText(from: messages, toolCallId: toolCall.toolCallId)
         case .waitingForApproval(let prompt):
             guard await ledger.recordToolCallFinished(
@@ -1024,13 +1031,7 @@ final class ChatRunKernelAdapter {
                 markDurabilityFailure()
                 return Self.nestedExecToolUnavailable(name: name)
             }
-            return await nestedApprovalQueue.withTurn {
-                await resolveNestedExecApproval(
-                    prompt,
-                    pending: pending,
-                    request: request
-                )
-            }
+            return await resolveNestedExecApproval(prompt, pending: pending, request: request)
         case .durabilityFailure:
             markDurabilityFailure()
             return Self.nestedExecToolUnavailable(name: name)
@@ -1064,11 +1065,14 @@ final class ChatRunKernelAdapter {
                 for: prompt,
                 toolCallId: pending.toolCall.toolCallId
             )
-            callbacks.onAwaitingPermission(pending.toolCall.toolCallId)
-            callbacks.onApprovalPrompt(prompt)
-            guard let decision = await request.approvalDecider(prompt),
-                  !isStoppedByHost else {
-                return Self.nestedExecToolUnavailable(name: pending.toolCall.toolName)
+            let decision = await nestedApprovalQueue.withTurn { () async -> ChatKernelApprovalDecision? in
+                guard !Task.isCancelled, !isStoppedByHost else { return nil }
+                callbacks.onAwaitingPermission(pending.toolCall.toolCallId)
+                callbacks.onApprovalPrompt(prompt)
+                return await request.approvalDecider(prompt)
+            }
+            guard let decision, !Task.isCancelled, !isStoppedByHost else {
+                return IOSBlockCall.failure("cancelled")
             }
             switch await resolveApproval(
                 prompt: prompt,
@@ -1078,6 +1082,7 @@ final class ChatRunKernelAdapter {
                 request: request
             ) {
             case .resumed(let messages):
+                if decision == .deny { return IOSBlockCall.failure("approval_denied") }
                 return Self.nestedExecToolOutputText(
                     from: messages,
                     toolCallId: pending.toolCall.toolCallId
@@ -1103,7 +1108,7 @@ final class ChatRunKernelAdapter {
         ChatToolOutputFormatter.toolFailureJSON(
             toolName: name,
             reason: "tool not available in exec: \(name)",
-            status: "failed"
+            denied: true, status: "denied"
         )
     }
 
@@ -1199,15 +1204,30 @@ final class ChatRunKernelAdapter {
         candidates: PreparedApprovalCandidates,
         request: RunRequest
     ) async -> ApprovalResolution {
-        guard !isStoppedByHost else { return .failed }
-        let execution = Task { @MainActor in
-            await approvalResolver.resolveApproval(
-                prompt: prompt, decision: decision, pending: pending,
-                candidates: candidates, request: request
-            )
+        guard !isStoppedByHost, !Task.isCancelled else { return .failed }
+        let execution = Task { @MainActor () -> ApprovalResolution in
+            if candidates.recipeExecution != nil {
+                return await approvalResolver.resolveApproval(prompt: prompt, decision: decision, pending: pending,
+                    candidates: candidates, request: request)
+            }
+            let snapshot = IOSBlockCall.current.snapshot ?? request.recipeCatalogSnapshot
+            let runner = request.nestedToolRunner ?? makeNestedExecToolRunner(
+                request: request, recipeCatalog: KernelRecipeCatalogSnapshotBox(snapshot))
+            guard let scope = try? IOSBlockCall.scope(name: pending.toolCall.toolName, bridge: request.toolExposureBridge,
+                                                      runner: runner, snapshot: snapshot) else { return .failed }
+            return await IOSBlockCall.$current.withValue(scope) {
+                await approvalResolver.resolveApproval(
+                    prompt: prompt, decision: decision, pending: pending,
+                    candidates: candidates, request: request
+                )
+            }
         }
         approvalExecutionTask = execution
-        let resolution = await execution.value
+        let resolution = await withTaskCancellationHandler {
+            await execution.value
+        } onCancel: {
+            execution.cancel()
+        }
         approvalExecutionTask = nil
         // 已发出的工具仍记录真实终态；迟到结果不能夺回取消或后台交接的快照，
         // 但若副作用工具已跨过执行边界并落入 outcomeUnknown，仍须保留恢复信号。

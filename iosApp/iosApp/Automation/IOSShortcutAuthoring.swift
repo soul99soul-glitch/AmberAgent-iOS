@@ -35,7 +35,7 @@ enum IOSShortcutAuthoringToolCatalog {
         let data = try! JSONSerialization.data(withJSONObject: schema, options: [.sortedKeys])
         let declaration = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
             toolId: compose, version: "1",
-            description: "编写、创建或修改 iPhone 快捷指令与个人自动化前，校验 Amber 动作及参数并生成真实手机界面的实施步骤。支持开启语音对话、向 Amber 提问、发图片提问、后台记待办、打开指定页面与生成今日简报；action 使用 IOSStartVoiceCallIntent 等准确类型标识。快捷指令变量用 {{变量名}}。这是本地规划工具，返回不表示已创建、安装或验证；用户已授权创建时，接着用 phone_apps/phone_add_app/phone_observe/phone_run_goal 在系统快捷指令 App 编写、保存和测试，完成后 phone_return_to_amber 呈现真实回执。公开 create-shortcut URL 仅打开空编辑器，不会导入本工具的 JSON；个人自动化触发器需在系统 UI 配置和验收。不生成未签名 .shortcut 文件、不把工具 JSON 当作可安装产物，不重复索要已有授权。",
+            description: "编写、创建或修改 iPhone 快捷指令与个人自动化前，校验 Amber 动作及参数并生成真实手机界面的实施步骤。支持报告事件、开启语音对话、向 Amber 提问、发图片提问、后台记待办、打开指定页面与生成今日简报；action 使用 IOSStartVoiceCallIntent 等准确类型标识。快捷指令变量用 {{变量名}}。这是本地规划工具，返回不表示已创建、安装或验证；用户已授权创建时，接着用 phone_apps/phone_add_app/phone_observe/phone_run_goal 在系统快捷指令 App 编写、保存和测试，完成后 phone_return_to_amber 呈现真实回执。公开 create-shortcut URL 仅打开空编辑器，不会导入本工具的 JSON；个人自动化触发器需在系统 UI 配置和验收。不生成未签名 .shortcut 文件、不把工具 JSON 当作可安装产物，不重复索要已有授权。",
             inputsJson: String(decoding: data, as: UTF8.self), effectClass: "pure"
         )
         return [Tool(
@@ -95,6 +95,14 @@ enum IOSShortcutAuthoringRegistry {
     private typealias Parameter = IOSShortcutAuthoringAction.Parameter
 
     static let actions: [IOSShortcutAuthoringAction] = [
+        .init(
+            id: "IOSSignalWakeEventIntent", title: "向 Amber 报告事件",
+            parameters: [
+                Parameter("event", "事件名", maximumLength: 200),
+                Parameter("content", "事件资料", required: false, maximumLength: 8_000)
+            ],
+            output: "后台报告 wake_schedule 等待的同名事件，返回执行摘要"
+        ),
         .init(
             id: "IOSStartVoiceCallIntent",
             title: "开启 Amber 语音对话",

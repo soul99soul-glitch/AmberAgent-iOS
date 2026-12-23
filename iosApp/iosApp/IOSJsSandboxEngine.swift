@@ -19,6 +19,7 @@ import JavaScriptCore
 /// is itself waiting on the JS queue — see `runEvaluation`'s sync bridge.
 struct IOSJsSandboxTools: Sendable {
     let availableToolNames: [String]
+    let callableNames: Set<String>
 
     /// Executes one whitelisted nested tool call on the host. Receives the
     /// arguments as a JSON string; returns the tool output text (usually a
@@ -42,10 +43,12 @@ struct IOSJsSandboxTools: Sendable {
     init(
         availableToolNames: [String],
         hostCall: @escaping @MainActor (String, String) async -> String?,
+        callableNames: Set<String>? = nil,
         toolDescriptions: [String: String] = [:],
         toolSchemas: [String: String] = [:]
     ) {
         self.availableToolNames = availableToolNames
+        self.callableNames = callableNames ?? Set(availableToolNames)
         self.hostCall = hostCall
         self.toolDescriptions = toolDescriptions
         self.toolSchemas = toolSchemas
@@ -118,6 +121,15 @@ struct IOSJsSandboxPluginBridge: Sendable {
 final class IOSJsNestedToolsGate: @unchecked Sendable {
     private let lock = NSLock()
     private var open = true
+    private var pending: Task<Void, Never>?
+
+    func track(_ task: Task<Void, Never>) {
+        let accepted = lock.withLock {
+            if open { pending = task }
+            return open
+        }
+        if !accepted { task.cancel() }
+    }
 
     var isOpen: Bool {
         lock.lock()
@@ -128,7 +140,10 @@ final class IOSJsNestedToolsGate: @unchecked Sendable {
     func close() {
         lock.lock()
         open = false
+        let task = pending
+        pending = nil
         lock.unlock()
+        task?.cancel()
     }
 }
 
@@ -473,18 +488,21 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                     .call(withArguments: ["tool not available in exec: nested tools unavailable after the exec call yielded or was abandoned"])
                 return JSValue(undefinedIn: currentContext)
             }
-            guard tools.availableToolNames.contains(name) else {
+            guard tools.callableNames.contains(name) else {
                 currentContext.exception = currentContext.objectForKeyedSubscript("Error")
                     .call(withArguments: ["tool not available in exec: \(name)"])
                 return JSValue(undefinedIn: currentContext)
             }
             let semaphore = DispatchSemaphore(value: 0)
             let resultBox = IOSJsNestedToolResultBox()
-            Task { @MainActor in
+            let gate = bridgeBox.gate
+            let task = Task { @MainActor in
+                guard gate?.isOpen != false && !Task.isCancelled else { semaphore.signal(); return }
                 let output = await tools.hostCall(name, argumentsJSON)
                 resultBox.store(output)
                 semaphore.signal()
             }
+            gate?.track(task)
             let output = resultBox.waitForValue(semaphore: semaphore)
             if let output {
                 return JSValue(object: output, in: currentContext)
@@ -510,6 +528,10 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             };
           }
           globalThis.tools = toolsObj;
+          globalThis.amber = Object.freeze({ call(name, args = {}) {
+            const raw = callNative(String(name), stringify(args));
+            try { return JSON.parse(raw); } catch (_) { return raw; }
+          } });
           // P3-d: ALL_TOOLS discovery metadata, derived from the SAME whitelist
           // array as `tools` (callability and discoverability can never
           // disagree), with each tool's round declaration description. Frozen
@@ -592,7 +614,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
             let whitelist = Set(tools.availableToolNames)
             let semaphore = DispatchSemaphore(value: 0)
             let resultBox = IOSJsNestedToolResultBox()
-            Task { @MainActor in
+            let batch = Task { @MainActor in
                 let entries = await runBounded(count: calls.count, concurrency: concurrency) { index -> IOSJsBatchEntry in
                     let call = calls[index]
                     guard whitelist.contains(call.name) else {
@@ -611,6 +633,7 @@ final class IOSJsSandboxEngine: @unchecked Sendable {
                 resultBox.store(payload ?? "[]")
                 semaphore.signal()
             }
+            gate?.track(batch)
             let output = resultBox.waitForValue(semaphore: semaphore) ?? "[]"
             return JSValue(object: output, in: currentContext)
         }

@@ -112,9 +112,11 @@ struct IOSPluginJSONSchema: Codable, Equatable, Sendable {
         from inputs: [String: IOSRecipeInputType]
     ) -> IOSPluginJSONSchema {
         let properties = inputs.reduce(into: [String: IOSRecipeJSONValue]()) { result, entry in
-            result[entry.key] = .object(["type": .string(entry.value.rawValue)])
+            var property: [String: IOSRecipeJSONValue] = ["type": .string(entry.value.rawValue)]
+            property["default"] = entry.value.defaultValue
+            result[entry.key] = .object(property)
         }
-        let required = inputs.keys.sorted().map(IOSRecipeJSONValue.string)
+        let required = inputs.filter { $0.value.defaultValue == nil }.keys.sorted().map(IOSRecipeJSONValue.string)
         return IOSPluginJSONSchema(unchecked: .object([
             "type": .string("object"),
             "properties": .object(properties),

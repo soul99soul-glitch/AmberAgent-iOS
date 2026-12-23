@@ -648,3 +648,44 @@ enum IOSRecipeFileStoreError: LocalizedError, Equatable {
     }
 }
 
+extension IOSRecipeFileStore {
+    private var scriptsDirectory: URL { recipesDirectory.deletingLastPathComponent().appendingPathComponent("scripts") }
+
+    private func scriptURL(_ name: String) throws -> URL {
+        guard IOSRecipeNames.isValidRecipeName(name) else { throw IOSScriptIssue.invalid }
+        let file = scriptsDirectory.appendingPathComponent(name).appendingPathComponent("script.json")
+        for url in [scriptsDirectory, file.deletingLastPathComponent(), file] {
+            if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { throw IOSScriptIssue.invalid }
+        }
+        return file
+    }
+
+    func readScript(_ name: String) throws -> IOSScriptPackage {
+        let file = try scriptURL(name)
+        guard fileManager.fileExists(atPath: file.path) else { throw IOSScriptIssue.missing }
+        let package = try IOSScriptPackage(data: Data(contentsOf: file))
+        guard package.manifest.name == name else { throw IOSScriptIssue.invalid }
+        return package
+    }
+
+    func installedScripts() -> [IOSScriptPackage] {
+        let names = (try? fileManager.contentsOfDirectory(atPath: scriptsDirectory.path)) ?? []
+        return names.sorted().compactMap { try? readScript($0) }
+    }
+
+    func replaceScript(_ name: String, with candidate: IOSScriptPackage?, expectedHash: String?) throws {
+        try Self.mutationLock.withLock {
+            let file = try scriptURL(name)
+            let current = fileManager.fileExists(atPath: file.path) ? try readScript(name) : nil
+            guard current?.hash == expectedHash else { throw IOSScriptIssue.conflict }
+            if let candidate {
+                guard candidate.manifest.name == name else { throw IOSScriptIssue.invalid }
+                try fileManager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try candidate.bytes.write(to: file, options: .atomic)
+            } else {
+                guard current != nil else { throw IOSScriptIssue.missing }
+                try fileManager.removeItem(at: file)
+            }
+        }
+    }
+}

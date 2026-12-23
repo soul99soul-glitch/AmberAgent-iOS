@@ -4,6 +4,7 @@ import Network
 import Observation
 import Photos
 import UIKit
+@preconcurrency import Shared
 
 // MARK: - Wire DTOs for iOS DeviceToolMailbox (device-tool/1)
 
@@ -172,12 +173,14 @@ final class IOSDeviceToolConsentStore {
         var calendar: Bool = false
         var reminders: Bool = false
         var health: Bool = false
+        var miniApps: Bool = false
+        var blocks: Bool = false
         var screenSnapshot: Bool = false
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case deviceStatus, clipboard, mediaBridge, calendar, reminders, health, screenSnapshot
+            case deviceStatus, miniApps, blocks, clipboard, mediaBridge, calendar, reminders, health, screenSnapshot
         }
 
         init(from decoder: Decoder) throws {
@@ -188,6 +191,8 @@ final class IOSDeviceToolConsentStore {
             calendar = try c.decodeIfPresent(Bool.self, forKey: .calendar) ?? false
             reminders = try c.decodeIfPresent(Bool.self, forKey: .reminders) ?? false
             health = try c.decodeIfPresent(Bool.self, forKey: .health) ?? false
+            miniApps = try c.decodeIfPresent(Bool.self, forKey: .miniApps) ?? false
+            blocks = try c.decodeIfPresent(Bool.self, forKey: .blocks) ?? false
             screenSnapshot = try c.decodeIfPresent(Bool.self, forKey: .screenSnapshot) ?? false
         }
     }
@@ -231,13 +236,21 @@ final class IOSDeviceToolConsentStore {
         get { state.health }
         set { update { $0.health = newValue } }
     }
+    var miniApps: Bool {
+        get { state.miniApps }
+        set { update { $0.miniApps = newValue } }
+    }
+    var blocks: Bool {
+        get { state.blocks }
+        set { update { $0.blocks = newValue } }
+    }
     var screenSnapshot: Bool {
         get { state.screenSnapshot }
         set { update { $0.screenSnapshot = newValue } }
     }
 
     var anyEnabled: Bool {
-        state.deviceStatus || state.clipboard || state.mediaBridge || state.calendar || state.reminders || state.health || state.screenSnapshot
+        state.deviceStatus || state.clipboard || state.mediaBridge || state.calendar || state.reminders || state.health || state.miniApps || state.blocks || state.screenSnapshot
     }
 
     var consentMap: [String: Bool] {
@@ -248,6 +261,8 @@ final class IOSDeviceToolConsentStore {
             "calendar": state.calendar,
             "reminders": state.reminders,
             "health": state.health,
+            "miniApps": state.miniApps,
+            "blocks": state.blocks,
             "screen.snapshot": state.screenSnapshot,
         ]
     }
@@ -271,6 +286,7 @@ final class IOSDeviceToolExecutor {
     static let maxCalendarSpanMs: Int64 = 31 * 86_400_000
 
     static let supportedTools: Set<String> = [
+        "block_run", "miniapp_list", "miniapp_read", "miniapp_data_write",
         "device_status",
         "device_clipboard_read",
         "device_clipboard_write",
@@ -327,6 +343,8 @@ final class IOSDeviceToolExecutor {
 
     static func consentKey(for tool: String) -> String? {
         switch tool {
+        case "block_run": "blocks"
+        case "miniapp_list", "miniapp_read", "miniapp_data_write": "miniApps"
         case "device_status": "deviceStatus"
         case "device_clipboard_read", "device_clipboard_write": "clipboard"
         case "device_media_latest", "device_media_search", "device_media_read": "mediaBridge"
@@ -359,7 +377,11 @@ final class IOSDeviceToolExecutor {
     }
 
     static func toolSpecs(for tools: [String]) -> [CrossDeviceToolSpec] {
-        let all: [String: CrossDeviceToolSpec] = [
+        var all: [String: CrossDeviceToolSpec] = [
+            "block_run": CrossDeviceToolSpec(name: "block_run", description: "运行已在本机授权跨端的 recipe__ 或 script__，仅传名称和输入",
+                parameters: .object(["type": .string("object"), "properties": .object([
+                    "name": .object(["type": .string("string")]), "inputs": .object(["type": .string("object")])
+                ]), "required": .array([.string("name"), .string("inputs")]), "additionalProperties": .bool(false)])),
             "device_status": CrossDeviceToolSpec(
                 name: "device_status",
                 description: "读取 iPhone 电量、充电状态、系统版本与前台活跃状态",
@@ -406,6 +428,15 @@ final class IOSDeviceToolExecutor {
                 parameters: .object(["type": .string("object"), "properties": .object(["maxEdgePx": .object(["type": .string("integer")])])])
             ),
         ]
+        for tool in IOSMiniAppTools.declarations where supportedTools.contains(tool.name) {
+            guard let raw = tool.parametersJsonSchema(), var schema = ChatToolCallParsing.jsonObject(raw) else { continue }
+            if tool.name == "miniapp_read", var properties = schema["properties"] as? [String: Any] {
+                properties["view"] = ["type": "string", "enum": ["data", "keys"]]
+                schema["properties"] = properties
+            }
+            all[tool.name] = .init(name: tool.name, description: tool.name == "miniapp_read" ? "按 appId 查询原键或数据" : tool.description_,
+                                   parameters: .fromAny(schema))
+        }
         return tools.compactMap { all[$0] }
     }
 
@@ -429,6 +460,25 @@ final class IOSDeviceToolExecutor {
         guard canContinue() else { return finish("error", ["reason": "call_expired"]) }
 
         switch call.tool {
+        case "block_run", "miniapp_list", "miniapp_read", "miniapp_data_write":
+            guard let requester = call.requesterDeviceId, !requester.isEmpty else { return finish("denied", ["reason": "missing_requester"]) }
+            let text: String
+            if call.tool == "block_run" {
+                text = await runDeviceBlock(call, registry: .shared)
+            } else {
+                let repository = IOSMiniAppRepository.shared
+                await repository.hydrateAsyncIfNeeded()
+                guard canContinue(), consentStore.miniApps,
+                      let settings = MacGatewayStore.shared.boundSharedSettings?.agentRuntime.miniApp else {
+                    return finish("denied", ["reason": "unavailable"])
+                }
+                text = executeMiniApp(call, repository: repository, requester: requester,
+                    policy: .init(miniAppEnabled: settings.enabled, sharedStoreEnabled: settings.sharedStoreEnabled),
+                    global: IOSLocalToolExecutor.isGlobalAutoApproveEnabled, highRisk: IOSLocalToolExecutor.isHighRiskAutoApproveEnabled)
+            }
+            guard let result = ChatToolCallParsing.jsonObject(text) else { return finish("error", ["reason": "invalid_result"]) }
+            let denied = result["status"] as? String == "denied" || result["error"] as? String == "denied"
+            return finish(denied ? "denied" : result["ok"] as? Bool == true ? "ok" : "error", result)
         case "screen.snapshot":
             guard UIApplication.shared.applicationState == .active,
                   let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })

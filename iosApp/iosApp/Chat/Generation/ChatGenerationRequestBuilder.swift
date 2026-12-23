@@ -829,7 +829,7 @@ extension ChatViewModel {
             var recipeSearchInfo: [String: String] = [:]
             if let dynamicCatalog,
                !dynamicCatalog.recipeTools.isEmpty {
-                toolDeclarations.append(contentsOf: dynamicCatalog.recipeDeclarations())
+                toolDeclarations.append(contentsOf: dynamicCatalog.recipeDeclarations(available: Set(toolDeclarations.map(\.name))))
                 recipeSearchInfo = dynamicCatalog.searchInfoByName
             }
             // The shared bridge automatically makes declared soul updates resident.
@@ -1396,7 +1396,8 @@ final class ChatStaticToolDeclarationCache {
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSSkillToolCatalog.toolNames).sorted()))
         tools.append(ToolKt.createSoulImportToolDeclaration())
         tools.append(contentsOf: AgentSoulToolDeclarationsKt.createAgentSoulToolDeclarations())
-        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSRecipeToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: IOSRecipeToolCatalog.toolNames.subtracting(IOSScriptManifest.managementNames).sorted()))
+        tools.append(contentsOf: IOSScriptManifest.declarations)
         tools.append(contentsOf: IOSPluginToolCatalog.declarations)
         return tools
     }()

@@ -471,3 +471,26 @@ enum IOSAppIntentError: LocalizedError, Equatable {
         }
     }
 }
+
+struct IOSSignalWakeEventIntent: AppIntent {
+    static let title = LocalizedStringResource("向 Amber 报告事件", table: "AppIntents")
+    static let description = IntentDescription("触发等待同名事件的 Amber 任务，可附带事件资料。")
+    static let supportedModes: IntentModes = .background
+
+    @Parameter(title: "事件名") var event: String
+    @Parameter(title: "事件资料") var content: String?
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("向 Amber 报告事件 \(\.$event)") { \.$content }
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        .result(value: await report(to: .shared).summary)
+    }
+
+    @MainActor
+    func report(to scheduler: IOSWakeScheduler) async -> IOSWakeExecutionReport {
+        await scheduler.runDueTasks(event: event, content: content)
+    }
+}

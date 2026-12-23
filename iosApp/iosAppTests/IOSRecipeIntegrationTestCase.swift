@@ -385,7 +385,7 @@ class IOSRecipeIntegrationTestCase: XCTestCase {
             .union(IOSAgentTerminalToolCatalog.supportedToolNames)
             .union(IOSWebMountToolCatalog.supportedToolNames)
             .union(IOSSkillToolCatalog.toolNames)
-            .union(IOSRecipeToolCatalog.toolNames)
+            .union(IOSRecipeToolCatalog.toolNames.subtracting(IOSScriptManifest.managementNames))
             .union(IOSPluginToolCatalog.toolNames)
             .union(IOSMcpManagementToolCatalog.toolNames)
             .union([
@@ -396,7 +396,7 @@ class IOSRecipeIntegrationTestCase: XCTestCase {
                 "exec", "wait", "tools_list", "subagent_report",
                 "permissions_status", "file_read_selected",
             ])
-        return ToolKt.iosToolDeclarations(names: Array(names).sorted())
+        return ToolKt.iosToolDeclarations(names: Array(names).sorted()) + IOSScriptManifest.declarations
     }
 
     func jsonData(_ dict: [String: Any]) throws -> Data {

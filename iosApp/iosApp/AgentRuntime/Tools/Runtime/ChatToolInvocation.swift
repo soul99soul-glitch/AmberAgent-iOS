@@ -278,6 +278,8 @@ struct IOSRecipeExecutionState {
     var stepOutputs: [String: String]
     var completedSteps: [String]
     var nextStepIndex: Int
+    var skipped: [String] = []
+    var errors: [String: String] = [:]
     var candidateTest: IOSPluginTestContext? = nil
 
     func checkpoint() -> IOSRecipeExecutionCheckpoint {

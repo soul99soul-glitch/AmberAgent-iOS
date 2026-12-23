@@ -688,6 +688,18 @@ struct IOSLocalDevicePermissionsTabView: View {
                     )
                     localRowDivider
                     permissionToggle(
+                        title: "小应用数据",
+                        subtitle: "允许已配对设备按需查询和更新数据",
+                        isOn: Binding(get: { store.deviceToolConsent.miniApps }, set: { store.deviceToolConsent.miniApps = $0 })
+                    )
+                    localRowDivider
+                    permissionToggle(
+                        title: "命名积木",
+                        subtitle: "仅运行单独允许跨端调用的积木",
+                        isOn: Binding(get: { store.deviceToolConsent.blocks }, set: { store.deviceToolConsent.blocks = $0 })
+                    )
+                    localRowDivider
+                    permissionToggle(
                         title: "剪贴板",
                         subtitle: "仅在应用处于前台时响应剪贴板读取或写入",
                         isOn: Binding(

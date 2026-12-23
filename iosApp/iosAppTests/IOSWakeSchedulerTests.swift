@@ -83,7 +83,10 @@ final class IOSWakeSchedulerTests: XCTestCase {
         })
         let unrelated = await scheduler.runDueTasks(event: "another-event", content: "忽略")
         XCTAssertEqual(unrelated.startedCount, 0)
-        let report = await scheduler.runDueTasks(event: "research-ready", content: "第一份资料")
+        let intent = IOSSignalWakeEventIntent()
+        intent.event = "research-ready"
+        intent.content = "第一份资料"
+        let report = await intent.report(to: scheduler)
         XCTAssertEqual(report.deferredCount, 1)
         _ = await scheduler.runDueTasks(event: "research-ready", content: "后续重复通知")
         let restored = IOSWakeTaskStore(fileURL: url)

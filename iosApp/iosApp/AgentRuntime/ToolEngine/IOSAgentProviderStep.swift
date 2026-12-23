@@ -634,86 +634,62 @@ struct IOSAgentProviderStep: Sendable {
         final class BlockingBox: @unchecked Sendable {
             private let lock = NSLock()
             private var continuation: CheckedContinuation<MessageChunk, Error>?
-            private var resumed = false
+            private var task: Task<Void, Never>?
             private var cancelled = false
 
-            func install(_ continuation: CheckedContinuation<MessageChunk, Error>) -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if cancelled || resumed { return false }
-                self.continuation = continuation
-                return true
+            // Install the waiter before starting the provider. A synchronous
+            // provider can otherwise finish before there's anyone to resume.
+            func start(_ waiter: CheckedContinuation<MessageChunk, Error>, operation: () -> Task<Void, Never>) {
+                let started = lock.withLock {
+                    guard !cancelled else { return false }
+                    continuation = waiter
+                    task = operation()
+                    return true
+                }
+                if !started { waiter.resume(throwing: CancellationError()) }
             }
 
-            func resume(returning chunk: MessageChunk) {
-                let target: CheckedContinuation<MessageChunk, Error>?
-                lock.lock()
-                if !resumed {
-                    resumed = true
-                    target = continuation
-                    continuation = nil
-                } else {
-                    target = nil
+            func finish(_ result: sending Result<MessageChunk, Error>) {
+                let waiter = lock.withLock {
+                    defer { continuation = nil; task = nil }
+                    return continuation
                 }
-                lock.unlock()
-                target?.resume(returning: chunk)
-            }
-
-            func resume(throwing error: Error) {
-                let target: CheckedContinuation<MessageChunk, Error>?
-                lock.lock()
-                if !resumed {
-                    resumed = true
-                    target = continuation
-                    continuation = nil
-                } else {
-                    target = nil
-                }
-                lock.unlock()
-                target?.resume(throwing: error)
+                waiter?.resume(with: result)
             }
 
             func cancel() {
-                let target: CheckedContinuation<MessageChunk, Error>?
-                lock.lock()
-                cancelled = true
-                if !resumed {
-                    resumed = true
-                    target = continuation
-                    continuation = nil
-                } else {
-                    target = nil
+                let (waiter, worker) = lock.withLock {
+                    cancelled = true
+                    defer { continuation = nil; task = nil }
+                    return (continuation, task)
                 }
-                lock.unlock()
-                target?.resume(throwing: CancellationError())
+                waiter?.resume(throwing: CancellationError())
+                worker?.cancel()
             }
         }
         let box = BlockingBox()
         let boxedSetting = UncheckedProviderSettingBox(providerSetting)
         let boxedMessages = UncheckedUIMessageBox(messages)
         let boxedParams = UncheckedTextGenerationParamsBox(params)
-        let innerTask = Task {
-            do {
-                let chunk = try await provider.generateText(
-                    providerSetting: boxedSetting.value,
-                    messages: boxedMessages.value,
-                    params: boxedParams.value
-                )
-                box.resume(returning: chunk)
-            } catch {
-                box.resume(throwing: error)
-            }
-        }
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<MessageChunk, Error>) in
-                guard box.install(continuation), !Task.isCancelled else {
-                    innerTask.cancel()
-                    box.cancel()
-                    return
+            try await withCheckedThrowingContinuation { continuation in
+                box.start(continuation) {
+                    Task {
+                        do {
+                            try Task.checkCancellation()
+                            let chunk = try await provider.generateText(
+                                providerSetting: boxedSetting.value,
+                                messages: boxedMessages.value,
+                                params: boxedParams.value
+                            )
+                            box.finish(.success(chunk))
+                        } catch {
+                            box.finish(.failure(error))
+                        }
+                    }
                 }
             }
         } onCancel: {
-            innerTask.cancel()
             box.cancel()
         }
     }

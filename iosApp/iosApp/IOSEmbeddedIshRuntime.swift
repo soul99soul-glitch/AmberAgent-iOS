@@ -171,6 +171,7 @@ actor IOSEmbeddedIshRuntime {
         command: String,
         workingDirectory: String = IOSPOSIXWorkingDirectory.embeddedDefault,
         timeoutSeconds: TimeInterval = 60,
+        callbackTools: IOSJsSandboxTools? = nil,
         onOutput: (@Sendable (IOSEmbeddedIshOutputChunk) -> Void)? = nil
     ) async -> IOSEmbeddedIshCommandResult {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -205,6 +206,7 @@ actor IOSEmbeddedIshRuntime {
             command: trimmed,
             workingDirectory: normalizedWorkingDirectory,
             timeoutSeconds: timeoutSeconds,
+            callbackTools: callbackTools,
             onOutput: onOutput
         )
         #else
@@ -332,6 +334,7 @@ actor IOSEmbeddedIshRuntime {
         command: String,
         workingDirectory: String,
         timeoutSeconds: TimeInterval,
+        callbackTools: IOSJsSandboxTools?,
         onOutput: (@Sendable (IOSEmbeddedIshOutputChunk) -> Void)?
     ) async -> IOSEmbeddedIshCommandResult {
         do {
@@ -343,23 +346,28 @@ actor IOSEmbeddedIshRuntime {
             let defaultVM = try resolvedDefaultVM()
             try await prepareWorkspaceIfNeeded(chrootPath: defaultVM.guestPath)
             try Task.checkCancellation()
+            let bridge = try callbackTools.map(IOSIshToolBridge.init(tools:))
+            defer { bridge?.close() }
+            let environment = try await bridge?.start()
+            try Task.checkCancellation()
             let session = try IshInstance.shared.spawn(
                 IshSpawnOptions(
                     argv: [
                         "/bin/sh",
                         "-lc",
                         IOSPOSIXWorkingDirectory.embeddedCommand(
-                            command,
+                            bridge == nil ? command : IOSIshToolBridge.helper + command,
                             workingDirectory: workingDirectory
                         ),
                     ],
                     cwd: workingDirectory,
+                    env: environment,
                     chrootPath: defaultVM.guestPath
                 )
             )
             let context = Self.sessionContext(session)
             let effectiveTimeout = max(1, timeoutSeconds)
-            return await withTaskCancellationHandler {
+            let result = await withTaskCancellationHandler {
                 await Task.detached(priority: .userInitiated) {
                     Self.readSessionEvents(
                         hooks: context.hooks,
@@ -368,8 +376,15 @@ actor IOSEmbeddedIshRuntime {
                     )
                 }.value
             } onCancel: {
+                bridge?.close()
                 context.lifecycle.terminate()
             }
+            guard let token = environment?["AMBER_TOOL_TOKEN"] else { return result }
+            return IOSEmbeddedIshCommandResult(exitCode: result.exitCode,
+                stdout: result.stdout.replacingOccurrences(of: token, with: "[redacted]"),
+                stderr: result.stderr.replacingOccurrences(of: token, with: "[redacted]"),
+                timedOut: result.timedOut, error: result.error?.replacingOccurrences(of: token, with: "[redacted]"),
+                cancelled: result.cancelled, stdoutTruncated: result.stdoutTruncated, stderrTruncated: result.stderrTruncated)
         } catch is CancellationError {
             return IOSEmbeddedIshCommandResult(
                 exitCode: nil,

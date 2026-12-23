@@ -1232,12 +1232,11 @@ enum CrossDeviceCapabilityDisplay {
             return "定时任务"
         case "android_virtual_screen_run":
             return "控制虚拟屏"
-        case "device_status":
-            return "设备状态"
-        case "device_wake":
-            return "远程唤醒"
-        case "device_clipboard_read", "device_clipboard_write":
-            return "剪贴板"
+        case "block_run": return "命名积木"
+        case "miniapp_list", "miniapp_read", "miniapp_data_write": return "小应用数据"
+        case "device_status": return "设备状态"
+        case "device_wake": return "远程唤醒"
+        case "device_clipboard_read", "device_clipboard_write": return "剪贴板"
         case "device_media_latest", "device_media_search", "device_media_read":
             return "相册预览"
         case "local_calendar_list":

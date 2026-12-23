@@ -36,6 +36,7 @@ actor PeerDirectExecutionArbiter {
     static let rateLimitWindowMs: Int64 = 60_000
 
     static let iosCallableTools: Set<String> = [
+        "block_run", "miniapp_list", "miniapp_read", "miniapp_data_write",
         "device_status",
         "device_clipboard_read",
         "device_clipboard_write",

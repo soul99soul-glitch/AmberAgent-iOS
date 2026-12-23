@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import UIKit
 
 enum IOSEmbeddedIshToolCatalog {
     #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
@@ -58,7 +59,8 @@ enum IOSEmbeddedIshExecuteExecutor {
             let result = await IOSEmbeddedIshRuntime.shared.run(
                 command: command,
                 workingDirectory: request.workingDirectory,
-                timeoutSeconds: request.timeoutSeconds
+                timeoutSeconds: request.timeoutSeconds,
+                callbackTools: UIApplication.shared.applicationState == .active ? IOSBlockCall.current.tools : nil
             )
             let status = executionStatus(result: result, taskCancelled: Task.isCancelled)
             let exitCodeValue: Any = result.exitCode.map { $0 as Any } ?? NSNull()

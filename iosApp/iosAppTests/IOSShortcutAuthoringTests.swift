@@ -5,6 +5,7 @@ import XCTest
 final class IOSShortcutAuthoringTests: XCTestCase {
     func testRegistryUsesRealAmberIntentTypeNamesAndParameterNames() {
         let types: [Any.Type] = [
+            IOSSignalWakeEventIntent.self,
             IOSStartVoiceCallIntent.self,
             IOSAskAmberIntent.self,
             IOSSendImageToAmberIntent.self,
@@ -37,6 +38,14 @@ final class IOSShortcutAuthoringTests: XCTestCase {
         _ = \IOSAddAmberTodoIntent.title
         _ = \IOSAddAmberTodoIntent.dueDate
         _ = \IOSOpenAmberTabIntent.page
+    }
+
+    func testComposeWakeEventRequiresNameAndAcceptsOptionalPayload() async throws {
+        let action = String(describing: IOSSignalWakeEventIntent.self)
+        let plan = try await compose(actions: [["action": action, "parameters": ["event": "office", "content": "arrived"]]])
+        XCTAssertEqual(plan["ok"] as? Bool, true)
+        let missing = try await compose(actions: [["action": action, "parameters": ["content": "arrived"]]])
+        XCTAssertEqual(missing["ok"] as? Bool, false)
     }
 
     func testComposeDoesNotClaimThatTheShortcutWasInstalledOrVerified() async throws {

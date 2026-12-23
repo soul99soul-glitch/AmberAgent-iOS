@@ -293,6 +293,10 @@ final class ChatDynamicToolLifecycle {
                 ))
             }
             switch descriptor.implementation {
+            case .script(let script):
+                let output = await script.execute(input: pending.toolCall.input, tools: IOSBlockCall.current.tools,
+                    jsEnabled: runtime.effectiveExecJavaScriptEnabled, engine: runtime.jsSandboxEngine)
+                return .completed(runtime.messagesByFinishingToolCall(pending.toolCall, outputText: output, in: pending.baseMessages))
             case .recipe:
                 return await runtime.recipeExecution.executeRecipeToolCall(
                     pending,

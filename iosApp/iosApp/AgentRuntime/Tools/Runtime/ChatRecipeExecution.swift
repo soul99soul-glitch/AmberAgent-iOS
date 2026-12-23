@@ -135,7 +135,7 @@ final class ChatRecipeExecution {
             catalogRevision: snapshot?.revision,
             manifest: recipeManifest,
             plan: plan,
-            inputs: inputs,
+            inputs: plan.inputs,
             stepOutputs: [:],
             completedSteps: [],
             nextStepIndex: 0
@@ -189,6 +189,14 @@ final class ChatRecipeExecution {
             // card can show what the step will actually call with.
             let argsJSON: String
             do {
+                try Task.checkCancellation()
+                if let condition = step.when,
+                   try !IOSRecipeBindings(inputs: state.inputs, steps: state.stepOutputs).matches(condition) {
+                    state.skipped.append(step.id)
+                    state.stepOutputs[step.id] = "null"
+                    state.nextStepIndex += 1
+                    continue
+                }
                 argsJSON = try runner.resolveArguments(
                     step: step,
                     inputs: state.inputs,
@@ -288,7 +296,7 @@ final class ChatRecipeExecution {
                 ))
             }
 
-            if !skipGate {
+            if !skipGate && IOSBlockCall.current.tools == nil {
                 let gateDecision: RecipeStepGate
                 let baseGate = await recipeStepGate(
                     tool: step.tool,
@@ -404,6 +412,10 @@ final class ChatRecipeExecution {
                 state.stepOutputs[step.id] = output
                 state.completedSteps.append(step.id)
                 state.nextStepIndex += 1
+            } catch let error as IOSRecipeOrdinaryFailure where step.continueOnError && !Task.isCancelled {
+                state.errors[step.id] = error.message
+                state.stepOutputs[step.id] = "null"
+                state.nextStepIndex += 1
             } catch let error as IOSRecipePrimitiveOutcomeUnknownError {
                 await recordRecipeLevelFinished(
                     recipeName: state.recipeName,
@@ -422,7 +434,7 @@ final class ChatRecipeExecution {
                     "may_have_applied": true,
                     "failed_step": step.id,
                     "completed_steps": state.completedSteps,
-                    "reason": "Recipe 中的 WebMount 操作已发出，但无法确认是否生效；后续步骤已停止。",
+                    "reason": "Recipe 中的操作已发出，但无法确认是否生效；后续步骤已停止。",
                     "step_output": error.outputText
                 ])
                 return .outcomeUnknown(finishRecipeCall(
@@ -492,7 +504,7 @@ final class ChatRecipeExecution {
                 errorCode: nil,
                 runId: context.runId
             )
-            let resultText = recipeResultJSON(outputs: outputs, completedSteps: state.completedSteps)
+            let resultText = Self.resultJSON(outputs: outputs, completedSteps: state.completedSteps, skipped: state.skipped, errors: state.errors)
             return .completed(finishRecipeCall(state: state, context: context, outputText: resultText))
         } catch let error as IOSRecipeRunError {
             await recordRecipeLevelFinished(
@@ -692,15 +704,28 @@ final class ChatRecipeExecution {
         bridge: IosToolExposureBridge?,
         searchStepApproved: Bool = false
     ) -> IOSRecipeRunner {
-        IOSRecipeRunner(
+        let scope = IOSBlockCall.current
+        let names = scope.tools.map { Set($0.availableToolNames) }
+        return IOSRecipeRunner(
             manifest: manifest,
             artifactId: context.toolCall.toolName,
-            catalog: IOSDynamicToolRegistry.primitiveCatalogEntry,
+            catalog: { name in
+                guard names?.contains(name) != false else { return nil }
+                if let entry = scope.snapshot?.entry(for: name) { return entry }
+                if names != nil {
+                    return .init(exists: true, minVersion: nil, effectClass: IOSToolEffectClassMapping.forToolName(name, input: "{}"))
+                }
+                return IOSRecipePrimitiveCatalog.catalogEntry(for: name)
+            },
             executePrimitive: { [weak self] tool, argsJSON in
                 guard let self else {
                     throw IOSRecipeRunError.stepFailed(
                         stepId: "", tool: tool, message: "Chat runtime is unavailable."
                     )
+                }
+                if let tools = scope.tools {
+                    guard let result = await tools.hostCall(tool, argsJSON) else { return IOSBlockCall.failure("unavailable") }
+                    return result
                 }
                 switch await self.executeRecipePrimitiveStep(
                     tool: tool,
@@ -723,7 +748,7 @@ final class ChatRecipeExecution {
                     throw IOSRecipePrimitiveOutcomeUnknownError(outputText: outputText)
                 }
             },
-            ledger: runtime.ledger,
+            ledger: scope.tools == nil ? runtime.ledger : nil,
             runId: context.runId
         )
     }
@@ -847,7 +872,7 @@ final class ChatRecipeExecution {
                 params: context.params,
                 runId: context.runId,
                 conversationId: context.conversationId,
-                nestedTools: nil,
+                nestedTools: IOSBlockCall.current.tools,
                 toolExposureBridge: bridge
             ))
         case .recipeImport, .unsupported:
@@ -1160,9 +1185,9 @@ final class ChatRecipeExecution {
         recipeName.hasPrefix("plugin__") ? recipeName : "recipe__\(recipeName)"
     }
 
-    func recipeResultJSON(
+    static func resultJSON(
         outputs: [String: IOSRecipeJSONValue],
-        completedSteps: [String]
+        completedSteps: [String], skipped: [String] = [], errors: [String: String] = [:]
     ) -> String {
         let outputsObject: Any
         do {
@@ -1172,6 +1197,10 @@ final class ChatRecipeExecution {
             outputsObject = try JSONSerialization.jsonObject(with: data)
         } catch {
             outputsObject = [:]
+        }
+        if !skipped.isEmpty || !errors.isEmpty {
+            return IOSWorkspaceStore.json(["ok": true, "status": errors.isEmpty ? "completed" : "partial",
+                "steps": completedSteps, "skipped": skipped, "errors": errors, "outputs": outputsObject])
         }
         return IOSWorkspaceStore.json([
             "ok": true,

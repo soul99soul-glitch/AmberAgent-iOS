@@ -2,36 +2,8 @@ import Foundation
 
 // MARK: - IOSRecipeRunner
 //
-// Sequential declarative recipe executor (§10.3). Pure composition of App-
-// shipped primitives — no loops, no recursion, no dynamic code, no
-// recipe-calling-recipe (the validator rejects all of those).
-//
-// Execution semantics (§10.3.1-7):
-// 1. At call time the runner resolves an IMMUTABLE execution plan from the
-//    manifest version, the call's inputs and the current primitive catalog
-//    (`resolvePlan`), then validates ToolIds, input types and bindings
-//    (§10.3.1-2). The plan pins the manifest version for this call (in-flight
-//    pinning, §13.3 — a later promotion cannot retarget this execution).
-// 2. Steps run strictly in order. Every step is written to the ledger through
-//    the injected `IOSAgentRunLedgering` (real interface): Started before the
-//    primitive runs, Finished after — a failed Started write fails the step
-//    closed without reaching the primitive (W1 "先记账，后动手").
-// 3. Arguments are resolved per step: literal values pass through; bindings
-//    resolve against call inputs or the raw JSON output of EARLIER steps
-//    (the validator guarantees no self/later references).
-// 4. Each step runs under its timeout (default `IOSRecipeLimits
-//    .defaultStepTimeoutSeconds`, cap enforced by the validator); the timeout
-//    task cancels the primitive task on expiry.
-// 5. A step failure stops the run: the outcome reports the failed step, a
-//    structured error and the list of completed steps (§10.3.6). There is no
-//    automatic compensation of irreversible external side effects.
-// 6. The recipe's overall effect class is the conservative upper bound of all
-//    steps' effect classes (§10.3.7, invariant 10) — carried on the plan so a
-//    mutation step can never be exempted by the recipe layer (invariant 11;
-//    real approval wiring belongs to a later wave).
-//
-// Primitive execution is injected: `(toolId, argsJSON) async throws -> String`.
-// Production wiring (through the existing dispatcher) arrives in a later wave.
+// Immutable plans run sequentially under the caller's executor, timeout and
+// ledger. Only a confirmed ordinary failure can opt into continuing.
 
 // MARK: - Plan
 
@@ -44,6 +16,8 @@ struct IOSRecipePlanStep: Equatable, Sendable {
     let toolVersion: String?
     let arguments: [String: IOSRecipeValue]
     let timeoutSeconds: Int
+    let when: IOSRecipeJSONValue?
+    let continueOnError: Bool
     let effectClass: IOSToolEffectClass
 }
 
@@ -53,6 +27,7 @@ struct IOSRecipeExecutionPlan: Equatable, Sendable {
     let recipeName: String
     let recipeVersion: String
     let steps: [IOSRecipePlanStep]
+    let inputs: [String: IOSRecipeJSONValue]
     let outputs: [String: IOSRecipeBinding]
     /// Conservative upper bound of all steps (I-10, §10.3.7).
     let permissionEnvelope: IOSToolEffectClass
@@ -78,7 +53,13 @@ struct IOSRecipePrimitiveOutcomeUnknownError: Error, Sendable {
     let outputText: String
 }
 
+struct IOSRecipeOrdinaryFailure: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 enum IOSRecipeRunOutcome: Equatable {
+    case partial(outputs: [String: IOSRecipeJSONValue], completedSteps: [String], skipped: [String], errors: [String: String])
     /// All steps completed and every output binding resolved.
     case succeeded(outputs: [String: IOSRecipeJSONValue], completedSteps: [String])
     /// `failedStep` is nil only when the run stopped before any step executed
@@ -134,7 +115,7 @@ struct IOSRecipeRunner: Sendable {
         guard validation.isValid, let envelope = validation.permissionEnvelope else {
             throw IOSRecipeRunError.planInvalid(validation.issues)
         }
-        try validateInputs(inputs)
+        let normalized = try IOSRecipeInputType.normalized(inputs, types: manifest.inputs)
 
         let steps = manifest.steps.map { step -> IOSRecipePlanStep in
             let tool = step.tool.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -148,6 +129,7 @@ struct IOSRecipeRunner: Sendable {
                 toolVersion: entry?.minVersion,
                 arguments: step.arguments,
                 timeoutSeconds: step.timeoutSeconds ?? IOSRecipeLimits.defaultStepTimeoutSeconds,
+                when: step.when, continueOnError: step.onError == "continue",
                 effectClass: entry?.effectClass ?? .sideEffect
             )
         }
@@ -161,6 +143,7 @@ struct IOSRecipeRunner: Sendable {
             recipeName: manifest.name,
             recipeVersion: manifest.version,
             steps: steps,
+            inputs: normalized,
             outputs: outputs,
             permissionEnvelope: envelope
         )
@@ -191,14 +174,25 @@ struct IOSRecipeRunner: Sendable {
         var stepOutputs: [String: String] = [:]
         var completedSteps: [String] = []
 
+        var skipped: [String] = []
+        var errors: [String: String] = [:]
         for step in plan.steps {
             do {
+                try Task.checkCancellation()
+                if let condition = step.when, try !IOSRecipeBindings(inputs: plan.inputs, steps: stepOutputs).matches(condition) {
+                    stepOutputs[step.id] = "null"
+                    skipped.append(step.id)
+                    continue
+                }
                 let output = try await runStep(
                     plan: plan, step: step, executionId: executionId,
-                    inputs: inputs, stepOutputs: stepOutputs
+                    inputs: plan.inputs, stepOutputs: stepOutputs
                 )
                 stepOutputs[step.id] = output
                 completedSteps.append(step.id)
+            } catch let error as IOSRecipeOrdinaryFailure where step.continueOnError && !Task.isCancelled {
+                errors[step.id] = error.message
+                stepOutputs[step.id] = "null"
             } catch let error as IOSRecipeRunError {
                 return .failed(failedStep: step.id, error: error, completedSteps: completedSteps)
             } catch {
@@ -210,7 +204,11 @@ struct IOSRecipeRunner: Sendable {
         }
 
         do {
+            try Task.checkCancellation()
             let outputs = try resolveOutputs(plan: plan, stepOutputs: stepOutputs)
+            if !errors.isEmpty || !skipped.isEmpty {
+                return .partial(outputs: outputs, completedSteps: completedSteps, skipped: skipped, errors: errors)
+            }
             return .succeeded(outputs: outputs, completedSteps: completedSteps)
         } catch let error as IOSRecipeRunError {
             return .failed(failedStep: nil, error: error, completedSteps: completedSteps)
@@ -233,6 +231,11 @@ struct IOSRecipeRunner: Sendable {
     ) throws -> String {
         var resolvedArguments: [String: IOSRecipeJSONValue] = [:]
         for (key, value) in step.arguments {
+            if manifest.isV2 {
+                do { resolvedArguments[key] = try IOSRecipeBindings(inputs: inputs, steps: stepOutputs).resolve(value.json) }
+                catch { throw IOSRecipeRunError.argumentBinding(stepId: step.id, key: key, reason: error.localizedDescription) }
+                continue
+            }
             switch value {
             case .literal(let literal):
                 resolvedArguments[key] = literal
@@ -312,7 +315,11 @@ struct IOSRecipeRunner: Sendable {
 
         let output: String
         do {
-            output = try await executeStepWithTimeout(step, argsJSON: argsJSON)
+            try Task.checkCancellation()
+            let text = try await executeStepWithTimeout(step, argsJSON: argsJSON)
+            try Task.checkCancellation()
+            try IOSBlockCall.checkResult(text)
+            output = text
         } catch let error as IOSRecipePrimitiveOutcomeUnknownError {
             let didFinish = await recordOutcomeUnknown(
                 toolCallId: toolCallId
@@ -336,6 +343,7 @@ struct IOSRecipeRunner: Sendable {
                 outcome: "failed", outcomeKind: "error", errorCode: "step_failed",
             )
             guard didFinish else { throw IOSRecipeToolTerminalPersistenceError() }
+            if let ordinary = error as? IOSRecipeOrdinaryFailure, step.continueOnError { throw ordinary }
             throw runError
         }
         if let ledger {
@@ -364,6 +372,10 @@ struct IOSRecipeRunner: Sendable {
         plan: IOSRecipeExecutionPlan,
         stepOutputs: [String: String]
     ) throws -> [String: IOSRecipeJSONValue] {
+        if manifest.isV2 {
+            let bindings = IOSRecipeBindings(inputs: plan.inputs, steps: stepOutputs)
+            return try manifest.outputs.mapValues { try bindings.resolve($0.json) }
+        }
         var outputs: [String: IOSRecipeJSONValue] = [:]
         for (name, binding) in plan.outputs.sorted(by: { $0.key < $1.key }) {
             guard case .stepOutput(let stepId, let field) = binding.source else { continue }
@@ -419,27 +431,6 @@ struct IOSRecipeRunner: Sendable {
     }
 
     // MARK: Private
-
-    private func validateInputs(_ inputs: [String: IOSRecipeJSONValue]) throws {
-        for (name, type) in manifest.inputs.sorted(by: { $0.key < $1.key }) {
-            guard let value = inputs[name] else {
-                throw IOSRecipeRunError.inputInvalid(message: "缺少声明输入「\(name)」。")
-            }
-            let matches: Bool
-            switch type {
-            case .string: matches = if case .string = value { true } else { false }
-            case .number: matches = if case .number = value { true } else { false }
-            case .boolean: matches = if case .bool = value { true } else { false }
-            }
-            guard matches else {
-                throw IOSRecipeRunError.inputInvalid(message: "输入「\(name)」类型必须是 \(type.rawValue)。")
-            }
-        }
-        let undeclared = Set(inputs.keys).subtracting(manifest.inputs.keys).sorted()
-        if !undeclared.isEmpty {
-            throw IOSRecipeRunError.inputInvalid(message: "未声明的输入：\(undeclared.joined(separator: ", "))。")
-        }
-    }
 
     private func resolve(
         _ binding: IOSRecipeBinding,

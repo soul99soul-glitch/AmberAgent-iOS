@@ -258,7 +258,8 @@ enum IOSToolApprovalPolicyResolver {
             // 日历/提醒/闹钟/健身计划列表与健康摘要读取属于只读/日常数据读取。
             return .l1RoutineLocalWrite
         }
-        if toolName == "plugin_import"
+        if toolName == "script_write" || toolName == "script_delete"
+            || toolName == "plugin_import"
             || toolName == "recipe_import"
             || toolName == "skill_import"
             || toolName == "phone_add_app"

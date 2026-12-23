@@ -229,7 +229,7 @@ final class ChatPluginExecution {
                 descriptor: descriptor, argumentsJSON: argumentsJSON, context: context, bridge: nil,
                 isUserInitiated: false, isCandidateTest: false, allowHistory: allowWorkerHistory
             ))
-        case .javascript, .command:
+        case .script, .javascript, .command:
             return .denied("脚本和本地命令插件不在后台白名单中。")
         case .remote:
             let output = await executePinnedPlugin(
@@ -288,8 +288,10 @@ final class ChatPluginExecution {
             )
             let outcome = await runner.run(inputs: inputs)
             switch outcome {
+            case .partial(let outputs, let steps, let skipped, let errors):
+                return .filled(ChatRecipeExecution.resultJSON(outputs: outputs, completedSteps: steps, skipped: skipped, errors: errors))
             case .succeeded(let outputs, let completedSteps):
-                let output = runtime.recipeExecution.recipeResultJSON(outputs: outputs, completedSteps: completedSteps)
+                let output = ChatRecipeExecution.resultJSON(outputs: outputs, completedSteps: completedSteps)
                 return .filled(output)
             case .failed:
                 let output = runner.structuredErrorJSON(for: outcome)
@@ -378,7 +380,7 @@ final class ChatPluginExecution {
         allowHistory: Bool = true
     ) async -> String {
         switch descriptor.implementation {
-        case .recipe:
+        case .recipe, .script:
             return ChatToolOutputFormatter.toolFailureJSON(
                 toolName: descriptor.toolId,
                 reason: "Recipe 插件处理器进入了错误的执行路径。",
@@ -392,6 +394,7 @@ final class ChatPluginExecution {
                     status: "failed"
                 )
             }
+            let scoped = IOSBlockCall.current.tools
             let hostCallState = IOSPluginHostCallState()
             let toolDescriptions = Dictionary(uniqueKeysWithValues: hostTools.map { ($0, "插件声明的主机工具") })
             let tools = IOSJsSandboxTools(
@@ -420,6 +423,20 @@ final class ChatPluginExecution {
                         return nil
                     }
                     hostCallState.markStarted()
+                    if let scoped {
+                        guard let response = await scoped.hostCall(tool, argsJSON) else {
+                            hostCallState.fail("主机工具不可用。")
+                            return nil
+                        }
+                        do {
+                            try IOSBlockCall.checkResult(response)
+                            output = response
+                            return response
+                        } catch {
+                            hostCallState.fail(error.localizedDescription, mayHaveApplied: error is IOSRecipePrimitiveOutcomeUnknownError)
+                            return nil
+                        }
+                    }
                     switch await runtime.recipeExecution.executeRecipePrimitiveStep(
                         tool: tool,
                         argsJSON: argsJSON,
@@ -616,6 +633,8 @@ final class ChatPluginExecution {
                 source = "mcp"
             } else if IOSDynamicToolRegistry.isPluginToolName(tool.name) {
                 source = "plugin"
+            } else if tool.name.hasPrefix("script__") {
+                source = "script"
             } else if IOSDynamicToolRegistry.isRecipeToolName(tool.name) {
                 source = "recipe"
             } else {
@@ -801,7 +820,7 @@ final class ChatPluginExecution {
         switch descriptor.implementation {
         case .recipe:
             return false
-        case .command:
+        case .command, .script:
             return true
         case .remote:
             return descriptor.effectClassRawValue == IOSToolEffectClass.sideEffect.rawValue
@@ -1023,6 +1042,7 @@ final class ChatPluginExecution {
 
     private func descriptorInputTypes(_ descriptor: IOSDynamicRecipeToolDescriptor) -> [String: IOSRecipeInputType] {
         switch descriptor.implementation {
+        case .script(let script): script.inputs ?? [:]
         case .recipe(let manifest): manifest.inputs
         case .javascript, .remote, .command:
             (try? JSONDecoder().decode(
@@ -1034,7 +1054,7 @@ final class ChatPluginExecution {
 
     private func pluginInvocationCapabilities(_ descriptor: IOSDynamicRecipeToolDescriptor) -> [String] {
         switch descriptor.implementation {
-        case .recipe: []
+        case .script, .recipe: []
         case .javascript(_, let hostTools):
             hostTools.sorted() + (descriptor.capabilityBroker?.capabilities.networkDomains ?? []).map { "网络读写：\($0)" }
         case .command(let source): [source.manifest.runtime.permissionSummary, "入口：\(source.manifest.entry)"]
@@ -1048,6 +1068,7 @@ final class ChatPluginExecution {
 
     private func pluginHandlerTitle(_ implementation: IOSPluginToolImplementation) -> String {
         switch implementation {
+        case .script: "Script"
         case .recipe: "Recipe"
         case .javascript: "受限 JavaScript"
         case .command(let source): source.manifest.runtime.title

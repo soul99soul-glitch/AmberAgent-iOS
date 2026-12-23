@@ -359,7 +359,7 @@ final class ChatToolRuntime {
                 baseDirectory: resolvedRecipeBaseDirectory,
                 fileManager: .default
             ),
-            catalog: IOSDynamicToolRegistry.primitiveCatalogEntry,
+            catalog: { resolvedRecipeRegistry.currentSnapshot?.entry(for: $0) ?? IOSRecipePrimitiveCatalog.catalogEntry(for: $0) },
             refreshRegistry: {
                 await resolvedRecipeRegistry.refresh()
             }
@@ -788,6 +788,26 @@ final class ChatToolRuntime {
         nestedToolRunner: IosExecNestedToolRunner?,
         recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?
     ) async -> ChatToolRuntimeResult {
+        do {
+            let scope = try IOSBlockCall.scope(name: context.toolCall.toolName, bridge: toolExposureBridge,
+                                               runner: nestedToolRunner, snapshot: recipeCatalogSnapshot)
+            return await IOSBlockCall.$current.withValue(scope) {
+                await dispatchScopedToolCall(pendingToolCall, context: context, toolExposureBridge: toolExposureBridge,
+                                             nestedToolRunner: nestedToolRunner, recipeCatalogSnapshot: scope.snapshot)
+            }
+        } catch {
+            return .completed(messagesByFinishingToolCall(context.toolCall,
+                outputText: IOSBlockCall.failure(error.localizedDescription), in: context.baseMessages))
+        }
+    }
+
+    private func dispatchScopedToolCall(
+        _ pendingToolCall: ChatPendingToolCall,
+        context: ChatPendingToolApproval,
+        toolExposureBridge: IosToolExposureBridge?,
+        nestedToolRunner: IosExecNestedToolRunner?,
+        recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot?
+    ) async -> ChatToolRuntimeResult {
         switch pendingToolCall.kind {
         case .toolSearch:
             return await executeToolSearchToolCall(context, toolExposureBridge: toolExposureBridge)
@@ -1024,38 +1044,7 @@ final class ChatToolRuntime {
         in messages: [UIMessage],
         availableToolNames: Set<String>
     ) -> UIMessagePart.Tool? {
-        var advancedNames: Set<String> = Set([
-            "mcp_call", "subagent_dispatch", "model_council_run",
-            IOSSoulToolCatalog.toolName,
-            "phone_add_app",
-            // P1-c/P1-d: 线程编排工具（非常驻，tool_search 命中后与 mcp__* 同样可执行）。
-            "spawn_agent", "list_agents", "interrupt_agent",
-            "send_message", "followup_task", "wait_agent",
-        ])
-        .union(IOSAppleAgentToolCatalog.toolNames)
-        .union(AgentSoulToolCatalog.toolNames)
-        .union(BotCollaborationToolCatalog.toolNames)
-        .union(IOSMiniAppTools.names)
-        .union([IOSMessageReactionToolCatalog.toolName, IOSQuoteReply.name])
-        .union(IOSCurrentTimeToolCatalog.supportedToolNames)
-        .union([CurrentLocationTool.name])
-        .union(PersonalTodoToolCatalog.toolNames)
-        .union([LeaveNoteToolCatalog.toolName])
-        .union(IOSRelayToolCatalog.toolNames)
-        .union(IOSWakeToolCatalog.toolNames)
-        .union(IOSShortcutAuthoringToolCatalog.toolNames)
-        .union(IOSShortcutRunnerToolCatalog.toolNames)
-        .union(IOSSkillToolCatalog.toolNames)
-        .union(IOSMcpManagementToolCatalog.toolNames)
-        .union(IOSEditableTool.names)
-        .union(IOSProviderConfigToolCatalog.toolNames)
-        .union(IOSThemePackToolCatalog.toolNames)
-        // SSH profile & key CRUD（读写同一 SettingsStore：见 IOSSSHProfileTools / IOSSSHKeyTools）。
-        .union(IOSSSHProfileToolCatalog.toolNames)
-        .union(IOSSSHKeyToolCatalog.toolNames)
-        // Wave B2: recipe_import & plugin management tools（deferred 池）。
-        .union(IOSRecipeToolCatalog.toolNames)
-        .union(IOSPluginToolCatalog.toolNames)
+        var advancedNames = IOSRecipePrimitiveCatalog.advancedNames
         // P3-a: exec 仅开关开时存在执行路径；关时零痕迹——模型调用 exec 走
         // 未知名硬失败语义（与声明侧 gate 同源：settingsStore.execJavaScriptEnabled）。
         // P3-c: wait 与 exec 同开关（cell 生命周期续取，无独立设置项）。
