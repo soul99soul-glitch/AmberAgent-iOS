@@ -12,28 +12,46 @@ struct DesktopBlockFailure: LocalizedError, Equatable, Sendable {
     }
     var errorDescription: String? { message }
 
-    // Some transports report a refusal or an unconfirmed dispatch as a filled JSON
-    // result. Detect these before a script can catch one or return a success instead.
+    static func failureStatus(for code: String) -> String? {
+        switch code {
+        case "device_denied", "denied", "permission_denied", "capability_denied", "approval_denied",
+             "approval_required", "device_tool_forbidden", "cycle_detected", "depth_exceeded",
+             "egress_authorization_required", "pending_confirmation":
+            "denied"
+        case "call_cancelled", "cancelled": "cancelled"
+        case "durability_failure", "ledger_failed": "durability_failure"
+        case "pending", "device_timeout", "call_failed", "outcome_unknown", "unknown_after_action", "timeout", "timed_out":
+            "outcome_unknown"
+        default: nil
+        }
+    }
+
+    // A completed device transport can still carry a failed tool result.
     static func checkResult(_ fields: [String: DesktopRecipeJSONValue], tool: String, message: String) throws {
-        if tool == "device_call" {
-            if fields["status"] == .string("pending") { throw Self(message, kind: .unknown) }
-            if fields["status"] == .string("failed"), case .object(let error) = fields["error"] {
-                switch error["code"] {
-                case .string("device_timeout"), .string("call_failed"), .string("outcome_unknown"):
-                    throw Self(message, kind: .unknown)
-                case .string("device_denied"), .string("call_cancelled"): throw Self(message)
-                case .string("durability_failure"): throw Self(message, kind: .durability)
-                default: break
-                }
+        try checkFailure(fields, deviceCall: tool == "device_call", message: message)
+        if tool == "device_call", fields["status"] == .string("completed"), case .object(let result) = fields["result"] {
+            try checkFailure(result, deviceCall: true, message: message)
+            if result["ok"] == .bool(false) || result["isError"] == .bool(true) || result["status"] == .string("failed") {
+                throw DesktopRuntimeError.message(message)
             }
         }
-        if fields["status"] == .string("outcome_unknown") || fields["timed_out"] == .bool(true) {
-            throw Self(message, kind: .unknown)
+    }
+
+    private static func checkFailure(_ fields: [String: DesktopRecipeJSONValue], deviceCall: Bool, message: String) throws {
+        let error = fields["error"]
+        let code: DesktopRecipeJSONValue?
+        if case .object(let info) = error { code = info["code"] } else { code = error }
+        for value in [code, fields["code"], fields["status"]] {
+            guard case .string(let key) = value, deviceCall || key != "pending",
+                  let status = failureStatus(for: key) else { continue }
+            switch status {
+            case "outcome_unknown": throw Self(message, kind: .unknown)
+            case "durability_failure": throw Self(message, kind: .durability)
+            default: throw Self(message)
+            }
         }
-        if fields["status"] == .string("durability_failure") { throw Self(message, kind: .durability) }
-        if fields["denied"] == .bool(true) || fields["cancelled"] == .bool(true) ||
-            fields["status"] == .string("denied") || fields["status"] == .string("cancelled") ||
-            fields["status"] == .string("pending_confirmation") {
+        if fields["timed_out"] == .bool(true) { throw Self(message, kind: .unknown) }
+        if fields["fatal"] == .bool(true) || fields["denied"] == .bool(true) || fields["cancelled"] == .bool(true) {
             throw Self(message)
         }
     }
@@ -44,6 +62,7 @@ enum DesktopBlockStack {
         let name: String
         let hash: String?
     }
+    static let maxDepth = 4
     @TaskLocal static var frames: [Frame] = []
 
     static func hash(_ text: String) -> String {
@@ -54,7 +73,7 @@ enum DesktopBlockStack {
         guard !frames.contains(where: { $0.name == id }) else {
             throw DesktopBlockFailure("cycle_detected: \(id)")
         }
-        guard frames.count < 4 else { throw DesktopBlockFailure("depth_exceeded: \(id)") }
+        guard frames.count < maxDepth else { throw DesktopBlockFailure("depth_exceeded: \(id)") }
         return frames + [Frame(name: id, hash: hash)]
     }
 

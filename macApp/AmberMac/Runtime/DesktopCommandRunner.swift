@@ -13,18 +13,19 @@ struct DesktopCommandResult: Equatable, Sendable {
 enum DesktopCommandRunner {
     static func run(_ command: String, directory: URL, timeout: Duration = .seconds(30),
                     inputsJSON: String? = nil,
+                    loginEnvironment: DesktopLoginEnvironment = .shared,
                     gateway: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/amber-gateway"),
                     hostCall: DesktopPluginHostCall? = nil) async throws -> DesktopCommandResult {
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopRuntimeError.message("命令不能为空。")
         }
         // Resolve the user's toolchain before attaching the bridge. Do not expose credentials to login scripts.
-        let loginPath = hostCall == nil ? nil : await DesktopLoginEnvironment.path.value
+        let login = hostCall == nil ? nil : await loginEnvironment.values()
         let bridge = try hostCall.map { try DesktopShellToolBridge(gateway: gateway, hostCall: $0) }
         defer { bridge?.stop() }
         let execution = Execution(bridge: bridge)
-        let env = bridge?.environment(path: loginPath ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                                      inputsJSON: inputsJSON) ?? ProcessInfo.processInfo.environment
+        let env = bridge?.environment(login: login, inherited: loginEnvironment.inherited, inputsJSON: inputsJSON)
+            ?? loginEnvironment.inherited
         let deadline = Task {
             do { try await Task.sleep(for: timeout); execution.stop(timedOut: true) }
             catch is CancellationError { /* Command finished before deadline. */ }

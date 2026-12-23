@@ -54,9 +54,48 @@ final class DesktopBlockDeviceTests: XCTestCase {
         executor.runBlock = { _, _, _ in nil }
         let notShared = await executor.execute(call)
         XCTAssertEqual(notShared.status, "denied")
+        executor.runBlock = { _, _, _ in #"{"status":"denied","error":{"code":"permission_denied"}}"# }
+        let refused = await executor.execute(call)
+        XCTAssertEqual(refused.status, "denied")
+        XCTAssertEqual(refused.result.objectValue?["code"], .string("permission_denied"))
+        executor.runBlock = { _, _, _ in #"{"status":"failed","error":{"code":"cycle_detected"}}"# }
+        let failed = await executor.execute(call)
+        XCTAssertEqual(failed.status, "error")
+        XCTAssertEqual(failed.result.objectValue?["code"], .string("cycle_detected"))
         executor.runBlock = { _, _, _ in throw DesktopBlockFailure("local diagnostic", kind: .unknown) }
         let unknown = await executor.execute(call)
         XCTAssertEqual(unknown.result, .object(["code": .string("outcome_unknown")]))
+    }
+
+    func testCloudBlockDepthCountsRemoteAncestorsAndRejectsInvalidValues() async throws {
+        let suite = "amber.block.depth.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        consent.macRunTask = true
+        let executor = DesktopDeviceToolExecutor(consentStore: consent)
+        let args = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(
+            #"{"name":"recipe__Daily-Check","inputs":{"n":1},"depth":3}"#.utf8)) as? [String: Any])
+        XCTAssertEqual(DesktopRemoteBlockRequest(["name": "Inspect"])?.depth, 1)
+        for depth: Any in [0, 5, true, 2.5, "3", NSNull()] {
+            XCTAssertNil(DesktopRemoteBlockRequest(["name": "Inspect", "depth": depth]))
+        }
+        executor.runBlock = { _, name, _ in
+            XCTAssertEqual(name, "recipe__Daily-Check")
+            XCTAssertEqual(DesktopBlockStack.frames.count, 2)
+            try await DesktopBlockStack.withBlock(name) {
+                try await DesktopBlockStack.withBlock("script__fourth") {
+                    XCTAssertThrowsError(try DesktopBlockStack.adding("recipe__fifth", hash: nil)) {
+                        XCTAssertTrue($0.localizedDescription.contains("depth_exceeded"))
+                    }
+                }
+            }
+            return #"{"ok":true}"#
+        }
+        let result = await executor.execute(.init(callId: "depth", tool: "block_run",
+            args: args.mapValues(AnySendableValue.from(jsonObject:)), deadlineAt: Int64(Date().timeIntervalSince1970 * 1000) + 30_000))
+        XCTAssertEqual(result.status, "ok")
+        XCTAssertTrue(DesktopBlockStack.frames.isEmpty)
     }
 
     func testRevokingConsentCancelsActiveBlock() async throws {
@@ -110,7 +149,15 @@ final class DesktopBlockDeviceTests: XCTestCase {
         let owner = UUID().uuidString
         let grant = try XCTUnwrap(CrossDeviceEgressAuthorization(name: name, arguments: args, conversationId: owner,
             target: "peer", pairingDeviceId: "mac"))
-        let success = await store.executeRelayAgentTool(name: name, argumentsJSON: args, conversationId: owner, egressAuthorization: grant)
+        let ancestors = Array(repeating: DesktopBlockStack.Frame(name: "<remote>", hash: nil), count: 2)
+        let success = await DesktopBlockStack.$frames.withValue(ancestors) {
+            await store.executeRelayAgentTool(name: name, argumentsJSON: args, conversationId: owner, egressAuthorization: grant)
+        }
+        let overflow = await DesktopBlockStack.$frames.withValue(ancestors + ancestors) {
+            await store.executeRelayAgentTool(name: name, argumentsJSON: args, conversationId: owner,
+                egressAuthorization: .init(name: name, arguments: args, conversationId: owner, target: "peer", pairingDeviceId: "mac"))
+        }
+        XCTAssertTrue(overflow.contains("depth_exceeded"), overflow)
         let receipt = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: Data(success.utf8))
         XCTAssertEqual(receipt.status, "completed")
         XCTAssertEqual(receipt.result?.objectValue?["result"], .int(7))
@@ -144,6 +191,11 @@ private final class BlockDeviceProtocol: URLProtocol, @unchecked Sendable {
         case "/v2/devices/capabilities":
             response = #"[{"deviceId":"peer","deviceName":"Test","platform":"ios","protocol":"device-tool/1","appVersion":"test","tools":["block_run"],"consent":{"block_run":true},"live":true,"updatedAtMs":1}]"#
         case "/v2/devices/peer/calls":
+            let stream = request.httpBodyStream ?? InputStream(data: request.httpBody ?? Data())
+            stream.open()
+            defer { stream.close() }
+            let body = try? JSONSerialization.jsonObject(with: stream) as? [String: Any]
+            XCTAssertEqual((body?["arguments"] as? [String: Any])?["depth"] as? Int, 3)
             response = #"{"callId":"block1","status":"completed","result":{"ok":true,"result":7}}"#
         default:
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))

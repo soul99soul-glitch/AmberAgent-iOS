@@ -15,6 +15,36 @@ final class DesktopShellToolBridgeTests: XCTestCase {
         throw XCTSkip("Set AMBER_SHELL_TEST_GATEWAY to the built amber-gateway for standalone SwiftPM checks.")
     }
 
+    func testLoginProbeRetriesAndKeepsToolchainWithoutPassingBridgeSecretsToProfile() async throws {
+        let home = directory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let profile = home.appendingPathComponent(".zprofile")
+        let login = DesktopLoginEnvironment(environment: [
+            "HOME": home.path, "PATH": "/usr/bin:/bin", "AMBER_TOOL_TOKEN": "inherited",
+            "HOMEBREW_GITHUB_API_TOKEN": "private", "XDG_CONFIG_HOME": "/config"
+        ])
+        try Data("exit 1\n".utf8).write(to: profile)
+        let failed = await login.values()
+        XCTAssertNil(failed)
+        try Data(#"""
+        [[ -z "$AMBER_TOOL_TOKEN$HOMEBREW_GITHUB_API_TOKEN" ]] || exit 2
+        print 'login banner'
+        export HTTP_PROXY=http://localhost:8080 JAVA_HOME='/tools/Java Home'
+        export HOMEBREW_PREFIX=/brew HOMEBREW_GITHUB_API_TOKEN=secret AMBER_TOOL_TOKEN=profile
+        """#.utf8).write(to: profile)
+        let values = await login.values()
+        XCTAssertNil(values?["AMBER_TOOL_TOKEN"])
+        XCTAssertNil(values?["HOMEBREW_GITHUB_API_TOKEN"])
+        XCTAssertEqual(values?["HTTP_PROXY"], "http://localhost:8080")
+        try Data("exit 1\n".utf8).write(to: profile)
+        let result = try await DesktopCommandRunner.run(
+            #"print -r -- "$HTTP_PROXY|$JAVA_HOME|$HOMEBREW_PREFIX|$XDG_CONFIG_HOME|$HOMEBREW_GITHUB_API_TOKEN|$AMBER_TOOL_TOKEN""#,
+            directory: home, loginEnvironment: login, gateway: gateway()) { _, _ in "{}" }
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(result.output, "http://localhost:8080|/tools/Java Home|/brew|/config||[REDACTED]\n")
+    }
+
     func testActualCLIStdinArgumentsSocketModeAndRevocation() async throws {
         let command = #"""
         set -e
@@ -57,6 +87,24 @@ final class DesktopShellToolBridgeTests: XCTestCase {
             XCTAssertEqual(object?["ok"] as? Bool, false)
         }
         XCTAssertTrue(lines.last?.contains("ordinary") == true)
+    }
+
+    func testDeviceCallCLIExitStatusReflectsFailuresAndPendingReceipts() async throws {
+        let command = #"""
+        for state in failed denied cancelled outcome_unknown durability_failure pending error; do
+            amber-tool call device_call "{\"state\":\"$state\"}"
+            [[ $? == 1 ]] || exit 20
+        done
+        amber-tool call device_call '{}'
+        """#
+        let result = try await DesktopCommandRunner.run(command, directory: directory, gateway: gateway()) { name, input in
+            let args = try JSONDecoder().decode([String: String].self, from: Data(input.utf8))
+            guard let state = args["state"] else { return #"{"status":"completed","error":null}"# }
+            if state == "error" { return #"{"error":{"code":"device_tool_forbidden"}}"# }
+            return try DesktopJSON.encode(["status": state])
+        }
+        XCTAssertEqual(result.exitCode, 0, result.output)
+        XCTAssertEqual(result.output.split(separator: "\n").count, 8)
     }
 
     func testFatalHostErrorCannotBeHiddenBySuccessfulExit() async throws {

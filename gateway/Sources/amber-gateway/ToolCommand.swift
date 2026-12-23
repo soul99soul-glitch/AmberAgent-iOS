@@ -34,8 +34,17 @@ enum ToolCommand {
         }
         // One JSON line per call, including tools whose native response is pretty-printed.
         FileHandle.standardOutput.write(line + Data([10]))
-        if case .object(let object) = result, object["ok"] == .bool(false) || object["isError"] == .bool(true) { return 1 }
-        return 0
+        guard case .object(let object) = result else { return 0 }
+        if object["ok"] == .bool(false) || object["isError"] == .bool(true) { return 1 }
+        if case .string(let status) = object["status"],
+           ["failed", "denied", "cancelled", "outcome_unknown", "durability_failure", "pending"].contains(status) { return 1 }
+        switch object["error"] {
+        case nil, .null, .bool(false): return 0
+        case .string(let text): return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 1
+        case .object(let fields): return fields.isEmpty ? 0 : 1
+        case .array(let values): return values.isEmpty ? 0 : 1
+        default: return 1
+        }
     }
 
     private static func fail(_ message: String, status: Int32 = 1) -> Int32 {
