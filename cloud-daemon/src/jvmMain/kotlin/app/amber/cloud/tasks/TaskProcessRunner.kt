@@ -2,7 +2,7 @@ package app.amber.cloud.tasks
 
 import kotlinx.coroutines.*
 import kotlinx.serialization.Serializable
-import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -23,9 +23,10 @@ class TaskProcessRunner(val toolsRoot: File, val python: String = if (System.get
     var onBackgroundFinished:suspend (String,TaskProcessResult)->Unit={_,_->}
     private val mac = System.getProperty("os.name").contains("Mac", true)
     private val bwrap = listOf("/usr/bin/bwrap", "/bin/bwrap").firstOrNull { File(it).canExecute() }
+    val bridgeSupported get() = !mac && bwrap != null && File("/usr/bin/python3").canExecute()
     val isolation get() = if (mac && File("/usr/bin/sandbox-exec").canExecute()) "macOS Seatbelt" else if (bwrap != null) "Linux bubblewrap" else "unavailable"
 
-    fun command(dir: File, args: List<String>): List<String> {
+    fun command(dir: File, args: List<String>, bridgeDir: File? = null): List<String> {
         require(args.isNotEmpty() && args.size <= 100 && args.all { it.length <= 100_000 && '\u0000' !in it })
         if (mac) {
             if (!File("/usr/bin/sandbox-exec").canExecute()) throw TaskCapabilityUnavailable("缺少 sandbox-exec，拒绝裸执行")
@@ -45,40 +46,44 @@ class TaskProcessRunner(val toolsRoot: File, val python: String = if (System.get
         if (File("/etc/alternatives").isDirectory) cmd += listOf("--ro-bind", "/etc/alternatives", "/etc/alternatives")
         cmd += listOf("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", dir.canonicalPath, "/workspace")
         if (toolsRoot.exists()) cmd += listOf("--ro-bind", toolsRoot.canonicalPath, toolsRoot.canonicalPath)
+        if (bridgeDir != null) cmd += listOf("--ro-bind", bridgeDir.canonicalPath, "/amber-bridge")
         cmd += listOf("--chdir", "/workspace", "--setenv", "HOME", "/workspace/.home", "--") + args
         return cmd
     }
 
-    suspend fun start(owner: String, dir: File, args: List<String>, timeoutSeconds: Int = 60, stdin: ByteArray = byteArrayOf(), outputLimit: Int = 256_000, notify: Boolean = false, allowClosed:Boolean=false): String = synchronized(lifecycle) {
+    suspend fun start(owner: String, dir: File, args: List<String>, timeoutSeconds: Int = 60, stdin: ByteArray = byteArrayOf(), outputLimit: Int = 256_000, notify: Boolean = false, allowClosed:Boolean=false): String =
+        launchProcess(owner, dir, args, timeoutSeconds, stdin, outputLimit, notify, allowClosed, null)
+
+    private fun launchProcess(owner: String, dir: File, args: List<String>, timeoutSeconds: Int, stdin: ByteArray,
+        outputLimit: Int, notify: Boolean, allowClosed: Boolean, bridge: TaskToolBridge?): String = synchronized(lifecycle) {
         require(allowClosed||owner !in closedTasks) {"任务已停止，不能再启动进程"}
         require(timeoutSeconds in 1..600)
         require(jobs.values.count { it.owner == owner && !it.result.isCompleted } < 2) { "每任务最多两个进程" }
         if (jobs.size > 128) jobs.entries.filter { it.value.result.isCompleted }.take(jobs.size - 64).forEach { jobs.remove(it.key) }
         val id = "process:" + UUID.randomUUID()
         File(dir, ".home").mkdirs()
-        val launcher = "import os,resource; os.setsid(); resource.setrlimit(resource.RLIMIT_CPU,($timeoutSeconds,$timeoutSeconds)); resource.setrlimit(resource.RLIMIT_NOFILE,(128,128)); resource.setrlimit(resource.RLIMIT_FSIZE,(33554432,33554432)); " + (if (mac) "" else "resource.setrlimit(resource.RLIMIT_AS,(805306368,805306368)); resource.setrlimit(resource.RLIMIT_NPROC,(64,64)); ") + "os.execvp(__import__('sys').argv[1],__import__('sys').argv[1:])"
-        val process = ProcessBuilder(command(dir, listOf(python, "-c", launcher) + args)).directory(dir).apply {
+        val launcher = "import os,resource; os.getsid(0) != os.getpid() and os.setsid(); resource.setrlimit(resource.RLIMIT_CPU,($timeoutSeconds,$timeoutSeconds)); resource.setrlimit(resource.RLIMIT_NOFILE,(128,128)); resource.setrlimit(resource.RLIMIT_FSIZE,(33554432,33554432)); " + (if (mac) "" else "resource.setrlimit(resource.RLIMIT_AS,(805306368,805306368)); resource.setrlimit(resource.RLIMIT_NPROC,(64,64)); ") + "os.execvp(__import__('sys').argv[1],__import__('sys').argv[1:])"
+        val process = ProcessBuilder(command(dir, listOf(python, "-c", launcher) + args, bridge?.directory?.toFile())).directory(dir).apply {
             environment().clear(); environment().putAll(mapOf("PATH" to "/usr/bin:/bin:/usr/sbin:/sbin", "HOME" to File(dir,".home").absolutePath,
                 "TMPDIR" to if (mac) dir.canonicalPath else "/tmp", "PYTHONNOUSERSITE" to "1", "PYTHONDONTWRITEBYTECODE" to "1", "LANG" to "C.UTF-8"))
+            bridge?.configure(environment())
         }.start()
         try {if(notify)onBackgroundStarted(owner,id,process.pid(),process.toHandle().info().startInstant().orElseThrow().toEpochMilli())}
         catch(t:Throwable){kill(process);throw t}
         val result = scope.async(start=CoroutineStart.LAZY) {
-            var truncated = false
-            suspend fun drain(input: java.io.InputStream): Deferred<String> = async {
-                val out = ByteArrayOutputStream(); val buf = ByteArray(8192)
-                input.use { while (true) { val n = it.read(buf); if (n < 0) break
-                    val keep = n.coerceAtMost((outputLimit - out.size()).coerceAtLeast(0)); if (keep < n) truncated = true; out.write(buf,0,keep)
-                } }; out.toString(Charsets.UTF_8)
-            }
-            val stdout = drain(process.inputStream); val stderr = drain(process.errorStream)
+            val stdout = async { boundedLog(process.inputStream, outputLimit) }
+            val stderr = async { boundedLog(process.errorStream, outputLimit) }
             val input = async { process.outputStream.use { it.write(stdin) } }
             var state = "exited"
             try {
                 if (!process.waitFor(timeoutSeconds.toLong(), TimeUnit.SECONDS)) { state = "timed_out"; kill(process) }
+                bridge?.close()
                 killChildren(process)
                 input.await()
-                TaskProcessResult(id, state, if (state == "exited") process.exitValue() else null, stdout.await(), stderr.await(), truncated)
+                val (out, outTruncated) = stdout.await()
+                val (err, errTruncated) = stderr.await()
+                TaskProcessResult(id, state, if (state == "exited") process.exitValue() else null,
+                    bridge?.scrub(out) ?: out, bridge?.scrub(err) ?: err, outTruncated || errTruncated)
             } catch (e: CancellationException) { kill(process); throw e }
             finally { killChildren(process) }
         }
@@ -107,6 +112,28 @@ class TaskProcessRunner(val toolsRoot: File, val python: String = if (System.get
         return try { jobs.getValue(id).result.await() } catch (e: CancellationException) { stop(owner,id); throw e } finally { jobs.remove(id) }
     }
 
+    internal suspend fun runBridged(owner: String, dir: File, args: List<String>, timeout: Int, stdin: ByteArray,
+        call: TaskToolCall): TaskProcessResult = coroutineScope {
+        if (!bridgeSupported) throw TaskCapabilityUnavailable("bridge_unavailable")
+        val bridge = try { TaskToolBridge.open(call) }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { throw TaskCapabilityUnavailable("bridge_unavailable") }
+        bridge.use {
+            val id = launchProcess(owner, dir, args, timeout, stdin, 256_000, false, false, bridge)
+            try {
+                val result = jobs.getValue(id).result.await()
+                if (result.exitCode != 0 && result.stderr.startsWith("bwrap:"))
+                    throw TaskCapabilityUnavailable("bridge_unavailable")
+                bridge.failure?.let { throw TaskCapabilityUnavailable(it.string("error")) }
+                result
+            } catch (e: CancellationException) {
+                bridge.close()
+                withContext(NonCancellable) { stop(owner, id) }
+                throw e
+            } finally { jobs.remove(id) }
+        }
+    }
+
     suspend fun stop(owner: String, id: String): TaskProcessResult {
         val job = jobs[id]?.takeIf { it.owner == owner } ?: throw IllegalArgumentException("进程不属于此任务")
         job.stopped = true
@@ -129,4 +156,29 @@ class TaskProcessRunner(val toolsRoot: File, val python: String = if (System.get
         if (mac) runCatching { ProcessBuilder("/bin/kill", "-KILL", "--", "-${process.pid()}").start().waitFor(2,TimeUnit.SECONDS) }
         process.descendants().toList().reversed().forEach { it.destroyForcibly() } }
     private fun kill(process: Process) { killChildren(process); process.destroyForcibly(); process.waitFor(2,TimeUnit.SECONDS) }
+}
+
+/** Keep both ends without buffering an unbounded stream. */
+internal fun boundedLog(input: InputStream, limit: Int): Pair<String, Boolean> = input.use {
+    val head = it.readNBytes(limit / 2)
+    val tail = ByteArray(limit - head.size)
+    require(tail.isNotEmpty())
+    var position = 0
+    var wrapped = false
+    while (true) {
+        if (position == tail.size) {
+            val next = it.read()
+            if (next < 0) break
+            tail[0] = next.toByte()
+            wrapped = true
+            position = 1
+        } else {
+            val n = it.read(tail, position, tail.size - position)
+            if (n < 0) break
+            position += n
+        }
+    }
+    if (!wrapped) (head + tail.copyOf(position)).decodeToString() to false
+    else (head.decodeToString() + "\n…[日志中段已省略]…\n" +
+        (tail.copyOfRange(position, tail.size) + tail.copyOf(position)).decodeToString()) to true
 }

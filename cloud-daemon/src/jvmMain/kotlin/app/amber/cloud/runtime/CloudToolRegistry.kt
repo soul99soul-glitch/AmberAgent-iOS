@@ -7,7 +7,9 @@ import app.amber.cloud.orchestration.CloudPrincipal
 import app.amber.cloud.orchestration.OrchestrationHash
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.cloud.security.PlaceholderCredentialException
-import app.amber.cloud.tasks.TaskCallContext
+import app.amber.cloud.tasks.*
+import app.amber.cloud.agents.MAIN_AGENT_ID
+import kotlinx.coroutines.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -95,6 +97,34 @@ class CapabilityConfig(
 class CloudToolRegistry(
     val capabilities: CapabilityConfig = CapabilityConfig(),
 ) {
+    internal var blocks: CloudBlocks? = null
+    internal var execution: TaskExecutionTools? = null
+
+    internal fun permission(name: String) = when {
+        name.startsWith("recipe__") -> "recipe_run"
+        name.startsWith("script__") -> "process_run"
+        else -> name
+    }
+
+    internal fun namedTools(agent: String, allowed: Set<String>): List<Tool> {
+        val store = blocks ?: return emptyList()
+        return buildList {
+            for (kind in listOf("recipe", "script")) {
+                if (permission("${kind}__") !in allowed) continue
+                if (kind == "script" && (!capabilities.isEnabled("terminal") || execution?.processes?.bridgeSupported != true)) continue
+                for (name in store.names(agent, kind)) {
+                    val doc = store.read(agent, kind, name) ?: continue
+                    val props = doc["inputs"] as? JsonObject ?: JsonObject(emptyMap())
+                    add(Tool(name = "${kind}__$name", description = "调用当前 Agent 的 $kind $name",
+                        parameters = { InputSchema.Obj(properties = JsonObject(props.mapValues { (_, spec) ->
+                            if (spec is JsonObject) spec else buildJsonObject { put("type", spec) }
+                        }), required = props.filterValues { it !is JsonObject || "default" !in it }.keys.toList()) },
+                        execute = { error("需要已认证任务身份") }))
+                }
+            }
+        }
+    }
+
     private val tools = LinkedHashMap<String, CloudToolDefinition>()
 
     @Synchronized
@@ -119,7 +149,7 @@ class CloudToolRegistry(
 
     @Synchronized
     fun riskLevel(toolName: String, args: JsonObject = JsonObject(emptyMap())): ToolRiskLevel =
-        ToolRiskPolicy.classify(toolName, tools[toolName], args)
+        ToolRiskPolicy.classify(toolName, tools[permission(toolName)], args)
 
     @Synchronized
     fun approvalPreview(
@@ -130,7 +160,8 @@ class CloudToolRegistry(
     ): ToolApprovalPreview = ToolRiskPolicy.buildPreview(toolName, tools[toolName], args, targetDevice, cloudExecution)
 
     @Synchronized
-    fun isWorkerApprovalTool(toolName: String): Boolean {
+    fun isWorkerApprovalTool(toolName: String, args: JsonObject = JsonObject(emptyMap())): Boolean {
+        if (ToolRiskPolicy.isBlockCall(toolName, args)) return true
         val def = tools[toolName] ?: return false
         if (def.ownerOnly || def.name in EXCLUDED_WORKER_APPROVAL_TOOLS) return false
         return def.highRisk || def.effect == ToolEffect.SIDE_EFFECT
@@ -197,9 +228,7 @@ class CloudToolRegistry(
         def: CloudToolDefinition,
         scope: ExecutionScope,
         principal: CloudPrincipal?,
-        recipeDepth: Int = 0,
     ): Boolean {
-        if (recipeDepth != 0) return false
         if (scope == ExecutionScope.MAIN_AGENT && principal is CloudPrincipal.OwnerUser) {
             return def.name != "schedule_self_wakeup" || principal.channelId == "app"
         }
@@ -226,30 +255,82 @@ class CloudToolRegistry(
         args: JsonObject,
         scope: ExecutionScope = ExecutionScope.MAIN_AGENT,
         context: TaskCallContext? = null,
-        recipeDepth: Int = 0,
         principal: CloudPrincipal? = null,
         approvalGrant: ApprovalGrant? = null,
+        visible: Set<String>? = null,
+        conversationId: String? = null,
+        autoApproveWrites: Boolean = false,
     ): JsonElement {
-        if (context != null && toolName !in context.allowedTools) return buildJsonObject {
-            put("ok", false); put("error", "Agent 未获授该工具")
+        currentCoroutineContext().ensureActive()
+        val path = currentCoroutineContext()[BlockPath]?.names.orEmpty()
+        val permission = permission(toolName)
+        if ((context != null && permission !in context.allowedTools) || (visible != null && permission !in visible))
+            return blockError("Agent 未获授该工具，禁止调用")
+        if (context != null && principal is CloudPrincipal.Worker && principal.workItemId != context.workItemId)
+            return blockError("invalid_worker")
+        if (path.isNotEmpty() && toolName in setOf("task_finish", "process_wait", "process_stop", "interrupt_agent",
+                "device_context_read", "health_summary_read", "health_detail_read", "device_tool_invoke"))
+            return blockError("nested_tool_forbidden")
+
+        // Defect #4: Reject placeholder credentials before computing approval digest or executing
+        val placeholderKey = CredentialRedactor.findPlaceholderCredentialKey(args)
+        if (placeholderKey != null) {
+            throw PlaceholderCredentialException("工具参数 $placeholderKey 包含占位符凭据，已拒绝执行")
+        }
+
+        val agent = when {
+            principal is CloudPrincipal.Worker && scope == ExecutionScope.SUBAGENT -> context?.agentId
+            principal is CloudPrincipal.OwnerUser && scope == ExecutionScope.MAIN_AGENT -> MAIN_AGENT_ID
+            else -> null
+        }
+        val nested: TaskToolCall = context?.nestedCall ?: { name, input ->
+            executeGate(name, input, scope, context, principal, visible = visible,
+                conversationId = conversationId, autoApproveWrites = autoApproveWrites)
+        }
+        if (toolName == "recipe_run" && ("tool" in args) == ("name" in args))
+            return blockError("recipe_run 需要 tool/args 或 name/inputs", false)
+        val legacy = toolName == "recipe_run" && "tool" in args
+        val name = if (toolName == "recipe_run" && !legacy) "recipe__" + args.string("name") else toolName
+        val composite = name == "recipe_run" || name.startsWith("recipe__") || name.startsWith("script__") ||
+            name.startsWith("plugin__") || name == "process_run"
+        if (composite) {
+            if (name in path) return blockError("cycle_detected")
+            if (path.size >= 4) return blockError("depth_exceeded")
+        }
+        if (toolName == "recipe_run" || permission != toolName) {
+            val entry = get(permission) ?: return blockError("capability_disabled")
+            if (!capabilities.isEnabled(entry.requiredCapability))
+                return blockError("capability_disabled")
+            return withContext(BlockPath(path + name)) {
+                if (legacy) return@withContext nested(args.string("tool"), args["args"]?.jsonObject ?: JsonObject(emptyMap()))
+                if (agent == null) return@withContext blockError("invalid_principal")
+                if (!blockName.matches(name.substringAfter("__"))) return@withContext blockError("invalid_name", false)
+                val kind = name.substringBefore("__")
+                val doc = blocks?.read(agent, kind, name.substringAfter("__")) ?: return@withContext blockError("not_found", false)
+                val inputs = if (toolName == "recipe_run") args["inputs"]?.jsonObject ?: JsonObject(emptyMap()) else args
+                if (kind == "recipe") runRecipe(doc, inputs, nested)
+                else if (context != null && capabilities.isEnabled("terminal"))
+                    execution?.runScript(doc, inputs, context.copy(nestedCall = nested)) ?: blockError("bridge_unavailable")
+                else blockError("bridge_unavailable")
+            }
         }
         val def = get(toolName)
             ?: return buildJsonObject {
-                put("ok", false)
+                put("ok", false); put("fatal", true)
                 put("error", "未注册的工具: $toolName")
             }
 
         // Defect #8: Check capability switch at the innermost execution point
         if (!capabilities.isEnabled(def.requiredCapability)) {
             return buildJsonObject {
-                put("ok", false)
+                put("ok", false); put("fatal", true)
                 put("error", "能力未启用: ${def.requiredCapability}")
             }
         }
 
-        if (def.ownerOnly && !isOwnerAuthorized(def, scope, principal, recipeDepth)) {
+        if (def.ownerOnly && !isOwnerAuthorized(def, scope, principal)) {
             return buildJsonObject {
-                put("ok", false)
+                put("ok", false); put("fatal", true)
                 if (toolName == "device_tool_invoke" || toolName == "device_call" || toolName == "device_list") {
                     put("error", "device_tool_forbidden")
                     put("message", "工具 $toolName 仅限主人授权上下文执行 ($scope)")
@@ -263,35 +344,33 @@ class CloudToolRegistry(
             val turnAuth = kotlinx.coroutines.currentCoroutineContext()[app.amber.cloud.orchestration.RouterTurnAuthContext]
             if (turnAuth?.turnPrivacyState?.usedPrivateDeviceData == true) {
                 return buildJsonObject {
-                    put("ok", false)
+                    put("ok", false); put("fatal", true)
                     put("error", "private_source_memory_write_forbidden")
                     put("message", "包含私人设备数据来源的轮次禁止自动写入长期记忆")
                 }
             }
         }
 
-        // Defect #4: Reject placeholder credentials before computing approval digest or executing
-        val placeholderKey = CredentialRedactor.findPlaceholderCredentialKey(args)
-        if (placeholderKey != null) {
-            throw PlaceholderCredentialException("工具参数 $placeholderKey 包含占位符凭据，已拒绝执行")
-        }
-
-        val scopedArgs = if (context != null && toolName in setOf("history_search", "history_fetch")) {
+        val scopedArgs = if (toolName in setOf("history_search", "history_fetch")) {
             val requested = args["conversation_id"]?.jsonPrimitive?.contentOrNull
-            require(requested == null || requested == context.sessionId) { "禁止跨会话读取" }
-            JsonObject(args + ("conversation_id" to JsonPrimitive(context.sessionId)))
+            val session = context?.sessionId ?: conversationId ?: app.amber.cloud.channel.PRIMARY_CONVERSATION_ID.toString()
+            require(requested == null || requested == session) { "禁止跨会话读取" }
+            JsonObject((args - "_work") + buildJsonObject {
+                put("conversation_id", session)
+                if (context != null) put("_work", context.workItemId)
+            })
         } else args
 
+        val remoteBlock = ToolRiskPolicy.isBlockCall(toolName, args)
         // Defect #5: Enforce scope boundary even if a subagent/sandbox fabricates a tool call.
         // The only exception is a one-time foreground-approved grant for authorized SUBAGENT write tools.
         if (
             scope in setOf(ExecutionScope.SUBAGENT, ExecutionScope.MODEL_COUNCIL, ExecutionScope.JS_SANDBOX) &&
-            (def.highRisk || def.effect == ToolEffect.SIDE_EFFECT)
+            (remoteBlock || def.highRisk || def.effect == ToolEffect.SIDE_EFFECT)
         ) {
             val grantValid = scope == ExecutionScope.SUBAGENT &&
-                recipeDepth == 0 &&
                 def.name !in EXCLUDED_WORKER_APPROVAL_TOOLS &&
-                !def.ownerOnly &&
+                (!def.ownerOnly || (remoteBlock && def.allowWorkerOwnerDelegated)) &&
                 approvalGrant != null &&
                 context != null &&
                 approvalGrant.workItemId == context.workItemId &&
@@ -300,20 +379,25 @@ class CloudToolRegistry(
                 approvalGrant.consumeOnce()
             if (!grantValid) {
                 return buildJsonObject {
-                    put("ok", false)
+                    put("ok", false); put("fatal", true)
                     put("error", "当前执行域 ($scope) 禁止调用高风险或宿主写工具: $toolName")
                 }
             }
         }
 
-        if (toolName == "recipe_run") {
-            require(recipeDepth < 4) { "recipe 嵌套超过限额" }
-            val nested = args["tool"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            require(nested.isNotBlank()) { "recipe_run 需要 tool 和 args，不接受配方名或 steps" }
-            return executeGate(nested, args["args"]?.jsonObject ?: JsonObject(emptyMap()), scope, context, recipeDepth + 1, principal)
+        if (path.isNotEmpty() && scope != ExecutionScope.SUBAGENT &&
+            (riskLevel(toolName, args) == ToolRiskLevel.L3 || (def.effect == ToolEffect.SIDE_EFFECT && !autoApproveWrites)))
+            return blockError("approval_required")
+        if (toolName in managementTools) {
+            if (agent == null) return blockError("invalid_principal")
+            return requireNotNull(blocks).manage(agent, toolName, args,
+                context != null && "process_run" in context.allowedTools && capabilities.isEnabled("terminal") &&
+                    execution?.processes?.bridgeSupported == true)
         }
-        return if (context != null && def.taskHandler != null) def.taskHandler.invoke(scopedArgs, context)
-        else def.handler(scopedArgs)
+        suspend fun invoke(): JsonElement =
+            if (context != null && def.taskHandler != null) def.taskHandler.invoke(scopedArgs, context.copy(nestedCall = nested))
+            else def.handler(scopedArgs)
+        return if (composite) withContext(BlockPath(path + name)) { invoke() } else invoke()
     }
 
     companion object {

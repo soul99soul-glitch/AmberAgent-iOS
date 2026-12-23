@@ -544,8 +544,33 @@ class DefaultCloudOrchestrationKernel(
             registry.effectiveTools(agent)
         }
         val allowed = (if (config.workerApprovals) rawAllowed else rawAllowed.filterNot { toolRegistry.isWorkerApprovalTool(it) }.toSet()) + "task_finish"
-        if (toolName !in allowed) throw PrincipalPermissionException("Agent 未获授该工具")
-        val context = TaskCallContext(item.workItemId, item.agentId, item.workerSessionId!!, allowed)
+        if (toolRegistry.permission(toolName) !in allowed) throw PrincipalPermissionException("Agent 未获授该工具，禁止调用")
+        val context = TaskCallContext(item.workItemId, item.agentId, item.workerSessionId!!, allowed) { name, input ->
+            if (toolRegistry.permission(name) !in allowed) {
+                app.amber.cloud.runtime.blockError("Agent 未获授该工具，禁止调用")
+            } else if (config.workerApprovals && toolRegistry.isWorkerApprovalTool(name, input)) {
+                val call = UIMessagePart.Tool("nested-" + UUID.randomUUID(), name, input.toString())
+                try {
+                    val output = beginWorkerApprovalAndAwait(item, principal, Uuid.parse(item.workerSessionId),
+                        UIMessage.assistant("").copy(parts = listOf(call)), call, input, emptyList())
+                    kotlinx.serialization.json.Json.parseToJsonElement(output)
+                } catch (e: CancellationException) {
+                    // A foreground script can time out while its Worker is still live.
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        val now = clockMs()
+                        cancelPendingApprovalsForWorkItem(item.workItemId, now, call.toolCallId)
+                        synchronized(store) {
+                            if (store.getWorkItem(item.workItemId)?.state == WorkItemState.WAITING &&
+                                !workerEvents.isStopping(item.workItemId)) {
+                                workQueueCoordinator.transitionWorkItemState(item.workItemId, WorkItemState.WORKING,
+                                    nowEpochMs = now, detail = "嵌套工具调用已取消")
+                            }
+                        }
+                    }
+                    throw e
+                }
+            } else executeWorkerTool(principal, name, input)
+        }
         val ownerAuthorized = item.sourceProvenance.any { it.canAuthorizeNewWork }
         val sourceDeviceId = item.sourceProvenance
             .firstOrNull { it.canAuthorizeNewWork && it.channelId == "app" }
@@ -941,10 +966,11 @@ class DefaultCloudOrchestrationKernel(
         }
     }
 
-    internal suspend fun cancelPendingApprovalsForWorkItem(workItemId: String, nowEpochMs: Long) {
+    internal suspend fun cancelPendingApprovalsForWorkItem(workItemId: String, nowEpochMs: Long, onlyCall: String? = null) {
         val cancelled = mutableListOf<Pair<WorkerApprovalRecord, String>>()
         synchronized(store) {
             for (approval in store.listWorkerApprovals(workItemId)) {
+                if (onlyCall != null && approval.toolCallId != onlyCall) continue
                 when (approval.state) {
                     "pending", "approved" -> {
                         val updated = store.transitionWorkerApprovalState(

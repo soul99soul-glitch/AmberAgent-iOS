@@ -175,7 +175,7 @@ class DeviceToolInvokeExecutor(
         parameters = app.amber.cloud.tasks.schema(
             """{
               "deviceId":{"type":"string","description":"目标设备 ID"},
-              "tool":{"type":"string","description":"目标设备已声明并授权的工具名"},
+              "tool":{"type":"string","description":"目标设备已声明并授权的工具名；block_run 仅接收已授权的命名积木 name 与 inputs"},
               "arguments":{"type":"object","description":"工具参数对象"},
               "stepId":{"type":"string","description":"可选：编排步骤 ID（如 s1、s2）"},
               "stepTitle":{"type":"string","description":"可选：展示在进度卡片上的步骤标题"},
@@ -258,6 +258,15 @@ class DeviceToolInvokeExecutor(
             is JsonObject -> argEl
             else -> return errorResponse("invalid_args", "arguments 必须是对象")
         }
+        val blockArgs = if (toolName == ToolRiskPolicy.BLOCK_RUN) {
+            if (turnAuth?.turnPrivacyState?.usedPrivateDeviceData == true)
+                return errorResponse("device_tool_forbidden", "私人来源不能转发给跨端积木")
+            val depth = currentCoroutineContext()[BlockPath]?.names.orEmpty().size + 1
+            if (depth > 4) return errorResponse("depth_exceeded", "积木调用深度超限")
+            if ("depth" in arguments) return errorResponse("invalid_args", "深度由执行器计算")
+            DeviceToolMailbox.blockArguments(arguments, depth)
+                ?: return errorResponse("invalid_args", "仅支持命名积木 name 和 inputs")
+        } else null
         val requestedTimeoutMs = rawArgs["timeoutMs"]?.let {
             (it as? JsonPrimitive)?.longOrNull ?: return errorResponse("invalid_args", "timeoutMs 必须是整数")
         }
@@ -313,7 +322,7 @@ class DeviceToolInvokeExecutor(
             stepId
         } else null
 
-        val effectiveArgs = if (
+        val effectiveArgs = blockArgs ?: if (
             workerAuth?.sourceDeviceId != null &&
             (toolName == DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL ||
                 toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL ||

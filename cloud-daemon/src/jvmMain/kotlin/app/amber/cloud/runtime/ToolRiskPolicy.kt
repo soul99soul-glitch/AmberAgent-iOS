@@ -82,7 +82,8 @@ object ToolRiskPolicy {
         "local_memory_search",
     ) + P3_WAVE1_CROSS_DEVICE_TOOLS + P3_HEALTH_TOOLS
 
-    val P3_CLIENT_CALLABLE_TOOLS = P3_DEVICE_L1_TOOLS +
+    const val BLOCK_RUN = "block_run"
+    val P3_CLIENT_CALLABLE_TOOLS = P3_DEVICE_L1_TOOLS + BLOCK_RUN +
         P3_CROSS_DEVICE_SCREEN_TOOLS +
         P3_MAC_DELEGATED_TOOLS
 
@@ -144,11 +145,15 @@ object ToolRiskPolicy {
         return if (normalized in P3_DEVICE_L1_TOOLS) ToolRiskLevel.L1 else ToolRiskLevel.L3
     }
 
+    fun isBlockCall(toolName: String, args: JsonObject): Boolean =
+        toolName == "device_call" && (args["tool"] as? JsonPrimitive)?.content?.trim() == BLOCK_RUN
+
     fun classify(
         toolName: String,
         definition: CloudToolDefinition? = null,
         args: JsonObject = JsonObject(emptyMap()),
     ): ToolRiskLevel {
+        if (toolName == BLOCK_RUN || isBlockCall(toolName, args)) return ToolRiskLevel.L3
         if (definition?.highRisk == true || toolName in L3_IRREVERSIBLE_OR_EXTERNAL_TOOLS) return ToolRiskLevel.L3
         val declaredRead = definition?.effect == ToolEffect.PURE || definition?.effect == ToolEffect.NETWORK_READ
         if (toolName.startsWith("plugin__")) return if (declaredRead) ToolRiskLevel.L1 else ToolRiskLevel.L3
@@ -166,7 +171,8 @@ object ToolRiskPolicy {
         cloudExecution: Boolean = false,
     ): ToolApprovalPreview {
         val level = classify(toolName, definition, args)
-        val resolvedDevice = targetDevice?.trim()?.takeIf { it.isNotEmpty() } ?: "cloud-daemon"
+        val blockTarget = if (isBlockCall(toolName, args)) args.text("deviceId") else null
+        val resolvedDevice = (blockTarget ?: targetDevice)?.trim()?.takeIf { it.isNotEmpty() } ?: "cloud-daemon"
         val requiresLocal = level == ToolRiskLevel.L3 && (!cloudExecution || definition == null)
         return ToolApprovalPreview(
             riskLevel = level.wireName,
