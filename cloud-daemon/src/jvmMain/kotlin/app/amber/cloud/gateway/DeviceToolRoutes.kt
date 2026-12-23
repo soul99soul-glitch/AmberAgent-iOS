@@ -42,7 +42,8 @@ private val SHARED_PEER_TOOLS = setOf(
 )
 private val PEER_TOOLS_BY_PLATFORM = mapOf(
     "android" to SHARED_PEER_TOOLS + setOf("device_wake", "android_virtual_screen_run", DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL),
-    "ios" to SHARED_PEER_TOOLS + setOf("local_calendar_list", "local_reminders_list"),
+    "ios" to SHARED_PEER_TOOLS + setOf("local_calendar_list", "local_reminders_list", "block_run"),
+    "macos" to setOf("block_run"),
 )
 private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds", "conversationId")
 

@@ -16,6 +16,8 @@ import app.amber.cloud.runtime.CloudModelClient
 import app.amber.cloud.runtime.CloudContextManager
 import app.amber.cloud.runtime.CloudToolDefinition
 import app.amber.cloud.runtime.ToolEffect
+import app.amber.core.model.toMessageNode
+import kotlinx.serialization.json.jsonObject
 import app.amber.core.model.MemoryKind
 import app.amber.core.model.MemoryScope
 import kotlinx.coroutines.runBlocking
@@ -212,6 +214,76 @@ class WorkerContextProjectionTest {
     }
 
     @Test
+    fun foldedOutputIsSearchableAndPagedWithinCurrentTask() = runBlocking {
+        var messageId = ""
+        var offset = 0
+        val h = Harness { step, messages ->
+            fun call(name: String, args: String) = UIMessage.assistant("").copy(
+                parts = listOf(UIMessagePart.Tool("evidence-$step", name, args)))
+            when (step) {
+                1 -> call("large_read", "{}")
+                2 -> {
+                    messageId = messages.last().id.toString()
+                    call("history_search", """{"query":"needle"}""")
+                }
+                3 -> call("history_fetch", """{"message_id":"$messageId","tool_call_id":"evidence-1","offset":$offset,"limit":6}""")
+                4 -> call("history_fetch", """{"message_id":"$messageId","tool_call_id":"missing"}""")
+                else -> finishCall()
+            }
+        }
+        try {
+            val payload = buildJsonObject {
+                put("apiKey","synthetic-secret")
+                put("data","x".repeat(100000) + "needle" + "y".repeat(100000))
+            }
+            offset = app.amber.cloud.security.CredentialRedactor.redact(payload.toString()).indexOf("needle")
+            h.kernel.toolRegistry.register(CloudToolDefinition("large_read","large",false,ToolEffect.PURE) { payload })
+            h.submit("read-folded", "读取折叠证据")
+            h.awaitIdle()
+            fun output(step: Int) = h.capturedRequests[step].last().getTools().single().output
+                .filterIsInstance<UIMessagePart.Text>().single().text
+            assertTrue(output(1).contains("message_id=$messageId tool_call_id=evidence-1"),output(1).takeLast(120))
+            assertTrue(output(2).contains("needle") && output(2).contains("evidence-1"))
+            assertTrue(output(3).contains(""""text":"needle""""),output(3))
+            assertFalse(output(3).contains("synthetic-secret"))
+            assertTrue(output(4).contains(""""ok":false"""))
+        } finally { h.close() }
+    }
+
+    @Test
+    fun toolSlicesExcludeReasoningCredentialsAndOtherSessions() = runBlocking<Unit> {
+        val h = Harness { _, _ -> finishCall() }
+        try {
+            val id = h.submit("scope", "检查历史范围").workItem.id
+            h.awaitIdle()
+            val item = h.kernel.orchestrationStore.getWorkItem(id)!!
+            val session = item.workerSessionId!!
+            val context = app.amber.cloud.tasks.TaskCallContext(id,item.agentId,session,setOf("history_fetch","history_search"))
+            val evidence = UIMessage.assistant("").copy(parts=listOf(
+                UIMessagePart.Reasoning("invisible-thought"),
+                UIMessagePart.Tool("private-test","host_info","secret-input",output=listOf(
+                    UIMessagePart.Text("""{"password":"private-value","x":"visible"}"""),
+                    UIMessagePart.Reasoning("invisible-thought"),
+                    UIMessagePart.Text("""{"token":"private-value"}""")
+                ))
+            ))
+            val conv = h.kernel.conversationStorage.loadConversation(Uuid.parse(session))!!
+            h.kernel.conversationStorage.saveConversation(conv.copy(messageNodes=conv.messageNodes+evidence.toMessageNode()))
+            suspend fun read(tool:String, args:String) = h.kernel.toolRegistry.executeGate(tool,Json.parseToJsonElement(args).jsonObject,
+                app.amber.cloud.runtime.ExecutionScope.SUBAGENT, context, h.kernel.orchestrationKernel.workerPrincipalFor(item)).toString()
+            val output = read("history_fetch","""{"message_id":"${evidence.id}","tool_call_id":"private-test"}""")
+            assertTrue(output.contains("visible"))
+            for (secret in listOf("private-value","invisible-thought","secret-input")) {
+                assertFalse(output.contains(secret))
+                assertTrue(read("history_search","""{"query":"$secret"}""").contains(""""hits":[]"""))
+            }
+            kotlin.test.assertFailsWith<IllegalArgumentException> {
+                read("history_fetch","""{"conversation_id":"${Uuid.random()}","message_id":"${evidence.id}"}""")
+            }
+        } finally { h.close() }
+    }
+
+    @Test
     fun parallel_large_tool_outputs_fit_the_budget_without_rewriting_history() = runBlocking {
         val h = Harness { step, _ ->
             if (step == 1) UIMessage.assistant("").copy(parts = (1..8).map {
@@ -397,6 +469,13 @@ class WorkerContextProjectionTest {
             val item2 = h.kernel.orchestrationStore.getWorkItem(item2Init.workItemId)!!
             assertEquals(WorkItemState.COMPLETED, item2.state)
             assertEquals(item1.workerSessionId, item2.workerSessionId, "same topic/agent should reuse worker session")
+            val context = app.amber.cloud.tasks.TaskCallContext(item2.workItemId, item2.agentId,
+                item2.workerSessionId!!,setOf("history_search"))
+            suspend fun search(query:String) = h.kernel.toolRegistry.executeGate("history_search",
+                buildJsonObject { put("query", query) }, app.amber.cloud.runtime.ExecutionScope.SUBAGENT,
+                context, h.kernel.orchestrationKernel.workerPrincipalFor(item2)).toString()
+            assertFalse(search("ALPHA-111").contains("ALPHA-111"))
+            assertTrue(search("BETA-222").contains("BETA-222"))
 
             val task2Req = taskRequests.last { it.first == "task2" }.second
             assertEquals(MessageRole.SYSTEM, task2Req[0].role)

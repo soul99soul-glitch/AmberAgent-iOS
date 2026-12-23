@@ -419,7 +419,7 @@ class ModelWorkerTurnRunner(
                 else kernel.store.dialogue.findById(source.messageId.removePrefix("native:"))
                     ?.takeUnless { it.privateAudienceOnly }
             } else null
-        val tools = toolRegistry.declaredTools(
+        val staticTools = toolRegistry.declaredTools(
             scope = ExecutionScope.SUBAGENT,
             principal = principal,
             includeWorkerApprovalTools = kernel.config.workerApprovals,
@@ -443,6 +443,7 @@ class ModelWorkerTurnRunner(
             if(kernel.workerEvents.isStopping(item.workItemId)) throw CancellationException("任务停止")
             if (kernel.store.getWorkItem(item.workItemId)?.state?.isTerminal != false)
                 return WorkerSettlementReport(item.workItemId, "cancelled", "任务已结束")
+            val tools = staticTools + toolRegistry.namedTools(item.agentId, staticTools.map { it.name }.toSet())
             val pending = kernel.workerEvents.prepare(item, includeSource = step == 0, attachmentParts = attachmentParts)
             val preparedIds = pending.map { it.id }.toSet()
             val history = kernel.conversationStorage.loadConversation(uuid)?.messageNodes?.map { it.currentMessage }.orEmpty()
@@ -502,7 +503,7 @@ class ModelWorkerTurnRunner(
                 if (kernel.workerEvents.isStopping(item.workItemId)) throw CancellationException("任务停止")
                 val needsWorkerApproval = finish == null &&
                     kernel.config.workerApprovals &&
-                    toolRegistry.isWorkerApprovalTool(call.toolName) &&
+                    toolRegistry.isWorkerApprovalTool(call.toolName, args) &&
                     (allowedTools == null || call.toolName in allowedTools)
                 if (needsWorkerApproval) {
                     val assistantSnapshot = sanitize(
@@ -797,7 +798,8 @@ class ModelWorkerTurnRunner(
                     var outputChanged = false
                     val newOutput = part.output.map { outPart ->
                         if (outPart is UIMessagePart.Text) {
-                            val projected = projectText(outPart.text, inRecentWindow, partLimit)
+                            val projected = projectText(outPart.text, inRecentWindow, partLimit,
+                                "message_id=${message.id} tool_call_id=${part.toolCallId}")
                             if (projected !== outPart.text) {
                                 outputChanged = true
                                 outPart.copy(text = projected)
@@ -815,7 +817,7 @@ class ModelWorkerTurnRunner(
         return if (changed) message.copy(parts = newParts) else message
     }
 
-    private fun projectText(text: String, inRecentWindow: Boolean, partLimit: Int): String {
+    private fun projectText(text: String, inRecentWindow: Boolean, partLimit: Int, ids: String = ""): String {
         if (text.length <= partLimit) return text
         val keepSide = minOf(
             if (inRecentWindow) RECENT_KEEP_SIDE_CHARS else OLD_KEEP_SIDE_CHARS,
@@ -823,7 +825,7 @@ class ModelWorkerTurnRunner(
         )
         val omitted = text.length - keepSide * 2
         val action = if (inRecentWindow) "已截断" else "已折叠"
-        return "${text.take(keepSide)}\n...[$action $omitted 字符，原长度 ${text.length} 字符，原文保留在任务会话，可用 history_fetch 读取]...\n${text.takeLast(keepSide)}"
+        return "${text.take(keepSide)}\n...[$action $omitted 字符，原长度 ${text.length} 字符，原文保留在任务会话，可用 history_fetch $ids 读取]...\n${text.takeLast(keepSide)}"
     }
 
     private fun sanitize(message: UIMessage): UIMessage = message.copy(

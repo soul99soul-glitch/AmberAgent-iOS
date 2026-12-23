@@ -201,6 +201,41 @@ class WorkerApprovalLifecycleTest {
     }
 
     @Test
+    fun recipeApprovesOnlyResolvedWorkerLeafOnce() = runBlocking {
+        val dir = Files.createTempDirectory("nested-approval").toFile()
+        val step = AtomicInteger()
+        val effects = AtomicInteger()
+        val captured = CopyOnWriteArrayList<JsonObject>()
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ ->
+            if (step.incrementAndGet() == 1) assistantToolCallMessage("wrapper","recipe_run",
+                """{"tool":"test_side_effect_counter","args":{"id":42}}""")
+            else assistantTaskFinish("finish","done")
+        }, masterSecretOverride = "test-only-key", workerApprovals = true)
+        registerCounterTools(kernel.toolRegistry, effects, captured)
+        try {
+            val item = submitSingleWorker(kernel.orchestrationKernel, "nested")
+            awaitUntilCondition { kernel.orchestrationStore.getWorkItem(item.workItemId)?.state == WorkItemState.WAITING }
+            val approval = kernel.orchestrationStore.listWorkerApprovals(item.workItemId).single()
+            assertEquals("test_side_effect_counter", approval.toolName)
+            assertEquals(0, effects.get())
+            val key = kernel.orchestrationKernel.v2ApprovalSessionKey(item.workItemId, approval.id)
+            awaitUntilCondition { kernel.gatewayState.getSession(key)?.pendingApproval != null }
+            assertEquals(200, kernel.gatewayState.processDecision(key, approval.toolCallId, true, "test-app", true).status)
+            awaitUntilCondition { kernel.orchestrationStore.getWorkItem(item.workItemId)?.state == WorkItemState.COMPLETED }
+            assertEquals(1, effects.get())
+            assertEquals(JsonPrimitive(42), captured.single()["id"])
+        } finally {
+            kernel.stopProactiveLoop()
+            kernel.nativeDialogue.closeAndJoin()
+            kernel.conversationTagger.closeAndJoin()
+            kernel.agentRegistry.close()
+            kernel.orchestrationStore.close()
+            kernel.supertagStore.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun production_workspace_write_waits_then_executes_once_after_approval() = runBlocking {
         val dir = Files.createTempDirectory("codex-workspace-approval").toFile()
         val step = AtomicInteger()

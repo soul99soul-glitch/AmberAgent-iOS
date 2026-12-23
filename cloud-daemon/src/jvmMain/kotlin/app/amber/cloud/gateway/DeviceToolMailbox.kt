@@ -1015,6 +1015,8 @@ class DeviceToolMailbox(
         val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, maxAllowedTimeout)
         val consentKey = consentKeyForTool(tool)
         val isMailTool = tool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+        if (tool == ToolRiskPolicy.BLOCK_RUN && blockArguments(args) == null)
+            return DeviceInvokeOutcome.Error("invalid_args", "积木名称、输入或深度无效", deviceId)
         val recordingArgs = if (tool == SCREEN_RECORD_TOOL) {
             val recordingDevice = requester
                 ?: return DeviceInvokeOutcome.Error("device_tool_forbidden", "录屏需要从已配对的设备发起", deviceId)
@@ -1095,7 +1097,7 @@ class DeviceToolMailbox(
                 callId = callId,
                 deviceId = deviceId,
                 tool = tool,
-                args = recordingArgs ?: if (isMailTool) JsonObject(args + mapOf(
+                args = recordingArgs ?: if (tool == ToolRiskPolicy.BLOCK_RUN) requireNotNull(blockArguments(args)) else if (isMailTool) JsonObject(args + mapOf(
                     "accountBinding" to JsonPrimitive(caps.accountBinding),
                     "mailModelDestination" to JsonPrimitive(requiredMailDestination),
                 )) else args,
@@ -1233,6 +1235,8 @@ class DeviceToolMailbox(
             CLIENT_CALL_EXECUTION_TIMEOUT_MS
         }
         val effectiveArgs = recordingArgs ?: when (normalizedTool) {
+            ToolRiskPolicy.BLOCK_RUN -> blockArguments(arguments)
+                ?: return clientCallFailed("", "invalid_args", "积木名称、输入或深度无效")
             SCREEN_SNAPSHOT_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
             LEGACY_SCREEN_SNAPSHOT_TOOL -> JsonObject(arguments + ("uploadToRelay" to JsonPrimitive(false)))
             else -> arguments
@@ -1715,10 +1719,22 @@ class DeviceToolMailbox(
             "screenSnapshot",
             SCREEN_RECORD_TOOL,
             "screenRecord",
+            ToolRiskPolicy.BLOCK_RUN,
             "mac_run_task",
             "mac_open_url",
         )
         val VALID_RESULT_STATUSES = setOf("ok", "error", "denied", "unsupported", "device_locked")
+
+        internal fun blockArguments(args: JsonObject, depth: Int? = null): JsonObject? {
+            if (args.keys.any { it !in setOf("name", "inputs", "depth") }) return null
+            val name = (args["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            if (!Regex("[A-Za-z][A-Za-z0-9_-]{0,63}").matches(name)) return null
+            if (args["inputs"] !is JsonObject) return null
+            val actualDepth = depth ?: if ("depth" !in args) 1 else
+                (args["depth"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull ?: return null
+            if (actualDepth !in 1..4) return null
+            return JsonObject(args + ("depth" to JsonPrimitive(actualDepth)))
+        }
 
         private fun screenRecordingArgs(args: JsonObject, requesterId: String): JsonObject? {
             val seconds = args["seconds"]?.let { value ->
@@ -1751,7 +1767,7 @@ class DeviceToolMailbox(
             "device_clipboard_read", "device_clipboard_write" -> "clipboard"
             "device_media_search", "device_media_latest", "device_media_read" -> "mediaBridge"
             LEGACY_SCREEN_SNAPSHOT_TOOL, "android_virtual_screen_run" -> "virtualScreen"
-            "mac_run_task", "mac_open_url" -> tool
+            ToolRiskPolicy.BLOCK_RUN, "mac_run_task", "mac_open_url" -> tool
             "mac_schedule_control" -> "mac_run_task"
             else -> null
         }

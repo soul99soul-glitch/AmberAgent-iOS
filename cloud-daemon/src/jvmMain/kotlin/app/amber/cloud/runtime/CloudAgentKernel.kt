@@ -556,6 +556,8 @@ class CloudAgentKernel(
         val toolCallId: String,
         val toolName: String,
         val highRisk: Boolean,
+        val principal: CloudPrincipal,
+        val scope: ExecutionScope,
         val status: AgentRunStatus = AgentRunStatus.AWAITING_PERMISSION,
     )
 
@@ -564,6 +566,7 @@ class CloudAgentKernel(
             proactiveEngine.decisionPreFilterProvider = { decisionPreFilter }
         }
         registerBuiltinTools()
+        toolRegistry.blocks = CloudBlocks(File(dataDir, "blocks")).also { it.register(toolRegistry) }
         proactiveEngine.registerTriggerSource(watchtowerTriggerSource)
         proactiveEngine.registerTriggerSource(deviceContextPrepTriggerSource)
         proactiveEngine.registerTriggerSource(selfWakeupTriggerSource)
@@ -1490,8 +1493,11 @@ class CloudAgentKernel(
         } else {
             CloudPrincipal.ExternalCaller(message.channel.wireName, message.senderId)
         }
-        val availableTools = toolRegistry.declaredTools(executionScope, turnPrincipal).filter { profile == null || it.name in agentRegistry.effectiveTools(profile) }
+        val staticTools = toolRegistry.declaredTools(executionScope, turnPrincipal).filter { profile == null || it.name in agentRegistry.effectiveTools(profile) }
 
+        val availableTools = if (executionScope == ExecutionScope.MAIN_AGENT)
+            staticTools + toolRegistry.namedTools(MAIN_AGENT_ID, staticTools.map { it.name }.toSet() - "process_run")
+        else staticTools
         // Defect #7 & full window budget: authoritative current-turn SYSTEM prefix + tool schemas + Layer 5 dynamic envelope.
         val preparedMessages = contextManager.prepareRequestMessages(
             systemPrompt = soulStore.renderDirectSystemPrompt(
@@ -1533,11 +1539,11 @@ class CloudAgentKernel(
         // Handle tool calls in the assistant response
         val toolCall = toolCalls.first()
         require(availableTools.any { it.name == toolCall.toolName }) { "Agent 未获授该工具" }
-        val highRisk = toolRegistry.isHighRisk(toolCall.toolName)
         val parsedArgs = runCatching {
             json.parseToJsonElement(toolCall.input.ifBlank { "{}" }).jsonObject
         }.getOrDefault(JsonObject(emptyMap()))
 
+        val highRisk = toolRegistry.isHighRisk(toolCall.toolName) || ToolRiskPolicy.isBlockCall(toolCall.toolName, parsedArgs)
         val requiresApproval = highRisk || (!autoApproveOrdinaryTools && isWriteTool(toolCall.toolName))
         if (requiresApproval) {
             // Defect #2 & #4: Stash raw args in encrypted ephemeral memory, persist only redacted args!
@@ -1569,6 +1575,8 @@ class CloudAgentKernel(
                 toolCallId = toolCall.toolCallId,
                 toolName = toolCall.toolName,
                 highRisk = highRisk,
+                principal = turnPrincipal,
+                scope = executionScope,
                 status = AgentRunStatus.AWAITING_PERMISSION,
             )
             val approvalPreview = toolRegistry.approvalPreview(toolCall.toolName, parsedArgs, targetDevice = "cloud-daemon", cloudExecution = true)
@@ -1621,7 +1629,9 @@ class CloudAgentKernel(
 
         // Auto-executable read-only tool
         val outputElement = try {
-            toolRegistry.executeGate(toolCall.toolName, parsedArgs, executionScope, principal = turnPrincipal)
+            toolRegistry.executeGate(toolCall.toolName, parsedArgs, executionScope, principal = turnPrincipal,
+                visible = availableTools.map { it.name }.toSet(), conversationId = convId.toString(),
+                autoApproveWrites = autoApproveOrdinaryTools)
         } finally {
             vault.wipePendingToolArgs(toolCall.toolCallId)
         }
@@ -1738,7 +1748,9 @@ class CloudAgentKernel(
                 val outputElement = toolRegistry.executeGate(
                     toolName = pending.toolName,
                     args = rawArgs,
-                    scope = ExecutionScope.MAIN_AGENT,
+                    scope = pending.scope,
+                    principal = pending.principal,
+                    conversationId = pending.conversationId.toString(),
                 )
                 val redactedOutput = CredentialRedactor.redact(outputElement.toString())
                 approvalHelper.updateStoredToolOutcome(
@@ -1778,7 +1790,7 @@ class CloudAgentKernel(
     }
 
     private fun isWriteTool(toolName: String): Boolean {
-        val def = toolRegistry.get(toolName) ?: return true
+        val def = toolRegistry.get(toolRegistry.permission(toolName)) ?: return true
         return def.highRisk || def.effect == ToolEffect.SIDE_EFFECT
     }
 

@@ -1,5 +1,9 @@
 package app.amber.cloud.runtime
 
+import app.amber.ai.ui.UIMessagePart
+import app.amber.ai.core.MessageRole
+import app.amber.cloud.tasks.string
+import app.amber.cloud.tasks.number
 import app.amber.cloud.agents.GLOBAL_MEMORY_AGENT_ID
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.gateway.DeviceContextSnapshotStore
@@ -45,7 +49,7 @@ import java.time.ZonedDateTime
 import kotlin.uuid.Uuid
 
 /**
- * 注册 `amberd` 云端守护进程内置工具（历史检索、长期记忆、受管工作区写入、终端命令、SSH 配置、JS 沙箱与 Recipe 门禁）。
+ * 注册 `amberd` 云端守护进程内置工具（历史检索、长期记忆、受管工作区写入、终端命令、SSH 配置与 Recipe 门禁）。
  */
 internal object CloudBuiltinTools {
 
@@ -70,81 +74,69 @@ internal object CloudBuiltinTools {
         proactiveClockMs: () -> Long = { System.currentTimeMillis() },
         dialogue: DialogueEventStore? = null,
     ) {
-        toolRegistry.register(
-            CloudToolDefinition(
-                name = "history_search",
-                description = "检索历史会话记录（自动脱敏并附带 stale 标记）",
-                highRisk = false,
-                effect = ToolEffect.PURE,
-                requiredCapability = "history_tools",
-                parameters = app.amber.cloud.tasks.schema("{\"query\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"},\"conversation_id\":{\"type\":\"string\"}}"),
-            ) { args ->
-                val query = args["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                val convIdStr = args["conversation_id"]?.jsonPrimitive?.contentOrNull
-                val targetId = convIdStr?.let { runCatching { Uuid.parse(it) }.getOrNull() } ?: PRIMARY_CONVERSATION_ID
-                val conv = conversationStorage.loadConversation(targetId)
-                val coveredIds = contextManager.loadLatestCheckpoint(targetId.toString())
-                    ?.compact?.sourceMessageIds?.toSet().orEmpty()
-                val hits = conv?.messageNodes?.mapIndexedNotNull { idx, node ->
-                    val msg = node.currentMessage
-                    val combined = msg.toText()
-                    if (query.isNotEmpty() && combined.contains(query, ignoreCase = true)) {
-                        val safeSnippet = CredentialRedactor.redact(combined.take(240))
-                        buildJsonObject {
-                            put("message_id", msg.id.toString())
-                            put("index", idx)
-                            put("role", msg.role.name.lowercase())
-                            put("snippet", safeSnippet)
-                            put("stale", msg.id.toString() in coveredIds)
-                            put("redacted", safeSnippet != combined.take(240))
-                        }
-                    } else null
-                }.orEmpty().take(12)
-                buildJsonObject {
-                    put("ok", true)
-                    put("hits", buildJsonArray { hits.forEach { add(it) } })
+        suspend fun history(args: JsonObject, search: Boolean): JsonObject {
+            val target = args["conversation_id"]?.jsonPrimitive?.contentOrNull?.let(Uuid::parse) ?: PRIMARY_CONVERSATION_ID
+            val nodes = conversationStorage.loadConversation(target)?.messageNodes.orEmpty()
+            val covered = contextManager.loadLatestCheckpoint(target.toString())?.compact?.sourceMessageIds?.toSet().orEmpty()
+            val work = args["_work"]?.jsonPrimitive?.contentOrNull
+            val query = args.string("query").trim()
+            val toolId = args["tool_call_id"]?.jsonPrimitive?.contentOrNull
+            val hits = mutableListOf<JsonObject>()
+            var accessible = work == null
+            for ((index, node) in nodes.withIndex()) {
+                val message = node.currentMessage
+                if (message.role == MessageRole.SYSTEM) continue
+                val id = message.id.toString()
+                val text = message.toText()
+                if (work != null && message.role == MessageRole.USER && text.startsWith("【Worker 任务简报")) {
+                    accessible = text.lineSequence().firstOrNull { it.startsWith("WorkItemId: ") } == "WorkItemId: $work"
                 }
-            }
-        )
-
-        toolRegistry.register(
-            CloudToolDefinition(
-                name = "history_fetch",
-                description = "按 message_id 获取单条历史消息原文（强制脱敏）",
-                highRisk = false,
-                effect = ToolEffect.PURE,
-                requiredCapability = "history_tools",
-                parameters = app.amber.cloud.tasks.schema("{\"query\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"},\"conversation_id\":{\"type\":\"string\"}}"),
-            ) { args ->
-                val messageId = args["message_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val convIdStr = args["conversation_id"]?.jsonPrimitive?.contentOrNull
-                val targetId = convIdStr?.let { runCatching { Uuid.parse(it) }.getOrNull() } ?: PRIMARY_CONVERSATION_ID
-                val conv = conversationStorage.loadConversation(targetId)
-                val coveredIds = contextManager.loadLatestCheckpoint(targetId.toString())
-                    ?.compact?.sourceMessageIds?.toSet().orEmpty()
-                val found = conv?.messageNodes?.withIndex()?.firstOrNull { (_, node) ->
-                    node.currentMessage.id.toString().equals(messageId, ignoreCase = true)
-                }
-                if (found == null) {
-                    buildJsonObject {
-                        put("ok", false)
-                        put("error", "这条消息不在当前会话记录中；请用 history_search 重新定位。")
+                if (!accessible || (!search && !id.equals(args.string("message_id"), true))) continue
+                val sources = buildList<Pair<String?, List<String>>> {
+                    if (toolId == null) add(null to listOf(text))
+                    if (search || toolId != null) for (tool in message.getTools()) {
+                        if (toolId != null && toolId != tool.toolCallId) continue
+                        val parts = tool.output.filterIsInstance<UIMessagePart.Text>()
+                        if (parts.isNotEmpty()) add(tool.toolCallId to parts.map { it.text })
                     }
-                } else {
-                    val raw = found.value.currentMessage.toText()
-                    val safe = CredentialRedactor.redact(raw)
-                    buildJsonObject {
-                        put("ok", true)
-                        put("message_id", found.value.currentMessage.id.toString())
-                        put("index", found.index)
-                        put("role", found.value.currentMessage.role.name.lowercase())
-                        put("stale", found.value.currentMessage.id.toString() in coveredIds)
-                        put("text", safe.take(4_000))
+                }
+                for ((call, parts) in sources) {
+                    val raw = parts.joinToString("\n")
+                    val safe = parts.joinToString("\n") { CredentialRedactor.redact(it) }
+                    val hit = if (search) safe.indexOf(query, ignoreCase = true) else 0
+                    if (search && (query.isEmpty() || hit < 0)) continue
+                    val offset = if (search) (hit - 80).coerceAtLeast(0) else args.number("offset", 0).coerceIn(0, safe.length)
+                    val limit = if (search) 240 else args.number("limit", 4000).coerceIn(1, 16000)
+                    val row = buildJsonObject {
+                        if (!search) put("ok", true)
+                        put("message_id", id)
+                        if (call != null) put("tool_call_id", call)
+                        put("index", index)
+                        put("role", message.role.name.lowercase())
+                        put("stale", id in covered)
                         put("redacted", safe != raw)
+                        put("offset", offset)
+                        put("length", safe.length)
+                        put(if (search) "snippet" else "text", safe.substring(offset, minOf(safe.length, offset + limit)))
                     }
+                    if (!search) return row
+                    hits += row
+                    if (hits.size == 12) break
                 }
+                if (hits.size == 12) break
             }
-        )
+            if (!search) return blockError("这条消息或工具输出不在当前会话记录中；请用 history_search 重新定位。", false)
+            return buildJsonObject { put("ok", true); put("hits", kotlinx.serialization.json.JsonArray(hits)) }
+        }
+
+        toolRegistry.register(CloudToolDefinition("history_search", "搜索当前会话正文及已脱敏工具输出，返回命中片段与读取标识",
+            false, ToolEffect.PURE, "history_tools",
+            app.amber.cloud.tasks.schema("""{"query":{"type":"string"},"conversation_id":{"type":"string"}}""", "query"),
+        ) { args -> history(args, true) })
+        toolRegistry.register(CloudToolDefinition("history_fetch", "按 message_id 读取脱敏正文，指定 tool_call_id 读取工具输出，offset 从 0 开始",
+            false, ToolEffect.PURE, "history_tools",
+            app.amber.cloud.tasks.schema("""{"message_id":{"type":"string"},"tool_call_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"conversation_id":{"type":"string"}}""", "message_id"),
+        ) { args -> history(args, false) })
 
         fun writeMemory(args: JsonObject, agentId: String): JsonObject {
             val content = args["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -225,34 +217,13 @@ internal object CloudBuiltinTools {
             }
         )
 
-        toolRegistry.register(
-            CloudToolDefinition(
-                name = "js_sandbox_eval",
-                description = "执行受控 JS 沙箱脚本（默认关闭）",
-                highRisk = false,
-                effect = ToolEffect.PURE,
-                requiredCapability = "js_sandbox",
-            ) { args ->
-                buildJsonObject {
-                    put("ok", false)
-                    put("error", "JS运行时未接入，请使用已隔离的 process_run")
-                }
-            }
-        )
-
-        toolRegistry.register(
-            CloudToolDefinition(
-                name = "recipe_run",
-                description = "调用一个已注册工具，继承真实调用者权限和任务作用域；参数为tool/args，不支持命名配方或steps",
-                parameters = app.amber.cloud.tasks.schema("{\"tool\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"}}", "tool", "args"),
-                highRisk = false,
-                effect = ToolEffect.PURE,
-            ) { args ->
-                val stepTool = args["tool"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val stepArgs = args["args"]?.jsonObject ?: JsonObject(emptyMap())
-                toolRegistry.executeGate(stepTool, stepArgs, ExecutionScope.RECIPE)
-            }
-        )
+        toolRegistry.register(CloudToolDefinition(
+            name = "recipe_run",
+            description = "执行当前 Agent 的命名配方 name/inputs，兼容单步 tool/args。子调用继承当前任务权限。",
+            parameters = app.amber.cloud.tasks.schema("""{"tool":{"type":"string"},"args":{"type":"object"},"name":{"type":"string"},"inputs":{"type":"object"}}"""),
+            highRisk = false,
+            effect = ToolEffect.PURE,
+        ))
 
         if (deviceContextStore != null) {
             toolRegistry.register(
