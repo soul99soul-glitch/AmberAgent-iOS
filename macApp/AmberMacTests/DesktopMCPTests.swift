@@ -117,8 +117,73 @@ import XCTest
         XCTAssertEqual(transport.methods.filter { $0 == "tools/call" }.count, 1)
     }
 
+    func testListRefreshReusesConnectionAndPreservesDisabledTools() async throws {
+        let store = DesktopMCPStore(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        var server = configuration()
+        server.tools = [.init(name: "echo", description: "old", enabled: false), .init(name: "stale", description: nil)]
+        try store.upsert(server)
+        var disabled = configuration()
+        disabled.name = "Disabled"
+        disabled.enabled = false
+        try store.upsert(disabled)
+        let transport = MCPFixtureTransport()
+        let manager = DesktopMCPManager(store: store, transportFactory: { _ in transport })
+        let cached = try await manager.perform(name: "mcp_list", argumentsJSON: "{}")
+        XCTAssertTrue(cached.contains("stale"))
+        XCTAssertTrue(transport.methods.isEmpty)
+
+        let first = try await manager.perform(name: "mcp_list", argumentsJSON: #"{"refresh":true}"#)
+        XCTAssertTrue(first.contains("write"))
+        XCTAssertFalse(first.contains("echo"))
+        XCTAssertFalse(first.contains("stale"))
+        XCTAssertFalse(first.contains("Disabled"))
+        transport.secondTool = "updated"
+        let updated = try await manager.perform(name: "mcp_list", argumentsJSON: #"{"refresh":true}"#)
+        XCTAssertTrue(updated.contains("updated"))
+        XCTAssertFalse(updated.contains("refresh_error"))
+        XCTAssertEqual(try store.runtimeServer(id: server.id).tools.first?.enabled, false)
+        XCTAssertEqual(transport.methods.filter { $0 == "initialize" }.count, 1)
+        XCTAssertEqual(transport.methods.filter { $0 == "tools/list" }.count, 4)
+
+        transport.failure = .listFailed
+        let stale = try await manager.perform(name: "mcp_list", argumentsJSON: #"{"refresh":true}"#)
+        XCTAssertTrue(stale.contains("refresh_error"))
+        XCTAssertTrue(stale.contains("updated"))
+        XCTAssertFalse(transport.methods.contains("tools/call"))
+    }
+
+    func testToolErrorsReturnBoundedRedactedDetailsAndKeepTheSession() async throws {
+        let store = DesktopMCPStore(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        var server = configuration()
+        server.headers = ["X-Private": "opaque-fixture-credential", "Authorization": "Bearer opaque-token-abc"]
+        try store.upsert(server)
+        let transport = MCPFixtureTransport()
+        let manager = DesktopMCPManager(store: store, transportFactory: { _ in transport })
+        try await manager.connect(id: server.id)
+        for failure in [MCPFixtureTransport.Failure.toolError, .structuredToolError] {
+            transport.failure = failure
+            do {
+                _ = try await manager.perform(name: "mcp_call_tool", argumentsJSON: arguments(server.id))
+                XCTFail("An explicit tool error must fail")
+            } catch {
+                XCTAssertTrue(error is DesktopRuntimeError)
+                XCTAssertTrue(error.localizedDescription.contains("missing project_id"))
+                XCTAssertFalse(error.localizedDescription.contains("opaque-fixture-credential"))
+                XCTAssertFalse(error.localizedDescription.contains("opaque-token-abc"))
+                XCTAssertFalse(error.localizedDescription.contains("private-value"))
+                XCTAssertLessThan(error.localizedDescription.count, 2_050)
+            }
+            XCTAssertEqual(manager.statusByServer[server.id], .connected)
+        }
+        transport.failure = nil
+        let output = try await manager.perform(name: "mcp_call_tool", argumentsJSON: arguments(server.id))
+        XCTAssertTrue(output.contains("ok"))
+        XCTAssertEqual(transport.methods.filter { $0 == "initialize" }.count, 1)
+        XCTAssertEqual(transport.methods.filter { $0 == "tools/call" }.count, 3)
+    }
+
     func testOnlyUnconfirmedDispatchedCallsBecomeUnknownWithoutReplay() async throws {
-        for failure in [MCPFixtureTransport.Failure.lostResponse, .rpcRejection] {
+        for failure in [MCPFixtureTransport.Failure.lostResponse, .bridgedLostResponse, .rpcRejection] {
             let store = DesktopMCPStore(defaults: defaults(), credentials: DesktopMemoryCredentials())
             let server = configuration()
             try store.upsert(server)
@@ -130,8 +195,9 @@ import XCTest
                 _ = try await manager.perform(name: "mcp_call_tool", argumentsJSON: arguments(server.id))
                 XCTFail("Fixture must fail")
             } catch {
-                XCTAssertEqual(error is DesktopMCPOutcomeUnknown, failure == .lostResponse)
+                XCTAssertEqual(error is DesktopMCPOutcomeUnknown, failure != .rpcRejection)
                 XCTAssertFalse(error.localizedDescription.contains("secret-from-server"))
+                XCTAssertEqual(manager.statusByServer[server.id] == .connected, failure == .rpcRejection)
             }
             XCTAssertEqual(transport.methods.filter { $0 == "tools/call" }.count, 1)
         }
@@ -286,8 +352,9 @@ import XCTest
 }
 
 @MainActor private final class MCPFixtureTransport: IOSMcpHTTPTransport {
-    enum Failure { case lostResponse, rpcRejection }
+    enum Failure { case lostResponse, bridgedLostResponse, rpcRejection, toolError, structuredToolError, listFailed }
     var failure: Failure?
+    var secondTool = "write"
     var methods: [String] = []
     var requests: [IOSMcpServerConfig] = []
     func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
@@ -298,13 +365,26 @@ import XCTest
         switch method {
         case "initialize": result = ["protocolVersion": (payload["params"] as? [String: Any])?["protocolVersion"] ?? "2024-11-05", "capabilities": [:], "serverInfo": ["name": "Fixture", "version": "1"]]
         case "tools/list":
+            if failure == .listFailed { throw URLError(.networkConnectionLost) }
             if (payload["params"] as? [String: Any])?["cursor"] == nil {
                 result = ["tools": [["name": "echo", "inputSchema": ["type": "object", "properties": ["text": ["type": "string"]]], "annotations": ["readOnlyHint": true]]], "nextCursor": "page2"]
-            } else { result = ["tools": [["name": "write", "inputSchema": ["type": "object", "properties": [:]]]]] }
+            } else { result = ["tools": [["name": secondTool, "inputSchema": ["type": "object", "properties": [:]]]]] }
         case "tools/call":
             if failure == .lostResponse { throw URLError(.networkConnectionLost) }
+            if failure == .bridgedLostResponse {
+                throw NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
+            }
             if failure == .rpcRejection {
                 return try response(["jsonrpc": "2.0", "id": payload["id"]!, "error": ["code": -32602, "message": "secret-from-server"]])
+            }
+            if failure == .toolError {
+                let detail = "opaque-token-abc opaque-fixture-credential token=private-value " + String(repeating: "x", count: 3_000)
+                result = ["isError": true, "content": [["type": "text", "text": "missing project_id"], ["type": "text", "text": detail]]]
+                break
+            }
+            if failure == .structuredToolError {
+                result = ["isError": true, "structuredContent": ["message": "missing project_id", "password": "private-value"]]
+                break
             }
             let params = payload["params"] as? [String: Any]
             let text = (params?["arguments"] as? [String: Any])?["text"] as? String ?? "ok"

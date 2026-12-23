@@ -99,6 +99,18 @@ extension DesktopKnowledgeStore {
         String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self)
     }
 
+    // Keep the bundled reference in sync with docs/skills. Only the Mac host supplies
+    // these tools and its candidate-package workflow when loading the built-in skill.
+    nonisolated static let macPluginDevelopmentSkillMarkdown = builtInPluginDevelopmentSkillMarkdown
+        .replacingOccurrences(of: "allowed-tools: [",
+            with: "allowed-tools: [plugin_sdk, plugin_read, plugin_validate, plugin_test, ")
+        + "\n\n" + #"""
+## Mac 宿主自检
+
+- 先用 `plugin_sdk` 核对宿主支持的接口。修改已有插件时，用 `plugin_list` 确认 ID，再用 `plugin_read({"plugin_id":"<id>"})` 回读当前清单和源码。
+- 用 `plugin_validate({"path":"<id>"})` 校验候选包，再用 `plugin_test({"path":"<id>","tool":"<工具名>","inputs":{}})` 在宿主隔离环境试跑，按工具参数填写样例。核对结果及两次返回的 `candidate_hash`，有改动就重新校验和试跑。试跑不会注册或安装插件。
+"""#
+
     nonisolated static let builtInPluginDevelopmentSkillMarkdown = #"""
 ---
 name: plugin-development

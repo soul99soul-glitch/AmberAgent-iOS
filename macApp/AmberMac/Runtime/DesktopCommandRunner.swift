@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+@preconcurrency import GatewayTransport
 
 struct DesktopCommandResult: Equatable, Sendable {
     let output: String
@@ -10,11 +11,20 @@ struct DesktopCommandResult: Equatable, Sendable {
 }
 
 enum DesktopCommandRunner {
-    static func run(_ command: String, directory: URL, timeout: Duration = .seconds(30)) async throws -> DesktopCommandResult {
+    static func run(_ command: String, directory: URL, timeout: Duration = .seconds(30),
+                    inputsJSON: String? = nil,
+                    gateway: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/amber-gateway"),
+                    hostCall: DesktopPluginHostCall? = nil) async throws -> DesktopCommandResult {
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopRuntimeError.message("命令不能为空。")
         }
-        let execution = Execution()
+        // Resolve the user's toolchain before attaching the bridge. Do not expose credentials to login scripts.
+        let loginPath = hostCall == nil ? nil : await DesktopLoginEnvironment.path.value
+        let bridge = try hostCall.map { try DesktopShellToolBridge(gateway: gateway, hostCall: $0) }
+        defer { bridge?.stop() }
+        let execution = Execution(bridge: bridge)
+        let env = bridge?.environment(path: loginPath ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                                      inputsJSON: inputsJSON) ?? ProcessInfo.processInfo.environment
         let deadline = Task {
             do { try await Task.sleep(for: timeout); execution.stop(timedOut: true) }
             catch is CancellationError { /* Command finished before deadline. */ }
@@ -24,7 +34,7 @@ enum DesktopCommandRunner {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    do { continuation.resume(returning: try execution.execute(command, directory: directory)) }
+                    do { continuation.resume(returning: try execution.execute(command, directory: directory, env: env)) }
                     catch { continuation.resume(throwing: error) }
                 }
             }
@@ -33,10 +43,13 @@ enum DesktopCommandRunner {
 
     private final class Execution: @unchecked Sendable {
         private let lock = NSLock()
+        private let bridge: DesktopShellToolBridge?
         private var processID: pid_t = 0
         private var running = false
         private var stopped = false
         private var timedOut = false
+
+        init(bridge: DesktopShellToolBridge?) { self.bridge = bridge }
 
         func stop(timedOut: Bool) {
             lock.lock()
@@ -44,6 +57,7 @@ enum DesktopCommandRunner {
             self.timedOut = self.timedOut || timedOut
             if running { kill(-processID, SIGTERM) }
             lock.unlock()
+            bridge?.stop()
             DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [self] in
                 lock.lock()
                 if running { kill(-processID, SIGKILL) }
@@ -51,7 +65,7 @@ enum DesktopCommandRunner {
             }
         }
 
-        func execute(_ command: String, directory: URL) throws -> DesktopCommandResult {
+        func execute(_ command: String, directory: URL, env: [String: String]) throws -> DesktopCommandResult {
             var descriptors: [Int32] = [0, 0]
             guard pipe(&descriptors) == 0 else { throw failure("无法创建命令输出管道。") }
             var actions: posix_spawn_file_actions_t?
@@ -68,12 +82,11 @@ enum DesktopCommandRunner {
             guard chdirError == 0 else {
                 close(descriptors[0]); close(descriptors[1]); throw failure("无法进入会话工作区。")
             }
-            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
             posix_spawnattr_setpgroup(&attributes, 0)
             // App runs already have a QoS; zsh's background nice() is unnecessary here.
-            // Login shell so GUI launches see the user's PATH (Homebrew, nvm, …) from .zprofile.
-            var arguments = ["/bin/zsh", "-l", "-o", "NO_BGNICE", "-c", command].map { strdup($0) } + [nil]
-            let environmentStrings: [String] = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+            var arguments = ["/bin/zsh", bridge == nil ? "-l" : "-f", "-o", "NO_BGNICE", "-c", command].map { strdup($0) } + [nil]
+            let environmentStrings: [String] = env.map { "\($0.key)=\($0.value)" }
             var environment: [UnsafeMutablePointer<CChar>?] = environmentStrings.map { strdup($0) }
             environment.append(nil)
             defer { arguments.forEach { free($0) }; environment.forEach { free($0) } }
@@ -96,7 +109,7 @@ enum DesktopCommandRunner {
             let group = DispatchGroup()
             group.enter()
             let readFD = descriptors[0]
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 defer { close(readFD); group.leave() }
                 var bytes = [UInt8](repeating: 0, count: 8192)
                 while true {
@@ -115,9 +128,13 @@ enum DesktopCommandRunner {
             // A background descendant may retain the pipe after its shell exits.
             kill(-child, SIGKILL)
             lock.unlock()
+            bridge?.stop()
             group.wait()
+            if !wasStopped { try bridge?.checkFailure() }
             let exitCode = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
-            return DesktopCommandResult(output: String(decoding: output.data, as: UTF8.self), exitCode: exitCode,
+            var text = String(decoding: output.data, as: UTF8.self)
+            if let token = env[ShellToolRequest.tokenKey] { text = text.replacingOccurrences(of: token, with: "[REDACTED]") }
+            return DesktopCommandResult(output: text, exitCode: exitCode,
                 truncated: output.truncated, timedOut: timeout, cancelled: wasStopped && !timeout)
         }
 

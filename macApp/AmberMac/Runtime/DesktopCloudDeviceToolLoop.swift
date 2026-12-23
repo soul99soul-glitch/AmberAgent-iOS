@@ -69,6 +69,9 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         self.backoffSeconds = max(0.05, backoffSeconds)
         self.onRevoked = onRevoked
         executor.consentStore.onChanged = { [weak self] in
+            if let executor = self?.executor, !executor.consentStore.macRunTask {
+                executor.cancelBlockRuns()
+            }
             Task { @MainActor [weak self] in
                 await self?.announceCapabilities()
             }
@@ -102,6 +105,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
 
     func stop() {
         generation = UUID()
+        executor.cancelBlockRuns()
         loopTask?.cancel()
         loopTask = nil
         backgroundTask?.cancel()

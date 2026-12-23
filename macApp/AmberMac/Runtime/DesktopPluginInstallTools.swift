@@ -196,9 +196,26 @@ extension DesktopPluginStore {
         )
     }
 
-    func executePluginInstall(argumentsJSON: String, workspaceDirectory: URL? = nil) throws -> String {
-        let prepared = try preparePluginInstall(argumentsJSON: argumentsJSON, workspaceDirectory: workspaceDirectory)
-        let installedID = try importPlugin(from: prepared.sourceURL)
+    // Preserve plugin_install's explicit overwrite requirement and existing enablement,
+    // while taking the same private approval snapshot as plugin_import.
+    func prepareInstallSnapshot(argumentsJSON: String, workspaceDirectory: URL) throws -> PreparedImport {
+        let args = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]
+        guard let path = args?["path"] as? String else { throw DesktopRuntimeError.message("plugin_install 缺少 path。") }
+        return try preparePluginImport(argumentsJSON: Self.encodeJSONObject([
+            "path": path, "overwrite": args?["overwrite"] as? Bool == true
+        ]), workspaceDirectory: workspaceDirectory)
+    }
+
+    func executePluginInstall(argumentsJSON: String, workspaceDirectory: URL? = nil, approved: PreparedImport? = nil) throws -> String {
+        let prepared = try approved?.prepared ?? preparePluginInstall(argumentsJSON: argumentsJSON, workspaceDirectory: workspaceDirectory)
+        if let approved {
+            let current = plugins.first { $0.id == prepared.manifest.id }?.manifest.version
+            guard current == prepared.installKind.previousVersion,
+                  try candidate(at: prepared.sourceURL, manifest: prepared.manifest).packageHash == approved.candidateHash else {
+                throw DesktopBlockFailure("审批期间插件版本发生变化，未安装。")
+            }
+        }
+        let installedID = try withExtendedLifetime(approved) { try importPlugin(from: prepared.sourceURL) }
         let installed = plugins.first(where: { $0.id == installedID })
         let enabled = installed?.enabled ?? true
         let qualifiedTools = prepared.manifest.tools.map { tool in
@@ -229,7 +246,7 @@ extension DesktopPluginStore {
     }
 
     func executePluginList() throws -> String {
-        let items: [[String: Any]] = plugins.map { plugin in
+        let items: [[String: Any]] = zip(plugins, hostPluginsEntries()).map { plugin, entry in
             let tools: [[String: Any]] = plugin.manifest.tools.map { tool in
                 [
                     "name": tool.name,
@@ -243,13 +260,14 @@ extension DesktopPluginStore {
                 "version": plugin.manifest.version,
                 "enabled": plugin.enabled,
                 "is_built_in": plugin.isBuiltIn,
-                "package_hash": plugin.packageHash,
+                "package_hash": entry.packageHash,
                 "description": plugin.manifest.description,
                 "schema": plugin.manifest.schema,
                 "permissions": DesktopPluginPermissionCatalog.canonicalPermissions(for: plugin.manifest).sorted(),
                 "approved_permissions": approvedPermissions(for: plugin.id).sorted(),
                 "views": plugin.manifest.ui.views.map { ["id": $0.id, "title": $0.title, "slot": $0.slot.rawValue, "entry": $0.entry] },
                 "tools": tools,
+                "tool_ids": entry.tools,
                 "capabilities": [
                     "historyRead": plugin.manifest.capabilities.historyRead == true,
                     "networkDomains": plugin.manifest.capabilities.networkDomains,
@@ -531,19 +549,45 @@ extension DesktopPluginStore {
               let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DesktopRuntimeError.message("plugin_validate 参数须为合法 JSON 对象。")
         }
-        guard let rawPath = Self.nonEmptyOptionalString(args, keys: "workspace_directory", "path") else {
-            throw DesktopRuntimeError.message("plugin_validate 缺少必填参数 workspace_directory。")
+        let validated: DesktopInstalledPlugin
+        if let rawPath = Self.nonEmptyOptionalString(args, keys: "workspace_directory", "path") {
+            let sourceURL = try resolveWorkspacePluginSource(path: rawPath, workspaceDirectory: workspaceDirectory)
+            let plan = try inspectPluginPackage(at: sourceURL)
+            validated = try candidate(at: sourceURL, manifest: plan.manifest)
+        } else if let id = Self.nonEmptyOptionalString(args, keys: "id", "plugin_id") {
+            guard let installed = plugins.first(where: { $0.id == id }) else {
+                throw DesktopRuntimeError.message("找不到插件：\(id)。")
+            }
+            if installed.isBuiltIn {
+                try installed.manifest.validated(installed: true)
+                validated = installed
+            } else {
+                // Validate the current package without reloading it (which would execute V3 onload).
+                let file = try Self.resolveAuthorizedWorkspaceFileURL(rootDirectory: directory,
+                    relativePath: "\(id)/plugin.json", allowedPrefixes: [id], createParents: false)
+                let manifest = try JSONDecoder().decode(DesktopPluginManifest.self, from: Data(contentsOf: file))
+                try manifest.validated(installed: true)
+                guard manifest.id == id, manifest.capabilities.hostModules.isEmpty else {
+                    throw DesktopRuntimeError.message("插件 ID 不匹配或声明了内置宿主模块。")
+                }
+                validated = try candidate(at: file, manifest: manifest)
+                guard validated.packageHash == installed.packageHash else {
+                    throw DesktopRuntimeError.message("插件包与已加载版本不一致：\(id)。")
+                }
+            }
+        } else {
+            throw DesktopRuntimeError.message("plugin_validate 需要 id 或 workspace_directory。")
         }
-        let sourceURL = try resolveWorkspacePluginSource(path: rawPath, workspaceDirectory: workspaceDirectory)
-        let plan = try inspectPluginPackage(at: sourceURL)
-        let manifest = plan.manifest
-        let hash = try candidate(at: sourceURL, manifest: manifest).packageHash
+        let manifest = validated.manifest
+        let hash = validated.packageHash
         return try Self.encodeJSONObject([
             "ok": true,
+            "valid": true,
             "id": manifest.id,
             "name": manifest.name,
             "version": manifest.version,
             "schema": manifest.schema,
+            "hash": hash,
             "candidate_hash": hash,
             "tools": manifest.tools.map { "plugin__\(manifest.id)__\($0.name)" }
         ])
@@ -715,7 +759,7 @@ extension DesktopPluginStore {
             "schemas": [DesktopPluginManifest.schemaV1, DesktopPluginManifest.schemaV2, DesktopPluginManifest.schemaV3],
             "workflow": [
                 "先用 tool_search / plugins_list / plugin_list 检查已有能力。",
-                "在工作区创建 plugin.json，声明 tools[].script 为 scripts/*.js（接收 input 并 return JSON 的同步函数体），或用 main.js 和 entry。先 plugin_validate，再用 plugin_test 离线试跑。",
+                "在工作区创建 plugin.json，声明 tools[].script 为 scripts/*.js（接收 input 并 return JSON 的同步函数体），或用 main.js 和 entry。先 plugin_validate(workspace_directory)，再用 plugin_test 离线试跑。已安装的插件可用 plugin_validate(id) 校验。",
                 "调用 plugin_import(workspace_directory 或 archive_path，amber.plugin.archive.v1) 一步导入并默认启用（审批通过或全自动模式下生效），或使用 plugin_install / plugin_enable / plugin_disable / plugin_delete 管理。"
             ],
             "json_schema_keywords": [
@@ -723,7 +767,7 @@ extension DesktopPluginStore {
                 "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "default"
             ],
             "javascript_globals": [
-                "tools": "在 tools[].host_tools 中声明，再调用 tools.<name>(args)。支持 tool_search、tools_list、get_time_info、plugins_list、plugin_sdk 和权限范围内的 workspace_file_list/read/write。候选试运行不访问工作区或网络。",
+                "tools": "在 tools[].host_tools 中声明，再调用 tools.<name>(args) 或 amber.call(name, args)。支持 tool_search、tools_list、get_time_info、plugins_list、plugin_sdk 和权限范围内的 workspace_file_list/read/write。已安装的同步 JS 工具可调用声明过的 recipe__*，其中每一步也须声明且仅限只读查询。候选试运行不访问工作区、网络或 Recipe。",
                 "storage": "插件专属持久化 KV（上限 1 MiB，无需工作区权限）：storage.get(key) / storage.set(key, value) / storage.delete(key) / storage.keys()。",
                 "http": "受控 HTTPS 请求（仅允许 capabilities.networkDomains 白名单含重定向校验，响应上限 512 KiB）：http.fetch(url, { method, headers, body, timeoutMs }) -> { ok, status, headers, text, json }。",
                 "host": [

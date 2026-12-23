@@ -52,6 +52,113 @@ final class DesktopPluginObservabilityTests: XCTestCase {
         return folder
     }
 
+    func testInspectInstalledPluginsFromJavaScript() async throws {
+        let store = makeStore()
+        _ = try writePackage(#"{"id":"demo","name":"Demo","tools":[{"name":"check"}]}"#,
+                             main: "function check() { return {healthy:true} }")
+        let args = #"{"workspace_directory":"candidate"}"#
+        let candidate = try store.executePluginValidate(argumentsJSON: args)
+        _ = try store.executePluginImport(argumentsJSON: args)
+        let result = try await store.executeJavaScript(code: """
+            const installed = amber.call('plugins_list').plugins;
+            const p = installed.find(item => item.id === inputs.id);
+            const validation = amber.call('plugin_validate', {id:p.id});
+            console.log(p.id);
+            return [p.tools[0].qualified_name === p.tool_ids[0],
+                    validation.valid && validation.hash === p.package_hash,
+                    amber.call(p.tool_ids[0]).healthy,
+                    amber.call('plugin_validate',{id:'watchtower'}).valid];
+            """, hostTools: [], timeoutMs: 5000, workspaceDirectory: workspaceDirectory, runID: "inspection",
+            catalog: store.hostCatalogEntries(), inputsJSON: #"{"id":"demo"}"#) { name, json in
+                switch name {
+                case "plugins_list": return try await store.executePluginList()
+                case "plugin_validate": return try await store.executePluginValidate(argumentsJSON: json)
+                default: return try await store.executeTool(qualifiedName: name, argumentsJSON: json)
+                }
+            }
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["result"] as? [Bool], [true, true, true, true])
+        XCTAssertEqual(payload["logs"] as? [String], ["demo"])
+        try store.setPluginEnabled("demo", enabled: false)
+        XCTAssertEqual(try store.executePluginValidate(argumentsJSON: #"{"id":"demo"}"#), candidate)
+        XCTAssertThrowsError(try store.executePluginValidate(argumentsJSON: #"{"id":"missing"}"#))
+        let file = pluginsDirectory.appendingPathComponent("demo/main.js")
+        try Data("function check() { return false }".utf8).write(to: file)
+        XCTAssertThrowsError(try store.executePluginValidate(argumentsJSON: #"{"id":"demo"}"#))
+    }
+
+    func testPluginRecipeCallbackRequiresInstalledDeclarationAndPreservesWorkspaceGrants() async throws {
+        let store = makeStore()
+        _ = try writePackage(#"""
+        {"id":"demo","name":"Demo","capabilities":{"workspaceReadPrefixes":["allowed"]},
+         "tools":[{"name":"check","input_schema":{"type":"object","properties":{"name":{"type":"string"}}},
+                   "host_tools":["recipe__summary","workspace_file_read","terminal_exec"]}]}
+        """#, main: "function check(input) { return amber.call(input.name || 'recipe__summary', {path:'other/data'}); }")
+        _ = try store.executePluginImport(argumentsJSON: #"{"workspace_directory":"candidate"}"#)
+        let call: DesktopPluginHostCall = { name, _ in
+            XCTAssertEqual(name, "recipe__summary")
+            return #"{"ok":true}"#
+        }
+        let result = try await store.executeTool(qualifiedName: "plugin__demo__check", argumentsJSON: "{}", hostCall: call)
+        XCTAssertEqual(result, #"{"ok":true}"#)
+        do {
+            _ = try await store.executePluginTest(argumentsJSON: #"{"workspace_directory":"candidate","tool":"check"}"#,
+                                                  hostCall: call)
+            XCTFail("A candidate must not delegate to an installed recipe")
+        } catch is DesktopBlockFailure {}
+        for name in ["recipe__other", "workspace_file_read", "terminal_exec"] {
+            do {
+                _ = try await store.executeTool(qualifiedName: "plugin__demo__check",
+                                                argumentsJSON: #"{"name":"\#(name)"}"#, hostCall: call)
+                XCTFail("Unexpected plugin grant for \(name)")
+            } catch is DesktopBlockFailure {}
+        }
+        do {
+            _ = try await store.executeTool(qualifiedName: "plugin__demo__check", argumentsJSON: "{}",
+                                            hostCall: call, expectedHash: "previous")
+            XCTFail("A stale approval must not execute a new plugin version")
+        } catch is DesktopBlockFailure {}
+    }
+
+    func testJavaScriptCannotSwallowFatalHostFailure() async throws {
+        let store = makeStore()
+        do {
+            _ = try await store.executeJavaScript(code: "try { amber.call('recipe__loop') } catch (_) {} return true;",
+                hostTools: [], timeoutMs: 5000, workspaceDirectory: workspaceDirectory, runID: "cycle", catalog: []) { _, _ in
+                    throw DesktopBlockFailure("cycle_detected")
+                }
+            XCTFail("A caught JS exception hid a fatal nested failure")
+        } catch let failure as DesktopBlockFailure {
+            XCTAssertEqual(failure.message, "cycle_detected")
+        }
+    }
+
+    func testJavaScriptCancellationStopsOutstandingHostCall() async throws {
+        let store = makeStore()
+        let started = AsyncStream<Void>.makeStream()
+        let stopped = AsyncStream<Bool>.makeStream()
+        let task = Task {
+            defer { started.continuation.finish() }
+            return try await store.executeJavaScript(code: "return amber.call('get_time_info');", hostTools: [],
+                timeoutMs: 5000, workspaceDirectory: workspaceDirectory, runID: "cancel", catalog: []) { _, _ in
+                    started.continuation.yield(())
+                    defer { stopped.continuation.yield(Task.isCancelled) }
+                    try await Task.sleep(for: .seconds(2))
+                    return "{}"
+                }
+        }
+        var start = started.stream.makeAsyncIterator()
+        guard await start.next() != nil else { return XCTFail("The host callback never started") }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("The JS invocation must be cancelled")
+        } catch is CancellationError {}
+        var stop = stopped.stream.makeAsyncIterator()
+        let wasCancelled = await stop.next()
+        XCTAssertEqual(wasCancelled, true)
+    }
+
     func testCandidateDoesNotReadOrChangeInstalledStateOrWorkspace() async throws {
         let store = makeStore()
         _ = try writePackage(#"{"id":"demo","name":"Demo","capabilities":{"workspaceWritePrefixes":["notes"]},"tools":[{"name":"check","effect":"sideEffect"}]}"#, main: """

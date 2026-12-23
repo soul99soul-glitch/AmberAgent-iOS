@@ -30,6 +30,8 @@ struct DesktopDeviceCallItem: Sendable, Equatable {
     let tool: String
     let args: [String: AnySendableValue]
     let deadlineAt: Int64
+    // Populated by the authenticated mailbox, never from the caller's arguments.
+    var requesterDeviceId: String? = nil
 }
 
 /// Minimal Sendable JSON value wrapper so P3 args/results cross actor boundaries cleanly in Swift 6.
@@ -278,6 +280,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             "screen.snapshot": state.screenSnapshot,
             "screen.record": state.screenRecord,
             "mac_run_task": state.macRunTask,
+            "block_run": state.macRunTask,
             "mac_open_url": state.macOpenUrl,
         ]
     }
@@ -357,6 +360,9 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
     var uploadScreen: (@MainActor (String, Data) async throws -> String)?
     var uploadRelayMedia: (@MainActor (_ targetDeviceId: String?, _ kind: String, _ mimeType: String, _ filename: String, _ data: Data) async throws -> String)?
     var runMacTask: (@MainActor (String, String, [String]) async throws -> String?)?
+    // Only the live workspace can resolve a local, enabled, explicitly shared block.
+    var runBlock: (@MainActor @Sendable (DesktopDeviceCallItem, String, String) async throws -> String?)?
+    private var runningBlocks: [String: Task<String?, Error>] = [:]
     var scheduleControlHandler: (@MainActor ([String: AnySendableValue]) async -> (ok: Bool, result: [String: Any]))?
     var lanAccelDescriptorProvider: (@MainActor () -> DesktopLanAccelDescriptor?)?
     var screenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
@@ -428,6 +434,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         if consentStore.macRunTask {
             tools.insert("mac_run_task")
             tools.insert("mac_schedule_control")
+            if runBlock != nil { tools.insert("block_run") }
         }
         if consentStore.macOpenUrl { tools.insert("mac_open_url") }
         return tools.sorted()
@@ -500,6 +507,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         // 1. Local allowlist check: L1 tools plus explicitly consented Mac capabilities.
         let allowed = Self.localAllowedL1Tools.contains(call.tool)
             || call.tool == "mac_open_url"
+            || call.tool == "block_run"
             || call.tool == "mac_run_task"
             || call.tool == "mac_schedule_control"
             || call.tool == "screen.snapshot"
@@ -515,7 +523,8 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         }
 
         let timeUntilDeadline = (Double(call.deadlineAt) - Double(startedMs)) / 1_000
-        let remainingSec = call.tool == "screen.record" ? timeUntilDeadline : min(DesktopGWSGmailAdapter.maxTimeoutSeconds, timeUntilDeadline)
+        let remainingSec = call.tool == "screen.record" || call.tool == "block_run"
+            ? timeUntilDeadline : min(DesktopGWSGmailAdapter.maxTimeoutSeconds, timeUntilDeadline)
         guard remainingSec > 0, !Task.isCancelled else {
             return finish(status: "error", result: ["reason": "timeout"])
         }
@@ -573,6 +582,8 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             return executeClipboardRead(args: call.args, startedMs: startedMs, finish: finish)
         case "device_clipboard_write":
             return executeClipboardWrite(args: call.args, startedMs: startedMs, finish: finish)
+        case "block_run":
+            return await executeBlock(call, remainingSec: remainingSec, finish: finish)
         case "screen.snapshot":
             guard CGPreflightScreenCaptureAccess() else {
                 return finish("denied", ["message": "请在 Mac 上允许 Amber 录制屏幕"])
@@ -703,6 +714,59 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
     }
 
     // MARK: - Tool Implementations
+
+    func cancelBlockRuns() {
+        for task in runningBlocks.values { task.cancel() }
+    }
+
+    private func executeBlock(
+        _ call: DesktopDeviceCallItem, remainingSec: TimeInterval,
+        finish: (String, [String: Any]) -> DesktopDeviceCallResultPayload
+    ) async -> DesktopDeviceCallResultPayload {
+        guard let runBlock else { return finish("unsupported", ["reason": "blocks_unavailable"]) }
+        guard !call.callId.isEmpty, runningBlocks[call.callId] == nil,
+              let block = DesktopRemoteBlockRequest(call.args.mapValues(\.jsonAny)),
+              let data = try? JSONSerialization.data(withJSONObject: block.inputs, options: [.sortedKeys]) else {
+            return finish("error", ["code": "invalid_args"])
+        }
+        let name = block.name
+        let inputs = String(decoding: data, as: UTF8.self)
+        let task = Task { @MainActor in
+            try Task.checkCancellation()
+            return try await runBlock(call, name, inputs)
+        }
+        runningBlocks[call.callId] = task
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(remainingSec))
+            task.cancel()
+        }
+        defer {
+            timeout.cancel()
+            runningBlocks[call.callId] = nil
+        }
+        do {
+            let output = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: { task.cancel() }
+            guard !task.isCancelled else { throw CancellationError() }
+            guard let output else { return finish("denied", ["reason": "block_not_allowed"]) }
+            guard let result = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
+                return finish("error", ["code": "outcome_unknown"])
+            }
+            let failed = result["ok"] as? Bool == false || result["status"] as? String == "failed"
+            return finish(failed ? "error" : "ok", result)
+        } catch is CancellationError {
+            return finish("error", ["code": "call_cancelled"])
+        } catch let failure as DesktopBlockFailure {
+            switch failure.kind {
+            case .denied: return finish("denied", ["reason": "block_not_allowed"])
+            case .unknown: return finish("error", ["code": "outcome_unknown"])
+            case .durability: return finish("error", ["code": "durability_failure"])
+            }
+        } catch {
+            return finish("error", ["code": "block_failed"])
+        }
+    }
 
     private func executeMailSearch(
         args: [String: AnySendableValue],
@@ -1114,6 +1178,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         case "screen.snapshot": "screen.snapshot"
         case "screen.record": "screen.record"
         case "mac_run_task", "mac_schedule_control": "mac_run_task"
+        case "block_run": "block_run"
         case "mac_open_url": "mac_open_url"
         default: nil
         }
@@ -1121,6 +1186,19 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
 
     /// D-lite: canonical tool specifications advertised in `PUT /v2/devices/self/capabilities`.
     static let macToolSpecCatalog: [String: DesktopDeviceToolSpec] = [
+        "block_run": DesktopDeviceToolSpec(
+            name: "block_run",
+            description: "运行这台 Mac 已启用并允许跨端的本地 Recipe 或脚本。name 使用 recipe__名称 或 script__名称，仅传入参。",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "name": .object(["type": .string("string")]),
+                    "inputs": .object(["type": .string("object")])
+                ]),
+                "required": .array([.string("name")]),
+                "additionalProperties": .bool(false)
+            ])
+        ),
         "device_status": DesktopDeviceToolSpec(
             name: "device_status",
             description: "查询这台 Mac 的电量、充电状态、系统版本与当前活跃状态。",

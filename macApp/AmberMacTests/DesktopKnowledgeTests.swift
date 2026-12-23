@@ -248,6 +248,14 @@ import XCTest
         XCTAssertTrue(skillRecord.allowedTools.contains("plugin_install"))
         XCTAssertTrue(skillRecord.allowedTools.contains("plugin_list"))
         XCTAssertTrue(skillRecord.allowedTools.contains("workspace_file_write"))
+        var scope = DesktopSkillToolScope()
+        scope.apply(skillRecord.allowedTools)
+        for name in ["plugin_sdk", "plugin_read", "plugin_validate", "plugin_test"] {
+            XCTAssertTrue(scope.permits(name), name)
+            XCTAssertTrue(useOutput.contains(name), name)
+        }
+        XCTAssertFalse(scope.permits("plugin_delete"))
+        XCTAssertTrue(DesktopToolRegistry.declarations.contains { $0.name == "plugin_install" && $0.needsApproval })
 
         // Disable and verify persistence across restart:
         _ = try store.executeTool(name: "skill_disable", argumentsJSON: #"{"name":"plugin-development"}"#)

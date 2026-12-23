@@ -236,7 +236,11 @@ extension DesktopCloudClient {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let body = try encoder.encode(request)
-        return try decode(await send("POST", "/v2/devices/\(encodedId)/calls", rawBody: body, slow: true))
+        // A block may have committed a side effect before its response was lost.
+        let response = try await sendRawWithHeaders("POST", "/v2/devices/\(encodedId)/calls", rawBody: body, slow: true,
+            singleAddress: request.tool.trimmingCharacters(in: .whitespacesAndNewlines) == "block_run")
+        if let error = Self.responseError(status: response.status, data: response.data) { throw error }
+        return try decode(response.data)
     }
 
     /// §2.1 Poll client-initiated device call.

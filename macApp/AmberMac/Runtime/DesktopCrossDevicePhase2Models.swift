@@ -25,7 +25,14 @@ enum DesktopCrossDevicePhase2ToolNames {
 
     static func isEgressTool(_ name: String, arguments: String) -> Bool {
         if name == sendToDevice { return true }
+        if isBlockRun(name, arguments: arguments) { return true }
         return CrossDeviceToolNames.isEgressTool(name, arguments: arguments)
+    }
+
+    private static func isBlockRun(_ name: String, arguments: String) -> Bool {
+        guard name == CrossDeviceToolNames.deviceCall,
+              let fields = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any] else { return false }
+        return (fields["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "block_run"
     }
 
     static func egressApprovalReason(
@@ -33,6 +40,9 @@ enum DesktopCrossDevicePhase2ToolNames {
         arguments: String,
         targetDeviceName: String? = nil
     ) -> String {
+        if isBlockRun(name, arguments: arguments) {
+            return "将输入发送到「\(targetDeviceName ?? "目标设备")」并运行本地 Recipe 或脚本，请确认目标与输入。"
+        }
         if name == sendToDevice {
             let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] ?? [:]
             let targetLabel = (targetDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
@@ -64,6 +74,21 @@ enum DesktopCrossDevicePhase2ToolNames {
             return true
         }
         return false
+    }
+}
+
+/// The same wire contract is checked before egress and before local dispatch.
+struct DesktopRemoteBlockRequest {
+    let name: String
+    let inputs: [String: Any]
+
+    init?(_ fields: [String: Any]) {
+        guard fields.keys.allSatisfy({ $0 == "name" || $0 == "inputs" }),
+              let name = fields["name"] as? String,
+              name.wholeMatch(of: /[a-z][a-z0-9_]{0,63}/) != nil,
+              let inputs = (fields["inputs"] ?? [:]) as? [String: Any] else { return nil }
+        self.name = name
+        self.inputs = inputs
     }
 }
 

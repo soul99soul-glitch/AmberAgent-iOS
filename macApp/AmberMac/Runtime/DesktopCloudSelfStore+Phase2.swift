@@ -325,12 +325,14 @@ extension DesktopCloudSelfStore {
                   let callId = dict["callId"] as? String,
                   let tool = dict["tool"] as? String else { return }
             let rawArgs = (dict["args"] as? [String: Any]) ?? [:]
-            let deadlineAt = (dict["deadlineAt"] as? NSNumber)?.int64Value ?? (Int64(Date().timeIntervalSince1970 * 1_000) + 30_000)
+            let deadlineAt = (dict["deadlineAt"] as? NSNumber)?.int64Value
+                ?? (tool == "block_run" ? 0 : Int64(Date().timeIntervalSince1970 * 1_000) + 30_000)
             let item = DesktopDeviceCallItem(
                 callId: callId,
                 tool: tool,
                 args: rawArgs.mapValues(AnySendableValue.from(jsonObject:)),
-                deadlineAt: deadlineAt
+                deadlineAt: deadlineAt,
+                requesterDeviceId: dict["requesterDeviceId"] as? String
             )
             deviceToolLoop?.enqueueFromSSE(item)
 

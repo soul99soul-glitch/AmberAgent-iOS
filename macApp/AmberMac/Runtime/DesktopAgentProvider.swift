@@ -5,13 +5,15 @@ import CryptoKit
 // Adapter only: the existing iOS engine owns every model/tool round.
 @MainActor final class DesktopAgentProvider: DesktopTextProvider {
     private let text: DesktopKMPProvider
-    private let tasks: DesktopAgentTasks
+    let tasks: DesktopAgentTasks
     private let files: DesktopWorkspaceFiles
     private let knowledge: DesktopKnowledgeStore
     private let mcp: DesktopMCPManager
     private let collaborations: DesktopCollaborations
     private let searchSettings: DesktopSearchSettings
     private let plugins: DesktopPluginStore?
+    var blocks: DesktopBlockCatalog?
+    var recipeContext: (@MainActor (UUID) throws -> DesktopRunContext)?
     private var recipeExecutors: [UUID: DesktopAgentExecutor] = [:]
     /// Set by the live app once the scheduler exists; conversations then get the `schedule_*` tools.
     weak var scheduler: DesktopScheduler?
@@ -144,52 +146,7 @@ import CryptoKit
         let routes = configuration.usesMagpie ? try DesktopMagpieRoutes(configuration, key: apiKey) : nil
         var input = try bridge.agentRequestHistory(messages: bridge.messages(json: DesktopJSON.encode(messages)))
         let rawParams = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
-        // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
-        let scheduling = scheduler != nil && context.approvalPolicy == nil
-        var declarations = DesktopToolRegistry.agentDeclarations(
-            toolsEnabled: context.toolsEnabled,
-            subagentsEnabled: context.subagentsEnabled,
-            scheduling: scheduling,
-            pluginDeclarations: plugins?.activeToolDeclarations ?? [],
-            disabledCorePlugins: plugins?.disabledCorePlugins ?? []
-        ).filter { declaration in
-            if declaration.name == GenUINativeSurface.renderNativeToolName {
-                return context.toolsEnabled && context.genUIPolicy.semanticGeneration
-            }
-            if declaration.name == GenUINativeSurface.renderLiveToolName {
-                return context.toolsEnabled && context.genUIPolicy.liveWidgets
-            }
-            if DesktopBotCollaborationConstants.allToolNames.contains(declaration.name) {
-                return context.executeBotTool != nil
-                    && (!context.isSpecialistBot || declaration.name != DesktopBotCollaborationConstants.botCreateToolName)
-            }
-            if DesktopPersonalTodoTools.allToolNames.contains(declaration.name) {
-                return context.executeTodoTool != nil
-            }
-            if declaration.name == DesktopLeaveNoteTool.toolName {
-                return context.executeNoteTool != nil
-            }
-            if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
-            if declaration.name == VoiceCallTool.name { return context.executeVoiceCall != nil }
-            if DesktopCrossDevicePhase2ToolNames.isCrossDeviceTool(declaration.name) {
-                return context.executeRelayTool != nil
-            }
-            if DesktopCloudHealthTools.allToolNames.contains(declaration.name) {
-                return context.executeHealthTool != nil
-            }
-            return !context.isSpecialistBot || (declaration.name != "agent_soul_update" && declaration.name != "ask_user")
-        }
-        if context.canUseReplyTools { declarations += DesktopReplyTools.declarations }
-        // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
-        declarations = DesktopToolRegistry.filteredDeclarationsForRoundtrip(declarations, roundtripId: context.roundtripId)
-        // D-lite: augment `device_call` description with every online device's toolSpecs.
-        if !context.onlineDevicesForToolSpecs.isEmpty,
-           let idx = declarations.firstIndex(where: { $0.name == CrossDeviceToolNames.deviceCall }) {
-            declarations[idx] = DesktopToolRegistry.deviceCallDeclaration(onlineDevices: context.onlineDevicesForToolSpecs)
-        }
-        if !context.toolsEnabled, context.executeVoiceCall != nil {
-            declarations.append(DesktopToolRegistry.voiceCallDeclaration)
-        }
+        let declarations = toolDeclarations(context)
         let tools = try bridge.declarations(json: Self.schemaJSON(model.supportsToolCall == false ? [] : declarations))
         let exposure = IosToolExposureBridge(tools: tools)
         if context.executeVoiceCall != nil { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
@@ -267,25 +224,10 @@ import CryptoKit
                     ),
                     initialCheckpoint: nil
                 )
-                let executor = DesktopAgentExecutor(runID: id, owner: context.conversationID, tasks: tasks,
-                    files: files, knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure,
+                let executor = makeExecutor(id: id, context: context, declarations: declarations, exposure: exposure,
                     sourceMessageIDs: latestUserMessage.map { [$0.id.uuidString.lowercased()] } ?? [],
-                    collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
-                    approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
-                    isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
-                    replyTools: context.canUseReplyTools ? context.replyTools : nil,
-                    executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
-                    executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
-                    executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
-                    executeHealthTool: context.executeHealthTool,
-                    resolveEgressTarget: context.resolveEgressTarget,
-                    currentPairedDeviceIDs: context.currentPairedDeviceIDs,
-                    roundtripId: context.roundtripId,
-                    turnUserPrompt: latestUserMessage?.plainDisplayText ?? "",
-                    assistantResponseID: responseID.uuidString.lowercased(),
-                    genUIPolicy: context.genUIPolicy,
+                    prompt: latestUserMessage?.plainDisplayText ?? "", responseID: responseID.uuidString.lowercased(),
                     genUiTurnArbiter: turnArbiter)
-                if scheduling { executor.scheduler = scheduler }
                 let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider)
                 try Task.checkCancellation()
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
@@ -346,76 +288,107 @@ import CryptoKit
         return nil
     }
 
+    private func toolDeclarations(_ context: DesktopRunContext) -> [DesktopToolDeclaration] {
+        // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
+        let scheduling = scheduler != nil && context.approvalPolicy == nil
+        var declarations = DesktopToolRegistry.agentDeclarations(
+            toolsEnabled: context.toolsEnabled,
+            subagentsEnabled: context.subagentsEnabled,
+            scheduling: scheduling,
+            pluginDeclarations: (plugins?.activeToolDeclarations ?? []) + (blocks?.declarations ?? []),
+            disabledCorePlugins: plugins?.disabledCorePlugins ?? []
+        ).filter { declaration in
+            if DesktopToolRegistry.isBlockTool(declaration.name) { return plugins?.isCoreEnabled(.recipes) == true }
+            if declaration.name == GenUINativeSurface.renderNativeToolName {
+                return context.toolsEnabled && context.genUIPolicy.semanticGeneration
+            }
+            if declaration.name == GenUINativeSurface.renderLiveToolName {
+                return context.toolsEnabled && context.genUIPolicy.liveWidgets
+            }
+            if DesktopBotCollaborationConstants.allToolNames.contains(declaration.name) {
+                return context.executeBotTool != nil
+                    && (!context.isSpecialistBot || declaration.name != DesktopBotCollaborationConstants.botCreateToolName)
+            }
+            if DesktopPersonalTodoTools.allToolNames.contains(declaration.name) {
+                return context.executeTodoTool != nil
+            }
+            if declaration.name == DesktopLeaveNoteTool.toolName {
+                return context.executeNoteTool != nil
+            }
+            if declaration.name == DesktopMessageReactionTool.toolName { return context.applyLocalReaction != nil }
+            if declaration.name == VoiceCallTool.name { return context.executeVoiceCall != nil }
+            if DesktopCrossDevicePhase2ToolNames.isCrossDeviceTool(declaration.name) {
+                return context.executeRelayTool != nil
+            }
+            if DesktopCloudHealthTools.allToolNames.contains(declaration.name) {
+                return context.executeHealthTool != nil
+            }
+            return !context.isSpecialistBot || (declaration.name != "agent_soul_update" && declaration.name != "ask_user")
+        }
+        if context.canUseReplyTools { declarations += DesktopReplyTools.declarations }
+        // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
+        declarations = DesktopToolRegistry.filteredDeclarationsForRoundtrip(declarations, roundtripId: context.roundtripId)
+        // D-lite: augment `device_call` description with every online device's toolSpecs.
+        if !context.onlineDevicesForToolSpecs.isEmpty,
+           let idx = declarations.firstIndex(where: { $0.name == CrossDeviceToolNames.deviceCall }) {
+            declarations[idx] = DesktopToolRegistry.deviceCallDeclaration(onlineDevices: context.onlineDevicesForToolSpecs)
+        }
+        if !context.toolsEnabled, context.executeVoiceCall != nil {
+            declarations.append(DesktopToolRegistry.voiceCallDeclaration)
+        }
+        return declarations
+    }
+
+    private func makeExecutor(id: UUID, context: DesktopRunContext, declarations: [DesktopToolDeclaration],
+        exposure: IosToolExposureBridge, sourceMessageIDs: [String] = [], prompt: String = "",
+        responseID: String = "", genUiTurnArbiter: GenUiTurnArbiter? = nil) -> DesktopAgentExecutor {
+        let executor = DesktopAgentExecutor(runID: id, owner: context.conversationID, tasks: tasks,
+            files: files, knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure,
+            sourceMessageIDs: sourceMessageIDs,
+            collaborations: collaborations, searchSettings: searchSettings, plugins: plugins, blocks: context.toolsEnabled ? blocks : nil,
+            approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
+            isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
+            replyTools: context.canUseReplyTools ? context.replyTools : nil,
+            executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
+            executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
+            executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
+            executeHealthTool: context.executeHealthTool,
+            resolveEgressTarget: context.resolveEgressTarget,
+            currentPairedDeviceIDs: context.currentPairedDeviceIDs,
+            roundtripId: context.roundtripId,
+            turnUserPrompt: prompt,
+            assistantResponseID: responseID,
+            genUIPolicy: context.genUIPolicy,
+            genUiTurnArbiter: genUiTurnArbiter)
+        if context.approvalPolicy == nil { executor.scheduler = scheduler }
+        return executor
+    }
+
+    func standaloneExecutor(id: UUID, context: DesktopRunContext) throws -> DesktopAgentExecutor {
+        let declarations = toolDeclarations(context)
+        let tools = try DesktopProviderBridge.shared.declarations(json: Self.schemaJSON(declarations))
+        return makeExecutor(id: id, context: context, declarations: declarations, exposure: IosToolExposureBridge(tools: tools))
+    }
+
     func performRecipeTool(runID: UUID, owner: UUID, name: String, argumentsJSON: String) async throws -> String {
         try Task.checkCancellation()
-        if let plugins, !plugins.isCoreEnabled(.recipes) {
-            throw DesktopRuntimeError.message("Recipe 核心插件当前已停用。")
-        }
-        let knowledgeDecls = (plugins?.isCoreEnabled(.knowledge) ?? true) ? DesktopToolRegistry.knowledgeDeclarations : []
-        let declarations = DesktopToolRegistry.declarations + knowledgeDecls
-            + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? [])
-        guard declarations.contains(where: { $0.name == name }), name != "tool_search" else {
-            throw DesktopRuntimeError.message("Recipe引用了当前未注册的工具。")
+        guard plugins?.isCoreEnabled(.recipes) != false,
+              tasks.records.contains(where: { $0.id == runID && $0.conversationID == owner }) else {
+            throw DesktopBlockFailure("Recipe 已停用或任务归属不匹配。")
         }
         let active = Set(tasks.records.filter { $0.status == .running || $0.status == .waiting }.map(\.id))
         recipeExecutors = recipeExecutors.filter { active.contains($0.key) }
         let executor: DesktopAgentExecutor
         if let existing = recipeExecutors[runID] {
-            guard existing.owner == owner else { throw DesktopRuntimeError.message("Recipe任务归属不匹配。") }
+            guard existing.owner == owner else { throw DesktopBlockFailure("Recipe 任务归属不匹配。") }
             executor = existing
         } else {
-            let tools = try DesktopProviderBridge.shared.declarations(json: Self.schemaJSON(declarations))
-            let exposure = IosToolExposureBridge(tools: tools)
-            executor = DesktopAgentExecutor(runID: runID, owner: owner, tasks: tasks, files: files,
-                knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure, sourceMessageIDs: [],
-                collaborations: collaborations, searchSettings: searchSettings, plugins: plugins)
+            let context = try recipeContext?(owner) ?? DesktopRunContext(conversationID: owner, toolsEnabled: true)
+            guard context.conversationID == owner else { throw DesktopBlockFailure("Recipe 任务归属不匹配。") }
+            executor = try standaloneExecutor(id: runID, context: context)
             recipeExecutors[runID] = executor
         }
-        // A manifest names an exact primitive. Keep one skill scope for all steps of this run.
-        executor.exposure.exposeToolNames(names: [name])
-        let message = try DesktopProviderBridge.shared.toolInvocation(callId: UUID().uuidString, name: name, arguments: argumentsJSON)
-        guard let tool = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
-            throw DesktopRuntimeError.message("无法构造Recipe工具调用。")
-        }
-        let invocation = try DesktopJSON.decode([DesktopMessage].self,
-            from: DesktopProviderBridge.shared.projectMessages(messages: [message])).first?.canonicalJSON
-        let ledger = DesktopEngineLedger(tasks: tasks, runID: runID)
-        let pluginEffect = plugins?.toolEffect(for: name)
-        let prepared = await ledger.recordToolCallPrepared(runId: runID.uuidString, toolCallId: tool.toolCallId,
-            toolName: tool.toolName, argsDigest: chatInputDigest(for: tool.input),
-            effectClass: DesktopToolRegistry.effectClass(for: name, arguments: tool.input, pluginEffect: pluginEffect.map { val in { _ in val } }))
-        guard case .ready = prepared else { throw DesktopRuntimeError.message("Recipe工具调用无法保存或已经执行，未再次派发。") }
-        let callID = tool.toolCallId
-        let record = try await tasks.journal.change(runID) {
-            guard let index = $0.transactions.firstIndex(where: { $0.id == callID }) else { throw DesktopRuntimeError.message("缺少Recipe工具记录。") }
-            $0.transactions[index].canonicalInvocation = invocation
-        }
-        tasks.publish(record)
-        return try await executeRecipeBatch(messages: [message], executor: executor,
-            ledger: ledger, runID: runID, names: declarations.map(\.name))
-    }
-
-    private func executeRecipeBatch(messages: sending [UIMessage], executor: DesktopAgentExecutor, ledger: DesktopEngineLedger,
-        runID: UUID, names: [String]) async throws -> String {
-        try Task.checkCancellation()
-        let engine = IOSAgentToolEngine(provider: DesktopEngineTransport(),
-            executors: Dictionary(uniqueKeysWithValues: names.map { ($0, executor as any IOSToolExecutor) }),
-            ledger: ledger, ledgerRunId: runID.uuidString)
-        let result = await engine.executePreExistingToolsOnly(messages: messages)
-        if result.toolOutcomeUnknown != nil || result.durabilityFailureMessage != nil {
-            throw DesktopRuntimeError.message("工具结果需要核对；Recipe已停止，不会自动重放。")
-        }
-        if let approval = result.pendingApproval {
-            _ = await tasks.awaitDecision(runID: runID, toolID: approval.toolCallId)
-            try Task.checkCancellation()
-            return try await executeRecipeBatch(messages: result.messages, executor: executor, ledger: ledger, runID: runID, names: names)
-        }
-        guard let tool = result.messages.flatMap(\.parts).compactMap({ $0 as? UIMessagePart.Tool }).last,
-              !tool.output.isEmpty else {
-            try Task.checkCancellation()
-            throw DesktopRuntimeError.message("工具未返回可确认的结果。")
-        }
-        return tool.output.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
+        return try await executor.executeNested(name, arguments: argumentsJSON)
     }
 
     /// 一次长程运行里不变的接线。打包成一个参数，避免 resume 变成十几个参数的递归函数。
@@ -485,7 +458,7 @@ import CryptoKit
     /// generic "任务已停止" gave the user nothing to act on.
     static let overflowMessageForToolRun = "这轮对话超出了模型的上下文窗口，已收到的结果全部保留。可以先用「压缩上下文」收短历史，或新建一个会话继续。"
 
-    fileprivate static func schemaJSON(_ declarations: [DesktopToolDeclaration]) throws -> String {
+    static func schemaJSON(_ declarations: [DesktopToolDeclaration]) throws -> String {
         let objects: [[String: Any]] = try declarations.map {
             ["name": $0.name, "description": $0.description, "needsApproval": $0.needsApproval,
              "parameters": try JSONSerialization.jsonObject(with: Data($0.parametersJSON.utf8))]
@@ -742,7 +715,7 @@ private final class DesktopEngineTranscript: @unchecked Sendable {
     }
 }
 
-private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
+final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let runID: UUID
     let owner: UUID
     let tasks: DesktopAgentTasks
@@ -755,6 +728,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let collaborations: DesktopCollaborations
     let searchSettings: DesktopSearchSettings
     let plugins: DesktopPluginStore?
+    let blocks: DesktopBlockCatalog?
+    @MainActor var pendingBlockVersions: [String: [DesktopBlockStack.Frame]] = [:]
+    @MainActor var remoteAuthorization: (@MainActor @Sendable () -> Bool)?
     private let scopeLock = NSLock()
     private var skillScope = DesktopSkillToolScope()
     /// Read-only access to the stored transcript, including turns a summary folded away.
@@ -807,7 +783,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     init(runID: UUID, owner: UUID, tasks: DesktopAgentTasks, files: DesktopWorkspaceFiles,
         knowledge: DesktopKnowledgeStore, mcp: DesktopMCPManager, declarations: [DesktopToolDeclaration],
         exposure: IosToolExposureBridge, sourceMessageIDs: [String], collaborations: DesktopCollaborations,
-        searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
+        searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, blocks: DesktopBlockCatalog? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
         historySnapshot: DesktopHistorySnapshotProvider? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0,
         replyTools: DesktopReplyTools? = nil,
@@ -854,6 +830,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.collaborations = collaborations
         self.searchSettings = searchSettings
         self.plugins = plugins
+        self.blocks = blocks
         self.historySnapshot = historySnapshot
     }
 
@@ -861,62 +838,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         Dictionary(uniqueKeysWithValues: exposure.fullToolDeclarations().map { ($0.name, self as any IOSToolExecutor) })
     }
 
-    @MainActor private var currentDeclarations: [DesktopToolDeclaration] {
-        guard let plugins, declarations.contains(where: { $0.name == "plugin_import" }) else { return declarations }
-        return declarations.filter { !$0.name.hasPrefix("plugin__") } + plugins.activeToolDeclarations
-    }
-
-    @MainActor private func refreshPluginCatalog() throws {
-        let json = try DesktopAgentProvider.schemaJSON(currentDeclarations)
-        let tools = try DesktopProviderBridge.shared.declarations(json: json)
-        exposure.replaceFullCatalog(tools: tools, recipeSearchInfo: [:])
-    }
-
-    @MainActor private func visibleCatalog() -> [DesktopObservabilityCatalogEntry] {
-        let visible = Set(exposure.visibleTools().map(\.name))
-        return currentDeclarations.filter { visible.contains($0.name) }.map { decl in
-            // device_call can carry live device descriptions. Expose only its static schema.
-            let metadata = decl.name == CrossDeviceToolNames.deviceCall
-                ? DesktopToolRegistry.declarations.first(where: { $0.name == decl.name }) ?? decl : decl
-            let source = decl.name.hasPrefix("plugin__") ? "plugin" : (decl.name.hasPrefix("mcp_") ? "mcp" : "builtin")
-            return DesktopObservabilityCatalogEntry(name: decl.name, description: metadata.description,
-                parametersJSON: metadata.parametersJSON, needsApproval: metadata.needsApproval, source: source)
-        }
-    }
-
-    @MainActor private func executeNested(_ name: String, arguments: String) async throws -> String {
-        guard !DesktopReplyTools.declarations.contains(where: { $0.name == name }),
-              exposure.fullToolDeclarations().contains(where: { $0.name == name }) else {
-            throw DesktopRuntimeError.message("当前任务未提供主机工具 \(name)。")
-        }
-        try Task.checkCancellation()
-        let id = UUID().uuidString.lowercased()
-        let message = try DesktopProviderBridge.shared.toolInvocation(callId: id, name: name, arguments: arguments)
-        guard let tool = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
-            throw DesktopRuntimeError.message("主机工具参数无效。")
-        }
-        exposure.exposeToolNames(names: [name])
-        var result = await execute(tool: tool, isUserInitiated: false)
-        if case .needsApproval = result {
-            _ = await tasks.awaitDecision(runID: runID, toolID: id)
-            if Task.isCancelled, tasks.records.first(where: { $0.id == runID })?.approval?.id == id {
-                _ = await tasks.decide(runID: runID, allow: false)?.value
-            }
-            try Task.checkCancellation()
-            result = await execute(tool: tool, isUserInitiated: false)
-        }
-        switch result {
-        case .filled(let output): return output
-        case .denied(let reason), .failed(let reason): throw DesktopRuntimeError.message(reason)
-        default: throw DesktopRuntimeError.message("主机工具未确认执行成功。")
-        }
-    }
-
-    private var pluginHostCall: DesktopPluginHostCall {
-        { [weak self] name, arguments in
-            guard let self else { throw CancellationError() }
-            return try await self.executeNested(name, arguments: arguments)
-        }
+    func permitsNested(_ name: String) -> Bool {
+        scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
     }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
@@ -925,15 +848,25 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
 
     func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
         let startTime = Date()
-        let resolvedPluginEffect: DesktopToolEffect? = tool.toolName.hasPrefix("plugin__")
-            ? await MainActor.run { plugins?.toolEffect(for: tool.toolName) }
-            : nil
+        // Resolve the permission classification and its exact package in one actor turn.
+        let (resolvedPluginEffect, pathResult) = await MainActor.run {
+            let effect = tool.toolName.hasPrefix("plugin__") ? plugins?.toolEffect(for: tool.toolName) : nil
+            return (effect, Result { try blockPath(name: tool.toolName, callID: tool.toolCallId) })
+        }
         let effect = DesktopToolRegistry.effect(
             for: tool.toolName,
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
-        let outcome = await executeCore(tool: tool, isUserInitiated: isUserInitiated, resolvedPluginEffect: resolvedPluginEffect, effect: effect)
+        let outcome: IOSAgentToolOutcome
+        do {
+            let path = try pathResult.get()
+            outcome = await DesktopBlockStack.$frames.withValue(path) {
+                await executeCore(tool: tool, isUserInitiated: isUserInitiated, resolvedPluginEffect: resolvedPluginEffect, effect: effect)
+            }
+        } catch {
+            outcome = .denied(error.localizedDescription)
+        }
         let durationMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
         let status: DesktopObservabilityCallStatus
         var errorCode: String? = nil
@@ -1046,8 +979,10 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         )
         let singleApproval = DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
+        // Each child goes through this same gate. Shell scripts also need their own approval.
+        let wrapper = await MainActor.run { isIsolatedWrapper(tool.toolName) }
         let approval = taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
-            && !Self.approvalFreeResidentTools.contains(tool.toolName))
+            && !wrapper && !Self.approvalFreeResidentTools.contains(tool.toolName))
         let isFullAutonomousInteractive = policy == nil && autoApproveHighRiskEnabled && !taintForcedApproval
         var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
         var allowCrossDeviceUnattended = false
@@ -1106,7 +1041,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             if let decision = await tasks.decision(runID: runID, toolID: tool.toolCallId) {
                 obs.recordEvent(kind: .approval, target: tool.toolName, outcome: decision ? "approved" : "denied")
                 if !decision {
-                    if tool.toolName == "plugin_import" {
+                    if ["plugin_install", "plugin_import"].contains(tool.toolName) {
                         await MainActor.run { pendingImports[tool.toolCallId] = nil }
                     }
                     return .denied("用户拒绝了这一次工具调用。")
@@ -1146,23 +1081,14 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     approvalReason = taintForcedApproval
                         ? "\(taintState.approvalReason(for: tool.toolName)) \(egressReason)"
                         : egressReason
-                } else if tool.toolName == "plugin_install" {
-                    guard let plugins else { return .failed("插件运行时未初始化。") }
-                    do {
-                        let workspaceDir = try await files.commandDirectory(conversationID: owner)
-                        let prepared = try await MainActor.run {
-                            try plugins.preparePluginInstall(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
-                        }
-                        approvalReason = prepared.approvalReason
-                    } catch {
-                        return .failed(error.localizedDescription)
-                    }
-                } else if tool.toolName == "plugin_import" {
+                } else if ["plugin_install", "plugin_import"].contains(tool.toolName) {
                     guard let plugins else { return .failed("插件运行时未初始化。") }
                     do {
                         let workspaceDir = try await files.commandDirectory(conversationID: owner)
                         approvalReason = try await MainActor.run {
-                            let item = try plugins.preparePluginImport(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+                            let item = try tool.toolName == "plugin_install"
+                                ? plugins.prepareInstallSnapshot(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+                                : plugins.preparePluginImport(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
                             pendingImports[tool.toolCallId] = item
                             return item.prepared.approvalReason
                         }
@@ -1171,6 +1097,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     }
                 }
                 do {
+                    if !DesktopBlockStack.frames.isEmpty {
+                        await MainActor.run { pendingBlockVersions[tool.toolCallId] = DesktopBlockStack.frames }
+                    }
                     try await tasks.requestApproval(runID: runID, approval: DesktopToolApproval(id: tool.toolCallId,
                         name: tool.toolName, arguments: tool.input, reason: approvalReason))
                     obs.recordEvent(kind: .approval, target: tool.toolName, outcome: "requested")
@@ -1180,9 +1109,12 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         }
         do {
             try Task.checkCancellation()
+            try await checkBlockAccess(name: tool.toolName)
             let args = try JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any] ?? [:]
             let output: String
             switch tool.toolName {
+            case let name where DesktopToolRegistry.isBlockTool(name):
+                output = try await executeBlock(name, arguments: tool.input)
             case "tool_search": output = await MainActor.run { exposure.executeToolSearch(argumentsJson: tool.input) }
             case "tools_list": output = await MainActor.run { exposure.executeToolsList() }
             case "workspace_file_list":
@@ -1208,7 +1140,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 output = try Self.json(["ok": true, "path": path])
             case "terminal_exec":
                 let directory = try await files.commandDirectory(conversationID: owner)
-                let result = try await DesktopCommandRunner.run(try Self.string("command", args), directory: directory)
+                let result = try await DesktopCommandRunner.run(try Self.string("command", args), directory: directory, hostCall: pluginHostCall)
                 output = try Self.json(["ok": result.exitCode == 0 && !result.cancelled && !result.timedOut,
                     "output": result.output, "exit_code": result.exitCode, "truncated": result.truncated,
                     "timed_out": result.timedOut, "cancelled": result.cancelled])
@@ -1359,6 +1291,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 output = await executeNoteTool(tool.input, owner)
             case "mcp_list", "mcp_describe_tool", "mcp_call_tool":
                 output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input)
+                if tool.toolName == "mcp_list", args["refresh"] as? Bool == true { taintState.recordSource("mcp_list") }
                 if tool.toolName == "mcp_call_tool" {
                     taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
                     return .filledParts(try await MainActor.run {
@@ -1372,23 +1305,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             case "subagent_dispatch", "model_council_run":
                 let runID: UUID
                 if tool.toolName == "subagent_dispatch" {
-                    let roleName = args["role"] as? String ?? "explorer"
-                    guard let role = DesktopCollaborationRole.builtIns.first(where: { $0.id == roleName }) else {
-                        throw DesktopRuntimeError.message("子代理角色不存在。")
-                    }
-                    let member = DesktopCollaborationMember(name: role.name, rolePrompt: role.prompt, modelID: try Self.modelID(args["model_id"]),
-                        roleID: role.id, skillNames: args["skills"] as? [String] ?? [])
-                    let executionMode: DesktopSubagentExecutionMode
-                    if let raw = args["execution_mode"] as? String {
-                        guard let explicit = DesktopSubagentExecutionMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
-                            throw DesktopRuntimeError.message("子代理执行方式须为 ephemeral 或 durable。")
-                        }
-                        executionMode = explicit
-                    } else {
-                        executionMode = .automatic(for: role.id)
-                    }
+                    let dispatch = try DesktopSubagentDispatch(arguments: args)
                     runID = try await collaborations.startSubagents(parentConversationID: owner, objective: Self.string("task", args),
-                        members: [member], executionMode: executionMode, dispatchToolID: tool.toolCallId)
+                        members: dispatch.members, executionMode: dispatch.executionMode, dispatchToolID: tool.toolCallId)
                 } else {
                     let rawSeats = args["seats"] as? [[String: Any]] ?? []
                     let seats = try rawSeats.map { DesktopCollaborationMember(name: try Self.string("name", $0),
@@ -1423,7 +1342,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 let directory = try await files.commandDirectory(conversationID: owner)
                 output = try await plugins.executeJavaScript(code: Self.string("code", args),
                     hostTools: args["host_tools"] as? [String] ?? [], timeoutMs: args["timeout_ms"] as? Int ?? 10_000,
-                    workspaceDirectory: directory, runID: runID.uuidString.lowercased(), catalog: visibleCatalog(),
+                    workspaceDirectory: directory, runID: runID.uuidString.lowercased(), catalog: visibleCatalog(full: true),
                     hostCall: pluginHostCall)
             case "plugin_list", "plugins_list":
                 guard let plugins else { return .failed("插件运行时未初始化。") }
@@ -1461,7 +1380,9 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 guard let plugins else { return .failed("插件运行时未初始化。") }
                 let workspaceDir = try await files.commandDirectory(conversationID: owner)
                 output = try await MainActor.run {
-                    try plugins.executePluginInstall(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+                    let approved = pendingImports.removeValue(forKey: tool.toolCallId)
+                    guard autoApproved || approved != nil else { throw DesktopBlockFailure("插件安装审批已失效。") }
+                    return try plugins.executePluginInstall(argumentsJSON: tool.input, workspaceDirectory: workspaceDir, approved: approved)
                 }
             case "plugin_enable":
                 guard let plugins else { return .failed("插件运行时未初始化。") }
@@ -1483,14 +1404,14 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         workspaceDirectory: workspaceDir,
                         runID: runID.uuidString.lowercased(),
                         catalog: catalog,
-                        hostCall: pluginHostCall
+                        hostCall: pluginHostCall, expectedHash: DesktopBlockStack.frames.last?.hash
                     )
                 } else {
                     return .failed("当前桌面工具目录没有此执行器。")
                 }
             }
             if ["plugin_install", "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete"].contains(tool.toolName) {
-                try await refreshPluginCatalog()
+                try await refreshToolCatalog()
             }
             taintState.recordToolCompletionIfUntrusted(
                 toolName: tool.toolName,
@@ -1514,10 +1435,19 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 return .filledParts(boundParts)
             }
             return .filled(output)
+        } catch let error as DesktopBlockFailure {
+            switch error.kind {
+            case .denied: return .denied(error.message)
+            case .durability: return .durabilityFailure(error.message)
+            case .unknown: return .outcomeUnknown([UIMessagePart.Text(text: error.message, metadata: nil)])
+            }
         } catch let error as DesktopMCPOutcomeUnknown {
             return .outcomeUnknown([UIMessagePart.Text(text: error.localizedDescription, metadata: nil)])
         } catch is CancellationError { return .denied("任务已取消。") }
         catch {
+            if tool.toolName == "mcp_call_tool" {
+                taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
+            }
             let preservesMessage = error is DesktopRuntimeError || error is DesktopCalendarError
             return .failed(preservesMessage ? error.localizedDescription : "工具执行失败，请检查目标文件、网络或权限。")
         }
