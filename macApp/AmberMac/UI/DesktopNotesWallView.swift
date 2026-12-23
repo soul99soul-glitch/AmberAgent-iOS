@@ -87,7 +87,7 @@ struct DesktopNotesWallView: View {
         }) {
             if let entry = projection.findById(selectedNoteID) {
                 DesktopNoteDetailSheet(
-                    entry: entry,
+                    entry: entry, session: workspace.cloudSelf?.dialogueSession,
                     fontFamily: workspace.settings.messageFontFamily,
                     fontSize: workspace.settings.messageFontSize,
                     onContinueInChat: {
@@ -393,6 +393,7 @@ private struct StickyGridCardView: View {
 
 private struct DesktopNoteDetailSheet: View {
     let entry: DesktopNotesWallEntry
+    let session: DesktopCloudDialogueSession?
     let fontFamily: DesktopMessageFontFamily
     let fontSize: Double
     let onContinueInChat: () -> Void
@@ -443,13 +444,26 @@ private struct DesktopNoteDetailSheet: View {
                             .foregroundStyle(DesktopTheme.ink)
                             .textSelection(.enabled)
                     }
-                    if !entry.body.isEmpty && entry.body != entry.title {
+                    let event = entry.cloudCard.flatMap { session?.proactiveVoiceEvent($0.eventId) }
+                    let clip = event.flatMap { session?.voiceClips[$0.id] }
+                    if let clip {
+                        DesktopVoiceBubble(clip: clip) {
+                            DesktopMarkdown(text: clip.transcript, fontFamily: fontFamily, fontSize: fontSize, maxWidth: 540)
+                        }
+                    }
+                    let body = event?.body(hasClip: clip != nil) ?? entry.body
+                    if !body.isEmpty && body != entry.title {
                         DesktopMarkdown(
-                            text: entry.body,
+                            text: body,
                             fontFamily: fontFamily,
                             fontSize: fontSize,
                             maxWidth: 540
                         )
+                    }
+                }
+                .task(id: entry.id) {
+                    if let id = entry.cloudCard?.eventId, let event = session?.proactiveVoiceEvent(id) {
+                        await session?.prepareVoice(event)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -178,6 +178,12 @@ struct DesktopToolActivity: Equatable {
             detail = DesktopCloudHealthTools.domainDisplayName(string("domain"))
         case "agent_soul_update":
             action = ("正在更新形象人设", "已更新形象人设"); detail = string("display_name", "displayName")
+        case "quote_reply":
+            action = ("正在引用消息", "已引用消息")
+            englishAction = ("Quoting message", "Quoted message")
+        case VoiceMessageTool.name:
+            action = ("正在发送语音", "已发送语音")
+            englishAction = ("Sending voice message", "Sent voice message")
         case "react_to_message":
             action = ("正在回应消息表情", "已回应消息表情"); detail = string("emoji")
         case VoiceCallTool.name:
@@ -759,10 +765,10 @@ enum DesktopTranscriptTurnGrouping {
                 if startGroup != candidateGroup {
                     break
                 }
-                let previousHasTools = !turnMessages.last!.tools.isEmpty
-                let candidateHasTools = !candidate.tools.isEmpty
-                let previousEmptyText = turnMessages.last!.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if startGroup != nil || previousHasTools || candidateHasTools || previousEmptyText {
+                let previous = turnMessages.last!
+                let previousEmpty = previous.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && previous.images.isEmpty && previous.videos.isEmpty && previous.audios.isEmpty
+                if startGroup != nil || !previous.tools.isEmpty || !candidate.tools.isEmpty || previousEmpty {
                     turnMessages.append(candidate)
                     lookahead += 1
                 } else {
@@ -776,6 +782,16 @@ enum DesktopTranscriptTurnGrouping {
             index = lookahead
         }
         return result
+    }
+
+    static func hidingTools(in message: DesktopMessage) -> DesktopMessage {
+        var copy = message
+        if message.state == .streaming, !message.tools.isEmpty || message.parts.last?.kind == .tool {
+            copy.hasTrailingHiddenTool = message.orderedContentParts.last?.kind == .tool
+        }
+        copy.tools.removeAll { $0.genUiSurfaceJSON == nil }
+        copy.parts.removeAll { $0.kind == .tool && $0.tool?.genUiSurfaceJSON == nil }
+        return copy
     }
 
     private static func isStandaloneMediaCard(_ message: DesktopMessage) -> Bool {
@@ -800,10 +816,7 @@ enum DesktopTranscriptTurnGrouping {
                 && first.state != .streaming {
                 return nil
             }
-            var copy = first
-            copy.tools = first.tools.filter { $0.genUiSurfaceJSON != nil }
-            copy.parts = first.parts.filter { $0.kind != .tool || $0.tool?.genUiSurfaceJSON != nil }
-            return copy
+            return hidingTools(in: first)
         }
 
         var mergedTools: [DesktopToolCall] = []
@@ -814,6 +827,7 @@ enum DesktopTranscriptTurnGrouping {
         var mergedAudios: [DesktopAudioMedia] = []
         var mergedParts: [DesktopMessageContentPart] = []
 
+        var hasTrailingHiddenTool = false
         var seenUpfrontAck = false
         for (messageIndex, message) in messages.enumerated() {
             let isLastMessage = messageIndex == messages.count - 1
@@ -845,8 +859,12 @@ enum DesktopTranscriptTurnGrouping {
             let sourceParts = message.orderedContentParts
             for part in sourceParts {
                 if part.kind == .reasoning { continue }
-                if part.kind == .tool && hidesToolCalls && part.tool?.genUiSurfaceJSON == nil { continue }
+                if part.kind == .tool && hidesToolCalls && part.tool?.genUiSurfaceJSON == nil {
+                    hasTrailingHiddenTool = true
+                    continue
+                }
                 if part.kind == .text, suppressZeroInfoIntermediateText { continue }
+                if part.kind == .text, part.text?.isEmpty == false { hasTrailingHiddenTool = false }
                 mergedParts.append(part)
             }
         }
@@ -887,13 +905,15 @@ enum DesktopTranscriptTurnGrouping {
             }
         }
 
-        return DesktopMessage(
+        var row = DesktopMessage(
             id: first.id,
             role: .assistant,
             text: combinedText,
             reasoning: combinedReasoning,
             state: resolvedState,
-            canonicalJSON: last.canonicalJSON ?? first.canonicalJSON,
+            // A merged row is display-only. A trailing tool's canonical JSON
+            // must not mask audio parts from an earlier round with empty text.
+            canonicalJSON: mergedParts.contains(where: { $0.audio?.voice != nil }) ? nil : last.canonicalJSON ?? first.canonicalJSON,
             unsupportedPartCount: messages.reduce(0) { $0 + $1.unsupportedPartCount },
             variantIDs: first.variantIDs.isEmpty ? last.variantIDs : first.variantIDs,
             editableTextPartIndex: last.editableTextPartIndex,
@@ -910,6 +930,8 @@ enum DesktopTranscriptTurnGrouping {
             botRelay: first.botRelay ?? last.botRelay,
             createdAt: first.effectiveCreatedAt ?? last.effectiveCreatedAt
         )
+        row.hasTrailingHiddenTool = isStreaming && hasTrailingHiddenTool
+        return row
     }
 }
 

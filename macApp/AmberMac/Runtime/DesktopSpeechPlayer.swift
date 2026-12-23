@@ -83,6 +83,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
 /// - Cloud streaming TTS (`OpenAI-compatible`, `MiniMax`, `CosyVoice`) via `StreamingAudioPlayer` (`prefetch = 2`)
 /// - Streaming sentence chunking for Phase 2 full-duplex voice calls
 @MainActor @Observable final class DesktopSpeechPlayer {
+    private(set) static weak var activePlayer: DesktopSpeechPlayer?
     private(set) var currentMessageID: UUID?
     private(set) var availableVoices: [DesktopSpeechVoice] = []
     private(set) var isLoadingVoices = false
@@ -145,6 +146,8 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
             return false
         }
 
+        DesktopAudioPlayerController.pauseActive()
+        Self.activePlayer = self
         let profile = settings.activeTtsProfile()
         if profile.provider == .system {
             return speakSystemOnly(text: value, messageID: messageID, speedMultiplier: nil)
@@ -189,6 +192,8 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         ownerMessageID: UUID? = nil,
         onDidFinishAll: (() -> Void)? = nil
     ) {
+        DesktopAudioPlayerController.pauseActive()
+        Self.activePlayer = self
         stopStreamingOnly(fadeOutMs: 0)
         if ownerMessageID == nil {
             requestID = nil

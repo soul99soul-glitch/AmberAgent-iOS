@@ -628,6 +628,12 @@ extension DesktopWorkspace {
                 interactiveToolsAllowed: !disableTools
             )
             : []
+        let allowsReplyTools = effectiveToolsEnabled && configuration.selectedModel?.supportsToolCall != false
+            && !isSpecialistBotForPlanning && !isPluginWake
+            && voiceCallID == nil && !resolvedIsVoiceDelegation && autoGreetContinuityId == nil
+            && !generativeUiRepairAttempted && roundtripId == nil
+        let replyTools = allowsReplyTools
+            ? DesktopReplyTools(settings: settings, owner: conversationID, history: providerHistory) : nil
         let originalHistory = generativeUiRequirement.required && !generativeUiRepairAttempted ? providerHistory : nil
         do {
             providerHistory = try requestMessages(
@@ -777,6 +783,7 @@ extension DesktopWorkspace {
                             isSubagent: false
                         )
                     },
+                    replyTools: replyTools,
                     applyLocalReaction: { [weak self] targetConvID, targetMessageID, emoji in
                         guard let self else {
                             return DesktopLocalMessageReactionResult(applied: false, error: "workspace_released")
@@ -848,6 +855,7 @@ extension DesktopWorkspace {
                 generativeUiOriginalHistory: originalHistory,
                 roundtripRepairOriginalAssistantIDs: roundtripRepairOriginalAssistantIDs
             )
+            state.replyTools = replyTools
             var immediateAckLaunch: (history: [DesktopMessage], latest: String)?
             if !isPluginWake && !isSpecialistBotSession && !generativeUiRepairAttempted {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
@@ -1008,7 +1016,8 @@ extension DesktopWorkspace {
                     updateAvatarToolActivity(token: resolvedToken, tools: reply.tools)
                 }
                 if let ack = active.emittedImmediateAckText, !ack.isEmpty,
-                   let firstIdx = effectiveTurns.firstIndex(where: { $0.role == .assistant }) {
+                   let firstIdx = effectiveTurns.firstIndex(where: { $0.role == .assistant }),
+                   effectiveTurns[firstIdx].canonicalJSON?.contains("voice_message") != true {
                     effectiveTurns[firstIdx].text = Self.mergingImmediateAckPrefix(ack, into: effectiveTurns[firstIdx].text)
                 }
                 let priorRevision = transcriptRevision, priorChange = transcriptTailChange
@@ -1167,6 +1176,7 @@ extension DesktopWorkspace {
                 }
             }
 
+            active.replyTools?.finish(in: &conversations[index], owned: ownedSet, completed: terminal == .complete)
             conversations[index].updatedAt = Date()
             persist(conversations[index])
             if !active.isPluginWake, active.roundtripId == nil, let cloudSelf, cloudSelf.cloudChatSyncEnabled {
@@ -1322,10 +1332,11 @@ extension DesktopWorkspace {
         for active: inout ActiveGeneration,
         in messages: inout [DesktopMessage]
     ) {
+        let ownedSet = Set(active.ownedMessageIDs)
         func mergePreservedInteractionMetadata(_ incoming: inout [DesktopMessage], from previous: ArraySlice<DesktopMessage>) {
             var previousByID: [UUID: DesktopMessage] = [:]
             for item in previous { previousByID[item.id] = item }
-            if let first = previous.first(where: { $0.role == .assistant }), !first.variantIDs.isEmpty,
+            if let first = previous.first(where: { $0.role == .assistant && ownedSet.contains($0.id) }), !first.variantIDs.isEmpty,
                let reply = incoming.firstIndex(where: { $0.role == .assistant }), incoming[reply].variantIDs.isEmpty {
                 incoming[reply].variantIDs = first.variantIDs.map { $0 == first.id ? incoming[reply].id : $0 }
             }
@@ -1355,14 +1366,13 @@ extension DesktopWorkspace {
                 incoming[index].markCascadedSpokenReply(callID: callID)
             }
         }
-        let ownedSet = Set(active.ownedMessageIDs)
         if let firstOwned = messages.firstIndex(where: { ownedSet.contains($0.id) }),
            let lastOwned = messages.lastIndex(where: { ownedSet.contains($0.id) }),
            firstOwned <= lastOwned {
             let previous = messages[firstOwned...lastOwned]
             mergePreservedInteractionMetadata(&incoming, from: previous)
-            let cards = previous.filter { !ownedSet.contains($0.id) && $0.isCrossDeviceCard }
-            messages.replaceSubrange(firstOwned...lastOwned, with: incoming + cards)
+            let unowned = previous.filter { !ownedSet.contains($0.id) }
+            messages.replaceSubrange(firstOwned...lastOwned, with: incoming + unowned)
             active.ownedMessageIDs = incoming.map(\.id)
             active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil
             return
@@ -1371,8 +1381,8 @@ extension DesktopWorkspace {
         guard prefix.map(\.id) == active.prefixIDs else { return }
         let previous = messages.dropFirst(prefix.count)
         mergePreservedInteractionMetadata(&incoming, from: previous)
-        let cards = previous.filter { !ownedSet.contains($0.id) && $0.isCrossDeviceCard }
-        messages = prefix + incoming + cards
+        let unowned = previous.filter { !ownedSet.contains($0.id) }
+        messages = prefix + incoming + unowned
         active.ownedMessageIDs = incoming.map(\.id)
         active.assistantID = incoming.last?.role == .assistant ? incoming.last?.id : nil
     }
@@ -1474,6 +1484,7 @@ extension DesktopWorkspace {
     func clearTask(token: UUID, conversationID: UUID? = nil) {
         let owner = conversationID ?? activeTasks[token]?.conversationID
         activeTasks[token]?.personaStatus?.clear()
+        activeTasks[token]?.replyTools?.discard()
         activeTasks[token] = nil
         if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
         if activeToolHeadlines[token] != nil { activeToolHeadlines[token] = nil }
@@ -1492,6 +1503,7 @@ extension DesktopWorkspace {
             botCompletionCallbacks[token] = nil
             activeTasks[token]?.personaStatus?.clear()
             activeTasks[token]?.task?.cancel()
+            activeTasks[token]?.replyTools?.discard()
             activeTasks[token] = nil
             if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
             if activeToolHeadlines[token] != nil { activeToolHeadlines[token] = nil }

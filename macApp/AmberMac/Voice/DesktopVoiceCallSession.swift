@@ -769,6 +769,7 @@ final class DesktopVoiceCallSession {
         }
 
         speechPlayer?.stop()
+        DesktopAudioPlayerController.pauseActive()
         speechPlayer?.voiceCall = self
         sleepPreventer.begin()
         VoiceCallRuntimeRegistry.shared.activate(conversationId: activeConversationID?.uuidString.lowercased())

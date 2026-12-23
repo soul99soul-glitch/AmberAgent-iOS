@@ -251,3 +251,135 @@ import XCTest
         XCTAssertEqual(persisted.messages.map(\.state), [.complete, .cancelled, .complete, .cancelled])
     }
 }
+
+extension RuntimeAgentTranscriptTests {
+    func testToolTranscriptPreservesBackgroundThroughFallbackAndFreezesOnlyClosedBlocks() throws {
+        let conversation = DesktopConversation()
+        let (workspace, provider, _) = try setup(conversation)
+        workspace.draft = "查一下"
+        workspace.send()
+        defer { workspace.stop() }
+        let tool = DesktopToolCall(id: "t", name: "history_search", output: "ok")
+        let ack = DesktopMessage(id: provider.responseIDs[0], role: .assistant, text: "我来查。", tools: [tool],
+                                 parts: [.text("我来查。"), .tool(tool)])
+        var tail = DesktopMessage(role: .assistant, text: "", state: .streaming)
+        let background = DesktopMessage(role: .assistant, text: "后台提醒", variantIDs: [UUID()])
+        // Lost placeholder, intact prefix. Recover the slot ahead of the unrelated suffix.
+        workspace.conversations[0].messages.removeLast()
+        workspace.conversations[0].messages.append(background)
+        workspace.apply([.transcript([ack, tail])], for: conversation.id)
+        XCTAssertEqual(Array(workspace.conversations[0].messages.suffix(3)), [ack, tail, background])
+        let other = DesktopMessage(role: .assistant, text: "异步状态")
+        workspace.conversations[0].messages.insert(other, at: 2)
+        tail.text = "还没写完"
+        workspace.apply([.transcript([ack, tail])], for: conversation.id)
+        XCTAssertEqual(Array(workspace.conversations[0].messages.suffix(4)), [ack, tail, other, background])
+
+        func bubbles(_ turns: [DesktopMessage], hidden: Bool) throws -> [String] {
+            let row = try XCTUnwrap(DesktopTranscriptTurnGrouping.projectRows(messages: turns, hidesToolCalls: hidden).first?.element)
+            let blocks = row.orderedDisplayBlocks(streaming: true)
+            return blocks.enumerated().flatMap { i, block -> [String] in
+                guard case .text(let text) = block else { return [] }
+                let open = DesktopSegmentedMarkdownCommitPolicy.isOpenTextBlock(in: row, blockIndex: i, totalBlockCount: blocks.count)
+                return DesktopFinalBubbles.visible(text, streaming: open)
+            }
+        }
+        var waiting = ack
+        waiting.state = .streaming
+        for hidden in [false, true] {
+            XCTAssertEqual(try bubbles([waiting], hidden: hidden), ["我来查。"])
+            XCTAssertEqual(try bubbles([ack, .init(role: .assistant, text: "", state: .streaming)], hidden: hidden), ["我来查。"])
+            XCTAssertEqual(try bubbles([ack, tail], hidden: hidden), ["我来查。"])
+        }
+    }
+
+    func testQuoteAndSegmentedTerminalStayWithRunWhenBackgroundAppends() async throws {
+        let original = DesktopConversation(messages: [.init(role: .assistant, text: "旧答复")])
+        let (workspace, provider, storage) = try setup(original, subagentsEnabled: true)
+        workspace.draft = "请引用"
+        workspace.send()
+        let context = try XCTUnwrap(provider.contexts.first ?? nil)
+        XCTAssertTrue(context.canUseReplyTools)
+        let tools = try XCTUnwrap(context.replyTools)
+        XCTAssertTrue(tools.quote("2"))
+        XCTAssertFalse(tools.quote("1"))
+        XCTAssertFalse(tools.quote("0"))
+        let background = DesktopMessage(role: .assistant, text: "后台提醒")
+        workspace.conversations[0].messages.append(background)
+        let id = provider.responseIDs[0]
+        workspace.apply([.snapshot(text: "一段\n\n下一段", reasoning: "")], for: original.id)
+        XCTAssertEqual(workspace.conversations[0].messages.last, background)
+        workspace.apply([.snapshot(text: "一段\n\n下一段结束", reasoning: ""), .complete], for: original.id)
+        _ = await workspace.flush()
+        let reply = try XCTUnwrap(storage.values.first?.messages.first { $0.id == id })
+        XCTAssertEqual(reply.text, "一段\n\n下一段结束")
+        XCTAssertEqual(reply.replyTo?.preview, "旧答复")
+        XCTAssertEqual(reply.state, .complete)
+        XCTAssertFalse(tools.quote("2"))
+        XCTAssertEqual(storage.values.first?.messages.last, background)
+        XCTAssertFalse(DesktopRunContext(conversationID: original.id, toolsEnabled: true,
+                                        isSpecialistBot: true, replyTools: tools).canUseReplyTools)
+        for tool in DesktopReplyTools.declarations {
+            XCTAssertTrue(DesktopSubagentToolPolicy.deniedToolNames.contains(tool.name))
+            XCTAssertFalse(DesktopToolRegistry.declarations.contains { $0.name == tool.name })
+        }
+    }
+
+    func testVoiceSurvivesStorageAndReachesCompactionOnlyAsTranscript() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = DesktopKMPConversationStorage(directory: root)
+        let id = UUID()
+        let json = #"{"id":"\#(id.uuidString.lowercased())","role":"assistant","parts":[{"type":"audio","url":"file:///tmp/speech.mp3","fileName":"speech.mp3","mime":"audio/mpeg","metadata":{"kind":"voice_message","durationSeconds":8,"transcript":"周三开会"}}]}"#
+        let voice = DesktopMessage(id: id, role: .assistant, text: "", canonicalJSON: json)
+        let conversation = DesktopConversation(messages: [
+            .init(role: .user, text: "安排"), voice, .init(role: .user, text: "接着聊"),
+            .init(role: .assistant, text: "好"), .init(role: .user, text: "继续"), .init(role: .assistant, text: "嗯")
+        ])
+        _ = try await storage.save(conversation)
+        let loaded = try await storage.load(conversation.id)
+        let current = try XCTUnwrap(loaded)
+        XCTAssertEqual(current.messages[1].orderedContentParts.first?.audio?.voice?.transcript, "周三开会")
+        let (workspace, provider, _) = try setup(current)
+        workspace.requestInsight(.compact)
+        for _ in 0..<100 where provider.runs.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        defer { workspace.insights.cancelAll() }
+        let input = try XCTUnwrap(provider.messages.first?.first { $0.id == id })
+        XCTAssertEqual(input.text, "[语音消息 8s] 周三开会")
+        XCTAssertTrue(input.audios.isEmpty)
+        XCTAssertFalse(input.canonicalJSON?.contains("speech.mp3") ?? true)
+    }
+
+    func testQuoteDiscardAndPartialTextOnFailureOrCancel() throws {
+        for terminal in [DesktopProviderEvent.cancelled, .failed("interrupted")] {
+            let original = DesktopConversation()
+            let (workspace, provider, _) = try setup(original)
+            workspace.draft = "消息"
+            workspace.send()
+            let tools = try XCTUnwrap(provider.contexts[0]?.replyTools)
+            XCTAssertTrue(tools.quote("1"))
+            workspace.apply([.snapshot(text: "已收到部分", reasoning: ""), terminal], for: original.id)
+            let last = try XCTUnwrap(workspace.conversations.first?.messages.last)
+            XCTAssertNil(last.replyTo)
+            XCTAssertFalse(tools.quote("1"))
+            XCTAssertEqual(last.text, "已收到部分")
+            XCTAssertTrue(last.state == .failed || last.state == .cancelled)
+        }
+    }
+
+    func testFinalBubbleGateAndEmojiClusters() {
+        let first = "第一段\n\n## 小标题\n\n正文\n\u{60}\u{60}\u{60}\n<amber-split/>\n\u{60}\u{60}\u{60}\n$$\n<amber-split/>\n$$"
+        XCTAssertEqual(DesktopFinalBubbles.visible(first, streaming: true), [])
+        for tail in ["", "下一", "下一条\n\n正文", "## 标题"] {
+            XCTAssertEqual(DesktopFinalBubbles.visible(first + "\n<amber-split/>\n" + tail, streaming: true), [first])
+        }
+        XCTAssertEqual(DesktopFinalBubbles.visible("A<amber-split/>## 标题", streaming: false), ["A", "## 标题"])
+        XCTAssertEqual(DesktopFinalBubbles.visible("A<amber-split/>B", streaming: false), ["A", "B"])
+        for emoji in ["🥟", "🎂", "👨‍👩‍👧", "❤️‍🔥", "👍🏽", "🇨🇳", "1️⃣"] {
+            XCTAssertTrue(DesktopMessageReactionConstants.isAgentEmoji(emoji), emoji)
+        }
+        for invalid in ["", "字", "a", "1", "🇨", "🏽", "🥟🎂", "👍‍"] {
+            XCTAssertFalse(DesktopMessageReactionConstants.isAgentEmoji(invalid), invalid)
+        }
+    }
+}

@@ -66,7 +66,9 @@ struct DesktopCloudDialogueView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(session.projection.messages, id: \.origin) { event in
-                                let assistantBubbles = event.isUser ? [] : splitExplicitAssistantBubbles(text: event.text)
+                                let clip = event.voice == nil ? nil : session.voiceClips[event.id]
+                                let body = event.body(hasClip: clip != nil)
+                                let assistantBubbles = event.isUser ? [] : splitExplicitAssistantBubbles(text: body)
                                 VStack(alignment: .leading, spacing: 6) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
@@ -90,23 +92,28 @@ struct DesktopCloudDialogueView: View {
                                         }
                                         if let ref = event.replyTo, session.projection.features.replyRef {
                                             Button {
+                                                guard !ref.unavailable, !ref.preview.isEmpty else { return }
                                                 if session.projection.messages.contains(where: { $0.origin == ref.originRef }) {
                                                     highlighted = ref.originRef
                                                     withAnimation(reduceMotion ? nil : .easeOut) { proxy.scrollTo(Optional(ref.originRef), anchor: .center) }
                                                 } else { expanded = expanded == event.origin ? nil : event.origin }
                                             } label: {
-                                                Text(ref.unavailable || ref.preview.isEmpty ? "原消息不可用" : "↩ " + ref.preview)
-                                                    .lineLimit(expanded == event.origin ? nil : 1)
-                                                    .foregroundStyle(.secondary)
+                                                DesktopReplyPreview(replyTo: ref, expanded: expanded == event.origin)
                                             }.buttonStyle(.plain)
                                         }
                                         if !event.isUser, assistantBubbles.count > 1 {
                                             Text(assistantBubbles[0]).textSelection(.enabled)
-                                        } else {
-                                            Text(event.isUser ? event.text : stripAssistantBubbleSplitMarkers(text: event.text))
+                                        } else if !body.isEmpty {
+                                            Text(event.isUser ? body : stripAssistantBubbleSplitMarkers(text: body))
                                                 .textSelection(.enabled)
                                         }
+                                        if let clip {
+                                            DesktopVoiceBubble(clip: clip) {
+                                                Text(clip.transcript).textSelection(.enabled)
+                                            }
+                                        }
                                     }
+                                    .task(id: event.id) { await session.prepareVoice(event) }
                                     .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(
@@ -166,7 +173,7 @@ struct DesktopCloudDialogueView: View {
                 }
                 if let reply = session.reply {
                     HStack {
-                        Text("↩ " + DesktopReplyTo.sanitizedPreview(from: reply.text)).lineLimit(1).foregroundStyle(.secondary)
+                        Text("↩ " + DesktopReplyTo.sanitizedPreview(from: reply.body(hasClip: false))).lineLimit(1).foregroundStyle(.secondary)
                         Spacer()
                         Button("取消引用") { session.reply = nil }.buttonStyle(.borderless)
                     }

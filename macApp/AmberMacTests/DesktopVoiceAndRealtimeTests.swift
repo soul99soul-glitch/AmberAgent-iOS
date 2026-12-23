@@ -936,6 +936,40 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
     // MARK: - 9. Phase 2 Voice Call State Machine, Stop vs Backchannel, Spoken Prompt Injection
 
+    func testVoiceCallPausesPlayingClipAndBlocksPlaybackDuringListening() async throws {
+        let settings = makeSettings()
+        let conversation = DesktopConversation()
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([conversation]),
+                                         provider: StubTextProvider(), initialConversations: [conversation])
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), speechPlayer: DesktopSpeechPlayer(settings: settings, backend: StubSpeechBackend()),
+            asrFactory: { _ in StubASRService() }, transportFactory: { StubCascadedTransport() })
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        let player = DesktopAudioPlayerController()
+        defer {
+            player.stopAndCleanup()
+            session.endCall()
+            try? FileManager.default.removeItem(at: url)
+        }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32000))
+        buffer.frameLength = 32000
+        buffer.floatChannelData?[0].update(repeating: 0, count: 32000)
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+        player.toggle(urlString: url.absoluteString)
+        XCTAssertTrue(player.isPlaying)
+        await session.startCall(workspace: workspace)
+        XCTAssertEqual(session.phase, .listening)
+        XCTAssertTrue(VoiceCallRuntimeRegistry.shared.hasActiveCall)
+        XCTAssertFalse(player.isPlaying)
+        player.toggle(urlString: url.absoluteString)
+        XCTAssertFalse(player.isPlaying)
+        session.endCall()
+        player.toggle(urlString: url.absoluteString)
+        XCTAssertTrue(player.isPlaying)
+    }
+
     func testVoiceCallStateMachineDistinguishesStopVsBackchannelAndScopesSpokenPrompt() async throws {
         let settings = makeSettings()
         let conversation = DesktopConversation(title: "语音测试")

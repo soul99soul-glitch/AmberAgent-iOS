@@ -28,7 +28,7 @@ enum DesktopSubagentToolPolicy {
         "mcp_call_tool", "memory_tool", "skill_enable", "skill_disable", "generate_image",
         "subagent_dispatch", "model_council_run", "interrupt_agent", "plugin_install", "exec",
         "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete",
-        "bot_create", "bot_list", "bot_send_message", "react_to_message"]
+        "bot_create", "bot_list", "bot_send_message", "react_to_message", "quote_reply", "send_voice_message"]
 
     /// Custom members (no built-in role) get every read-only tool, like iOS custom roles.
     static func toolNames(for role: DesktopCollaborationRole?) -> [String] {

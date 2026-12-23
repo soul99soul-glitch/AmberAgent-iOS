@@ -1,3 +1,5 @@
+import AVFoundation
+@preconcurrency import Shared
 import Foundation
 import os
 @preconcurrency import GatewayCore
@@ -1603,7 +1605,13 @@ private final class ApprovalHTTPStubCounter: @unchecked Sendable {
     }
 }
 
-private final class ApprovalStubURLProtocol: URLProtocol, @unchecked Sendable {
+private final class VoiceTTSURLProtocol: ApprovalStubURLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.absoluteString == "http://127.0.0.1:47822/v1/audio/speech"
+    }
+}
+
+private class ApprovalStubURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> (Int, Data))?
 
@@ -1907,4 +1915,143 @@ extension DesktopChatSyncTests {
     store.chatSync.workspace = workspace
     store.setChatSync(true)
     return store
+}
+
+@MainActor final class DesktopVoiceMessageTests: XCTestCase {
+    func testVoiceAndCompletedReactionEndTurnButPendingOrOtherToolsDoNot() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let voice = try bridge.toolInvocation(callId: "v", name: VoiceMessageTool.name, arguments: #"{"text":"早安"}"#)
+        let call = try XCTUnwrap(voice.parts.first as? UIMessagePart.Tool)
+        let audio = try VoiceClip(url: URL(fileURLWithPath: "/tmp/v.mp3"), seconds: 2, transcript: "早安").part()
+        let sent = PromptTranscript.shared.doCopyTool(tool: call, input: call.input, output: [audio])
+        func batch(_ name: String, complete: Bool) throws -> UIMessage {
+            let message = try bridge.toolInvocation(callId: "c", name: name, arguments: "{}")
+            let other = try XCTUnwrap(message.parts.first as? UIMessagePart.Tool)
+            let output = complete ? [UIMessagePart.Text(text: "ok", metadata: nil)] : []
+            let companion = PromptTranscript.shared.doCopyTool(tool: other, input: other.input, output: output)
+            return UIMessage(id: voice.id, role: voice.role, parts: [sent, companion], annotations: voice.annotations,
+                             createdAt: voice.createdAt, finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        }
+        XCTAssertTrue(DesktopVoiceTurn.isTerminal(try batch("react_to_message", complete: true)))
+        XCTAssertTrue(DesktopVoiceTurn.isTerminal(try batch("quote_reply", complete: true)))
+        XCTAssertFalse(DesktopVoiceTurn.isTerminal(try batch("react_to_message", complete: false)))
+        XCTAssertFalse(DesktopVoiceTurn.isTerminal(try batch("history_search", complete: true)))
+        var scope = DesktopSkillToolScope()
+        scope.apply(["history_search"])
+        XCTAssertTrue(scope.permits(VoiceMessageTool.name))
+        XCTAssertTrue(scope.permits("quote_reply"))
+        let result = await DesktopMessageReactionTool.execute(arguments: ["emoji": NSNull()]) { _, emoji in
+            XCTAssertNil(emoji)
+            return DesktopLocalMessageReactionResult(applied: true, changed: true)
+        }
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])?["action"] as? String, "removed")
+    }
+
+    func testDurationFallbackAndCanonicalHistory() async throws {
+        XCTAssertEqual(try VoiceMessageTool.duration(60), 60)
+        XCTAssertThrowsError(try VoiceMessageTool.duration(60.001))
+        XCTAssertThrowsError(try VoiceMessageTool.duration(.nan))
+        XCTAssertThrowsError(try VoiceMessageTool.check(String(repeating: "字", count: 121), speed: 0.5))
+        let settings = DesktopSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!, credentials: DesktopMemoryCredentials())
+        let tools = DesktopReplyTools(settings: settings, owner: UUID(), history: [])
+        guard case .filledParts(let parts) = await tools.send("你好") else { return XCTFail("应回退文字") }
+        XCTAssertEqual((parts.first as? UIMessagePart.Text)?.text, "你好")
+
+        let bridge = DesktopProviderBridge.shared
+        let invocation = try bridge.toolInvocation(callId: "v1", name: VoiceMessageTool.name, arguments: #"{"text":"你好"}"#)
+        let call = try XCTUnwrap(invocation.parts.first as? UIMessagePart.Tool)
+        func finished(_ output: [UIMessagePart]) -> UIMessage {
+            let tool = PromptTranscript.shared.doCopyTool(tool: call, input: call.input, output: output)
+            return UIMessage(id: invocation.id, role: invocation.role, parts: [tool], annotations: invocation.annotations,
+                             createdAt: invocation.createdAt, finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        }
+        XCTAssertFalse(DesktopVoiceTurn.isTerminal(invocation))
+        XCTAssertTrue(DesktopVoiceTurn.isTerminal(finished(parts)))
+        let clip = VoiceClip(url: URL(fileURLWithPath: "/tmp/local-only.mp3"), seconds: 5, transcript: "你好")
+        let result = finished([try clip.part()])
+        XCTAssertTrue(DesktopVoiceTurn.isTerminal(result))
+        let displayed = DesktopVoiceTurn.display(result)
+        let json = try bridge.projectMessages(messages: [displayed])
+        var message = try XCTUnwrap(DesktopJSON.decode([DesktopMessage].self, from: json).first)
+        XCTAssertEqual(message.orderedContentParts.first?.audio?.voice, clip)
+        let history = message.voiceHistoryMessage
+        XCTAssertEqual(history.text, "[语音消息 5s] 你好")
+        XCTAssertFalse(history.canonicalJSON?.contains("local-only") ?? true)
+        let decoded = try bridge.messages(json: DesktopJSON.encode([history]))
+        XCTAssertEqual((decoded.first?.parts.first as? UIMessagePart.Text)?.text, history.text)
+        message.createdAt = Date()
+        let upload = try XCTUnwrap(DesktopChatSyncMessage.upload(message, botID: nil, name: "Mac"))
+        XCTAssertEqual(upload.text, history.text)
+        XCTAssertTrue(upload.attachmentPlaceholders.isEmpty)
+    }
+
+    func testCloudAttachmentRealDurationCacheAndTranscriptFallback() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000))
+        buffer.frameLength = 16000
+        try AVAudioFile(forWriting: source, settings: format.settings).write(from: buffer)
+        let bytes = try Data(contentsOf: source)
+        let data = try JSONSerialization.data(withJSONObject: [
+            "id": "a", "kind": "audio", "sourceDeviceId": "phone", "sourceDeviceName": "phone",
+            "sourcePlatform": "ios", "mimeType": "audio/wav", "byteSize": bytes.count,
+            "createdAtMs": 1, "expiresAtMs": 2, "dataBase64": bytes.base64EncodedString()
+        ])
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        ApprovalStubURLProtocol.setHandler { request in
+            calls.withLock { $0 += 1 }
+            return request.url?.path == "/v2/relay/items/a" ? (200, data) : (404, Data())
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+        let client = DesktopCloudClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "test", token: "test",
+                                        protocolClasses: [ApprovalStubURLProtocol.self])
+        let connection = DesktopCloudConnection(gatewayId: UUID().uuidString, name: "test", addrs: [], port: 1,
+                                                 fingerprint: "test", deviceId: "mac")
+        let session = DesktopCloudDialogueSession(client: client, connection: connection)
+        let event = try JSONDecoder().decode(DesktopCloudDialogueEvent.self, from: Data(#"""
+        {"id":"v","kind":"proactive_message","seq":1,"text":"","proactive":{"signalId":"s"},
+         "voiceMessage":{"version":"voice-msg-v1","transcript":"提醒","maxDurationSeconds":60,
+                         "estimatedDurationSeconds":59,"audioAttachmentId":"a","pureVoice":true}}
+        """#.utf8))
+        session.applySSEDialogueEvent(event)
+        await session.prepareVoice(event)
+        XCTAssertEqual(session.proactiveCards.first?.text, "提醒")
+        let clip = try XCTUnwrap(session.voiceClips[event.id])
+        defer { try? FileManager.default.removeItem(at: clip.url) }
+        XCTAssertEqual(clip.seconds, 1)
+        XCTAssertEqual(event.body(hasClip: true), "")
+        let reopened = DesktopCloudDialogueSession(client: client, connection: connection)
+        await reopened.prepareVoice(event)
+        XCTAssertEqual(reopened.voiceClips[event.id], clip)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        let fallback = DesktopCloudDialogueEvent(id: "fallback", kind: "assistant_reply", text: "", seq: 2,
+            voiceMessage: .init(version: "voice-msg-v1", transcript: "仅文字", estimatedDurationSeconds: 3,
+                                maxDurationSeconds: 60, audioAttachmentId: nil, pureVoice: true))
+        await reopened.prepareVoice(fallback)
+        XCTAssertNil(reopened.voiceClips[fallback.id])
+        XCTAssertEqual(fallback.body(hasClip: false), "仅文字")
+        // Exercise the configured OpenAI-compatible TTS path without calling a paid provider.
+        let settings = DesktopSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!,
+                                       credentials: DesktopMemoryCredentials(), voiceSecrets: DesktopMemoryVoiceSecretStore())
+        let profile = TtsEngineProfile(id: "tts", name: "test", provider: .openaiCompatible,
+            baseUrl: "http://127.0.0.1:47822/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "tts-1", voiceId: "alloy", speed: 1.25, instructions: "", streaming: false)
+        XCTAssertNotNil(settings.upsertTtsProfile(profile, apiKey: "local-test", activate: true))
+        XCTAssertTrue(URLProtocol.registerClass(VoiceTTSURLProtocol.self))
+        defer { URLProtocol.unregisterClass(VoiceTTSURLProtocol.self) }
+        ApprovalStubURLProtocol.setHandler { request in
+            calls.withLock { $0 += 1 }
+            return (200, bytes)
+        }
+        session.voiceSettings = settings
+        await session.prepareVoice(fallback)
+        let synthesized = try XCTUnwrap(session.voiceClips[fallback.id])
+        defer { try? FileManager.default.removeItem(at: synthesized.url) }
+        XCTAssertEqual(synthesized.seconds, 1)
+        await session.prepareVoice(fallback)
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+        session.invalidate()
+        reopened.invalidate()
+    }
 }

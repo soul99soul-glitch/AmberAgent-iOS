@@ -382,7 +382,7 @@ extension DesktopWorkspace {
         guard !isStorageReadOnlyLegacyFallback else { return DesktopLocalMessageReactionResult(applied: false, error: Self.readOnlyMessage) }
         let normalizedEmoji = rawEmoji?.trimmingCharacters(in: .whitespacesAndNewlines)
         let emoji = (normalizedEmoji?.isEmpty == false) ? normalizedEmoji : nil
-        if let emoji, !DesktopMessageReactionConstants.regularWhitelist.contains(emoji) {
+        if let emoji, !DesktopMessageReactionConstants.isAgentEmoji(emoji) {
             return DesktopLocalMessageReactionResult(applied: false, error: "unsupported_emoji")
         }
 

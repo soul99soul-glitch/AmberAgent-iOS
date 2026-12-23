@@ -51,12 +51,16 @@ struct DesktopChatSyncMessage: Codable, Sendable {
               message.remoteResultID == nil, message.remoteSourceLabel == nil, message.botRelay == nil,
               message.tools.allSatisfy({ $0.status != .pending && $0.status != .running }),
               let date = message.effectiveCreatedAt, (0.001...253_402_214_400).contains(date.timeIntervalSince1970) else { return nil }
+        // Voice can precede a quote or another tool in the same batch, while
+        // ordinary display text is only taken from the post-tool suffix.
+        let voices = message.role == .assistant && message.canonicalJSON?.contains("voice_message") == true
+            ? message.orderedContentParts.compactMap { $0.audio?.voice } : []
         var placeholders: [String] = []
         func append(_ kind: String, _ count: Int) {
             placeholders += Array(repeating: "[\(kind) · 仅存于 Mac]", count: min(max(0, count), 8 - placeholders.count))
         }
         append("图片", message.images.count + message.tools.reduce(0) { $0 + $1.images.count })
-        append("音频", message.audios.count)
+        append("音频", message.audios.count - voices.count)
         append("视频", message.videos.count)
         append("文件", message.unsupportedPartCount)
         var body = message.text
@@ -74,6 +78,10 @@ struct DesktopChatSyncMessage: Codable, Sendable {
             }.joined()
         }
         if message.role == .assistant { body = stripAssistantBubbleSplitMarkers(text: body) }
+        for voice in voices {
+            if body == voice.transcript { body = "" }
+            body += (body.isEmpty ? "" : "\n") + voice.historyPart.text
+        }
         body = body.replacingOccurrences(of: "\0", with: "")
         if DesktopSyncText.containsMedia(body) { body = ""; append("附件", 1) }
         body = DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(body))

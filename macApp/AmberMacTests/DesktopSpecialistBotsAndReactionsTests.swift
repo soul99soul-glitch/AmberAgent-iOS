@@ -612,8 +612,14 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertEqual(assistantJSON["ok"] as? Bool, false)
         XCTAssertEqual(assistantJSON["error"] as? String, "user_message_only")
 
+        let fire = await DesktopMessageReactionTool.execute(arguments: ["emoji": "🔥"]) { targetID, emoji in
+            workspace.applyLocalAgentReaction(conversationID: conv.id, targetMessageID: targetID, emoji: emoji)
+        }
+        XCTAssertEqual(try parseJSON(fire)["ok"] as? Bool, true)
+        XCTAssertEqual(workspace.conversations[0].messages[0].reactions["agent"]?.emoji, "🔥")
+
         // Rejects unsupported emoji
-        let badEmojiRaw = await DesktopMessageReactionTool.execute(arguments: ["emoji": "🔥"]) { targetID, emoji in
+        let badEmojiRaw = await DesktopMessageReactionTool.execute(arguments: ["emoji": "🔥🔥"]) { targetID, emoji in
             workspace.applyLocalAgentReaction(conversationID: conv.id, targetMessageID: targetID, emoji: emoji)
         }
         let badEmojiJSON = try parseJSON(badEmojiRaw)

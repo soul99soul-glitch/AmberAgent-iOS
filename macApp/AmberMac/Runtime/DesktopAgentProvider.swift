@@ -179,6 +179,7 @@ import CryptoKit
             }
             return !context.isSpecialistBot || (declaration.name != "agent_soul_update" && declaration.name != "ask_user")
         }
+        if context.canUseReplyTools { declarations += DesktopReplyTools.declarations }
         // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
         declarations = DesktopToolRegistry.filteredDeclarationsForRoundtrip(declarations, roundtripId: context.roundtripId)
         // D-lite: augment `device_call` description with every online device's toolSpecs.
@@ -225,6 +226,7 @@ import CryptoKit
             if context.isDeviceToolTask {
                 residentTools.append("terminal_exec")
             }
+            if context.canUseReplyTools { residentTools += DesktopReplyTools.declarations.map(\.name) }
             exposure.exposeToolNames(names: residentTools)
             if searchSettings.enabledServices.contains(.exa) {
                 exposure.exposeToolNames(names: ["exa_contents", "exa_answer", "exa_find_similar"])
@@ -238,7 +240,7 @@ import CryptoKit
         let toolRounds = DesktopAgentRunLimits.rounds(context.toolRounds)
         let runMinutes = DesktopAgentRunLimits.clampedMinutes(context.runMinutes ?? DesktopAgentRunLimits.defaultMinutes)
         let generation = DesktopGeneration(cancellationCompletesAsynchronously: true)
-        let timeout = DesktopRunTimeout()
+        let timeout = DesktopRunSignal()
         let runTaskHandle = DesktopTaskHandle()
         // 长程任务的墙钟兜底：到点只取消执行任务（不走 generation.cancel()，否则下面的
         // .failed 会被降级成 .cancelled，超时原因就丢了）。
@@ -271,6 +273,7 @@ import CryptoKit
                     collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
                     approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
                     isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
+                    replyTools: context.canUseReplyTools ? context.replyTools : nil,
                     executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
                     executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
                     executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
@@ -433,6 +436,7 @@ import CryptoKit
 
     private func resume(_ wiring: ResumeWiring, messages: sending [UIMessage], budget: Int) async -> IOSAgentToolEngineResult {
         let executor = wiring.executor
+        let voiceFinished = DesktopRunSignal()
         let registry = executor.executorRegistry()
         var transport = DesktopEngineTransport(magpie: wiring.magpie)
         transport.promptCaching = wiring.promptCaching
@@ -448,9 +452,22 @@ import CryptoKit
                 return (try? DesktopProviderBridge.shared.messages(json: DesktopJSON.encode(turns))) ?? []
             }, consumeEmittedImmediateAck: wiring.consumeEmittedImmediateAck, prepareRequestMessages: { values in
                 guard await wiring.sink.checkpoint(values, persist: wiring.persistTurns) else { throw DesktopRuntimeError.message("工具会话保存失败，后续执行已停止。") }
-                return values
+                // The shared engine handles voice termination only on iOS. Stop
+                // before the next provider call, after a durable checkpoint.
+                if executor.replyTools != nil, wiring.sink.endsWithVoice(values) {
+                    voiceFinished.fire()
+                    throw CancellationError()
+                }
+                return DesktopVoiceTurn.request(values, index: executor.replyTools?.indexText)
             }, onAssistantTurnCompleted: { await wiring.sink.checkpoint($0, persist: wiring.persistTurns) },
             onAssistantMessageSnapshot: { wiring.sink.provisional($0) }, onMessagesUpdated: { wiring.sink.update($0) })
+        if executor.replyTools != nil, !Task.isCancelled, (voiceFinished.fired && result.wasCancelled) || result.hitStepLimit,
+           !result.guardStopped, result.durabilityFailureMessage == nil, result.toolOutcomeUnknown == nil,
+           result.providerFailureMessage == nil, result.pendingApproval == nil,
+           wiring.sink.endsWithVoice(result.messages) {
+            return IOSAgentToolEngineResult(messages: result.messages, stepsExecuted: result.stepsExecuted,
+                                            pendingApproval: nil, hitStepLimit: false)
+        }
         if let pending = result.pendingApproval, !Task.isCancelled {
             _ = await tasks.awaitDecision(runID: wiring.runID, toolID: pending.toolCallId)
             if !Task.isCancelled {
@@ -635,8 +652,8 @@ private final class DesktopSubagentReportExecutor: IOSToolExecutor, @unchecked S
     }
 }
 
-/// 墙上时钟兜底的一次性标记：watchdog 到点时置位，运行结束后用来区分「超时」与「用户停止」。
-private final class DesktopRunTimeout: @unchecked Sendable {
+/// 记录本次运行的终止原因，区分主动完成、超时与用户停止。
+private final class DesktopRunSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var didFire = false
     var fired: Bool { lock.withLock { didFire } }
@@ -706,8 +723,12 @@ private final class DesktopEngineTranscript: @unchecked Sendable {
         } catch { return false }
     }
 
+    func endsWithVoice(_ values: [UIMessage]) -> Bool {
+        values.count > inputCount && values.last.map(DesktopVoiceTurn.isTerminal) == true
+    }
+
     private func projection(_ values: [UIMessage]) throws -> [DesktopMessage] {
-        let turns = Array(values.dropFirst(inputCount))
+        let turns = values.dropFirst(inputCount).map(DesktopVoiceTurn.display)
         var projected = try DesktopJSON.decode([DesktopMessage].self, from: DesktopProviderBridge.shared.projectMessages(messages: turns))
         if let index = turns.firstIndex(where: { $0.role == .assistant }) {
             let stable = try DesktopJSON.decode([DesktopMessage].self, from: DesktopProviderBridge.shared.snapshot(
@@ -742,6 +763,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let isSpecialistBot: Bool
     let relayHop: Int
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
+    let replyTools: DesktopReplyTools?
     let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
     let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
@@ -763,7 +785,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     weak var scheduler: DesktopScheduler?
 
     private static let approvalFreeResidentTools: Set<String> = [
-        "agent_soul_update",
+        "agent_soul_update", VoiceMessageTool.name, "quote_reply",
         DesktopMessageReactionTool.toolName,
         DesktopCurrentTime.toolName, CurrentLocationTool.name,
         DesktopPersonalTodoTools.addToolName,
@@ -788,6 +810,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
         historySnapshot: DesktopHistorySnapshotProvider? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0,
+        replyTools: DesktopReplyTools? = nil,
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
         applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
@@ -807,6 +830,7 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
         self.executeBotTool = executeBotTool
+        self.replyTools = replyTools
         self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool
         self.executeNoteTool = executeNoteTool
@@ -861,7 +885,8 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     }
 
     @MainActor private func executeNested(_ name: String, arguments: String) async throws -> String {
-        guard exposure.fullToolDeclarations().contains(where: { $0.name == name }) else {
+        guard !DesktopReplyTools.declarations.contains(where: { $0.name == name }),
+              exposure.fullToolDeclarations().contains(where: { $0.name == name }) else {
             throw DesktopRuntimeError.message("当前任务未提供主机工具 \(name)。")
         }
         try Task.checkCancellation()
@@ -1293,6 +1318,14 @@ private final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     return .failed("当前未配对云端，无法读取 iPhone 同步的健康数据。")
                 }
                 output = await executeHealthTool(tool.toolName, tool.input)
+            case VoiceMessageTool.name:
+                guard let replyTools, let text = args["text"] as? String else { return .failed("缺少语音内容。") }
+                return await replyTools.send(text)
+            case "quote_reply":
+                guard let replyTools, let key = args["message_id"] as? String, await replyTools.quote(key) else {
+                    return .failed("未找到该短号或本轮已引用另一条消息。")
+                }
+                output = #"{"ok":true}"#
             case DesktopMessageReactionTool.toolName:
                 guard let applyLocalReaction else {
                     return .failed("当前会话不支持本机表情回应。")

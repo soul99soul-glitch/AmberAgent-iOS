@@ -52,7 +52,14 @@ final class DesktopWorkspace {
     private(set) var contextHistoryVersions: [UUID: Int] = [:]
     @ObservationIgnored private var contextMessageCounts: [UUID: Int] = [:]
     @ObservationIgnored private var contextPresentationCache: (ContextPresentationKey, ContextPresentation)?
-    var selectedID: UUID?
+    var selectedID: UUID? {
+        didSet {
+            guard oldValue != selectedID else { return }
+            for active in activeTasks.values where active.conversationID == oldValue {
+                active.replyTools?.discard()
+            }
+        }
+    }
     var draft = "" {
         didSet {
             guard draft != oldValue else { return }
@@ -437,6 +444,7 @@ final class DesktopWorkspace {
     @ObservationIgnored var fileReadFailures: Set<UUID> = []
 
     struct ActiveGeneration {
+        var replyTools: DesktopReplyTools?
         let token: UUID
         let conversationID: UUID
         let title: String
@@ -1332,7 +1340,7 @@ final class DesktopWorkspace {
             originLedgerId: ref.originLedgerId,
             eventId: ref.eventId,
             role: message.role == .user ? "user" : "assistant",
-            preview: DesktopReplyTo.sanitizedPreview(from: message.text)
+            preview: DesktopReplyTo.sanitizedPreview(from: message.voiceHistoryMessage.text)
         )
     }
 
@@ -1650,7 +1658,7 @@ final class DesktopWorkspace {
                                  timeZone: TimeZone = .current,
                                  rendererVersion: DesktopPromptRendererVersion? = nil,
                                  activeProceduralRules: [DesktopProceduralRule]? = nil) throws -> [DesktopMessage] {
-        let history = history.map(\.chatContextMessage)
+        let history = history.map { $0.voiceHistoryMessage.chatContextMessage }
         let effectiveVersion = rendererVersion ?? promptRendererVersion
         let eventPrompt = transientUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         switch effectiveVersion {

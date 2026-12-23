@@ -59,7 +59,7 @@ enum DesktopHistoryTools {
         let capped = min(max(1, limit), maxResults)
         var hits: [DesktopHistoryHit] = []
         for (index, message) in messages.enumerated() {
-            let fields = [message.text, message.reasoning].filter { !$0.isEmpty }
+            let fields = [message.voiceHistoryMessage.text, message.reasoning].filter { !$0.isEmpty }
             var snippet: String?
             if fields.joined(separator: "\n").lowercased().contains(needle) {
                 let safe = fields.map(redactField).joined(separator: "\n")
@@ -101,7 +101,7 @@ enum DesktopHistoryTools {
             throw DesktopRuntimeError.message("这条消息不在当前会话记录中；请用 history_search 重新定位。")
         }
         let message = messages[index]
-        let fields = [message.text, message.reasoning].filter { !$0.isEmpty }
+        let fields = [message.voiceHistoryMessage.text, message.reasoning].filter { !$0.isEmpty }
         let safe = fields.map(redactField).joined(separator: "\n")
         return [
             "ok": true,

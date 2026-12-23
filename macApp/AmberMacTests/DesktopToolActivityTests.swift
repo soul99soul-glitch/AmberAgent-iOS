@@ -16,6 +16,16 @@ final class DesktopToolActivityTests: XCTestCase {
         DesktopToolActivity(DesktopToolCall(id: "1", name: name, input: input, status: status))
     }
 
+    func testVoiceOnlyRowRemainsAnIndependentQuoteTarget() {
+        let voice = DesktopMessage(role: .assistant, text: "", audios: [.init(url: "file:///voice.mp3")])
+        let next = DesktopMessage(role: .assistant, text: "另一条消息")
+        let rows = DesktopTranscriptTurnGrouping.projectRows(messages: [voice, next], hidesToolCalls: true)
+        XCTAssertEqual(rows.map { $0.element.id }, [voice.id, next.id])
+        XCTAssertEqual(rows.first?.element.audios, voice.audios)
+        XCTAssertEqual(activity("quote_reply", "{}", .running).title, "正在引用消息")
+        XCTAssertEqual(activity(VoiceMessageTool.name, "{}").title, "已发送语音")
+    }
+
     func testMemoryActionsDescribeReadAndWrite() {
         XCTAssertEqual(activity("memory_tool", #"{"action":"list"}"#, .running).title, "正在读取记忆")
         XCTAssertEqual(activity("memory_tool", #"{"action":"list"}"#).title, "已读取记忆")

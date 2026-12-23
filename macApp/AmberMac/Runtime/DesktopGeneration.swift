@@ -197,6 +197,7 @@ struct DesktopRunContext: Sendable {
     /// Stored transcript plus the ids the active summary covers, for the read-only history tools.
     let historySnapshot: DesktopHistorySnapshotProvider?
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
+    let replyTools: DesktopReplyTools?
     let applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)?
     let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
@@ -221,6 +222,7 @@ struct DesktopRunContext: Sendable {
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
         historySnapshot: DesktopHistorySnapshotProvider? = nil,
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
+        replyTools: DesktopReplyTools? = nil,
         applyLocalReaction: (@MainActor @Sendable (UUID, String?, String?) async -> DesktopLocalMessageReactionResult)? = nil,
         executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)? = nil,
         executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)? = nil,
@@ -241,6 +243,7 @@ struct DesktopRunContext: Sendable {
         self.taskTitle = taskTitle
         self.persistTurns = persistTurns
         self.drainSteer = drainSteer; self.historySnapshot = historySnapshot
+        self.replyTools = replyTools
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall; self.executeRelayTool = executeRelayTool

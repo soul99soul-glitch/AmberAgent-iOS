@@ -18,37 +18,23 @@ enum DesktopReplyDeliveryMode: String, Codable, CaseIterable, Identifiable, Send
 
     var detail: String {
         switch self {
-        case .segmentedBlocks: "按段落、标题、列表项、表格和闭合代码块逐段淡入呈现，避免未完成排版抖动。"
+        case .segmentedBlocks: "每条气泡写完再显示，等待时只显示一行进度。"
         case .streaming: "随模型输出逐字实时显示。"
         }
     }
 }
 
-/// Natural structural boundary committer for macOS segmented reply delivery (aligned with iOS).
-///
-/// Rules:
-/// 1. During streaming (`isStreaming == true`), never commits an incomplete trailing line or unclosed
-///    Markdown fence / math block / partial table.
-/// 2. Commits at clean structural boundaries:
-///    - Top-level blank lines (complete paragraphs, blockquotes, lists, tables)
-///    - Closed fenced code blocks (` ``` ` / `~~~`) and display math blocks (`$$`)
-///    - Completed ATX headings (`# ...`)
-///    - Start of a subsequent list item (committing the preceding item/paragraph cleanly)
-///    - Table completion when followed by a blank or non-table line
-///    - Explicit `<amber-split/>` bubble boundary lines
-/// 3. Monotonic: never retreats behind `previouslyCommittedUTF16Count`.
-/// 4. On completion or stop (`isStreaming == false`), flushes 100% of `text` with zero tail loss.
 enum DesktopSegmentedMarkdownCommitPolicy {
-    /// Determines whether a text block at `blockIndex` within an assistant message's `orderedBlocks`
-    /// should flush immediately (bypassing incomplete-line buffering) during segmented streaming.
-    ///
-    /// Returns `true` when:
-    /// - The message is no longer streaming;
-    /// - Another block (e.g. a `.tool`, media, or subsequent `.text` round) already follows this text block,
-    ///   meaning this round's acknowledgment or progress commentary has finished emitting;
-    /// - A tool call is currently running/pending on this turn (even if tool cards are hidden in settings),
-    ///   so upfront acknowledgment text emitted before/alongside `tool_calls` shows up immediately instead of
-    ///   stalling in the double-newline buffer until the entire task finishes.
+    /// Only a trailing text part can still grow. Look at part order, since
+    /// a running tool elsewhere in the turn says nothing about this text.
+    static func isOpenTextBlock(in message: DesktopMessage, blockIndex: Int, totalBlockCount: Int) -> Bool {
+        guard !shouldFlushTextBlockImmediately(
+            isMessageStreaming: message.state == .streaming, blockIndex: blockIndex,
+            totalBlockCount: totalBlockCount, hasActiveToolCall: message.hasTrailingHiddenTool
+        ) else { return false }
+        return message.orderedContentParts.last?.kind == .text
+    }
+
     static func shouldFlushTextBlockImmediately(
         isMessageStreaming: Bool,
         blockIndex: Int,
@@ -61,6 +47,8 @@ enum DesktopSegmentedMarkdownCommitPolicy {
         return false
     }
 
+    // Structural Markdown and GenUI fence analysis is retained for the existing
+    // parser regression tests. Its paragraph boundaries never publish a bubble.
     struct SegmentedCommitDecision: Equatable, Sendable {
         let committedUTF16Count: Int
         let activeGenUIFence: GenUISegmentedFenceFilter.ActiveGenUIFence?

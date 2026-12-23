@@ -210,6 +210,12 @@ struct DesktopVideoMedia: Codable, Equatable, Sendable {
 }
 
 struct DesktopAudioMedia: Codable, Equatable, Sendable {
+    var voiceTranscript: String?
+    var voice: VoiceClip? {
+        guard let text = voiceTranscript, let durationSeconds, (1...60).contains(durationSeconds),
+              let url = URL(string: url) else { return nil }
+        return VoiceClip(url: url, seconds: Int(durationSeconds), transcript: text)
+    }
     let url: String
     var fileName: String = ""
     var title: String? = nil
@@ -342,6 +348,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var text: String
     var reasoning = ""
     var state: DesktopMessageState = .complete
+    // Display projection only. Preserve the text boundary when removing hidden tools.
+    var hasTrailingHiddenTool = false
     var canonicalJSON: String? {
         didSet {
             hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
@@ -1134,11 +1142,13 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             case "audio":
                 if let url = part["url"] as? String, !url.isEmpty {
                     let fileName = (part["fileName"] as? String) ?? ""
-                    result.append(.audio(DesktopAudioMedia(
-                        url: url,
-                        fileName: fileName,
-                        title: metadataString(metadata, "app.amber.media.title") ?? (fileName.isEmpty ? nil : fileName)
-                    )))
+                    var audio = DesktopAudioMedia(url: url, fileName: fileName,
+                        title: metadataString(metadata, "app.amber.media.title") ?? (fileName.isEmpty ? nil : fileName))
+                    if let clip = DesktopAudioMedia.voiceClip(url: url, metadata: metadata) {
+                        audio.voiceTranscript = clip.transcript
+                        audio.durationSeconds = Double(clip.seconds)
+                    }
+                    result.append(.audio(audio))
                 }
             case "tool":
                 let callID = (part["toolCallId"] as? String) ?? ""

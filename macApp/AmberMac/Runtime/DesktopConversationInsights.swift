@@ -313,14 +313,14 @@ final class DesktopConversationInsights {
                         input.append(DesktopMessage(role: .user, text: "已有上下文 handoff（不要重复其中的事实，只需并入新进展）：\n" + DesktopHistoryRedaction.redact(handoff)))
                     }
                     input += segment.map {
-                        var sanitized = $0
-                        sanitized.text = DesktopHistoryRedaction.redact($0.text)
+                        var sanitized = $0.voiceHistoryMessage
+                        sanitized.text = DesktopHistoryRedaction.redact(sanitized.text)
                         return sanitized
                     }
                 } else {
                     input += source.map {
-                        var sanitized = $0
-                        sanitized.text = DesktopHistoryRedaction.redact($0.text)
+                        var sanitized = $0.voiceHistoryMessage
+                        sanitized.text = DesktopHistoryRedaction.redact(sanitized.text)
                         return sanitized
                     }
                 }

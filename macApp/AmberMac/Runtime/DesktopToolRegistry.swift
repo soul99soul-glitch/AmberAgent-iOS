@@ -9,7 +9,7 @@ struct DesktopSkillToolScope: Sendable {
     }
     func permits(_ name: String) -> Bool {
         if ["tool_search", "tools_list", "use_skill", "agent_soul_get", "agent_soul_update",
-            "react_to_message", "bot_create", "bot_list", "bot_send_message", VoiceCallTool.name,
+            VoiceMessageTool.name, "quote_reply", "react_to_message", "bot_create", "bot_list", "bot_send_message", VoiceCallTool.name,
             DesktopCurrentTime.toolName, CurrentLocationTool.name,
             DesktopPersonalTodoTools.addToolName,
             DesktopPersonalTodoTools.completeToolName,
@@ -241,8 +241,8 @@ enum DesktopToolRegistry {
 
     static let reactToMessageDeclaration = DesktopToolDeclaration(
         name: "react_to_message",
-        description: "给当前会话中用户的消息气泡贴上或撤回轻量表情反应（仅针对用户消息；允许的表情：👍、🫶、🎉、❤️；emoji 留空表示撤回，message_id 留空默认回应用户最新消息）。请克制自然使用，免审批。",
-        parametersJSON: #"{"type":"object","properties":{"emoji":{"type":"string","description":"要贴上的表情（👍、🫶、🎉、❤️），留空表示撤回当前表情反应"},"message_id":{"type":"string","description":"可选目标用户消息 ID，留空则默认回应用户最新一条消息"},"messageId":{"type":"string","description":"message_id 的兼容别名"}},"additionalProperties":false}"#,
+        description: "给当前会话中用户的消息气泡贴上或撤回轻量表情反应（仅针对用户消息；可使用任意单个应景 Emoji；emoji 留空表示撤回，message_id 留空默认回应用户最新消息）。请克制自然使用，免审批。",
+        parametersJSON: #"{"type":"object","properties":{"emoji":{"type":"string","description":"单个 Emoji，留空表示撤回当前表情反应"},"message_id":{"type":"string","description":"可选目标用户消息 ID，留空则默认回应用户最新一条消息"},"messageId":{"type":"string","description":"message_id 的兼容别名"}},"additionalProperties":false}"#,
         needsApproval: false
     )
 
@@ -536,7 +536,7 @@ enum DesktopToolRegistry {
             }
         }
         switch name {
-        case "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
+        case "quote_reply", "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
              "exec", "plugin_read", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
              "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",

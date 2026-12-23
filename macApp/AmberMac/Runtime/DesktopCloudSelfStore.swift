@@ -347,6 +347,7 @@ import Observation
         ruleSoulRedirectNotice = nil
         dialogueSession?.invalidate()
         let dialogue = DesktopCloudDialogueSession(client: client, connection: connection)
+        dialogue.voiceSettings = settings
         dialogue.onRevoked = { [weak self] in _ = self?.handleWave2Error(DesktopCloudError.unauthorized, for: client) }
         dialogue.onApprovalEvent = { [weak self] id, resolved in
             guard let self, self.client === client else { return }

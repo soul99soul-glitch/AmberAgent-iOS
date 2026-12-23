@@ -404,6 +404,16 @@ struct DesktopVideoPlayerSheet: View {
 @MainActor
 @Observable
 final class DesktopAudioPlayerController {
+    private static weak var active: DesktopAudioPlayerController?
+    private var playbackID = UUID()
+    private var didReachEnd = false
+
+    static func pauseActive() {
+        active?.player?.pause()
+        active?.isPlaying = false
+        active?.isLoading = false
+    }
+
     var isPlaying = false
     var isLoading = false
     var currentTime: Double = 0
@@ -416,6 +426,15 @@ final class DesktopAudioPlayerController {
     private var loadedURLString: String?
 
     func toggle(urlString: String) {
+        guard !VoiceCallRuntimeRegistry.shared.hasActiveCall,
+              DesktopSpeechPlayer.activePlayer?.isReservedForCall != true else { return }
+        if let speech = DesktopSpeechPlayer.activePlayer, speech.isSpeaking {
+            speech.stop()
+        }
+        if Self.active !== self {
+            Self.pauseActive()
+            Self.active = self
+        }
         if loadedURLString != urlString || player == nil || hasFailed {
             prepareAndPlay(urlString: urlString)
             return
@@ -425,7 +444,8 @@ final class DesktopAudioPlayerController {
             player.pause()
             isPlaying = false
         } else {
-            if duration > 0, currentTime >= duration - 0.15 {
+            if didReachEnd || (duration > 0 && currentTime >= duration - 0.15) {
+                didReachEnd = false
                 player.seek(to: .zero)
                 currentTime = 0
             }
@@ -437,6 +457,7 @@ final class DesktopAudioPlayerController {
     func seek(to fraction: Double) {
         guard let player, duration > 0 else { return }
         let target = max(0, min(duration, duration * fraction))
+        didReachEnd = target >= duration
         currentTime = target
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
     }
@@ -455,10 +476,11 @@ final class DesktopAudioPlayerController {
         let instance = AVPlayer(playerItem: item)
         player = instance
 
+        let id = playbackID
         let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
         timeObserver = instance.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.playbackID == id else { return }
                 let sec = CMTimeGetSeconds(time)
                 if sec.isFinite, sec >= 0 {
                     self.currentTime = sec
@@ -486,9 +508,10 @@ final class DesktopAudioPlayerController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.playbackID == id else { return }
                 self.isPlaying = false
                 self.isLoading = false
+                self.didReachEnd = true
                 self.currentTime = self.duration
             }
         }
@@ -499,6 +522,10 @@ final class DesktopAudioPlayerController {
     }
 
     func stopAndCleanup() {
+        playbackID = UUID()
+        didReachEnd = false
+        currentTime = 0
+        duration = 0
         if let player, let timeObserver {
             player.removeTimeObserver(timeObserver)
         }
@@ -620,5 +647,85 @@ struct DesktopAudioCard: View {
             return "\(current) / \(DesktopMediaURLResolver.formatDuration(controller.duration))"
         }
         return current
+    }
+}
+
+struct DesktopVoiceBubble<Transcript: View>: View {
+    let clip: VoiceClip
+    @ViewBuilder let transcript: () -> Transcript
+    @State private var player = DesktopAudioPlayerController()
+    @State private var expanded = false
+    @State private var heard = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var heardKey: String { "voice.heard." + VoiceMessageTool.cacheName(clip.url.absoluteString) }
+    private var caption: String { expanded ? "收起文字" : "转文字" }
+
+    private func toggleCaption() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Button {
+                    player.toggle(urlString: clip.url.absoluteString)
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .frame(width: 16)
+                        waveform
+                        Text("\(clip.seconds)″").monospacedDigit().font(.callout.weight(.medium))
+                    }
+                    .foregroundStyle(DesktopTheme.accentInk)
+                    .padding(.horizontal, 14).frame(height: 42)
+                    .background(DesktopTheme.honeySoft, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(player.isPlaying ? "暂停语音" : "播放语音，\(clip.seconds)秒")
+                .overlay(alignment: .topTrailing) {
+                    if !heard { Circle().fill(.red).frame(width: 7, height: 7).accessibilityLabel("未听") }
+                }
+                Button(action: toggleCaption) {
+                    Image(systemName: expanded ? "captions.bubble.fill" : "captions.bubble")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(expanded ? DesktopTheme.accent : DesktopTheme.inkSecondary)
+                        .frame(width: 36, height: 36).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(caption).accessibilityLabel(caption)
+            }
+            .contextMenu { Button(caption, action: toggleCaption) }
+            if expanded || player.hasFailed {
+                transcript().transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .task(id: clip.url) {
+            player.stopAndCleanup()
+            expanded = false
+            heard = UserDefaults.standard.bool(forKey: heardKey)
+        }
+        .onChange(of: VoiceCallRuntimeRegistry.shared.hasActiveCall) { _, active in
+            if active { DesktopAudioPlayerController.pauseActive() }
+        }
+        .onChange(of: player.currentTime) { _, time in
+            if time > 0 && !heard {
+                heard = true
+                UserDefaults.standard.set(true, forKey: heardKey)
+            }
+        }
+        .onDisappear { player.stopAndCleanup() }
+    }
+
+    private var waveform: some View {
+        let progress = player.currentTime / (player.duration > 0 ? player.duration : Double(clip.seconds))
+        let count = 14 + clip.seconds / 2
+        return HStack(spacing: 2) {
+            ForEach(0..<count, id: \.self) { i in
+                Capsule()
+                    .fill(DesktopTheme.accentInk.opacity(Double(i) < progress * Double(count) ? 1 : 0.36))
+                    .frame(width: 2.5, height: CGFloat(5 + (i * i + 7 * i + clip.seconds) % 17))
+            }
+        }.accessibilityHidden(true)
     }
 }

@@ -7,46 +7,19 @@ struct DesktopTranscriptFocus: Equatable {
     let messageID: UUID
 }
 
-@MainActor
-private final class DesktopSegmentedCommitBox {
-    private var messageID: UUID?
-    private var committedByPart: [Int: (utf16Count: Int, prefix: String)] = [:]
-
-    func committedPrefix(
-        for segment: String,
-        messageID: UUID,
-        partIndex: Int,
-        isStreaming: Bool,
-        flushTextImmediately: Bool = false,
-        preservesGenUIFence: Bool = false
-    ) -> (text: String, hasOpenLegacyWidget: Bool) {
-        if self.messageID != messageID {
-            self.messageID = messageID
-            committedByPart.removeAll(keepingCapacity: true)
+enum DesktopFinalBubbles {
+    static func visible(_ text: String, streaming: Bool) -> [String] {
+        guard text.contains("<") else { return streaming ? [] : splitExplicitAssistantBubbles(text: text) }
+        // Keep the final segment nonempty even after a trailing separator.
+        // Parse identically at completion so a dangling heading never folds
+        // back into a bubble that was already displayed.
+        var bubbles = splitExplicitAssistantBubbles(text: text + "\n…")
+        guard let tail = bubbles.popLast() else { return [] }
+        if !streaming {
+            let final = tail.dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+            if !final.isEmpty { bubbles.append(final) }
         }
-        guard isStreaming else {
-            committedByPart.removeValue(forKey: partIndex)
-            let final = preservesGenUIFence ? segment : GenUISegmentedFenceFilter.displayText(segment, streaming: false)
-            return (final, false)
-        }
-        var previousCount = 0
-        if let entry = committedByPart[partIndex],
-           entry.utf16Count <= segment.utf16.count,
-           segment.hasPrefix(entry.prefix) {
-            previousCount = entry.utf16Count
-        }
-        let decision = DesktopSegmentedMarkdownCommitPolicy.evaluate(
-            in: segment,
-            isStreaming: true,
-            flushTextImmediately: flushTextImmediately,
-            previouslyCommittedUTF16Count: previousCount
-        )
-        let prefix = DesktopSegmentedMarkdownCommitPolicy.slicedPrefix(of: segment, utf16Count: decision.committedUTF16Count)
-        committedByPart[partIndex] = (prefix.utf16.count, prefix)
-        let display = preservesGenUIFence ? prefix : GenUISegmentedFenceFilter.displayText(prefix, streaming: true)
-        let hasActiveVisual = decision.activeGenUIFence?.streamsInlinePreview == true
-            || (preservesGenUIFence && decision.activeGenUIFence?.tag == .genui)
-        return (display, hasActiveVisual)
+        return bubbles
     }
 }
 
@@ -126,11 +99,7 @@ private final class DesktopVisibleRowsCache {
             if let previous = self.revision, let change = tailChange, change.sinceRevision <= previous,
                let tail = messages.last, let lastRow = cached.tail,
                tail.id == change.messageID, lastRow.element.id == tail.id, lastRow.offset == messages.count - 1 {
-                var row = tail
-                if hidesToolCalls {
-                    row.tools = row.tools.filter { $0.genUiSurfaceJSON != nil }
-                    row.parts.removeAll { $0.kind == .tool && $0.tool?.genUiSurfaceJSON == nil }
-                }
+                let row = hidesToolCalls ? DesktopTranscriptTurnGrouping.hidingTools(in: tail) : tail
                 cached.tail = (lastRow.offset, row, lastRow.timestampLabel, lastRow.turnChanged)
                 self.revision = revision
                 return cached
@@ -933,7 +902,6 @@ private struct DesktopMessageRow: View, Equatable {
     @State private var speechError: String?
     @State private var shareAnchor = DesktopShareAnchor()
     @State private var quotePreviewExpanded = false
-    @State private var segmentedCommitBox = DesktopSegmentedCommitBox()
     @State private var segmentedEntranceSettling = false
     @State private var segmentedSettleTask: Task<Void, Never>?
 
@@ -1033,27 +1001,12 @@ private struct DesktopMessageRow: View, Equatable {
             || message.tools.contains { $0.status == .running || $0.status == .pending }
     }
 
-    private func resolvedDisplaySegment(
-        _ segment: String,
-        blockIndex: Int,
-        totalBlockCount: Int,
-        textPartIndex: Int
-    ) -> (text: String, hasOpenLegacyWidget: Bool) {
-        guard isSegmentedMode else { return (segment, false) }
-        let flushImmediately = DesktopSegmentedMarkdownCommitPolicy.shouldFlushTextBlockImmediately(
-            isMessageStreaming: message.state == .streaming,
-            blockIndex: blockIndex,
-            totalBlockCount: totalBlockCount,
-            hasActiveToolCall: hasActiveToolCall
-        )
-        return segmentedCommitBox.committedPrefix(
-            for: segment,
-            messageID: message.id,
-            partIndex: textPartIndex,
-            isStreaming: message.state == .streaming,
-            flushTextImmediately: flushImmediately,
-            preservesGenUIFence: settings.intelligentUIEnabled
-        )
+    private func segmentedBubbles(_ segment: String, at index: Int, count: Int) -> [String] {
+        let open = DesktopSegmentedMarkdownCommitPolicy.isOpenTextBlock(
+            in: message, blockIndex: index, totalBlockCount: count)
+        let text = settings.intelligentUIEnabled ? segment
+            : GenUISegmentedFenceFilter.displayText(segment, streaming: open)
+        return DesktopFinalBubbles.visible(text, streaming: open)
     }
 
     private var hasVisibleAssistantText: Bool {
@@ -1061,22 +1014,12 @@ private struct DesktopMessageRow: View, Equatable {
             return !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         let blocks = orderedBlocks
-        var partIndex = 0
-        for (blockIndex, block) in blocks.enumerated() {
+        return blocks.enumerated().contains { index, block in
             if case .text(let segment) = block {
-                let committed = resolvedDisplaySegment(
-                    segment,
-                    blockIndex: blockIndex,
-                    totalBlockCount: blocks.count,
-                    textPartIndex: partIndex
-                )
-                if !committed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return true
-                }
-                partIndex += 1
+                return !segmentedBubbles(segment, at: index, count: blocks.count).isEmpty
             }
+            return false
         }
-        return false
     }
 
     private var inlineStatusPlacement: DesktopHumanStatusPhrase.Placement {
@@ -1130,25 +1073,7 @@ private struct DesktopMessageRow: View, Equatable {
                         }
                     }
                 } label: {
-                    HStack(alignment: .top, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(isUnavailable ? DesktopTheme.inkTertiary.opacity(0.4) : DesktopTheme.accent.opacity(0.75))
-                            .frame(width: 3)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(replyTo.role == "user" ? "引用你的原消息" : "引用原回复")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                            Text(isUnavailable ? "原消息不可用" : replyTo.preview)
-                                .font(.system(size: 12))
-                                .foregroundStyle(isUnavailable ? DesktopTheme.inkTertiary : DesktopTheme.inkSecondary)
-                                .lineLimit(quotePreviewExpanded ? nil : 2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+                    DesktopReplyPreview(replyTo: replyTo, expanded: quotePreviewExpanded)
                 }
                 .buttonStyle(.plain)
                 .help(isUnavailable ? "原消息已不可用" : "点击定位原消息，未载入时展开预览")
@@ -1370,26 +1295,18 @@ private struct DesktopMessageRow: View, Equatable {
             let textPartIndex = orderedBlocks.prefix(blockIndex).reduce(into: 0) { count, item in
                 if case .text = item { count += 1 }
             }
-            let displayedSegment = resolvedDisplaySegment(
-                segment,
-                blockIndex: blockIndex,
-                totalBlockCount: totalBlockCount,
-                textPartIndex: textPartIndex
-            )
             let isTrailingBlock = blockIndex + 1 >= totalBlockCount && !hasActiveToolCall
-            let bubbles = message.role == .assistant
-                ? splitExplicitAssistantBubbles(
-                    text: displayedSegment.text,
-                    stripIncompleteStreamingTail: message.state == .streaming && isTrailingBlock
-                )
-                : [displayedSegment.text]
+            let bubbles = message.role != .assistant ? [segment] : isSegmentedMode
+                ? segmentedBubbles(segment, at: blockIndex, count: totalBlockCount)
+                : splitExplicitAssistantBubbles(text: segment,
+                    stripIncompleteStreamingTail: message.state == .streaming && isTrailingBlock)
             if !bubbles.isEmpty {
                 let verticalPadding: CGFloat = bubbles.count > 1 ? 12 : 13
                 VStack(alignment: .leading, spacing: 9) {
                     ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
                         assistantTextBubble(
                             bubbleText,
-                            streaming: message.state == .streaming && (isTrailingBlock || displayedSegment.hasOpenLegacyWidget)
+                            streaming: !isSegmentedMode && message.state == .streaming && isTrailingBlock
                                 && bubbleIndex == bubbles.count - 1,
                             segmentedEntrance: isSegmentedEntranceActive,
                             textPartIndex: textPartIndex,
@@ -1415,7 +1332,15 @@ private struct DesktopMessageRow: View, Equatable {
             }
         case .video(let video):
             DesktopVideoCard(video: video, maxWidth: min(480, max(260, layoutWidth * 0.74)))
-        case .audio(let audio): DesktopAudioCard(audio: audio, maxWidth: min(420, max(240, layoutWidth * 0.65)))
+        case .audio(let audio):
+            if message.role == .assistant, let clip = audio.voice {
+                DesktopVoiceBubble(clip: clip) {
+                    assistantTextBubble(clip.transcript, streaming: false, segmentedEntrance: false,
+                                        textPartIndex: blockIndex, verticalPadding: 13)
+                }
+            } else {
+                DesktopAudioCard(audio: audio, maxWidth: min(420, max(240, layoutWidth * 0.65)))
+            }
         case .tool: EmptyView()
         case .genUiSurface(let surfaceJSON, let fallback, let toolCallID):
             if settings.intelligentUIEnabled,
@@ -1862,5 +1787,33 @@ struct DesktopAgentReactionMiniAvatar: View {
             Circle().strokeBorder(DesktopTheme.hairlineStrong.opacity(0.75), lineWidth: 0.5)
         )
         .accessibilityHidden(true)
+    }
+}
+
+struct DesktopReplyPreview: View {
+    let replyTo: DesktopReplyTo
+    let expanded: Bool
+
+    var body: some View {
+        let isUnavailable = replyTo.unavailable || replyTo.preview.isEmpty
+        HStack(alignment: .top, spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(isUnavailable ? DesktopTheme.inkTertiary.opacity(0.4) : DesktopTheme.accent.opacity(0.75))
+                .frame(width: 3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(replyTo.role == "user" ? "引用你的原消息" : "引用原回复")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                Text(isUnavailable ? "原消息不可用" : replyTo.preview)
+                    .font(.system(size: 12))
+                    .foregroundStyle(isUnavailable ? DesktopTheme.inkTertiary : DesktopTheme.inkSecondary)
+                    .lineLimit(expanded ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
     }
 }

@@ -80,7 +80,7 @@ struct DesktopProactiveCard: Codable, Equatable, Identifiable, Sendable {
               !proactive.signalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
-        let body = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = event.body(hasClip: false).trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (proactive.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty || !title.isEmpty else { return nil }
         return DesktopProactiveCard(

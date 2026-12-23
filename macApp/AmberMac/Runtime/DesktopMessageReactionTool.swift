@@ -23,7 +23,7 @@ struct DesktopLocalMessageReactionResult: Equatable, Sendable {
 }
 
 /// Resident, approval-free local `react_to_message` tool execution helper.
-/// Only allows reacting to user messages with the regular emoji whitelist (`👍`, `🫶`, `🎉`, `❤️`),
+/// Only allows reacting to user messages with one emoji,
 /// or removing the agent's reaction when `emoji` is empty/omitted.
 enum DesktopMessageReactionTool {
     static let toolName = "react_to_message"
@@ -32,6 +32,9 @@ enum DesktopMessageReactionTool {
         arguments: [String: Any],
         applyReaction: @MainActor (String?, String?) async -> DesktopLocalMessageReactionResult
     ) async -> String {
+        if let value = arguments["emoji"], !(value is String) && !(value is NSNull) {
+            return encodeJSON(["ok": false, "error": "unsupported_emoji"])
+        }
         let rawEmoji = (arguments["emoji"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let emoji = (rawEmoji?.isEmpty == false) ? rawEmoji : nil
         let targetMessageID = [
@@ -41,12 +44,11 @@ enum DesktopMessageReactionTool {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
 
-        if let emoji, !DesktopMessageReactionConstants.regularWhitelist.contains(emoji) {
+        if let emoji, !DesktopMessageReactionConstants.isAgentEmoji(emoji) {
             return encodeJSON([
                 "ok": false,
                 "error": "unsupported_emoji",
-                "emoji": emoji,
-                "allowed_emojis": DesktopMessageReactionConstants.regularWhitelist
+                "emoji": emoji
             ])
         }
 
