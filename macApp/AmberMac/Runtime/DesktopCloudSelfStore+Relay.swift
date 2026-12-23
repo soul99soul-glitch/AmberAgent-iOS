@@ -39,6 +39,17 @@ import Foundation
         }
     }
 
+    func authorizesBlockRequester(_ call: DesktopDeviceCallItem) async -> Bool {
+        guard deviceToolConsent.macRunTask, let client, let connection, !Task.isCancelled else { return false }
+        // Ordinary gateway calls rely on authenticated mailbox delivery. Peer redelivery
+        // additionally identifies the requester, so recheck pairing against the active gateway.
+        guard let peer = call.requesterDeviceId else { return true }
+        guard !peer.isEmpty, peer != connection.deviceId,
+              let peers = try? await client.fetchDeviceCapabilities() else { return false }
+        return self.client === client && deviceToolConsent.macRunTask && !Task.isCancelled
+            && peers.contains(where: { $0.deviceId == peer })
+    }
+
     @discardableResult
     func renameDevice(deviceId: String, name: String) async -> DeviceRenameResult {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -249,11 +260,22 @@ import Foundation
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
                     return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "请选择要调用的设备和能力"]])
                 }
-                if tool == "mac_run_task",
+                if tool == "mac_run_task" || tool == "block_run",
                    egressAuthorization?.consume(name: name, arguments: argumentsJSON, conversationId: conversationId, target: deviceId, pairingDeviceId: connection?.deviceId) != true {
-                    return encodeResult(["ok": false, "status": "pending_confirmation", "error": "egress_authorization_required"])
+                    return encodeResult(["ok": false, "status": tool == "block_run" ? "denied" : "pending_confirmation", "error": "egress_authorization_required"])
                 }
                 let rawArgs = (args["arguments"] as? [String: Any]) ?? [:]
+                let authorizedClient = activeCloudClient
+                if tool == "block_run" {
+                    guard DesktopRemoteBlockRequest(rawArgs) != nil else {
+                        return encodeResult(["ok": false, "status": "failed", "error": "invalid_args"])
+                    }
+                    guard authorizedClient != nil, let connection, deviceId != connection.deviceId,
+                          let target = pairedDevicesCapabilities.first(where: { $0.deviceId == deviceId }),
+                          target.tools.contains(tool), target.consent[tool] != false else {
+                        return encodeResult(["ok": false, "status": "denied", "error": "block_unavailable"])
+                    }
+                }
                 let jsonArgs = rawArgs.mapValues(CrossDeviceJSONValue.fromAny)
                 let orchId = (args["orchestrationId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let orchTitle = (args["orchestrationTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -270,6 +292,10 @@ import Foundation
                     tool: tool
                 )
 
+                if tool == "block_run", Task.isCancelled || authorizedClient !== activeCloudClient {
+                    await finishLocalOrchestrationStep(handle: stepHandle, response: nil, errorMessage: "任务已取消或配对已变更")
+                    return encodeResult(["ok": false, "status": "denied", "error": "authorization_expired"])
+                }
                 let result = await invokeRemoteDeviceCall(
                     deviceId: deviceId,
                     tool: tool,
@@ -284,6 +310,19 @@ import Foundation
                         response: callResponse,
                         errorMessage: callResponse.error?.message
                     )
+                    if tool == "block_run", !["completed", "ok"].contains(callResponse.status) {
+                        let code = callResponse.error?.code ?? callResponse.status
+                        let status: String
+                        switch code {
+                        case "device_denied", "denied": status = "denied"
+                        case "call_cancelled", "cancelled": status = "cancelled"
+                        case "durability_failure": status = "durability_failure"
+                        case "pending", "device_timeout", "outcome_unknown": status = "outcome_unknown"
+                        default: status = "failed"
+                        }
+                        return encodeResult(["ok": false, "callId": callResponse.callId, "status": status,
+                            "error": ["code": code, "message": callResponse.error?.message ?? "等待设备回执，请勿重复执行"]])
+                    }
                     let receiver = connection?.deviceId
                     let screenshotClient = activeCloudClient
                     let output = await CrossDeviceScreenRelay.materializeToolScreenshot(
@@ -307,14 +346,18 @@ import Foundation
                         response: nil,
                         errorMessage: "当前云端版本暂不支持直接调用其他设备"
                     )
+                    if tool == "block_run" { return encodeResult(["ok": false, "status": "failed", "error": "unsupported"]) }
                     return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "unsupported", "message": "当前云端版本暂不支持直接调用其他设备"]])
                 case .failure:
-                    let message = "暂时无法联系目标设备，请重试"
+                    let message = tool == "block_run" ? "无法确认设备执行结果，请勿重复执行" : "暂时无法联系目标设备，请重试"
                     await finishLocalOrchestrationStep(
                         handle: stepHandle,
                         response: nil,
                         errorMessage: message
                     )
+                    if tool == "block_run" {
+                        return encodeResult(["ok": false, "status": "outcome_unknown", "error": "call_failed", "message": message])
+                    }
                     return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": message]])
                 }
 

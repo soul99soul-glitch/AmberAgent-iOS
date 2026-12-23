@@ -7,11 +7,11 @@ import XCTest
     private let tools: Set<String> = ["tools_list", "workspace_file_write"]
 
     private func temporary() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("amber-recipe-" + UUID().uuidString) }
-    private func installed(_ root: URL, json: String? = nil) throws -> DesktopRecipeStore {
+    private func installed(_ root: URL, json: String? = nil, names: Set<String>? = nil) throws -> DesktopRecipeStore {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let source = root.appendingPathComponent("recipe.json")
         try Data((json ?? fixture).utf8).write(to: source)
-        let store = DesktopRecipeStore(directory: root.appendingPathComponent("Installed"), registeredTools: tools)
+        let store = DesktopRecipeStore(directory: root.appendingPathComponent("Installed"), registeredTools: names ?? tools)
         try store.importRecipe(from: source)
         return store
     }
@@ -52,7 +52,8 @@ import XCTest
 
     func testValidationRejectsForwardMissingMalformedRecursiveAndUnregisteredCalls() throws {
         let invalid = [
-            fixture.replacingOccurrences(of: "amber.recipe.v1", with: "amber.recipe.v2"),
+            fixture.replacingOccurrences(of: "amber.recipe.v1", with: "amber.recipe.v3"),
+            fixture.replacingOccurrences(of: #""id":"list""#, with: #""id":"list","when":"${input.output_path}""#),
             fixture.replacingOccurrences(of: "tools_list", with: "recipe__digest_save"),
             fixture.replacingOccurrences(of: "tools_list", with: "not_registered"),
             fixture.replacingOccurrences(of: "${input.output_path}", with: "${input.missing}"),
@@ -163,6 +164,179 @@ import XCTest
         XCTAssertFalse(result.succeeded)
         XCTAssertEqual(result.completedSteps, ["list"])
         XCTAssertEqual(calls.names, ["tools_list"])
+    }
+
+    func testWatchtowerV1RunsWithTheOriginalSnapshotArguments() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        DesktopBuiltInRecipes.install(into: root, hasFeishu: false)
+        let store = DesktopRecipeStore(directory: root, registeredTools: ["scrape_web", "plugin__watchtower__snapshot"])
+        let result = await store.run(name: "watch_page", inputs: ["url": .string("https://example.org")]) { name, json in
+            if name == "scrape_web" { return #"{"title":"目录","content":"新增条目"}"# }
+            XCTAssertEqual(name, "plugin__watchtower__snapshot")
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: Data(json.utf8)),
+                           ["title": "目录", "url": "https://example.org", "content": "新增条目"])
+            return #"{"changed":true,"added":["新增条目"],"quiet":false}"#
+        }
+        XCTAssertEqual(result.completedSteps, ["fetch", "compare"])
+        XCTAssertEqual(result.outputs, ["added": .array([.string("新增条目")]), "quiet": .bool(false), "changed": .bool(true)])
+    }
+
+    private func installV2(_ root: URL, steps: String, inputs: String = "{}", outputs: String = "{}",
+                           names: Set<String>) throws -> DesktopRecipeStore {
+        let json = """
+        {"schema":"amber.recipe.v2","name":"test_v2","description":"验收","version":"1",
+         "inputs":\(inputs),"steps":[\(steps)],"outputs":\(outputs)}
+        """
+        let store = try installed(root, json: json, names: names)
+        try store.setEnabled("test_v2", enabled: true)
+        return store
+    }
+
+    func testV2MorningInspectionPreservesObjectsDefaultsAndTypedTemplateValues() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try installV2(root, steps: """
+            {"id":"tools","tool":"tools_list","arguments":{}},
+            {"id":"plugins","tool":"plugins_list","arguments":{}},
+            {"id":"recipes","tool":"recipes_list","arguments":{},"when":"${input.verbose}"},
+            {"id":"clock","tool":"get_time_info","arguments":{},"when":{"eq":["${input.options.host}","mac"]}}
+            """, inputs: #"{"verbose":{"type":"boolean","default":true},"options":{"type":"object","default":{"host":"mac"}}}"#,
+            outputs: """
+            {"title":"${step.clock.output.date} · ${step.tools.output.total} tools",
+            "summary":{"first":"${step.recipes.output.recipes[0].name}","plugins":"${step.plugins.output}","count":"${step.tools.output.total}"}}
+            """, names: ["tools_list", "plugins_list", "recipes_list", "get_time_info"])
+        try store.reload()
+        let result = await store.run(name: "test_v2", inputs: [:]) { name, _ in
+            switch name {
+            case "tools_list": return #"{"total":4}"#
+            case "plugins_list": return #"{"plugins":[]}"#
+            case "recipes_list": return #"{"recipes":[{"name":"watch_page"}]}"#
+            case "get_time_info": return #"{"date":"2026-12-23"}"#
+            default: XCTFail(name); return "{}"
+            }
+        }
+        XCTAssertEqual(result.completedSteps, ["tools", "plugins", "recipes", "clock"])
+        XCTAssertEqual(result.outputs["title"], .string("2026-12-23 · 4 tools"))
+        XCTAssertEqual(result.outputs["summary"], .object(["first": .string("watch_page"),
+            "plugins": .object(["plugins": .array([])]), "count": .number(4)]))
+        let bad = await store.run(name: "test_v2", inputs: ["verbose": .number(1)]) { _, _ in XCTFail(); return "{}" }
+        XCTAssertFalse(bad.succeeded, "An explicit wrong type never falls back to a default")
+    }
+
+    func testV2PluginInspectionContinuesOrdinaryErrorsAndSkipsMissingConditions() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try installV2(root, steps: """
+            {"id":"list","tool":"plugins_list","arguments":{}},
+            {"id":"select","tool":"script__inspect_plugins","arguments":{"plugins":"${step.list.output.plugins}"}},
+            {"id":"check","tool":"plugin_validate","arguments":{"id":"${step.select.output.result.id}"},"onError":"continue"},
+            {"id":"skip","tool":"plugin__sample__status","arguments":{},"when":{"nonEmpty":"${step.check.output.tools[0]}"}},
+            {"id":"status","tool":"plugin__sample__status","arguments":{},"when":{"eq":["${step.list.output.plugins[0].enabled}",true]}}
+            """, outputs: #"{"skipped":"${step.skip.output}","checked":"${step.check.output}","status":"${step.status.output}"}"#,
+            names: ["plugins_list", "script__inspect_plugins", "plugin_validate", "plugin__sample__status"])
+        let result = await store.run(name: "test_v2", inputs: [:]) { tool, json in
+            switch tool {
+            case "plugins_list": return #"{"plugins":[{"enabled":true,"id":"sample","tool_ids":["plugin__sample__status"]}]}"#
+            case "script__inspect_plugins":
+                XCTAssertTrue(json.contains(#""tool_ids":["plugin__sample__status"]"#))
+                return #"{"ok":true,"result":{"id":"sample"},"logs":[]}"#
+            case "plugin_validate":
+                XCTAssertEqual(json, #"{"id":"sample"}"#)
+                return #"{"ok":false,"error":"invalid package"}"#
+            case "plugin__sample__status": return "healthy"
+            default: XCTFail(tool); return "{}"
+            }
+        }
+        XCTAssertEqual(result.status, "partial")
+        XCTAssertEqual(result.completedSteps, ["list", "select", "status"])
+        XCTAssertEqual(result.skipped, ["skip"])
+        XCTAssertTrue(result.errors["check"]?.contains("invalid package") == true)
+        XCTAssertEqual(result.outputs, ["skipped": .null, "checked": .null, "status": .string("healthy")])
+        guard case .object(let payload) = result.jsonValue else { return XCTFail() }
+        XCTAssertEqual(payload["status"], .string("partial"))
+        XCTAssertEqual(payload["skipped"], .array([.string("skip")]))
+    }
+
+    func testV2DeviceRollCallHandlesRootArrayStructuredArgumentsAndMissingTargets() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try installV2(root, steps: """
+            {"id":"list","tool":"device_list","arguments":{}},
+            {"id":"mac","tool":"script__select_mac","arguments":{"devices":"${step.list.output}","hints":["${input.targets[0]}"]}},
+            {"id":"call","tool":"device_call","arguments":{"deviceId":"${step.mac.output.result.deviceId}","tool":"device_status","arguments":"${input.options}"},"when":{"nonEmpty":"${step.mac.output.result.deviceId}"}}
+            """, inputs: #"{"options":"object","targets":"array"}"#,
+            outputs: #"{"first":"${step.list.output[0].deviceId}","result":"${step.call.output}"}"#,
+            names: ["device_list", "script__select_mac", "device_call"])
+        for online in [false, true] {
+            let result = await store.run(name: "test_v2", inputs: ["targets": .array([.string("macOS")]), "options": .object([:])]) { tool, json in
+                switch tool {
+                case "device_list": return #"[{"deviceId":"mac","platform":"macOS"}]"#
+                case "script__select_mac":
+                    XCTAssertEqual(json, #"{"devices":[{"deviceId":"mac","platform":"macOS"}],"hints":["macOS"]}"#)
+                    return online ? #"{"result":{"deviceId":"mac"}}"# : #"{"result":null}"#
+                case "device_call":
+                    XCTAssertTrue(online)
+                    XCTAssertEqual(json, #"{"arguments":{},"deviceId":"mac","tool":"device_status"}"#)
+                    return #"{"status":"completed"}"#
+                default: XCTFail(tool); return "{}"
+                }
+            }
+            XCTAssertEqual(result.status, "success", result.error ?? "")
+            XCTAssertEqual(result.outputs["first"], .string("mac"))
+            XCTAssertEqual(result.outputs["result"], online ? .object(["status": .string("completed")]) : .null)
+            XCTAssertEqual(result.skipped, online ? [] : ["call"])
+        }
+    }
+
+    func testV2OnErrorCannotContinueAfterGuardCancellationUnknownOrLedgerErrors() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try installV2(root, steps: """
+            {"id":"one","tool":"device_call","arguments":{},"onError":"continue"},
+            {"id":"two","tool":"recipe__nested","arguments":{}}
+            """, names: ["device_call", "recipe__nested"])
+        for output in [#"{"ok":false,"denied":true}"#, #"{"cancelled":true}"#, #"{"status":"outcome_unknown"}"#,
+                       #"{"status":"failed","error":{"code":"device_denied"}}"#, #"{"status":"pending"}"#] {
+            let result = await store.run(name: "test_v2", inputs: [:]) { name, _ in
+                XCTAssertEqual(name, "device_call")
+                return output
+            }
+            XCTAssertEqual(result.failedStep, "one")
+            XCTAssertTrue(result.isFatal)
+        }
+        for failure in [DesktopBlockFailure("cycle_detected"), DesktopBlockFailure("ledger", kind: .durability),
+                        DesktopBlockFailure("outcome_unknown", kind: .unknown)] {
+            let result = await store.run(name: "test_v2", inputs: [:]) { name, _ in
+                XCTAssertEqual(name, "device_call")
+                throw failure
+            }
+            XCTAssertEqual(result.failure, failure)
+        }
+        store.currentTools = { ["device_call"] }
+        let result = await store.run(name: "test_v2", inputs: [:]) { _, _ in XCTFail(); return "{}" }
+        XCTAssertTrue(result.isFatal, "A disabled dependency stops the entire run before the first step")
+    }
+
+    func testV2RejectsInvalidPathsConditionsDefaultsAndMoreThan24Steps() throws {
+        let valid = DesktopRecipeStep(id: "first", tool: "tools_list", arguments: [:])
+        let allowed = (1...24).map { DesktopRecipeStep(id: "s\($0)", tool: "tools_list", arguments: [:]) }
+        func validate(_ steps: [DesktopRecipeStep], inputs: [String: DesktopRecipeInputType] = [:]) throws {
+            try DesktopRecipeManifest(schema: "amber.recipe.v2", name: "test_v2", version: "1", description: "验证",
+                                      inputs: inputs, steps: steps, outputs: [:]).validated(registeredTools: tools)
+        }
+        XCTAssertNoThrow(try validate(allowed))
+        XCTAssertThrowsError(try validate(allowed + [valid]))
+        XCTAssertThrowsError(try validate([]))
+        XCTAssertThrowsError(try validate([valid], inputs: ["test": .init(.array, defaultValue: .null)]))
+        for path in ["${step.first.output[-1]}", "${step.first.output[0}", "${step.first.output.extra.}", "a ${step.after.output}"] {
+            XCTAssertThrowsError(try validate([valid, DesktopRecipeStep(id: "after", tool: "tools_list", arguments: ["a": .array([.string(path)])])]))
+        }
+        for bad in [DesktopRecipeJSONValue.null, .object(["eq": .array([.bool(true)])]), .object(["other": .bool(true)])] {
+            var step = valid
+            step.when = bad
+            XCTAssertThrowsError(try validate([step]))
+        }
     }
 }
 

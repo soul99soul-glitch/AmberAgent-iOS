@@ -21,7 +21,7 @@ struct DesktopRecipesView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Recipe 自动流程").font(DesktopTheme.serif(size: 22, weight: .semibold))
-                    Text("固定步骤依次执行，每一步沿用工具原有的确认与取消规则。")
+                    Text("步骤按顺序执行，沿用各工具的确认与取消规则。")
                         .font(.system(size: 13)).foregroundStyle(DesktopTheme.muted(colorScheme))
                 }
                 Spacer()
@@ -64,7 +64,7 @@ struct DesktopRecipesView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         if let selected { recipeForm(selected) }
                         else if store.recipes.isEmpty {
-                            ContentUnavailableView("还没有 Recipe", systemImage: "list.number", description: Text("导入 amber.recipe.v1 文件，检查后启用并填写输入。"))
+                            ContentUnavailableView("还没有 Recipe", systemImage: "list.number", description: Text("导入 amber.recipe.v1 或 v2 文件，检查后启用并填写输入。"))
                         } else {
                             Text("选择一个 Recipe 查看步骤与输入。").foregroundStyle(DesktopTheme.inkTertiary)
                         }
@@ -85,7 +85,7 @@ struct DesktopRecipesView: View {
         .background(DesktopTheme.background(colorScheme))
         .tint(DesktopTheme.accent)
         .onAppear { selectedName = store.recipes.first?.id }
-        .onChange(of: selectedName) { inputValues = [:]; booleanValues = [:]; error = nil }
+        .onChange(of: selected?.manifest) { inputValues = [:]; booleanValues = [:]; error = nil }
         .sheet(item: $editing) { recipe in
             DesktopTextDocumentEditor(title: recipe.id, subtitle: "编辑 recipe.json；name 保持不变，保存时验证步骤与绑定。", initialText: recipe.json) {
                 try store.saveRecipe(name: recipe.id, json: $0)
@@ -113,27 +113,36 @@ struct DesktopRecipesView: View {
                 Button("编辑 JSON") { editing = recipe }
             }
             Text(recipe.manifest.description).font(.system(size: 13)).foregroundStyle(DesktopTheme.muted(colorScheme)).fixedSize(horizontal: false, vertical: true)
-            DisclosureGroup("\(recipe.manifest.steps.count) 个固定步骤") {
+            DisclosureGroup("\(recipe.manifest.steps.count) 个步骤") {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(recipe.manifest.steps, id: \.id) { step in
                         HStack(alignment: .top) {
                             Text(step.id).font(.system(size: 12, weight: .medium))
                             Text(step.tool).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                             Spacer()
+                            if step.when != nil { Text("有条件") }
+                            if step.onError == .continue { Text("失败后继续") }
                             Text("\(step.timeoutSeconds ?? 60) 秒").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
                         }
                     }
                 }.padding(.top, 8)
             }
             ForEach(recipe.manifest.inputs.keys.sorted(), id: \.self) { key in
-                if recipe.manifest.inputs[key] == .boolean {
-                    Toggle(key, isOn: Binding(get: { booleanValues[key] ?? false }, set: { booleanValues[key] = $0 }))
-                } else {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(key + (recipe.manifest.inputs[key] == .number ? " · 数字" : " · 文本"))
-                            .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                        TextField(key, text: Binding(get: { inputValues[key] ?? "" }, set: { inputValues[key] = $0 }), axis: .vertical)
-                            .textFieldStyle(.desktop).lineLimit(1...4)
+                if let type = recipe.manifest.inputs[key] {
+                    if type.kind == .boolean {
+                        Toggle(key, isOn: Binding(
+                            get: { booleanValues[key] ?? (type.defaultValue == .bool(true)) },
+                            set: { booleanValues[key] = $0 }
+                        ))
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(key + " · " + label(for: type.kind))
+                                .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                            TextField(key, text: Binding(
+                                get: { inputValues[key] ?? type.defaultValue?.textValue ?? "" },
+                                set: { inputValues[key] = $0 }
+                            ), axis: .vertical).textFieldStyle(.desktop).lineLimit(1...4)
+                        }
                     }
                 }
             }
@@ -154,13 +163,20 @@ struct DesktopRecipesView: View {
                     ProgressView().controlSize(.mini)
                     Button("停止") { workspace.recipes.cancel(operation.id) }
                 } else {
-                    Text(operation.result?.succeeded == true ? "已完成" : "未完成").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                    Text(operation.result?.status == "partial" ? "部分完成" : operation.result?.succeeded == true ? "已完成" : "未完成")
+                        .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
                 }
             }
             if let task, task.approval != nil { DesktopToolApprovalCard(task: task, tasks: workspace.agentTasks) }
             if let result = operation.result {
                 Text("已完成步骤：" + (result.completedSteps.isEmpty ? "无" : result.completedSteps.joined(separator: "、")))
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                if !result.skipped.isEmpty {
+                    Text("已跳过步骤：" + result.skipped.joined(separator: "、")).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                ForEach(result.errors.keys.sorted(), id: \.self) { key in
+                    Text(key + " · " + (result.errors[key] ?? "")).font(.system(size: 12)).foregroundStyle(DesktopTheme.accent)
+                }
                 if let failedStep = result.failedStep { Text("停止于步骤：" + failedStep).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary) }
                 if !result.outputs.isEmpty {
                     Text(json(result.outputs)).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
@@ -175,16 +191,33 @@ struct DesktopRecipesView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DesktopTheme.border(colorScheme)))
     }
 
+    private func label(for kind: DesktopRecipeInputType.Kind) -> String {
+        switch kind {
+        case .string: "文本"
+        case .number: "数字"
+        case .boolean: "开关"
+        case .array: "JSON 数组"
+        case .object: "JSON 对象"
+        }
+    }
+
     private func start(_ recipe: DesktopInstalledRecipe) {
         perform {
             var inputs: [String: DesktopRecipeJSONValue] = [:]
             for (key, type) in recipe.manifest.inputs {
-                switch type {
+                if inputValues[key] == nil, booleanValues[key] == nil, type.defaultValue != nil { continue }
+                switch type.kind {
                 case .boolean: inputs[key] = .bool(booleanValues[key] ?? false)
                 case .string: inputs[key] = .string(inputValues[key] ?? "")
                 case .number:
                     guard let number = Double(inputValues[key] ?? ""), number.isFinite else { throw DesktopRuntimeError.message("\(key) 需要填写有效数字。") }
                     inputs[key] = .number(number)
+                case .array, .object:
+                    let data = Data((inputValues[key] ?? "").utf8)
+                    guard let value = try? JSONDecoder().decode(DesktopRecipeJSONValue.self, from: data), type.accepts(value) else {
+                        throw DesktopRuntimeError.message("\(key) 需要填写有效的 \(label(for: type.kind))。")
+                    }
+                    inputs[key] = value
                 }
             }
             guard workspace.runRecipe(name: recipe.id, inputs: inputs) != nil else {

@@ -378,14 +378,12 @@ final class DesktopPluginStore {
     }
 
     func activeRecipeRegisteredTools() -> Set<String> {
-        var names = Set((DesktopToolRegistry.declarations + DesktopMCPManager.declarations + activeToolDeclarations).map(\.name))
-        if isCoreEnabled(.knowledge) {
-            names.formUnion(DesktopToolRegistry.knowledgeDeclarations.map(\.name))
-        }
-        return names
+        Set(DesktopToolRegistry.agentDeclarations(toolsEnabled: true, subagentsEnabled: true, scheduling: true,
+            pluginDeclarations: activeToolDeclarations, disabledCorePlugins: disabledCorePlugins).map(\.name)).union(["tool_search"])
     }
 
     func disabledCorePlugin(governing toolName: String) -> DesktopCorePlugin? {
+        if !isCoreEnabled(.recipes), DesktopToolRegistry.isBlockTool(toolName) { return .recipes }
         for core in disabledCorePlugins where core.governedToolNames.contains(toolName) {
             return core
         }

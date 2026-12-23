@@ -125,7 +125,7 @@ final class DesktopKnowledgeStore {
             let soulURL = directory.appendingPathComponent("SOUL.md")
             let soul = fm.fileExists(atPath: soulURL.path) ? try String(contentsOf: soulURL, encoding: .utf8) : ""
             let provenance = try? JSONDecoder().decode(SoulSource.self, from: Data(contentsOf: directory.appendingPathComponent("SOUL.source.json")))
-            let builtInParsed = try Self.parseSkill(Self.builtInPluginDevelopmentSkillMarkdown)
+            let builtInParsed = try Self.parseSkill(Self.macPluginDevelopmentSkillMarkdown)
             let builtInDisabledMarker = skillsURL.appendingPathComponent(".disabled-builtin-\(builtInParsed.name)")
             let builtInEnabled = !fm.fileExists(atPath: builtInDisabledMarker.path)
             builtInSkills = [
@@ -133,7 +133,7 @@ final class DesktopKnowledgeStore {
                     name: builtInParsed.name,
                     description: builtInParsed.description,
                     allowedTools: builtInParsed.tools,
-                    markdown: Self.builtInPluginDevelopmentSkillMarkdown,
+                    markdown: Self.macPluginDevelopmentSkillMarkdown,
                     enabled: builtInEnabled
                 )
             ]

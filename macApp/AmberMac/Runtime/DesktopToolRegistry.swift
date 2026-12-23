@@ -80,10 +80,10 @@ enum DesktopToolRegistry {
         exaContentsDeclaration,
         exaAnswerDeclaration,
         exaFindSimilarDeclaration,
-        declaration("terminal_exec", "在当前会话工作区执行一条macOS shell命令；每次需要批准，返回真实退出码和输出。", properties: ["command": "string"], required: ["command"], approval: true),
+        declaration("terminal_exec", "在当前会话工作区执行一条macOS shell命令；可用 amber-tool call <tool> '<json>' 或 stdin 反调当前工具，沿用审批。返回真实退出码和输出。", properties: ["command": "string"], required: ["command"], approval: true),
         DesktopToolDeclaration(
             name: "exec",
-            description: "在隔离 JavaScript 环境执行同步函数体（用 return 返回 JSON）。host_tools 声明可用的 tools.<name>(args)，沿用宿主的范围和审批。",
+            description: "在隔离 JavaScript 环境执行同步函数体（用 return 返回 JSON）。用 amber.call(name,args) 同步调用当前可用工具。host_tools 可缩小范围并提供 tools.<name>(args)，沿用宿主审批。",
             parametersJSON: #"{"type":"object","properties":{"code":{"type":"string"},"host_tools":{"type":"array","items":{"type":"string"}},"timeout_ms":{"type":"integer"}},"required":["code"],"additionalProperties":false}"#,
             needsApproval: false
         ),
@@ -97,8 +97,8 @@ enum DesktopToolRegistry {
             parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable","update","run_now"]},"plugin_id":{"type":"string"},"trigger_id":{"type":"string"},"hook_id":{"type":"string"},"missed_policy":{"type":"string","enum":["coalesce","skip"]},"history_read":{"type":"boolean"},"subagent":{"type":["object","null"],"properties":{"instructions":{"type":"string"},"role":{"type":"string"},"maxTurns":{"type":"integer","minimum":1,"maximum":10},"allowedTools":{"type":"array","items":{"type":"string","enum":["plugin_self","history_read"]}}},"required":["instructions"]},"interval_minutes":{"type":"integer","minimum":5,"maximum":10080},"cron":{"type":"string"},"cooldown_minutes":{"type":"integer","minimum":0},"quiet_hours":{"type":"object","properties":{"start":{"type":"string"},"end":{"type":"string"}},"required":["start","end"]}},"required":["action"],"additionalProperties":false}"#,
             needsApproval: true
         ),
-        declaration("plugin_validate", "校验当前会话工作区内的候选插件包（plugin.json 与 JSON Schema），返回候选哈希；只读，免审批。",
-            properties: ["workspace_directory": "string", "path": "string"]),
+        declaration("plugin_validate", "按 id 校验已安装插件，或按工作区路径校验候选插件包，返回哈希。只读。",
+            properties: ["id": "string", "plugin_id": "string", "workspace_directory": "string", "path": "string"]),
         DesktopToolDeclaration(
             name: "plugin_test",
             description: "在不安装或修改现网插件的前提下，使用样例输入干跑候选插件的工具、触发器或钩子；只读，免审批。",
@@ -162,7 +162,7 @@ enum DesktopToolRegistry {
 
     static let deviceCallDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceCall,
-        description: "仅用于调用目标在线设备声明的确定性底层能力（如 device_status、读写剪贴板等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。连续多步跨设备协作时，可传 orchestrationId、orchestrationTitle 和 stepTitle 原地更新对话中的编排进度卡片。",
+        description: "仅用于调用目标在线设备声明的确定性底层能力（如 device_status、block_run(name, inputs)、读写剪贴板等）；给对方发消息、让对方思考回答或办事必须使用 send_to_device。连续多步跨设备协作时，可传 orchestrationId、orchestrationTitle 和 stepTitle 原地更新对话中的编排进度卡片。",
         parametersJSON: #"{"type":"object","properties":{"deviceId":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"orchestrationId":{"type":"string"},"orchestrationTitle":{"type":"string"},"stepTitle":{"type":"string"}},"required":["deviceId","tool","arguments"],"additionalProperties":false}"#,
         needsApproval: false
     )
@@ -321,7 +321,13 @@ enum DesktopToolRegistry {
     /// Creating or changing a scheduled task makes Amber act later, unattended: always ask, whatever the policy says.
     static func alwaysAsks(_ name: String) -> Bool { name == "schedule_create" || name == "schedule_update" }
 
+    static func isBlockTool(_ name: String) -> Bool {
+        name.hasPrefix("recipe__") || name.hasPrefix("script__")
+            || ["recipes_list", "scripts_list", "script_read", "script_write", "script_delete"].contains(name)
+    }
+
     static func isHighRisk(_ name: String, arguments: String = "{}") -> Bool {
+        if name.hasPrefix("script__") || name == "script_write" || name == "script_delete" { return true }
         if name == "plugin_trigger_control" { return effect(for: name, arguments: arguments) != .pure }
         // A plugin tool writes into another system (calendar, bot, document), so it carries the same gate as
         // shell, deletion and MCP: the ordinary switch must not run it and a phone may only deny it. A plugin
@@ -538,7 +544,7 @@ enum DesktopToolRegistry {
         switch name {
         case "quote_reply", "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
-             "exec", "plugin_read", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
+             "recipes_list", "scripts_list", "script_read", "exec", "plugin_read", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
              "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
              GenUINativeSurface.renderNativeToolName,
              GenUINativeSurface.renderLiveToolName: return .pure
@@ -630,8 +636,9 @@ extension DesktopToolRegistry {
     }
 
     private static var allCollaborationDeclarations: [DesktopToolDeclaration] {
-        [DesktopToolDeclaration(name: "subagent_dispatch", description: "派发一个只读子代理（可用只读工具多轮执行）并等待结果；role为explorer/historian/oracle/designer/writer/fixer，model_id可选已配置模型UUID，skills可选已启用技能名；execution_mode为ephemeral（保留报告）或durable（保留报告与步骤）。",
-            parametersJSON: #"{"type":"object","properties":{"task":{"type":"string"},"role":{"type":"string"},"model_id":{"type":"string"},"skills":{"type":"array","items":{"type":"string"}},"execution_mode":{"type":"string","enum":["ephemeral","durable"]}},"required":["task"],"additionalProperties":false}"#, needsApproval: true),
+        let fields = #""task":{"type":"string","minLength":1},"role":{"type":"string","enum":["explorer","historian","oracle","designer","writer","fixer"]},"model_id":{"type":"string"},"skills":{"type":"array","items":{"type":"string"}},"max_turns":{"type":"integer","minimum":1,"maximum":10}"#
+        return [DesktopToolDeclaration(name: "subagent_dispatch", description: "派发只读子代理并等待汇总。task 为共同目标。默认单人，也可用 members 并行分工，各成员可补充 task、覆盖角色、模型 UUID、技能及轮次预算 max_turns。execution_mode 为 ephemeral 首选保留报告，durable 保留报告与步骤。",
+            parametersJSON: #"{"type":"object","properties":{\#(fields),"execution_mode":{"type":"string","enum":["ephemeral","durable"]},"members":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{\#(fields)},"additionalProperties":false}}},"required":["task"],"additionalProperties":false}"#, needsApproval: true),
          declaration("list_agents", "列出当前会话的协作任务与状态。", properties: [:]),
          declaration("interrupt_agent", "取消当前会话的指定协作run，需要用户批准。", properties: ["run_id": "string"], required: ["run_id"], approval: true),
          DesktopToolDeclaration(name: "model_council_run", description: "让席位按轮次依次讨论目标（mode为free_chat自由讨论或debate辩论，rounds为1至5轮，默认2），主持人轮末点评并由综合模型汇总，需要用户批准；seats为空时由主持人规划2至5个席位；model_id为可选已配置模型UUID。",

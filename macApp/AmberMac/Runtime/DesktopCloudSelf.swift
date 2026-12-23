@@ -482,7 +482,8 @@ actor DesktopCloudClient {
                 callId: callId,
                 tool: tool,
                 args: rawArgs.mapValues(AnySendableValue.from(jsonObject:)),
-                deadlineAt: deadlineAt
+                deadlineAt: deadlineAt,
+                requesterDeviceId: entry["requesterDeviceId"] as? String
             )
         }
     }

@@ -101,6 +101,8 @@ public enum UnixSocketClient {
 /// ack (request/response channel, e.g. the Amber app's control socket).
 public final class UnixSocketServer {
     public static let maxMessageSize = 4 * 1024 * 1024
+    // umask is process-wide. Concurrent per-command sockets must restore the original mask.
+    private static let bindLock = NSLock()
 
     private let maxRequestSize: Int
     private let path: String
@@ -132,16 +134,19 @@ public final class UnixSocketServer {
         unlink(path)
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { if source == nil { stop() } }
 
-        let oldMask = umask(0o177)
-        let rc = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        try Self.bindLock.withLock {
+            let oldMask = umask(0o177)
+            defer { umask(oldMask) }
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
-        umask(oldMask)
-        guard rc == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var info = stat()
         if stat(path, &info) == 0 { boundInode = info.st_ino }
-        chmod(path, 0o600)
+        guard chmod(path, 0o600) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard listen(fd, 64) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
 

@@ -340,6 +340,71 @@ import XCTest
         XCTAssertNil(DesktopSubagentToolPolicy.reportText(arguments: "not json"))
     }
 
+    func testSubagentDispatchPreservesSingleMemberAndRejectsInvalidBatches() throws {
+        let modelID = UUID()
+        let single = try DesktopSubagentDispatch(arguments: ["task": "Find", "model_id": modelID.uuidString, "skills": ["notes"]])
+        XCTAssertEqual(single.members.count, 1)
+        XCTAssertEqual(single.members.first?.roleID, "explorer")
+        XCTAssertEqual(single.members.first?.modelID, modelID)
+        XCTAssertEqual(single.members.first?.skillNames, ["notes"])
+        XCTAssertNil(single.members.first?.maxTurns)
+        XCTAssertEqual(single.executionMode, .ephemeral)
+        let invalid: [Any] = [[], "bad", Array(repeating: ["role": "writer"], count: 9),
+            [["role": "explorer"], ["role": "unknown"]], [["model_id": "missing"]],
+            [["max_turns": true]], [["max_turns": 11]], [["max_turns": 1.2]]]
+        for batch in invalid {
+            XCTAssertThrowsError(try DesktopSubagentDispatch(arguments: ["task": "Find", "members": batch]))
+        }
+        let declaration = try XCTUnwrap(DesktopToolRegistry.collaborationDeclarations(subagents: true)
+            .first { $0.name == "subagent_dispatch" })
+        let schema = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(declaration.parametersJSON.utf8)) as? [String: Any])
+        let fields = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(fields["members"]?["maxItems"] as? Int, 8)
+        XCTAssertEqual(fields["max_turns"]?["maximum"] as? Int, 10)
+        XCTAssertTrue(declaration.needsApproval)
+    }
+
+    func testSubagentDispatchRunsMembersTogetherWithIndependentReadOnlyBudgets() async throws {
+        let runtime = DesktopCollaborations(settings: try settings(), provider: Provider(), maxConcurrent: 2)
+        let owner = UUID()
+        let dispatch = try DesktopSubagentDispatch(arguments: [
+            "task": "共同任务", "max_turns": 6, "skills": ["notes"],
+            "members": [["role": "explorer", "task": "查资料"],
+                        ["role": "writer", "task": "改文字", "max_turns": 9, "skills": ["style"]]]
+        ])
+        XCTAssertEqual(dispatch.executionMode, .durable)
+        var pending: [(DesktopCollaborationToolRequest, DesktopGeneration)] = []
+        runtime.toolRunner = { request, _ in
+            let generation = DesktopGeneration()
+            pending.append((request, generation))
+            return generation
+        }
+        let id = try runtime.startSubagents(parentConversationID: owner, objective: "共同任务", members: dispatch.members,
+            executionMode: dispatch.executionMode, dispatchToolID: "parallel")
+        for _ in 0..<200 where pending.count < 2 { await Task.yield() }
+        guard pending.count == 2 else {
+            runtime.cancel(id)
+            _ = await runtime.waitUntilFinished(id)
+            return XCTFail("Both members should start before either returns")
+        }
+        for (request, generation) in pending {
+            let explorer = request.objective.contains("查资料")
+            XCTAssertTrue(request.objective.contains("共同任务"))
+            XCTAssertEqual(request.ownerID, owner)
+            XCTAssertEqual(request.maxSteps, explorer ? 7 : 10)
+            XCTAssertEqual(request.skillNames, explorer ? ["notes"] : ["style"])
+            XCTAssertEqual(request.toolNames.contains("search_web"), explorer)
+            XCTAssertTrue(Set(request.toolNames).isSubset(of: DesktopSubagentToolPolicy.readOnlyToolNames))
+            XCTAssertFalse(request.toolNames.contains("subagent_dispatch"))
+            generation.yield(.snapshot(text: explorer ? "资料" : "文字", reasoning: ""))
+            generation.yield(.complete)
+        }
+        let run = await runtime.waitUntilFinished(id)
+        XCTAssertEqual(run?.status, .completed)
+        XCTAssertEqual(run?.outputs.map(\.text), ["资料", "文字"])
+        XCTAssertEqual(run?.dispatchToolID, "parallel")
+    }
+
     func testSubagentsUseInjectedToolRunnerWithRoleScopeAndRecordSteps() async throws {
         let settings = try settings(), provider = Provider()
         let runtime = DesktopCollaborations(settings: settings, provider: provider)

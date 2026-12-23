@@ -143,6 +143,63 @@ struct DesktopCollaborationMember: Codable, Equatable, Identifiable, Sendable {
     var modelID: UUID?
     var roleID: String?
     var skillNames: [String] = []
+    var task: String?
+    var maxTurns: Int?
+}
+
+struct DesktopSubagentDispatch: Sendable {
+    let members: [DesktopCollaborationMember]
+    let executionMode: DesktopSubagentExecutionMode
+
+    init(arguments: [String: Any]) throws {
+        let entries: [[String: Any]]
+        if let raw = arguments["members"] {
+            guard let list = raw as? [[String: Any]], (1...8).contains(list.count) else {
+                throw DesktopRuntimeError.message("members 须包含 1–8 个子代理。")
+            }
+            entries = list
+        } else {
+            entries = [[:]]
+        }
+        members = try entries.map { entry in
+            let options = arguments.merging(entry) { _, member in member }
+            guard let name = (options["role"] ?? "explorer") as? String,
+                  let role = DesktopCollaborationRole.builtIns.first(where: { $0.id == name }) else {
+                throw DesktopRuntimeError.message("子代理角色不存在。")
+            }
+            let model = (options["model_id"] as? String).flatMap(UUID.init(uuidString:))
+            guard options["model_id"] == nil || model != nil else {
+                throw DesktopRuntimeError.message("模型ID必须是已配置模型的UUID。")
+            }
+            guard let skills = (options["skills"] ?? []) as? [String] else {
+                throw DesktopRuntimeError.message("skills 须为技能名数组。")
+            }
+            let task = (entry["task"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard entry["task"] == nil || task?.isEmpty == false else {
+                throw DesktopRuntimeError.message("成员的 task 不能为空。")
+            }
+            var turns: Int?
+            if let raw = options["max_turns"] {
+                guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let count = raw as? Int, (1...10).contains(count) else {
+                    throw DesktopRuntimeError.message("max_turns 须为 1–10 的整数。")
+                }
+                turns = count
+            }
+            return DesktopCollaborationMember(name: role.name, rolePrompt: role.prompt, modelID: model,
+                roleID: role.id, skillNames: skills, task: task, maxTurns: turns)
+        }
+        if let raw = arguments["execution_mode"] {
+            guard let text = raw as? String, let explicit = DesktopSubagentExecutionMode(
+                rawValue: text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+                throw DesktopRuntimeError.message("子代理执行方式须为 ephemeral 或 durable。")
+            }
+            executionMode = explicit
+        } else {
+            executionMode = members.contains { DesktopSubagentExecutionMode.automatic(for: $0.roleID ?? "") == .durable }
+                ? .durable : .ephemeral
+        }
+    }
 }
 
 enum DesktopComposerMode: String, CaseIterable, Identifiable, Sendable {
@@ -416,7 +473,8 @@ private actor DesktopCollaborationStore {
                     group.addTask {
                         await self.generate(route, outputID: route.member.id, runID: id,
                             system: DesktopPixelAgent.prompt(name: route.member.name, duty: route.member.rolePrompt) + Self.textOnlySuffix,
-                            prompt: objective, subagentOwner: parentConversationID, timeoutSeconds: timeoutSeconds)
+                            prompt: route.member.task.map { objective + "\n\n你的分工\n" + $0 } ?? objective,
+                            subagentOwner: parentConversationID, timeoutSeconds: timeoutSeconds)
                     }
                 }
             }
@@ -496,7 +554,8 @@ private actor DesktopCollaborationStore {
         return DesktopCollaborationToolRequest(configuration: route.configuration, apiKey: route.apiKey, ownerID: ownerID,
             systemPrompt: DesktopPixelAgent.prompt(name: route.member.name, duty: route.member.rolePrompt)
                 + "\n\n只使用允许的工具完成目标。完成后调用 subagent_report 提交简洁结论与发现。",
-            objective: objective, toolNames: DesktopSubagentToolPolicy.toolNames(for: role), maxSteps: (role?.maxTurns ?? 4) + 1,
+            objective: objective, toolNames: DesktopSubagentToolPolicy.toolNames(for: role),
+            maxSteps: (route.member.maxTurns ?? role?.maxTurns ?? 4) + 1,
             skillNames: route.member.skillNames.isEmpty ? role?.defaultSkillNames ?? [] : route.member.skillNames)
     }
 

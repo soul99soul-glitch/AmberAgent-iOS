@@ -628,6 +628,11 @@ final class DesktopWorkspace {
         ]
         self.storage = storage
         self.provider = provider
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        if let agent = provider as? DesktopAgentProvider {
+            agent.blocks = DesktopBlockCatalog(recipes: self.recipes.store, plugins: self.plugins)
+        }
+        #endif
         let dispatcher = DesktopWorkspaceBotDispatcher()
         self.botDispatcher = dispatcher
         self.botCollaboration = DesktopBotCollaborationCoordinator(
@@ -638,6 +643,13 @@ final class DesktopWorkspace {
             dispatcher: dispatcher
         )
         dispatcher.workspace = self
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        (provider as? DesktopAgentProvider)?.recipeContext = { [weak self] owner in
+            guard let self else { throw CancellationError() }
+            return self.toolRunContext(conversationID: owner, toolsEnabled: true,
+                subagentsEnabled: self.agentTasks.subagentsEnabled)
+        }
+        #endif
         self.intelligentUIHost = DesktopIntelligentUIHost(
             stateStore: self.intelligentUIStateStore,
             receiptsFileURL: intelligentUIReceiptsFileURL,

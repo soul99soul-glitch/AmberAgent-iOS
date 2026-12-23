@@ -4,7 +4,13 @@ import GatewayCore
 let arguments = Array(CommandLine.arguments.dropFirst())
 let rest = Array(arguments.dropFirst())
 
+if (CommandLine.arguments[0] as NSString).lastPathComponent == "amber-tool" {
+    exit(ToolCommand.run(arguments))
+}
+
 switch arguments.first {
+case "tool":
+    exit(ToolCommand.run(rest))
 case "ask", "chat", "approvals", "schedules", "board", "doctor", "start", "open", "stop":
     exit(AmberCommand().run(arguments[0], rest))
 case "hook":
@@ -49,6 +55,7 @@ default:
       start [--headless]          启动 Amber，等待本机连接就绪
       open                        打开主窗口
       stop                        保存并退出 Amber
+      tool call <tool> [JSON]     仅在 Amber 脚本中可用，也可用 amber-tool call，省略 JSON 时读 stdin
 
     网关运维
 

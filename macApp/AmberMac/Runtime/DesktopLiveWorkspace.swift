@@ -204,6 +204,13 @@ import Foundation
                 bridge.scheduleExternalSessionsPush(delaySeconds: 2.0)
             }
         }
+        cloudSelf?.deviceToolLoop?.executor.runBlock = { [weak self] call, name, inputs in
+            guard let self, let cloud = self.cloudSelf, let client = cloud.activeCloudClient,
+                  await cloud.authorizesBlockRequester(call), let provider = self.agentProvider else { return nil }
+            return try await provider.runRemoteBlock(name, inputs: inputs, callID: call.callId) { [weak cloud] in
+                cloud?.activeCloudClient === client && cloud?.deviceToolConsent.macRunTask == true
+            }
+        }
         cloudSelf?.deviceToolLoop?.executor.runMacTask = { [weak self, weak dialogueCoordinator] callId, task, relayIds in
             guard let dialogueCoordinator else { throw DesktopDialogueError.storageUnavailable }
             var attachments: [DesktopDialogueAttachmentInput] = []
