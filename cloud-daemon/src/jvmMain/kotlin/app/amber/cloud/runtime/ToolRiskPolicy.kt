@@ -75,15 +75,18 @@ object ToolRiskPolicy {
         "health_detail_read",
     )
 
+    private const val MINIAPP_WRITE = "miniapp_data_write"
+    val P3_MINIAPP_TOOLS = setOf("miniapp_list", "miniapp_read", MINIAPP_WRITE)
+
     val P3_DEVICE_L1_TOOLS = P3_PERSONAL_MAIL_TOOLS + setOf(
         "local_calendar_list",
         "local_reminders_list",
         "local_history_search",
         "local_memory_search",
-    ) + P3_WAVE1_CROSS_DEVICE_TOOLS + P3_HEALTH_TOOLS
+    ) + P3_WAVE1_CROSS_DEVICE_TOOLS + P3_HEALTH_TOOLS + (P3_MINIAPP_TOOLS - MINIAPP_WRITE)
 
     const val BLOCK_RUN = "block_run"
-    val P3_CLIENT_CALLABLE_TOOLS = P3_DEVICE_L1_TOOLS + BLOCK_RUN +
+    val P3_CLIENT_CALLABLE_TOOLS = P3_DEVICE_L1_TOOLS + BLOCK_RUN + P3_MINIAPP_TOOLS +
         P3_CROSS_DEVICE_SCREEN_TOOLS +
         P3_MAC_DELEGATED_TOOLS
 
@@ -145,8 +148,9 @@ object ToolRiskPolicy {
         return if (normalized in P3_DEVICE_L1_TOOLS) ToolRiskLevel.L1 else ToolRiskLevel.L3
     }
 
+    // Both remote block execution and mini-app writes require the same one-time approval.
     fun isBlockCall(toolName: String, args: JsonObject): Boolean =
-        toolName == "device_call" && (args["tool"] as? JsonPrimitive)?.content?.trim() == BLOCK_RUN
+        toolName == "device_call" && (args["tool"] as? JsonPrimitive)?.content?.trim() in setOf(BLOCK_RUN, MINIAPP_WRITE)
 
     fun classify(
         toolName: String,

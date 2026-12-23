@@ -8,6 +8,7 @@ import app.amber.cloud.runtime.*
 import app.amber.cloud.tasks.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
+import kotlinx.coroutines.test.runTest
 import java.nio.file.Files
 import kotlin.test.*
 
@@ -51,6 +52,11 @@ class CloudBlocksTest {
         val args = obj("""{"targets":[7],"options":{"items":[{"id":42}]}}""")
         val result = registry.executeGate("recipe_run",buildJsonObject { put("name","inspect"); put("inputs",args) },principal=owner).jsonObject
         assertEquals("partial", result.string("status"))
+        assertEquals(JsonPrimitive(true), result["ok"])
+        val parent = obj("""{"schema":"amber.recipe.v2","steps":[{"id":"child","tool":"recipe__inspect"}]}""")
+        val nested = runRecipe(parent, empty) { _,_ -> result }
+        assertEquals("ok", nested.string("status"))
+        assertEquals(result, nested.getValue("outputs").jsonObject.getValue("child").jsonObject["output"])
         val outputs = result.getValue("outputs").jsonArray
         assertEquals("Mac-m",outputs[0].jsonObject.string("id"))
         assertEquals(JsonPrimitive(7),outputs[0].jsonObject["a"])
@@ -62,6 +68,54 @@ class CloudBlocksTest {
         assertFailsWith<IllegalArgumentException> {
             registry.executeGate("recipe__inspect",JsonObject(args + ("visible" to JsonPrimitive("yes"))),principal=owner)
         }
+    }
+
+    @Test fun recipeConditionsAndStepTimeout() = runTest {
+        fun recipe(options: String) = obj("""{"schema":"amber.recipe.v2","steps":[
+            {"id":"a","tool":"echo","onError":"continue",$options},{"id":"b","tool":"next"}]}""".replace('@','$'))
+        for (bad in listOf("false", """"false"""", """"@{input.x}@{input.y}"""", """"@{bad}"""",
+            """{"nonEmpty":false}""", """{"eq":[1]}""")) {
+            assertFailsWith<IllegalArgumentException> {
+                runRecipe(recipe(""""when":$bad"""), empty) { _,_ -> fail("invalid when executed") }
+            }
+        }
+        for (bad in listOf("0","601","1.5","true","null","\"1\"")) {
+            assertFailsWith<IllegalArgumentException> {
+                runRecipe(recipe(""""timeoutSeconds":$bad"""), empty) { _,_ -> fail("invalid timeout executed") }
+            }
+        }
+        for (value in listOf("false","0","null","\"\"","[]","{}")) {
+            val input = obj("""{"x":$value}""")
+            for (nonEmpty in listOf(true,false)) {
+                val condition = if (nonEmpty) """{"nonEmpty":"@{input.x}"}""" else """"@{input.x}""""
+                val result = runRecipe(recipe(""""when":$condition,"timeoutSeconds":600"""), input) { _,_ -> empty }
+                assertEquals(nonEmpty && value in listOf("false","0"), result.getValue("skipped").jsonArray.isEmpty())
+            }
+        }
+        val timeout = runRecipe(recipe(""""timeoutSeconds":1"""), empty) { tool,_ ->
+            assertEquals("echo", tool)
+            delay(1001)
+            empty
+        }
+        assertEquals("timeout", timeout.string("error"))
+        assertEquals(JsonPrimitive(true), timeout["fatal"])
+    }
+
+    @Test fun unfinishedOrUncertainStepsStopEvenInsideCompletedEnvelope() = runBlocking {
+        val doc = obj("""{"schema":"amber.recipe.v2","steps":[{"id":"a","tool":"process_run","onError":"continue"},{"id":"b","tool":"next"}]}""")
+        for ((field, values) in mapOf(
+            "status" to listOf("pending","pending_confirmation","unknown_after_action","durability_failure","timed_out","timeout","running"),
+            "state" to listOf("running","input_pending"),
+            "code" to listOf("durability_failure","unknown_after_action","call_cancelled","call_failed","timeout","timed_out","egress_authorization_required")
+        )) for (value in values) {
+            val inner = obj("""{"$field":"$value"}""")
+            for (reply in listOf(inner, obj("""{"status":"completed","result":$inner}"""))) {
+                val result = runRecipe(doc, empty) { name,_ -> assertEquals("process_run", name); reply }
+                assertEquals(JsonPrimitive(true), result["fatal"], reply.toString())
+                assertEquals(value, result.string("error"))
+            }
+        }
+        assertNull(toolFailure(obj("""{"status":"completed","result":{"state":"exited","exitCode":0}}""")))
     }
 
     @Test fun sharedStackEnforcesDepthAndCycles() = fixture { registry ->
@@ -122,6 +176,48 @@ class CloudBlocksTest {
         assertEquals(JsonPrimitive(4),DeviceToolMailbox.blockArguments(args,4)?.get("depth"))
     }
 
+    @Test fun miniAppsRequireIosConsentAndWriteApproval() = runBlocking {
+        val mailbox = DeviceToolMailbox()
+        val tools = listOf("miniapp_list","miniapp_read","miniapp_data_write")
+        val request = DeviceCapabilitiesRequest(protocol="device-tool/1",platform="ios",tools=tools,consent=mapOf("miniApps" to true))
+        val ios = PairedDevice("phone","phone","ios","",pairedAt=0.0,lastSeenAt=0.0)
+        for (platform in listOf("macos","android","harmony")) {
+            assertTrue(mailbox.prepareCapabilities(ios.copy(platform=platform),request).getOrThrow().tools.isEmpty())
+        }
+        val cap = mailbox.updateCapabilities(ios,request).getOrThrow()
+        assertEquals(tools.toSet(),cap.tools.toSet())
+        val registry = CloudToolRegistry()
+        registry.register(CloudToolDefinition("device_call","",false,ToolEffect.NETWORK_READ,
+            ownerOnly=true,allowWorkerOwnerDelegated=true) { it })
+        val context = TaskCallContext("work:1","bot","session",setOf("device_call"))
+        for (tool in tools) {
+            assertFalse(DeviceToolMailbox.isToolConsentSatisfied(tool,emptyMap()))
+            assertTrue(DeviceToolMailbox.isToolConsentSatisfied(tool,cap.consent))
+            val level = if (tool == "miniapp_data_write") ToolRiskLevel.L3 else ToolRiskLevel.L1
+            val args = obj("""{"tool":"$tool"}""")
+            assertEquals(level,ToolRiskPolicy.classifyDeviceTool(tool))
+            assertEquals(level,ToolRiskPolicy.classify("device_call",args=args))
+            assertEquals(level == ToolRiskLevel.L3,registry.isWorkerApprovalTool("device_call",args))
+            val result = registry.executeGate("device_call",args,ExecutionScope.SUBAGENT,context,worker)
+            if (level == ToolRiskLevel.L3) assertEquals(JsonPrimitive(true),result.jsonObject["fatal"])
+            else assertEquals(args,result)
+        }
+        val mac = ios.copy(id="mac",platform="macos")
+        mailbox.pollCalls(ios,0)
+        val peer = mailbox.invokeFromClient(mac,ios.id,"miniapp_read",empty,0,pairedDevices=listOf(mac,ios))
+        assertEquals("pending",peer.status)
+        val polled = mailbox.pollCalls(ios,0).single()
+        assertNull(polled.invocationId)
+        assertEquals(mac.id,polled.requesterDeviceId)
+        mailbox.submitResult(ios,polled.callId,DeviceCallResultRequest("ok",empty))
+        val cloud = async { mailbox.invoke(ios.id,"miniapp_list",empty,timeoutMs=3000,background=false) }
+        val delivery = mailbox.pollCalls(ios,2).single()
+        assertEquals("cloud",delivery.requesterDeviceId)
+        mailbox.submitResult(ios,delivery.callId,DeviceCallResultRequest("ok",empty))
+        assertIs<DeviceInvokeOutcome.Completed>(cloud.await())
+        Unit
+    }
+
     @Test fun boundedLogsKeepBothEnds() {
         for (n in listOf(1,63,64,65,95,96,97,256001)) {
             val text = "a".repeat(n)
@@ -178,6 +274,20 @@ class CloudBlocksTest {
             assertEquals(JsonPrimitive(3),delivery.args["depth"])
             mailbox.submitResult(mac, delivery.callId, DeviceCallResultRequest("ok",obj("""{"ok":true}""")))
             assertEquals("completed",invoke.await().string("status"))
+            assertEquals("cloud",delivery.requesterDeviceId)
+            for ((payload,expected) in mapOf(
+                """{"code":"call_failed","error":"other"}""" to "call_failed",
+                """{"error":"unknown_after_action"}""" to "unknown_after_action",
+                """{"error":{"code":"durability_failure"}}""" to "durability_failure",
+                """{"status":"pending_confirmation"}""" to "pending_confirmation",
+            )) {
+                val failed = async(auth) { executor.executeDeviceCall(args) }
+                val item = mailbox.pollCalls(mac,2).single()
+                mailbox.submitResult(mac,item.callId,DeviceCallResultRequest("error",obj(payload)))
+                val reply = failed.await()
+                assertEquals(expected,reply.getValue("error").jsonObject.string("code"))
+                assertEquals(JsonPrimitive(true),toolFailure(reply)?.get("fatal"))
+            }
         } finally {
             kernel.nativeDialogue.closeAndJoin()
             kernel.conversationTagger.closeAndJoin()
@@ -198,9 +308,27 @@ class CloudBlocksTest {
                     "import sys; print('start'+'a'*300000+'end'); print('warn'+'b'*300000+'fatal',file=sys.stderr)"))
                 assertEquals(0,result.exitCode,result.stderr.takeLast(200))
                 assertTrue(result.truncated)
+                assertTrue(result.stdoutTruncated)
+                val response = result.scriptResponse()
+                assertEquals(JsonPrimitive(false), response["ok"])
+                assertEquals(JsonPrimitive(true), response["truncated"])
+                assertEquals("output_too_large", response.string("error"))
+                assertFalse("result" in response)
+                val logOnly = runner.run("logs", dir, listOf(runner.python, "-c",
+                    "import sys; print('{}'); print('x'*1024,file=sys.stderr)"), outputLimit=64).scriptResponse()
+                assertEquals(JsonPrimitive(true), logOnly["ok"])
+                assertEquals(JsonPrimitive(true), logOnly["truncated"])
+                assertEquals(empty, logOnly["result"])
                 assertTrue(result.stdout.startsWith("start") && result.stdout.trimEnd().endsWith("end"))
                 assertTrue(result.stderr.startsWith("warn") && result.stderr.trimEnd().endsWith("fatal"))
             }
+            val execution = TaskExecutionTools(TaskWorkspace(root.resolve("tasks"),runner),runner)
+            val context = TaskCallContext("work:" + "1".repeat(24),"bot","session",setOf("process_run")) { _,_ -> empty }
+            val script = obj("""{"runtime":"shell","source":"cat >/dev/null; python3 -c 'print(1, end=chr(97)*300000)'"}""")
+            val reply = execution.runScript(script,empty,context)
+            assertEquals(JsonPrimitive(false),reply["ok"])
+            assertEquals(JsonPrimitive(runner.bridgeSupported),reply["truncated"])
+            assertEquals(if (runner.bridgeSupported) "output_too_large" else "bridge_unavailable",reply.string("error"))
             val command = listOf("/bin/sh","-c","amber-tool call echo '{}' ")
             if (runner.bridgeSupported) {
                 val result = runner.runBridged("logs",dir,command,5,byteArrayOf()) { name,_ -> JsonPrimitive(name) }
@@ -227,16 +355,25 @@ class CloudBlocksTest {
     }
 
     @Test fun realUnixHelperIsScopedToOneInvocation() = runBlocking {
-        val bridge = TaskToolBridge.open { name,args -> if (name=="echo") args else blockError("denied") }
+        val bridge = TaskToolBridge.open { name,args ->
+            when (name) {
+                "echo" -> args
+                "partial" -> obj("""{"ok":true,"status":"partial"}""")
+                "missing" -> throw java.io.FileNotFoundException("not_found")
+                "invalid" -> throw IllegalArgumentException("invalid_args")
+                "denied" -> throw app.amber.cloud.orchestration.PrincipalPermissionException("denied")
+                else -> blockError("denied")
+            }
+        }
         val socket = bridge.directory.resolve("call.sock")
-        fun helper(tool:String, wrong:Boolean=false): Pair<Int,String> {
+        fun helper(tool:String, wrong:Boolean=false, stdin:String="""{"a":123}"""): Pair<Int,String> {
             val process = ProcessBuilder(bridge.directory.resolve("amber-tool").toString(),"call",tool).apply {
                 environment().clear()
                 bridge.configure(environment())
                 if (wrong) environment()["AMBER_CALL_TOKEN"] = "wrong"
                 redirectErrorStream(true)
             }.start()
-            process.outputStream.use { it.write("""{"a":123}""".toByteArray()) }
+            process.outputStream.use { it.write(stdin.toByteArray()) }
             val body = process.inputStream.bufferedReader().readText()
             return process.waitFor() to body
         }
@@ -245,7 +382,19 @@ class CloudBlocksTest {
             assertEquals(0,code,body)
             assertEquals(JsonPrimitive(123),obj(body)["a"])
             assertNotEquals(0,helper("echo",wrong=true).first)
-            assertNotEquals(0,helper("other").first)
+            for ((tool,error) in mapOf("missing" to "not_found","invalid" to "invalid_args")) {
+                val (exit,reply) = helper(tool)
+                assertEquals(1,exit)
+                assertEquals(blockError(error,false),obj(reply))
+                assertNull(bridge.failure)
+            }
+            val (exit,reply) = helper("echo",stdin="")
+            assertEquals(0,exit,reply)
+            assertEquals(empty,obj(reply))
+            assertEquals(0,helper("partial").first)
+            assertNotEquals(0,helper("denied").first)
+            assertNotNull(bridge.failure)
+            assertNotEquals(0,helper("echo").first)
         }
         assertFalse(Files.exists(socket))
     }

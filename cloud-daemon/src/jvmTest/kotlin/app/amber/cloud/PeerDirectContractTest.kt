@@ -253,6 +253,48 @@ class PeerDirectContractTest {
     }
 
     @Test
+    fun miniAppRedeliveryOnlyAcceptsIosTargets() = testApplication {
+        val dir = tempDir("peer-miniapps")
+        val state = CloudGatewayState(dir)
+        val ios = pair(state, "ios", "iPhone")
+        val android = pair(state, "android", "Phone")
+        application { configureCloudGateway(state) }
+        try {
+            val mailbox = state.deviceToolMailbox
+            val tools = listOf("miniapp_list", "miniapp_read", "miniapp_data_write")
+            val devices = state.loadDevicesStrict()
+            for ((index,device) in devices.withIndex()) {
+                mailbox.updateCapabilities(device, DeviceCapabilitiesRequest(protocol="device-tool/1",
+                    platform=device.platform, tools=tools, consent=mapOf("miniApps" to true),
+                    peerDirect=PeerDirectIdentityInfo(1, spkiPin(index)))).getOrThrow()
+                mailbox.pollCalls(device,0)
+            }
+            val target = devices.single { it.id == ios.deviceId }
+            for (tool in tools) {
+                val body = """{"invocationId":"${java.util.UUID.randomUUID()}","deadlineAt":${mailbox.clockMs()+20000},
+                    "peerRequest":{"tool":"$tool","arguments":{},"waitSeconds":0}}"""
+                val rejected = client.post("/v2/devices/${android.deviceId}/calls") {
+                    bearerAuth(ios.token)
+                    contentType(ContentType.Application.Json)
+                    setBody(body)
+                }
+                assertEquals(HttpStatusCode.BadRequest, rejected.status)
+                val accepted = client.post("/v2/devices/${ios.deviceId}/calls") {
+                    bearerAuth(android.token)
+                    contentType(ContentType.Application.Json)
+                    setBody(body)
+                }
+                val response = json.decodeFromString<ClientDeviceCallResponse>(accepted.bodyAsText())
+                assertEquals("pending", response.status, response.error.toString())
+                val item = mailbox.pollCalls(target,0).single()
+                assertEquals(android.deviceId,item.requesterDeviceId)
+                assertEquals(tool,item.tool)
+                mailbox.submitResult(target,item.callId,app.amber.cloud.gateway.DeviceCallResultRequest("ok",JsonObject(emptyMap())))
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test
     fun `redelivery POST validates shape, enforces v1 and deadline bounds, deduplicates before rate-limit, and delivers consistent fields across queued, SSE, and long-poll`() = testApplication {
         val dir = tempDir("peer-direct-redelivery")
         val nowSec = AtomicLong(1_800_000_000L)

@@ -2,6 +2,7 @@ package app.amber.cloud.tasks
 
 import kotlinx.coroutines.*
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import java.io.InputStream
 import java.io.File
 import java.util.UUID
@@ -9,7 +10,15 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 @Serializable
-data class TaskProcessResult(val id: String, val state: String, val exitCode: Int? = null, val stdout: String = "", val stderr: String = "", val truncated: Boolean = false)
+data class TaskProcessResult(
+    val id: String,
+    val state: String,
+    val exitCode: Int? = null,
+    val stdout: String = "",
+    val stderr: String = "",
+    val truncated: Boolean = false,
+    @Transient internal val stdoutTruncated: Boolean = false,
+)
 
 /** OS sandbox is mandatory. Only the task directory is writable; scripts have no network or daemon environment. */
 class TaskProcessRunner(val toolsRoot: File, val python: String = if (System.getProperty("os.name").contains("Mac")) "/Library/Developer/CommandLineTools/usr/bin/python3" else "/usr/bin/python3") {
@@ -83,7 +92,7 @@ class TaskProcessRunner(val toolsRoot: File, val python: String = if (System.get
                 val (out, outTruncated) = stdout.await()
                 val (err, errTruncated) = stderr.await()
                 TaskProcessResult(id, state, if (state == "exited") process.exitValue() else null,
-                    bridge?.scrub(out) ?: out, bridge?.scrub(err) ?: err, outTruncated || errTruncated)
+                    bridge?.scrub(out) ?: out, bridge?.scrub(err) ?: err, outTruncated || errTruncated, stdoutTruncated = outTruncated)
             } catch (e: CancellationException) { kill(process); throw e }
             finally { killChildren(process) }
         }
