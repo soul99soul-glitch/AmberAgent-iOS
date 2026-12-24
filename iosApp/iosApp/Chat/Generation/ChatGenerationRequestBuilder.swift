@@ -728,7 +728,7 @@ extension ChatViewModel {
         let dynamicCatalog = IOSDynamicToolRegistry.shared.currentSnapshot
         lastAssembledDynamicToolSnapshot = dynamicCatalog
 
-        let excludedToolNames = excludedToolNames.union(IOSEditableTool.names.filter {
+        let excludedToolNames = excludedToolNames.union(IOSEditableTool.names.union(IOSNearbyTools.names).filter {
             !isCapabilityPolicyEnabled(IOSEditableTool.capability($0))
         })
         let cacheKey = ChatStaticToolDeclarationCache.CatalogKey(
@@ -802,6 +802,7 @@ extension ChatViewModel {
             }
             toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock3Tools)
             if !state.isOrchestratedChild {
+                toolDeclarations.append(contentsOf: IOSNearbyTools.declarations)
                 toolDeclarations.append(contentsOf: IOSEditableTool.declarations)
                 toolDeclarations.append(CurrentLocationTool.declaration)
                 toolDeclarations.append(ChatEpisodeRecallTool.declaration)

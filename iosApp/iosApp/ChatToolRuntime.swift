@@ -174,6 +174,12 @@ final class ChatToolRuntime {
         return !isCapabilityPolicyEnabled(capabilityId)
     }
 
+    func nearbyNeedsApproval(_ name: String, input: String) -> Bool {
+        let tier = IOSNearbyTools.tier(name, input)
+        if tier == .l2HighRiskExternal { return !effectiveHighRiskAutoApproveEnabled }
+        return !shouldAutoApprove(tier: tier, policy: IOSCapabilityRegistry.capability(forToolName: name).map(permissionPolicy))
+    }
+
     func shouldAutoApproveAppleTool(_ toolName: String) -> Bool {
         shouldAutoApprove(
             tier: IOSToolApprovalPolicyResolver.tier(forToolName: toolName),
@@ -566,8 +572,8 @@ final class ChatToolRuntime {
         if let invalid = context.toolCall.parseInputStrict() as? ToolInputParse.Invalid {
             let outputText = ChatToolOutputFormatter.toolArgumentsInvalidJSON(
                 toolName: context.toolCall.toolName,
-                message: IOSSecretArgumentRedaction.carriesCredential(context.toolCall.toolName) ? "敏感工具参数不是有效的 JSON。" : invalid.message,
-                rawPrefix: IOSSecretArgumentRedaction.carriesCredential(context.toolCall.toolName) ? "[redacted]" : invalid.rawPrefix
+                message: IOSSecretArgumentRedaction.needsRedaction(context.toolCall.toolName) ? "敏感工具参数不是有效的 JSON。" : invalid.message,
+                rawPrefix: IOSSecretArgumentRedaction.needsRedaction(context.toolCall.toolName) ? "[redacted]" : invalid.rawPrefix
             )
             recordToolExecutionMetadata(
                 runId: context.runId,
@@ -690,6 +696,9 @@ final class ChatToolRuntime {
         let isCredentialWrite = IOSSecretArgumentRedaction.carriesCredential(toolCall.toolName)
         if isCredentialWrite { return effectiveHighRiskAutoApproveEnabled }
         let toolName = toolCall.toolName
+        if IOSNearbyTools.names.contains(toolName) {
+            return !nearbyNeedsApproval(toolName, input: toolCall.input)
+        }
         if IOSMiniAppTools.names.contains(toolName) {
             return IOSMiniAppTools.writes.contains(toolName) && !needsMiniAppApproval(toolName)
         }
@@ -757,7 +766,9 @@ final class ChatToolRuntime {
         else { return false }
         // 送审的参数必须脱敏：API key / 密码 / 私钥不得发给外部判定模型。
         let redactedInput: String
-        if IOSProviderConfigToolCatalog.toolNames.contains(name) {
+        if IOSNearbyTools.names.contains(name) {
+            redactedInput = IOSSecretArgumentRedaction.redactedArgumentsJSON(toolCall.input)
+        } else if IOSProviderConfigToolCatalog.toolNames.contains(name) {
             redactedInput = IOSProviderConfigToolCatalog.redactedArgumentsJSON(toolCall.input)
         } else if IOSMiniAppTools.names.contains(name) {
             let fields = ChatToolCallParsing.jsonObject(toolCall.input) ?? [:]
@@ -1329,7 +1340,7 @@ final class ChatToolRuntime {
             true
         case let name where IOSShortcutRunnerToolCatalog.toolNames.contains(name):
             true
-        case let name where IOSAppleAgentToolCatalog.toolNames.contains(name):
+        case let name where IOSAppleAgentToolCatalog.toolNames.contains(name) || IOSNearbyTools.names.contains(name):
             IOSCapabilityRegistry.capability(forToolName: name).map { isCapabilityPolicyEnabled($0.id) } ?? false
         case "mcp_call", "mcp_test":
             isMcpNetworkAllowed()

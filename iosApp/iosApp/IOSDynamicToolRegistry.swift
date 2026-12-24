@@ -41,6 +41,7 @@ enum IOSRecipePrimitiveCatalog {
         .union(IOSShortcutRunnerToolCatalog.toolNames)
         .union(IOSSkillToolCatalog.toolNames)
         .union(IOSMcpManagementToolCatalog.toolNames)
+        .union(IOSNearbyTools.names)
         .union(IOSEditableTool.names)
         .union(IOSProviderConfigToolCatalog.toolNames)
         .union(IOSThemePackToolCatalog.toolNames)
@@ -80,6 +81,7 @@ enum IOSRecipePrimitiveCatalog {
             return .advanced
         }
         if tool == "mcp_call"
+            || IOSNearbyTools.names.contains(tool)
             || IOSAppleAgentToolCatalog.toolNames
                 .subtracting(IOSAppleAgentToolCatalog.pickerToolNames)
                 .contains(tool)

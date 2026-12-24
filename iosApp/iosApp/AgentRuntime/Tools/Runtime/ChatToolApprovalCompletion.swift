@@ -323,7 +323,10 @@ extension ChatToolRuntime {
             runId: pending.runId, toolCallId: pending.toolCall.toolCallId
         )
         let audit: (capabilityId: String, actionName: String)
-        if IOSEditableTool.names.contains(pending.toolCall.toolName) {
+        if IOSNearbyTools.names.contains(pending.toolCall.toolName) {
+            let name = pending.toolCall.toolName
+            audit = (IOSEditableTool.capability(name), IOSNearbyTools.titles[name] ?? name)
+        } else if IOSEditableTool.names.contains(pending.toolCall.toolName) {
             audit = (IOSEditableTool.capability(pending.toolCall.toolName), "Amber 设置或输入框操作")
         } else if IOSMiniAppTools.writes.contains(pending.toolCall.toolName) {
             audit = ("ios.miniapp", pending.toolCall.toolName)
@@ -376,7 +379,13 @@ extension ChatToolRuntime {
 
         let resultText: String
         if allow {
-            if IOSEditableTool.names.contains(pending.toolCall.toolName) {
+            if IOSNearbyTools.names.contains(pending.toolCall.toolName) {
+                if let rawSSHArguments, isAdvancedToolEnabled(pending.toolCall.toolName) {
+                    resultText = await IOSNearbyTools.execute(pending.toolCall.toolName, input: rawSSHArguments)
+                } else {
+                    resultText = IOSBlockCall.failure("审批已过期或对应能力已停用。")
+                }
+            } else if IOSEditableTool.names.contains(pending.toolCall.toolName) {
                 if let rawSSHArguments {
                     resultText = await executeEditable(pending, input: rawSSHArguments)
                 } else {

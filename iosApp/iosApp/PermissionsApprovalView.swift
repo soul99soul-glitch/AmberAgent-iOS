@@ -847,6 +847,9 @@ struct PermissionsApprovalView: View {
             guard let result = systemPermissionCoordinator.results[capability.id] else {
                 return .init(text: "检查中", tone: .working)
             }
+            if capability.id == "ios.network.local", result.status == .unknown {
+                return .init(text: "重试", tone: .action)
+            }
             switch result.status {
             case .authorizationRequested:
                 return .init(text: "查看", tone: .action)

@@ -355,6 +355,16 @@ extension ChatToolRuntime {
                 )
             }
         }
+        for name in IOSNearbyTools.names.intersection(availableToolNames) {
+            executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy, tighten: tighten) { [weak self] tool, input, _ in
+                guard let self, self.isAdvancedToolEnabled(tool),
+                      !self.nearbyNeedsApproval(tool, input: input),
+                      !(IOSTaintEgressGate.requiresHumanApproval && self.enforcesTaintProtection) else {
+                    return .denied("请回到前台确认设备访问权限。")
+                }
+                return .filled(await IOSNearbyTools.execute(tool, input: input))
+            }
+        }
         if availableToolNames.contains(IOSWeatherToolCatalog.toolName) {
             executors[IOSWeatherToolCatalog.toolName] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] call in
                 guard !IOSWeatherToolExecutor.requestsCurrentLocation(input: call.input) else {

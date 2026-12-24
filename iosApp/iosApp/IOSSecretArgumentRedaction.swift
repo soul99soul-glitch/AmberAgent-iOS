@@ -32,7 +32,7 @@ enum IOSSecretArgumentRedaction {
     private static let sshKeys: Set<String> = ["password", "private_key", "passphrase"]
     #if os(iOS)
     static let credentialToolNames = sshTools.union(["app_config", "mcp_manage"])
-    static let secretArgumentKeys = sshKeys.union(["values", "headers", "token", "api_key", "url"])
+    static let secretArgumentKeys = sshKeys.union(["values", "headers", "token", "api_key", "url", "body", "payload"])
     #else
     static let credentialToolNames = sshTools
     static let secretArgumentKeys = sshKeys
@@ -45,6 +45,10 @@ enum IOSSecretArgumentRedaction {
         "••••",
         "(empty)",
     ]
+
+    static func needsRedaction(_ name: String) -> Bool {
+        carriesCredential(name) || ["lan_request", "lan_socket", "ble_write"].contains(name)
+    }
 
     static func carriesCredential(_ toolName: String) -> Bool {
         credentialToolNames.contains(toolName)
@@ -112,7 +116,7 @@ enum IOSSecretArgumentRedaction {
         var changed = false
         let parts = message.parts.map { part -> UIMessagePart in
             guard let tool = part as? UIMessagePart.Tool,
-                  carriesCredential(tool.toolName) else {
+                  needsRedaction(tool.toolName) else {
                 return part
             }
             let redacted = redactedArgumentsJSON(tool.input)

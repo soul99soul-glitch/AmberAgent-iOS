@@ -400,6 +400,9 @@ struct ToolPermissionsView: View {
                 )
             }
             let result = systemPermissionCoordinator.cachedStatus(for: capability)
+            if capability.id == "ios.network.local", result.status == .unknown {
+                return .init(text: "重试", tone: .ready)
+            }
             switch result.status {
             case .authorizationRequested:
                 return .init(text: "查看", tone: .ready)
@@ -481,6 +484,7 @@ struct ToolPermissionsView: View {
             }
             if capability.canOpenSettings,
                (result.status == .requiresSystemSettings ||
+                (capability.id == "ios.network.local" && result.status == .authorized) ||
                 (capability.requestKind == .directSystemPrompt && result.status == .denied)) {
                 systemPermissionCoordinator.openAppSettings()
             } else if IOSSystemPermissionCoordinator.canRequestInApp(for: capability, systemStatus: result.status) {

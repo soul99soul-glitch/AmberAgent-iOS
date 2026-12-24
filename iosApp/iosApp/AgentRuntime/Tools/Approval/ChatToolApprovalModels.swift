@@ -335,7 +335,8 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     /// 与 `IOSSSHProfileToolCatalog.highRiskToolNames` 及破坏性 Apple 动作同源，
     /// 但用纯字符串集合表达，避免审批模型反向依赖工具目录类型。
     var isHighRiskLocalMutation: Bool {
-        toolName == "phone_add_app" || toolName == "phone_act"
+        ["lan_request", "lan_socket", "ble_write"].contains(toolName)
+            || toolName == "phone_add_app" || toolName == "phone_act"
             || toolName == IOSShortcutRunnerToolCatalog.toolName
             || (!isAppleCapability && IOSSecretArgumentRedaction.carriesCredential(toolName))
     }
@@ -365,6 +366,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     }
 
     static func displayName(for toolName: String) -> String {
+        if let title = IOSNearbyTools.titles[toolName] { return title }
         let names = [
             "mcp_manage": "管理 MCP 配置",
             "app_config": "应用设置与认证",

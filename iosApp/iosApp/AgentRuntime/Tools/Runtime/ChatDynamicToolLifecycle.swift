@@ -69,12 +69,31 @@ final class ChatDynamicToolLifecycle {
         }
 
         let input: String
-        if IOSSecretArgumentRedaction.carriesCredential(toolName),
+        if IOSSecretArgumentRedaction.needsRedaction(toolName),
            let original = sshArguments.take(runId: pending.runId, toolCallId: pending.toolCall.toolCallId),
            IOSSecretArgumentRedaction.containsRedactedSecretArgument(pending.toolCall.input) {
             input = original
         } else {
             input = pending.toolCall.input
+        }
+        if IOSNearbyTools.names.contains(toolName) {
+            let call = pending.toolCall
+            guard runtime.isAdvancedToolEnabled(toolName) else {
+                return .completed(runtime.messagesByFinishingToolCall(call, outputText: IOSBlockCall.failure("disabled"),
+                    in: pending.baseMessages, conversationId: pending.conversationId))
+            }
+            if runtime.nearbyNeedsApproval(toolName, input: input) ||
+                (IOSTaintEgressGate.requiresHumanApproval && runtime.enforcesTaintProtection) {
+                sshArguments.stage(runId: pending.runId, toolCallId: call.toolCallId, arguments: input, retainForApproval: true)
+                let reason = IOSNearbyTools.tier(toolName, input) == .l2HighRiskExternal
+                    ? "将向指定设备发送控制指令。" : "将访问附近设备的信息。"
+                return .waitingForApproval(.mcp(McpToolApprovalRequest(
+                    id: ChatToolCallParsing.requestId(for: call), serverName: "Amber", toolName: toolName,
+                    argumentsPreview: IOSNearbyTools.preview(toolName, input), reason: reason)))
+            }
+            let output = await IOSNearbyTools.execute(toolName, input: input)
+            return .completed(runtime.messagesByFinishingToolCall(call, outputText: output,
+                in: pending.baseMessages, conversationId: pending.conversationId))
         }
         if IOSEditableTool.names.contains(toolName) {
             let call = pending.toolCall

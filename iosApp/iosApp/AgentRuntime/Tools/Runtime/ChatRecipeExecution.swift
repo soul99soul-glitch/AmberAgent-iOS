@@ -380,7 +380,8 @@ final class ChatRecipeExecution {
                     let payload = RecipeStepApprovalPayload(
                         stepId: step.id,
                         tool: step.tool,
-                        argumentsPreview: recipeArgumentsPreview(argsJSON),
+                        argumentsPreview: IOSNearbyTools.names.contains(step.tool)
+                            ? IOSNearbyTools.preview(step.tool, argsJSON) : recipeArgumentsPreview(argsJSON),
                         effectClass: step.effectClass
                     )
                     return .needsApproval(RecipeToolApprovalRequestBuilder.stepRequest(
@@ -934,6 +935,11 @@ final class ChatRecipeExecution {
                 context: context
             )
         case .advanced:
+            if IOSNearbyTools.names.contains(tool) {
+                guard runtime.isAdvancedToolEnabled(tool) else { return .unsupported(reason: "附近设备权限已停用。") }
+                return runtime.nearbyNeedsApproval(tool, input: argsJSON)
+                    ? .approvalRequired(reason: IOSNearbyTools.titles[tool] ?? "访问附近设备") : .proceed
+            }
             if IOSAppleAgentToolCatalog.approvalRequiredToolNames.contains(tool) {
                 if runtime.isAppleToolDisabled(tool) {
                     return .unsupported(reason: "\(tool) 已在权限设置中停用。")

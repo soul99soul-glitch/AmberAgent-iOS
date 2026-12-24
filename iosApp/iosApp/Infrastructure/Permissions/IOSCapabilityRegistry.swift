@@ -753,6 +753,7 @@ struct IOSCapabilityRegistry {
             requestKind: .directSystemPrompt,
             requestEntryPoint: "CBCentralManager authorization/state",
             uiActionNames: ["request_bluetooth"],
+            modelToolNames: IOSNearbyTools.ble,
             requiredInfoPlistKeys: ["NSBluetoothAlwaysUsageDescription"],
             defaultEnabled: true,
             gate: reusableSensitiveGate
@@ -767,6 +768,7 @@ struct IOSCapabilityRegistry {
             requestKind: .directSystemPrompt,
             requestEntryPoint: "NWBrowser / Bonjour local network prompt",
             uiActionNames: ["request_local_network"],
+            modelToolNames: IOSNearbyTools.lan,
             requiredInfoPlistKeys: ["NSLocalNetworkUsageDescription", "NSBonjourServices"],
             defaultEnabled: true,
             gate: reusableSensitiveGate
@@ -1460,6 +1462,8 @@ struct IOSCapabilityRegistry {
         if IOSToolApprovalPolicyResolver.l3HumanInteractionToolNames.contains(toolName) {
             return .l3HumanInteractionOnly
         }
+        if toolName == "lan_discover" { return .l0ReadOnly }
+        if ["lan_request", "lan_socket", "ble_write"].contains(toolName) { return .l2HighRiskExternal }
         if l0ReadOnlyToolNames.contains(toolName) { return .l0ReadOnly }
         if l1PublicNetworkReadToolNames.contains(toolName)
             || l1ReversibleLocalWriteToolNames.contains(toolName) {

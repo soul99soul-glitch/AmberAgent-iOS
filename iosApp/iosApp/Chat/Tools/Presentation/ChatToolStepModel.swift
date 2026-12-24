@@ -570,6 +570,7 @@ struct ChatToolStepModel: Identifiable {
         if name == VoiceSendToChatRequest.name {
             return Self.localized("发送内容到对话")
         }
+        if let title = IOSNearbyTools.titles[name] { return title }
         if let key = knownToolTitleKeys[name] {
             return Self.localized(key)
         }
@@ -591,6 +592,12 @@ struct ChatToolStepModel: Identifiable {
         let raw: String?
         let verb: String
         switch toolName {
+        case "lan_discover": return "正在找局域网里的设备"
+        case "lan_request": return "正在访问局域网设备"
+        case "lan_socket": return "正在给设备发指令"
+        case "ble_scan": return "正在找附近的蓝牙设备"
+        case "ble_inspect": return "正在看蓝牙设备的信息"
+        case "ble_write": return "正在给蓝牙设备发指令"
         case "mcp_manage": return "正在更新 MCP 配置"
         case "app_config": return "正在调整应用设置"
         case "composer_draft": return "正在填写输入框"

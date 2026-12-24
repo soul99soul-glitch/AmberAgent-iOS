@@ -969,17 +969,15 @@ extension IOSSystemPermissionCoordinator {
 }
 
 extension IOSSystemPermissionCoordinator {
-    func requestLocalNetworkProbe(_ capability: IOSPlatformCapability, now: Date) async -> IOSSystemPermissionResult {
-        #if canImport(Network)
-        let params = NWParameters.tcp
-        let browser = NWBrowser(for: .bonjour(type: "_amberagent._tcp", domain: nil), using: params)
-        browser.start(queue: .main)
-        try? await Task.sleep(nanoseconds: 900_000_000)
-        browser.cancel()
-        return result(capability, .unknown, "Local Network has no public status API; a Bonjour probe was started to trigger the system prompt if needed.", Date())
-        #else
-        return result(capability, .unavailableOnDevice, "Network framework is unavailable.", now)
-        #endif
+    func requestLocalNetworkProbe(_ capability: IOSPlatformCapability, now: Date, request: Bool = true) async -> IOSSystemPermissionResult {
+        let status = await IOSLocalNetworkProbe.check(request: request)
+        let message = switch status {
+        case .authorized: "已允许访问本地网络。"
+        case .denied: "请在系统设置中开启本地网络。"
+        case .notDetermined: "点击允许以连接局域网设备。"
+        default: "未能确认权限，请连接局域网后重试。"
+        }
+        return result(capability, status, message, now)
     }
 }
 

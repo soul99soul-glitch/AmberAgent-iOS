@@ -16,6 +16,7 @@ enum IOSTaintEgressGate {
 
     /// 产出不可信外部内容的工具。
     static func isUntrustedSource(_ toolName: String) -> Bool {
+        if ["lan_discover", "lan_request", "lan_socket", "ble_scan", "ble_inspect", "ble_write"].contains(toolName) { return true }
         if untrustedSourceToolNames.contains(toolName) { return true }
         if toolName.hasPrefix("wm_") { return !webMountNonContentToolNames.contains(toolName) }
         return ToolKt.isExpandedMcpToolName(name: toolName)
@@ -23,6 +24,7 @@ enum IOSTaintEgressGate {
 
     /// 向非本人目标外发数据的工具。
     static func isEgress(toolName: String, input: String) -> Bool {
+        if ["lan_request", "lan_socket", "ble_write"].contains(toolName) { return true }
         if egressToolNames.contains(toolName) || ToolKt.isExpandedMcpToolName(name: toolName) {
             return true
         }
@@ -279,8 +281,8 @@ struct IOSAgentToolBatchExecutor {
             if let invalid = tool.parseInputStrict() as? ToolInputParse.Invalid {
                 outputs.append((tool, [UIMessagePart.Text(
                     text: toolArgumentsInvalidJSON(
-                        message: IOSSecretArgumentRedaction.carriesCredential(tool.toolName) ? "敏感工具参数不是有效的 JSON。" : invalid.message,
-                        rawPrefix: IOSSecretArgumentRedaction.carriesCredential(tool.toolName) ? "[redacted]" : invalid.rawPrefix
+                        message: IOSSecretArgumentRedaction.needsRedaction(tool.toolName) ? "敏感工具参数不是有效的 JSON。" : invalid.message,
+                        rawPrefix: IOSSecretArgumentRedaction.needsRedaction(tool.toolName) ? "[redacted]" : invalid.rawPrefix
                     ),
                     metadata: nil
                 )]))
@@ -566,7 +568,7 @@ struct IOSAgentToolBatchExecutor {
                 // 两个脱敏器都编进 Novel target：IOSSecretArgumentRedaction 不依赖主
                 // App 类型，IOSProviderConfigToolCatalog 已在 Novel 源列表中。
                 var input = toolPart.input
-                if IOSSecretArgumentRedaction.carriesCredential(toolPart.toolName) {
+                if IOSSecretArgumentRedaction.needsRedaction(toolPart.toolName) {
                     input = IOSSecretArgumentRedaction.redactedArgumentsJSON(input)
                 }
                 #if os(iOS)

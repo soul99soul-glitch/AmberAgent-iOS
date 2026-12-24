@@ -882,6 +882,9 @@ enum IOSToolEffectClassMapping {
     }
 
     static func forToolName(_ toolName: String, input: String) -> IOSToolEffectClass {
+        if IOSNearbyTools.names.contains(toolName) {
+            return IOSNearbyTools.tier(toolName, input) == .l2HighRiskExternal ? .sideEffect : .networkRead
+        }
         if toolName == VoiceCallTool.name {
             return VoiceCallTool.Request.parse(input)?.action == .status ? .pure : .sideEffect
         }

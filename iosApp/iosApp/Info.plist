@@ -104,6 +104,34 @@
 		<string>_amber-peer._tcp</string>
 		<string>_remotepairing._tcp</string>
 		<string>_remotepairing-pairable-host._tcp</string>
+		<string>_http._tcp</string>
+		<string>_https._tcp</string>
+		<string>_ssh._tcp</string>
+		<string>_sftp-ssh._tcp</string>
+		<string>_smb._tcp</string>
+		<string>_afpovertcp._tcp</string>
+		<string>_ftp._tcp</string>
+		<string>_hap._tcp</string>
+		<string>_matter._tcp</string>
+		<string>_matterc._tcp</string>
+		<string>_homekit._tcp</string>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_ipp._tcp</string>
+		<string>_ipps._tcp</string>
+		<string>_printer._tcp</string>
+		<string>_pdl-datastream._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_spotify-connect._tcp</string>
+		<string>_mqtt._tcp</string>
+		<string>_workstation._tcp</string>
+		<string>_device-info._tcp</string>
+		<string>_companion-link._tcp</string>
+		<string>_rfb._tcp</string>
+		<string>_webdav._tcp</string>
+		<string>_rtsp._tcp</string>
+		<string>_adb._tcp</string>
+		<string>_adb-tls-connect._tcp</string>
 	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>AmberAgent can request full calendar access when you choose to enable calendar capabilities.</string>

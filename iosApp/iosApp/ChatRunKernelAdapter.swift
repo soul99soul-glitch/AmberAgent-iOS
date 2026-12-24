@@ -411,7 +411,7 @@ final class ChatRunKernelAdapter {
                     preemptToolBatch: { [runId = request.runId] tools in
                         // A paused batch resumes from redacted messages. Keep originals only in run memory.
                         if tools.count > 1 {
-                            let inputs = tools.filter { IOSSecretArgumentRedaction.carriesCredential($0.toolName) }
+                            let inputs = tools.filter { IOSSecretArgumentRedaction.needsRedaction($0.toolName) }
                                 .map { ($0.toolCallId, $0.input) }
                             if !inputs.isEmpty {
                                 await toolRuntime.dynamicToolLifecycle.sshArguments.stageBatch(runId: runId, inputs: inputs)

@@ -341,6 +341,8 @@ extension ChatToolRuntime {
             ])
         }
         switch toolCall.toolName {
+        case let name where IOSNearbyTools.names.contains(name):
+            return await IOSNearbyTools.execute(name, input: toolCall.input)
         case let name where IOSMiniAppTools.names.contains(name):
             return await executeMiniApp(toolCall, conversationId: conversationId, messages: baseMessages,
                                         approved: miniAppApproved)

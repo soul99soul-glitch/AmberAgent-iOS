@@ -103,6 +103,7 @@ final class IOSCapabilityRegistryTests: XCTestCase {
             .union(IOSAmberShellToolCatalog.supportedToolNames)
             .union(IOSRemoteTerminalToolCatalog.supportedToolNames)
             .union(IOSAppleAgentToolCatalog.toolNames)
+            .union(["lan_discover", "lan_request", "lan_socket", "ble_scan", "ble_inspect", "ble_write"])
         XCTAssertEqual(IOSCapabilityRegistry.executableToolNames, expected)
     }
 

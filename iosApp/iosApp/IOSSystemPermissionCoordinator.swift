@@ -200,6 +200,8 @@ final class IOSSystemPermissionCoordinator {
 
         let result: IOSSystemPermissionResult
         switch capability.id {
+        case "ios.network.local":
+            result = await requestLocalNetworkProbe(capability, now: now, request: false)
         case "ios.workoutkit.scheduler":
             result = await refreshWorkoutKitSchedulerStatus(for: capability, now: now)
         case "ios.finance.financekit":
@@ -411,6 +413,8 @@ final class IOSSystemPermissionCoordinator {
             return alarmKitStatus(for: capability, now: now)
         case "ios.bluetooth.ble":
             return bluetoothStatus(for: capability, now: now)
+        case "ios.network.local":
+            return result(capability, .notDetermined, "点击允许以连接局域网设备。", now)
         case "ios.health.read":
             return healthStatus(for: capability, now: now)
         case "ios.nfc.reader":
