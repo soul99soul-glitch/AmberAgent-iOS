@@ -69,6 +69,46 @@ final class ChatTimelineRowLayoutTests: ChatNativeTimelineReplayTestCase {
         }
     }
 
+    func testLastBubbleReflowExtendsScrollRangeWithoutMessageChange() throws {
+        let state = ContentState()
+        let id = UUID().uuidString
+        var bubble = CGRect.zero
+        // A mounted child can resize without changing either production layout signature.
+        let host = UIHostingController(rootView:
+            ScrollView {
+                Color.clear.frame(height: 1_200)
+                ChatTimelineChunkLayout(chunkID: "tail", orderedMessageIDs: [id],
+                                        layoutSignature: 1, containsLastMessage: true) {
+                    VStack(spacing: 0) {
+                        ChatTimelineRowLayout(messageID: id, tracksRowInvalidation: true,
+                                              layoutSignature: 1, isLastMessage: true) {
+                            ChatAssistantText { UpdatingRow(state: state) }
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bubble = $0 }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .defaultScrollAnchor(.bottom)
+            .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 120) }
+        )
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        XCTAssertTrue(pumpUntil(timeout: 1) { bubble.height > 0 })
+        let scroll = try XCTUnwrap(Fixture.findScrollView(in: host.view))
+        XCTAssertGreaterThan(scroll.contentSize.height, scroll.bounds.height)
+        let oldHeight = scroll.contentSize.height
+        let before = bubble
+        state.text = String(repeating: "沿着河岸一直走，过桥后右转就能看到花园。", count: 6)
+        XCTAssertTrue(pumpUntil(timeout: 1) { bubble.height > before.height + 50 })
+        XCTAssertEqual(scroll.contentSize.height - oldHeight, bubble.height - before.height, accuracy: 1)
+        XCTAssertEqual(bubble.maxY, before.maxY, accuracy: 1)
+    }
+
     func testLateAssistantTextGrowthPreservesGapToNextUserAcrossChunks() throws {
         let state = ContentState()
         let id = UUID().uuidString

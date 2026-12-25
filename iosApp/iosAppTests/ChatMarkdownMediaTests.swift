@@ -1,5 +1,6 @@
 import SwiftUI
 import XCTest
+@preconcurrency import Shared
 @testable import iosApp
 
 final class ChatMarkdownMediaTests: XCTestCase {
@@ -395,5 +396,125 @@ final class ChatMarkdownMediaTests: XCTestCase {
         XCTAssertFalse(controller.plan.segments.isEmpty)
         controller.update("最终纯文本", isStreaming: false)
         XCTAssertTrue(controller.plan.segments.isEmpty)
+    }
+
+    func testYouTubeLinksInHistoricalReplies() {
+        for link in ["https://www.youtube.com/watch?v=Test_123-45", "https://youtu.be/Test_123-45",
+                     "https://m.youtube.com/shorts/Test_123-45", "[示范](https://youtube.com/watch?v=Test_123-45&t=30)"] {
+            let text = "演示：\(link)\n\n保留后文"
+            var scan = ChatMarkdownMediaScan()
+            XCTAssertTrue(scan.update(text, isStreaming: false), link)
+            XCTAssertTrue(parse(text).segments.contains { if case .video = $0.kind { true } else { false } }, link)
+        }
+    }
+
+    func testYouTubeRequestValidatesDestinationAndIdentifiesInstalledApp() throws {
+        let source = "https://www.youtube.com/watch?v=Test_123-45&t=37s&autoplay=1"
+        let video = try XCTUnwrap(ChatYouTubeVideo(source))
+        let request = try XCTUnwrap(video.request(bundleID: "App.Amber.iOS"))
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Referer"), "https://app.amber.ios")
+        XCTAssertEqual(request.url?.absoluteString, "https://www.youtube.com/embed/Test_123-45?playsinline=1&start=37")
+        XCTAssertEqual(video.original.absoluteString, source)
+        XCTAssertNil(video.request(bundleID: nil))
+        for url in ["https://www.youtube.com.example.org/watch?v=Test_123-45",
+                    "https://youtu.be/Test_123-45/other", "https://user@youtube.com/watch?v=Test_123-45",
+                    "https://youtube.com/watch?v=bad", "https://youtube.com/embed/0123456789%2F",
+                    "https://youtube.com/playlist?list=Test_123-45", "javascript://youtu.be/Test_123-45"] {
+            XCTAssertNil(ChatYouTubeVideo(url), url)
+        }
+    }
+
+    func testOnlyMatchingDedicatedWidgetIsRemovedFromAssistantDisplay() throws {
+        let link = "视频：[演示](https://youtu.be/Test_123-45)"
+        let widget = """
+        ```show-widget
+        {"title":"演示","renderer":"html","widget_code":"<div><iframe width='100%' src='https://www.youtube.com/embed/Test_123-45'></iframe></div>"}
+        ```
+        """
+        let text = link + "\n\n" + widget + "\n\n结尾"
+        let message = UIMessage.companion.assistant(prompt: text)
+        let displayed = try XCTUnwrap(IOSSubAgentOutputProjection.displayTexts(in: message)[0])
+        XCTAssertFalse(displayed.contains("show-widget"))
+        XCTAssertTrue(displayed.contains(link))
+        XCTAssertTrue(displayed.contains("结尾"))
+        XCTAssertTrue(message.toText().contains("show-widget"))
+        let mixed = displayed + "\n\nhttps://youtube.com/shorts/Test_123-45"
+        XCTAssertEqual(parse(mixed).segments.filter { if case .video = $0.kind { true } else { false } }.count, 1)
+        for example in [widget, "`https://youtu.be/Test_123-45`\n\n" + widget,
+                        text.replacingOccurrences(of: "embed/Test", with: "embed/Next"),
+                        text.replacingOccurrences(of: "show-widget", with: "json"),
+                        text.replacingOccurrences(of: "</div>", with: "保留说明</div>"),
+                        link + "\n\n````markdown\n" + widget + "\n````"] {
+            XCTAssertEqual(ChatLegacyYouTubeWidget.removingDuplicates(from: example), example)
+        }
+    }
+
+    func testHistoricalYouTubeDocumentKeepsTextAndOnePlayerAcrossBubbleSplit() throws {
+        let link = "着陆过程：[毅力号](https://youtu.be/Test_123-45)"
+        let body = "这是测试实录。\n\n<amber-split/>\n\n" + link
+        let frame = "<iframe src='https://www.youtube.com/embed/Test_123-45' allowfullscreen></iframe>"
+        let html = "<!doctype html><html><head><meta charset='utf-8'><style>body{margin:0}</style></head><body><div>\(frame)</div></body></html>"
+        for payload in [#""widget_code":"\#(html)""#, #""html":"\#(html)""#, #""spec":{"html":"\#(html)"}"#] {
+            let text = body + "\n\n```show-widget\n" + #"{"title":"毅力号","renderer":"html",\#(payload)}"# + "\n```"
+            let message = UIMessage.companion.assistant(prompt: text)
+            let display = try XCTUnwrap(IOSSubAgentOutputProjection.displayTexts(in: message)[0])
+            let bubbles = splitExplicitAssistantBubbles(text: display)
+            XCTAssertEqual(bubbles, ["这是测试实录。", link])
+            let cards = bubbles.flatMap { parse($0).segments }.compactMap { segment -> ChatVideoDescriptor? in
+                if case .video(let video) = segment.kind { return video }
+                return nil
+            }
+            XCTAssertEqual(cards.map(\.url), ["https://youtu.be/Test_123-45"])
+            for extra in ["<script>void 0</script>", frame, "说明文字"] {
+                let other = text.replacingOccurrences(of: "</body>", with: extra + "</body>")
+                XCTAssertEqual(ChatLegacyYouTubeWidget.removingDuplicates(from: other), other)
+            }
+        }
+    }
+
+    func testAudioURLsUseAttachmentCardsAndCodeRemainsCode() throws {
+        let url = "https://example.org/sample.M4A?token=demo"
+        for source in ["[讲解](\(url))", "请听：\(url)。", "<\(url)>"] {
+            let plan = parse(source)
+            guard case .audio(let audio) = plan.segments.last?.kind else { return XCTFail(source) }
+            XCTAssertNil(audio.voice)
+            XCTAssertEqual(audio.url, url)
+        }
+        for source in ["`https://youtu.be/Test_123-45`", "```html\nhttps://youtu.be/Test_123-45\n```",
+                       "`[讲解](\(url))`", "[附件](file:///local.mp3)", "[网页](https://example.org?name=a.mp3)"] {
+            XCTAssertTrue(parse(source).segments.isEmpty, source)
+        }
+        let clip = VoiceClip(url: URL(fileURLWithPath: "/voice.mp3"), seconds: 4, transcript: "语音")
+        XCTAssertEqual(ChatAudioDescriptor(part: try clip.part(), id: "voice").voice, clip)
+    }
+
+    func testAudioAttachmentPreservesSourceDetails() throws {
+        let data = """
+        [{"type":"audio","url":"https://example.org/raw.mp3","fileName":"raw.mp3","mime":"audio/mpeg",
+          "metadata":{"app.amber.media.title":"通话原声","app.amber.media.artist":"NASA","app.amber.media.posterURL":"https://example.org/cover.jpg"}}]
+        """
+        let part = try XCTUnwrap(IosToolOutputJsonBridge.shared.decode(json: data).first as? UIMessagePart.Audio)
+        let descriptor = ChatAudioDescriptor(part: part, id: "test")
+        XCTAssertEqual(descriptor.title, "通话原声")
+        XCTAssertEqual(descriptor.author, "NASA")
+        XCTAssertEqual(descriptor.coverURL, "https://example.org/cover.jpg")
+        XCTAssertNil(descriptor.voice)
+    }
+
+    @MainActor
+    func testYouTubeSurroundReservesFullPlayerOrShowsLinkOnly() {
+        let video = ChatVideoDescriptor(id: "landing", url: "https://youtu.be/GUqsH5y1j1M", title: "着陆过程")
+        let host = UIHostingController(rootView: ChatVideoCard(video: video))
+        host.safeAreaRegions = []
+        func measure(_ width: CGFloat) -> CGSize {
+            host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+        }
+        let narrow = measure(205)
+        XCTAssertLessThanOrEqual(narrow.width, 205)
+        XCTAssertGreaterThan(narrow.height, 0)
+        XCTAssertLessThan(narrow.height, 200)
+        let regular = measure(320)
+        XCTAssertLessThanOrEqual(regular.width, 320)
+        XCTAssertGreaterThanOrEqual(regular.height, 216)
     }
 }

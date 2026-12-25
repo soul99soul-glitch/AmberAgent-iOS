@@ -130,7 +130,7 @@ struct NativeTimelineMessageBubble: View, @MainActor Equatable {
             // Result cards can resize from expansion, native task controls or loaded attachments.
             tracksRowInvalidation: model.row.crossDeviceCard?.kind != .result,
             layoutSignature: rowLayoutSignature,
-            liveTailModel: model.row.isLast ? model.liveTailModel : nil
+            isLastMessage: model.row.isLast
         ) {
             ChatMessageHostedBubble(
                 model: model,

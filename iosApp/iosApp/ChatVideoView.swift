@@ -1,4 +1,5 @@
 import AVKit
+import WebKit
 import Observation
 import SwiftUI
 @preconcurrency import Shared
@@ -63,6 +64,14 @@ struct ChatVideoCard: View {
     @State private var selected: ChatVideoDescriptor?
 
     var body: some View {
+        if let youtube = ChatYouTubeVideo(video.url) {
+            ChatYouTubeCard(video: youtube, title: video.title).id(youtube.original)
+        } else {
+            fileVideo
+        }
+    }
+
+    private var fileVideo: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { selected = video } label: {
                 ZStack {
@@ -418,9 +427,31 @@ struct ChatAudioDescriptor: Equatable, Identifiable, Sendable {
     let durationSeconds: Double?
 
     let voice: VoiceClip?
+    let title: String?
+    let author: String?
+    let coverURL: String?
+
+    init(id: String, url: URL, label: String) {
+        self.id = id
+        self.url = url.absoluteString
+        fileName = url.lastPathComponent
+        mimeType = ""
+        fileSizeBytes = nil
+        durationSeconds = nil
+        voice = nil
+        title = label.isEmpty ? nil : label
+        author = nil
+        coverURL = nil
+    }
 
     init(part: UIMessagePart.Audio, id: String) {
         voice = VoiceClip(part)
+        func value(_ key: String) -> String? {
+            IosToolOutputJsonBridge.shared.metadataString(part: part, key: "app.amber.media.\(key)")?.nilIfBlank
+        }
+        title = value("title")
+        author = value("artist") ?? value("author")
+        coverURL = value("coverURL") ?? value("posterURL") ?? value("artworkURL")
         self.id = id
         self.url = part.url
         let displayName = part.displayFileName()
@@ -468,6 +499,7 @@ final class ChatAudioPlayback {
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
     private var loadedURL: URL?
     private var audioOwner: String?
 
@@ -478,7 +510,9 @@ final class ChatAudioPlayback {
         }
         failure = nil
         if loadedURL != url || player == nil {
+            let start = loadedURL == nil ? currentTime : 0
             stop()
+            totalDuration = 0
             loadedURL = url
             if let fallbackDuration, fallbackDuration.isFinite, fallbackDuration > 0 {
                 totalDuration = fallbackDuration
@@ -496,6 +530,15 @@ final class ChatAudioPlayback {
             let item = AVPlayerItem(url: url)
             let newPlayer = AVPlayer(playerItem: item)
             player = newPlayer
+            statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                guard item.status == .failed else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.audioOwner == owner else { return }
+                    self.stop()
+                    self.failure = "播放失败，点按重试"
+                }
+            }
+            if start > 0 { seek(to: start) }
 
             let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
             timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
@@ -533,12 +576,19 @@ final class ChatAudioPlayback {
         isPlaying = true
     }
 
+    func seek(to seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        currentTime = seconds
+        player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+    }
+
     func pause() {
         player?.pause()
         isPlaying = false
     }
 
     func stop(keepSession: Bool = false) {
+        statusObservation = nil
         isPlaying = false
         currentTime = 0
         if let obs = timeObserver, let player {
@@ -570,92 +620,141 @@ final class ChatAudioPlayback {
     }
 }
 
+struct ChatAudioMetadata {
+    var title: String?
+    var author: String?
+    var artwork: UIImage?
+    var duration: Double?
+
+    static func load(url: URL, audio: ChatAudioDescriptor) async -> Self {
+        let asset = AVURLAsset(url: url)
+        var result = Self(title: audio.title, author: audio.author)
+        if let items = try? await asset.load(.commonMetadata) {
+            for item in items {
+                guard !Task.isCancelled else { return result }
+                switch item.commonKey {
+                case .commonKeyTitle:
+                    if let text = try? await item.load(.stringValue), !text.isEmpty { result.title = text }
+                case .commonKeyArtist, .commonKeyAuthor:
+                    if let text = try? await item.load(.stringValue), !text.isEmpty { result.author = text }
+                case .commonKeyArtwork:
+                    if let data = try? await item.load(.dataValue) {
+                        result.artwork = try? ChatMediaImageLoader.decode(data: data, pixelLimit: 256)
+                    }
+                default: break
+                }
+            }
+        }
+        if let seconds = try? await asset.load(.duration).seconds, seconds.isFinite, seconds > 0 {
+            result.duration = seconds
+        }
+        if !Task.isCancelled, result.artwork == nil, let cover = audio.coverURL,
+           ChatMarkdownMediaParser.validImageURL(cover) {
+            result.artwork = try? await ChatMediaImageLoader.shared.image(urlString: cover, pixelLimit: 256)
+        }
+        return result
+    }
+}
+
 struct ChatAudioAttachmentCard: View {
     let audio: ChatAudioDescriptor
-    @State private var playback = ChatAudioPlayback()
-
-    private var effectiveDuration: Double {
-        if playback.totalDuration > 0 { return playback.totalDuration }
-        return audio.durationSeconds ?? 0
-    }
-
-    private var progressRatio: Double {
-        guard effectiveDuration > 0 else { return 0 }
-        return min(max(playback.currentTime / effectiveDuration, 0), 1)
-    }
 
     var body: some View {
         if let clip = audio.voice {
             VoiceMessageBar(clip: clip).id(clip.url)
         } else {
-            attachment
+            ChatAudioPlayerCard(audio: audio).id(audio.url)
         }
     }
+}
 
-    private var attachment: some View {
-        let playableURL = audio.playbackURL
-        return HStack(spacing: 12) {
-            Button {
-                if let playableURL {
-                    playback.toggle(url: playableURL, fallbackDuration: audio.durationSeconds)
-                }
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(playableURL == nil ? AmberTheme.surface2 : AmberTheme.accent)
-                        .frame(width: 36, height: 36)
-                    Image(systemName: playableURL == nil ? "waveform.slash" : (playback.isPlaying ? "pause.fill" : "play.fill"))
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(playableURL == nil ? AmberTheme.muted : .white)
+private struct ChatAudioPlayerCard: View {
+    let audio: ChatAudioDescriptor
+    @State private var playback = ChatAudioPlayback()
+    @State private var metadata = ChatAudioMetadata()
+    @State private var playableURL: URL?
+    @State private var unavailable = false
+    @State private var scrubbing: Double?
+    @State private var nearViewport = false
+
+    private var duration: Double {
+        let value = playback.totalDuration > 0 ? playback.totalDuration : metadata.duration ?? audio.durationSeconds ?? 0
+        return value.isFinite && value > 0 ? value : 0
+    }
+
+    var body: some View {
+        let title = metadata.title ?? audio.title ?? audio.fileName
+        HStack(spacing: 12) {
+            ZStack {
+                if let artwork = metadata.artwork {
+                    Image(uiImage: artwork).resizable().scaledToFill()
+                } else {
+                    AmberTheme.accent.opacity(0.10)
+                    Image(systemName: "waveform").font(.title).foregroundStyle(AmberTheme.accent)
                 }
             }
-            .buttonStyle(.plain)
-            .disabled(playableURL == nil)
-            .accessibilityLabel(playback.isPlaying ? "暂停音频 \(audio.fileName)" : "播放音频 \(audio.fileName)")
+            .frame(width: 76, height: 76)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text(playableURL == nil ? "音频文件已不可用" : audio.fileName)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(playableURL == nil ? AmberTheme.muted : AmberTheme.foreground)
-                    .lineLimit(1)
-
-                if playableURL != nil {
-                    ProgressView(value: progressRatio)
-                        .tint(AmberTheme.accent)
-                }
-
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 6) {
-                    if playableURL != nil {
-                        let timeText = effectiveDuration > 0
-                            ? "\(ChatAudioDescriptor.formatTime(playback.currentTime)) / \(ChatAudioDescriptor.formatTime(effectiveDuration))"
-                            : ChatAudioDescriptor.formatTime(playback.currentTime)
-                        Text(timeText)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(AmberTheme.muted)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(unavailable ? "音频文件已不可用" : title)
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(AmberTheme.foreground)
+                        Text(playback.failure ?? metadata.author ?? audio.author ?? audio.sizeLabel ?? "音频")
+                            .font(.caption).foregroundStyle(AmberTheme.muted)
                     }
-                    if let size = audio.sizeLabel {
-                        Text(size)
-                            .font(.caption2)
-                            .foregroundStyle(AmberTheme.muted)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        if let playableURL {
+                            playback.toggle(url: playableURL, fallbackDuration: duration)
+                        }
+                    } label: {
+                        Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 34)).frame(width: 44, height: 44)
                     }
-                    if let failure = playback.failure {
-                        Text(failure)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                            .lineLimit(1)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(AmberTheme.accent)
+                    .disabled(playableURL == nil)
+                    .accessibilityLabel(playback.isPlaying ? "暂停音频 \(title)" : "播放音频 \(title)")
+                }
+                Slider(value: Binding(
+                    get: { min(scrubbing ?? playback.currentTime, duration) },
+                    set: { scrubbing = $0 }
+                ), in: 0...(duration > 0 ? duration : 1)) { editing in
+                    if !editing, let target = scrubbing {
+                        playback.seek(to: target)
+                        scrubbing = nil
                     }
                 }
+                .disabled(playableURL == nil || duration == 0)
+                .tint(AmberTheme.accent)
+                .accessibilityLabel("播放进度")
+                HStack {
+                    Text(ChatAudioDescriptor.formatTime(scrubbing ?? playback.currentTime))
+                    Spacer()
+                    Text(duration > 0 ? ChatAudioDescriptor.formatTime(duration) : "–:––")
+                }
+                .font(.caption2.monospacedDigit()).foregroundStyle(AmberTheme.muted)
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 280, alignment: .leading)
-        .background(AmberTheme.surface2.opacity(0.9), in: RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
-                .strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5)
-        )
+        .padding(12)
+        .background(AmberTheme.surface2.opacity(0.9), in: RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge))
+        .overlay(RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge).strokeBorder(AmberTheme.borderSoft, lineWidth: 0.5))
+        .onGeometryChange(for: Bool.self) { proxy in
+            ChatMediaViewport.position(size: proxy.size,
+                                       vertical: proxy.bounds(of: .scrollView(axis: .vertical)),
+                                       horizontal: proxy.bounds(of: .scrollView(axis: .horizontal))) == .loading
+        } action: { nearViewport = $0 }
+        .task(id: nearViewport) {
+            guard nearViewport, metadata.artwork == nil, metadata.duration == nil else { return }
+            guard let url = audio.playbackURL else { unavailable = true; return }
+            playableURL = url
+            let loaded = await ChatAudioMetadata.load(url: url, audio: audio)
+            if !Task.isCancelled { metadata = loaded }
+        }
         .onDisappear { playback.stop() }
     }
 }
@@ -954,6 +1053,166 @@ struct VoiceMessageBar: View {
         player.toggle(url: url, fallbackDuration: Double(clip.seconds))
         if player.isPlaying {
             VoicePlaybackPreemptionMonitor.shared.armIfPlaying(player)
+        }
+    }
+}
+
+/// Only the validated ID (never the supplied HTML or arbitrary query parameters)
+/// is forwarded to the official player. Keep the original URL for the external link.
+struct ChatYouTubeVideo: Equatable, Sendable {
+    let id: String
+    let original: URL
+    let start: Int?
+
+    init?(_ raw: String) {
+        guard let url = ChatMediaURL.external(raw), url.user == nil, url.password == nil,
+              url.port == nil, let host = url.host?.lowercased(),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let path = components.percentEncodedPath.split(separator: "/")
+        let query = components.queryItems ?? []
+        let candidate: String
+        switch host {
+        case "youtu.be", "www.youtu.be":
+            guard path.count == 1 else { return nil }
+            candidate = String(path[0])
+        case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+             "youtube-nocookie.com", "www.youtube-nocookie.com":
+            if path == ["watch"], let value = query.first(where: { $0.name == "v" })?.value {
+                candidate = value
+            } else if path.count == 2, ["shorts", "embed", "live"].contains(path[0]) {
+                candidate = String(path[1])
+            } else { return nil }
+        default: return nil
+        }
+        guard candidate.utf8.count == 11, candidate.allSatisfy({
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
+        }) else { return nil }
+        id = candidate
+        original = url
+        let seconds = query.first { $0.name == "start" || $0.name == "t" }?.value
+        start = seconds.flatMap { Int($0.hasSuffix("s") ? String($0.dropLast()) : $0) }.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    func request(bundleID: String?) -> URLRequest? {
+        guard let bundleID, !bundleID.isEmpty else { return nil }
+        let offset = start.map { "&start=\($0)" } ?? ""
+        guard let url = URL(string: "https://www.youtube.com/embed/\(id)?playsinline=1\(offset)") else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("https://\(bundleID.lowercased())", forHTTPHeaderField: "Referer")
+        return request
+    }
+}
+
+/// Leave failed/forbidden embeds in YouTube's own UI, with a persistent escape link.
+/// At narrow widths only the link fits the 200 x 200 minimum viewport requirement.
+private struct ChatYouTubeCard: View {
+    let video: ChatYouTubeVideo
+    let title: String
+    @State private var loadFailed = false
+    @State private var visible = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let request = video.request(bundleID: Bundle.main.bundleIdentifier) {
+                ViewThatFits(in: .horizontal) {
+                    Color.clear
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .frame(minWidth: 200, maxWidth: .infinity, minHeight: 200)
+                        .overlay {
+                            if loadFailed {
+                                Button("加载失败，点按重试") { loadFailed = false }
+                                    .font(.subheadline).foregroundStyle(AmberTheme.muted)
+                            } else if visible {
+                                ChatYouTubePlayer(request: request, original: video.original, loadFailed: $loadFailed)
+                            }
+                        }
+                        // Keep the entire official player inside the rounded surround.
+                        .padding(max(8, ceil(AmberTheme.radiusXLarge / 3)))
+                        .background(
+                            loadFailed ? AmberTheme.surface2 : Color.black,
+                            in: RoundedRectangle(cornerRadius: AmberTheme.radiusXLarge, style: .continuous)
+                        )
+                        .onGeometryChange(for: Bool.self) { proxy in
+                            guard let bounds = proxy.bounds(of: .scrollView(axis: .vertical)) else { return true }
+                            return bounds.intersects(CGRect(origin: .zero, size: proxy.size))
+                        } action: { visible = $0 }
+                    Color.clear.frame(width: 0, height: 0)
+                }
+            }
+            Link(destination: video.original) {
+                Label("在 YouTube 打开", systemImage: "arrow.up.right")
+                    .accessibilityLabel("在 YouTube 打开\(title)")
+                    .font(.caption).lineLimit(2)
+            }
+            .foregroundStyle(AmberTheme.accent)
+        }
+    }
+}
+
+private struct ChatYouTubePlayer: UIViewRepresentable {
+    let request: URLRequest
+    let original: URL
+    @Environment(\.openURL) private var openURL
+    @Binding var loadFailed: Bool
+
+    func makeUIView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.scrollView.isScrollEnabled = false
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.load(request)
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        view.stopLoading()
+        view.pauseAllMediaPlayback()
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(loadFailed: $loadFailed) { openURL(original) }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        let loadFailed: Binding<Bool>
+        let openOriginal: @MainActor () -> Void
+
+        init(loadFailed: Binding<Bool>, openOriginal: @escaping @MainActor () -> Void) {
+            self.loadFailed = loadFailed
+            self.openOriginal = openOriginal
+        }
+
+        // The official player requests a new window for sign-in. Hand the video,
+        // never the account URL or its parameters, to the same system route as the link.
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if action.sourceFrame.isMainFrame, webView.url?.host == "www.youtube.com",
+               let url = action.request.url, url.scheme == "https",
+               url.host == "accounts.google.com", url.path == "/ServiceLogin" {
+                openOriginal()
+            }
+            return nil
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            if action.targetFrame?.isMainFrame == false { return .allow }
+            guard let url = action.request.url, url.scheme == "https",
+                  url.host == "www.youtube.com", url.path.hasPrefix("/embed/") else { return .cancel }
+            return .allow
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if (error as? URLError)?.code != .cancelled { loadFailed.wrappedValue = true }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            if (error as? URLError)?.code != .cancelled { loadFailed.wrappedValue = true }
         }
     }
 }

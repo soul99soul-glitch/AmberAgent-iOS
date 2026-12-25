@@ -129,6 +129,7 @@ struct ChatTimelineChunkLayout: Layout {
     var orderedMessageIDs: [String]
     var tracksChunkInvalidation: Bool = true
     var layoutSignature: Int?
+    var containsLastMessage = false
 
     struct Proposal: Hashable {
         let widthKey: Int?
@@ -160,8 +161,8 @@ struct ChatTimelineChunkLayout: Layout {
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        // Without a supplied signature, only the child can tell us its height changed.
-        if tracksChunkInvalidation, layoutSignature != nil {
+        // A late reflow of the last bubble must also resize its enclosing chunk.
+        if tracksChunkInvalidation, layoutSignature != nil, !containsLastMessage {
             let token = ChatTimelineRowLayoutInvalidation.currentChunkToken(
                 orderedMessageIDs: orderedMessageIDs,
                 layoutSignature: layoutSignature
@@ -251,7 +252,7 @@ struct ChatTimelineRowLayout: Layout {
     var messageID: String = "all"
     var tracksRowInvalidation: Bool = false
     var layoutSignature: Int?
-    var liveTailModel: ChatLiveTailModel?
+    var isLastMessage = false
 
     struct Proposal: Hashable {
         let widthKey: Int?
@@ -283,7 +284,8 @@ struct ChatTimelineRowLayout: Layout {
     }
 
     func updateCache(_ cache: inout Cache, subviews: Subviews) {
-        if tracksRowInvalidation, layoutSignature != nil {
+        // The last bubble can finish laying out code or media after its message stops changing.
+        if tracksRowInvalidation, layoutSignature != nil, !isLastMessage {
             let token = ChatTimelineRowLayoutInvalidation.currentToken(
                 for: messageID,
                 layoutSignature: layoutSignature

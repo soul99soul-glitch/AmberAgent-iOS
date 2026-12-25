@@ -5,6 +5,7 @@ struct ChatMarkdownMediaSegment: Identifiable, Equatable, Sendable {
         case text(String)
         case images([ChatMediaItem])
         case video(ChatVideoDescriptor)
+        case audio(ChatAudioDescriptor)
     }
     let id: String
     var kind: Kind
@@ -19,10 +20,19 @@ struct ChatMarkdownMediaPlan: Equatable, Sendable {
 /// The Markdown AST owns syntax recognition. Byte ranges are always sliced as UTF8,
 /// including linked images whose complete outer link must leave the text together.
 enum ChatMarkdownMediaParser {
-    /// Byte-level fast gate before touching the Rust Markdown AST parser.
-    /// Images in CommonMark always begin with `![` (0x21 0x5B); promoted videos
-    /// always require `[` (0x5B), an `http://` or `https://` scheme (`://`), and
-    /// one of the supported video extensions (`.mp4`/`.mov`/`.m4v`/`.m3u8`).
+    private static let audioExtensions = ["mp3", "m4a", "wav", "aac", "flac", "aiff", "caf"]
+    private static let videoExtensions = ["mp4", "mov", "m4v", "m3u8"]
+    private static let mediaSuffixes = (audioExtensions + videoExtensions).map { Array($0.utf8) }
+    private static let plainURL = try! NSRegularExpression(pattern: #"(?i)https?://[^\s<>"\x27，。！？；、（）【】]+"#)
+    private static let trailingPunctuation = CharacterSet(charactersIn: ".,!?:;)]}")
+
+    static func requestsMedia(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return ["youtube", "youtu.be", "播放器", "视频", "音频", "图片", "video", "audio"].contains(where: lower.contains)
+            || mayContainMediaSyntax(text)
+    }
+
+    /// Fast gate only. The AST below excludes code, HTML and image destinations.
     static func mayContainMediaSyntax(_ source: String) -> Bool {
         if let fast = source.utf8.withContiguousStorageIfAvailable({ buffer in
             scanMediaSyntaxBytes(buffer)
@@ -39,43 +49,20 @@ enum ChatMarkdownMediaParser {
     private static func scanMediaSyntaxBytes(_ buffer: UnsafeBufferPointer<UInt8>) -> Bool {
         let count = buffer.count
         guard count >= 4 else { return false }
-        var hasBracket = false
-        var hasSchemeSep = false
-        var hasVideoExt = false
-        var prev: UInt8 = 0
-        var i = 0
-        while i < count {
-            let b = buffer[i]
-            if b == 0x5B { // '['
-                if prev == 0x21 { // '!'
-                    return true
+        var hasURL = false
+        for i in 1..<count {
+            let byte = buffer[i]
+            if byte == 0x5B && buffer[i - 1] == 0x21 { return true } // ![
+            if byte == 0x2F && buffer[i - 1] == 0x2F { hasURL = true }
+            guard hasURL, i + 3 < count else { continue }
+            if byte == 0x2E { // .extension
+                for suffix in mediaSuffixes where i + suffix.count < count {
+                    if suffix.indices.allSatisfy({ (buffer[i + 1 + $0] | 0x20) == suffix[$0] }) { return true }
                 }
-                hasBracket = true
-            } else if b == 0x3A && !hasSchemeSep { // ':'
-                if i + 2 < count && buffer[i + 1] == 0x2F && buffer[i + 2] == 0x2F {
-                    hasSchemeSep = true
-                }
-            } else if b == 0x2E && !hasVideoExt { // '.'
-                if i + 3 < count {
-                    let c1 = buffer[i + 1] | 0x20
-                    if c1 == 0x6D { // 'm'
-                        let c2 = buffer[i + 2] | 0x20
-                        let c3 = buffer[i + 3]
-                        if (c2 == 0x70 && c3 == 0x34) // mp4
-                            || (c2 == 0x6F && (c3 | 0x20) == 0x76) // mov
-                            || (c2 == 0x34 && (c3 | 0x20) == 0x76) { // m4v
-                            hasVideoExt = true
-                        } else if c2 == 0x33 && (c3 | 0x20) == 0x75 && i + 4 < count && buffer[i + 4] == 0x38 { // m3u8
-                            hasVideoExt = true
-                        }
-                    }
-                }
-            }
-            if hasBracket && hasSchemeSep && hasVideoExt {
+            } else if (byte | 0x20) == 0x79, (buffer[i + 1] | 0x20) == 0x6F,
+                      (buffer[i + 2] | 0x20) == 0x75, (buffer[i + 3] | 0x20) == 0x74 { // yout
                 return true
             }
-            prev = b
-            i += 1
         }
         return false
     }
@@ -219,6 +206,37 @@ enum ChatMarkdownMediaParser {
             }
             return node.children.contains(where: requiresIntactParagraph)
         }
+        // Keep the enclosing paragraph/list intact. Link labels and surrounding prose
+        // remain selectable, and the card follows the complete block.
+        var promoted = Set<String>()
+        func linkedMedia(_ node: PackedAstNode) -> [ChatMarkdownMediaSegment] {
+            func item(_ raw: String, label: String, offset: Int) -> ChatMarkdownMediaSegment? {
+                let id = "markdown:media:\(offset)"
+                if let video = ChatYouTubeVideo(raw) {
+                    guard promoted.insert(video.id).inserted else { return nil }
+                    return .init(id: id, kind: .video(.init(id: id, url: raw, title: label.isEmpty ? "视频" : label)))
+                }
+                guard let url = ChatMediaURL.external(raw), url.user == nil, url.password == nil,
+                      audioExtensions.contains(url.pathExtension.lowercased()), promoted.insert(raw).inserted else { return nil }
+                return .init(id: id, kind: .audio(.init(id: id, url: url, label: label)))
+            }
+            switch node.type {
+            case .codeBlock, .inlineCode, .htmlBlock, .inlineHtml, .image, .mathBlock, .mathInline: return []
+            case .link:
+                guard let raw = node.linkHref() else { return [] }
+                let label = title(node)
+                return [item(raw, label: label == raw ? "" : label, offset: node.startOffset)].compactMap { $0 }
+            case .text:
+                let text = slice(node.startOffset..<node.endOffset)
+                guard text.contains("://") else { return [] }
+                return plainURL.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+                    guard let range = Range(match.range, in: text) else { return nil }
+                    let raw = text[range].trimmingCharacters(in: trailingPunctuation)
+                    return item(raw, label: "", offset: node.startOffset + text[..<range.lowerBound].utf8.count)
+                }
+            default: return node.children.flatMap(linkedMedia)
+            }
+        }
         for (blockIndex, block) in resolved.children.enumerated() where block.endOffset <= completedUTF8Count {
             // Keep containers and inline formatting across media intact. Native
             // media follows that complete block; ordinary paragraphs split inline.
@@ -238,6 +256,11 @@ enum ChatMarkdownMediaParser {
                     result.segments.append(contentsOf: media)
                 }
             }
+            let links = linkedMedia(block)
+            if !links.isEmpty {
+                appendText(until: block.endOffset)
+                result.segments.append(contentsOf: links)
+            }
         }
         result.consumedUTF8Count = cursor
         return result
@@ -252,7 +275,7 @@ enum ChatMarkdownMediaParser {
     static func isVideoURL(_ raw: String) -> Bool {
         guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"), url.host != nil else { return false }
-        return ["mp4", "mov", "m4v", "m3u8"].contains(url.pathExtension.lowercased())
+        return videoExtensions.contains(url.pathExtension.lowercased())
     }
 }
 
@@ -267,8 +290,8 @@ struct ChatMarkdownMediaScan {
     private var lineContainsOnlyWhitespace = true
     private var previousWasBang = false
     private var hasImageCandidate = false
-    private var hasBracket = false
-    private var hasColon = false
+    private var previousWasSlash = false
+    private var hasURL = false
     private(set) var hasCandidate = false
     private(set) var completedUTF8Count = 0
     private(set) var totalScannedUTF8Count = 0
@@ -284,7 +307,7 @@ struct ChatMarkdownMediaScan {
             checkpointUTF16.removeAll(keepingCapacity: true)
             previousWasNewline = false; lineContainsOnlyWhitespace = true
             previousWasBang = false; hasImageCandidate = false
-            hasBracket = false; hasColon = false
+            previousWasSlash = false; hasURL = false
             hasCandidate = false; completedUTF8Count = 0
         }
         let oldCompleted = completedUTF8Count
@@ -294,11 +317,11 @@ struct ChatMarkdownMediaScan {
                 processedUTF8Count += 1
                 totalScannedUTF8Count += 1
                 if byte == UInt8(ascii: "[") {
-                    hasBracket = true
                     if previousWasBang { hasImageCandidate = true }
-                } else if byte == UInt8(ascii: ":") {
-                    hasColon = true
+                } else if byte == 0x2F && previousWasSlash {
+                    hasURL = true
                 }
+                previousWasSlash = byte == 0x2F
                 previousWasBang = (byte == UInt8(ascii: "!"))
                 if byte == 10 {
                     if previousWasNewline && lineContainsOnlyWhitespace { completedUTF8Count = processedUTF8Count }
@@ -309,7 +332,7 @@ struct ChatMarkdownMediaScan {
                     lineContainsOnlyWhitespace = false
                 }
             }
-            hasCandidate = hasImageCandidate || (hasBracket && hasColon)
+            hasCandidate = hasImageCandidate || hasURL
             processedUTF16Count = utf16Count
             let length = min(utf16Count, Self.checkpointLength)
             checkpointUTF16 = Self.codeUnits(
@@ -406,6 +429,7 @@ struct ChatMarkdownMediaContent<TextContent: View>: View {
                 case .text(let content): renderText(withReferences(content), segment.id)
                 case .images(let items): ChatMediaGallery(items: items)
                 case .video(let video): ChatVideoCard(video: video)
+                case .audio(let audio): ChatAudioAttachmentCard(audio: audio)
                 }
             }
         }
@@ -432,5 +456,68 @@ struct ChatMarkdownMediaContent<TextContent: View>: View {
     private func withReferences(_ content: String) -> String {
         guard controller.plan.consumedUTF8Count > 0, !controller.plan.referenceContext.isEmpty else { return content }
         return content + "\n\n" + controller.plan.referenceContext
+    }
+}
+
+/// Normalize only completed top-level show-widget duplicates in the display snapshot.
+/// Require a real link outside the fence, and never load or interpolate the model's HTML.
+enum ChatLegacyYouTubeWidget {
+    private static let iframe = try! NSRegularExpression(
+        pattern: #"(?i)<iframe\b[^<>]*?\ssrc\s*=\s*(['"])(https?://[^\s'"<>]+)\1[^<>]*>\s*</iframe\s*>"#
+    )
+
+    static func removingDuplicates(from text: String) -> String {
+        guard text.utf8.contains(0x60) || text.utf8.contains(0x7E),
+              text.contains("show-widget"), text.localizedCaseInsensitiveContains("youtu") else { return text }
+        let plan = ChatMarkdownMediaParser.parse(text, completedUTF8Count: text.utf8.count)
+        let videos = Set(plan.segments.compactMap { segment -> String? in
+            guard case .video(let descriptor) = segment.kind else { return nil }
+            return ChatYouTubeVideo(descriptor.url)?.id
+        })
+        guard !videos.isEmpty else { return text }
+        let ast = AmberMarkdownAstCache.shared.result(for: text)
+        guard !ast.failed else { return text }
+        let bytes = ast.source.utf8
+        var result = ast.source
+        for node in ast.children.reversed() where node.type == .codeBlock {
+            let start = bytes.index(bytes.startIndex, offsetBy: node.startOffset)
+            let end = bytes.index(bytes.startIndex, offsetBy: node.endOffset)
+            let lines = ast.source[start..<end].split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            guard let first = lines.first, let opening = GenUISegmentedFenceFilter.parseOpeningFence(first),
+                  opening.genUITag == .showWidget, let close = lines.lastIndex(where: { !$0.isEmpty }), close > 1,
+                  GenUISegmentedFenceFilter.isClosingFence(lines[close], marker: opening.marker, minLength: opening.runLength),
+                  let object = jsonObject(lines[1..<close].joined(separator: "\n")),
+                  let html = playerMarkup(in: object),
+                  let id = embeddedID(in: html), videos.contains(id) else { continue }
+            result.removeSubrange(start..<end)
+        }
+        return result
+    }
+
+    private static func playerMarkup(in object: [String: Any]) -> String? {
+        let renderer = object.string("renderer")?.lowercased() ?? "html"
+        guard renderer == "html" || IOSGuizangHtmlDeckValidator.isRenderer(renderer),
+              object["actions"] == nil || (object["actions"] as? [Any])?.isEmpty == true else { return nil }
+        // Same HTML locations as IOSGenerativeWidgetParser. Never discard a second payload.
+        let spec = object["spec"] as? [String: Any]
+        let candidates = [spec?.string("html"), object.string("html"), object.string("widget_code")]
+            .compactMap { $0?.nilIfBlank }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    private static func embeddedID(in markup: String) -> String? {
+        // Compare inert text only. Ignore document metadata and CSS before looking for
+        // the iframe so a URL mentioned only in a title or stylesheet can't match.
+        let html = markup.replacing(pattern: #"<(style|title)\b[^<>]*>[^<]*</\1\s*>"#, with: "")
+        let matches = iframe.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        guard matches.count == 1, let match = matches.first, let src = Range(match.range(at: 2), in: html),
+              let video = ChatYouTubeVideo(String(html[src])), video.original.path == "/embed/\(video.id)",
+              let frame = Range(match.range, in: html) else { return nil }
+        let rest = html.replacingCharacters(in: frame, with: "")
+        let remainder = rest.replacing(
+            pattern: #"<!doctype\s+html\s*>|<meta\s[^<>]*>|</?(?:div|section|html|head|body)(?:\s[^<>]*)?>"#,
+            with: ""
+        )
+        return remainder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? video.id : nil
     }
 }

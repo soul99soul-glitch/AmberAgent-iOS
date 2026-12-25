@@ -463,6 +463,25 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         XCTAssertFalse(viewModel.messages.contains { $0.toText().contains("【聊天图片与视频展示】") })
     }
 
+    func testMediaGuidanceFollowsLatestUserRequestWithoutSearchTools() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let builder = ChatRuntimeContextBuilder(
+            sharedSettings: IOSSharedSettingsStore(userDefaults: isolatedDefaults()),
+            mcpTools: [], miniAppRepository: IOSMiniAppRepository(baseDirectory: directory),
+            miniAppRuntimeEnabled: false, promptRendererVersion: .v2
+        )
+        for request in ["YouTube 可以放在这里吗？", "https://youtu.be/Test_123-45", "播放 https://example.org/clip.mp3"] {
+            let user = UIMessage.companion.user(prompt: request)
+            let upload = builder.injectingRuntimeContext(into: [user])
+            XCTAssertTrue(upload.contains { $0.role == .system && $0.toText().contains("YouTube 视频") })
+            let casual = [user, UIMessage.companion.assistant(prompt: "好"), UIMessage.companion.user(prompt: "早上好")]
+            XCTAssertFalse(builder.injectingRuntimeContext(into: casual).contains {
+                $0.role == .system && $0.toText().contains("【聊天图片与视频展示】")
+            })
+        }
+    }
+
     func testChatMediaGuidanceSurvivesSystemMessageCoalescingWithMiniAppsDisabled() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -479,7 +498,10 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         let text = try XCTUnwrap(systemMessages.first).toText()
         XCTAssertEqual(text.components(separatedBy: "【聊天图片与视频展示】").count - 1, 1)
         XCTAssertTrue(text.contains("原生支持远程 Markdown 图片"))
-        XCTAssertTrue(text.contains("视频网页链接只作普通链接"))
+        XCTAssertTrue(text.contains("其他视频网页链接只作普通链接"))
+        XCTAssertTrue(text.contains("YouTube 视频"))
+        XCTAssertTrue(text.contains("独立音频直链"))
+        XCTAssertTrue(text.contains("无需重复贴链接或生成 show-widget"))
         XCTAssertEqual(upload.last?.id, user.id)
     }
 

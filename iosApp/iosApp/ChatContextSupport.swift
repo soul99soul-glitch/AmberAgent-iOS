@@ -427,7 +427,7 @@ struct ChatRuntimeContextBuilder {
     【聊天图片与视频展示】
     当前 iOS 聊天原生支持远程 Markdown 图片。用户想看图片时，将搜索或工具实际返回的可用图片直链写成 ![图片说明](图片直链)，让图片直接展示；除非用户明确只要链接，不要只列图片网址。多图逐张使用该语法，并保留对应的 [来源](页面URL)。
     图片链接必须指向图片资源。Commons 的 File: 页面等来源网页只作来源链接，不要当作图片，也不要猜测或编造图片直链。只有网页链接时继续查找真实图片地址；仍无法获得时说明原因并给来源页。
-    普通聊天图片无需 allowRemoteImages 配置，也不必生成 Smart UI/HTML 画廊。可播放视频直链（mp4/mov/m4v/m3u8）可单独一段使用 [视频说明](视频直链) 展示播放卡片；视频网页链接只作普通链接。遵守用户明确要求的输出格式。
+    普通聊天图片无需 allowRemoteImages 配置，也不必生成 Smart UI/HTML 画廊。可播放视频直链（mp4/mov/m4v/m3u8）可单独一段使用 [视频说明](视频直链) 展示播放卡片。YouTube 视频（watch、短链、Shorts）和独立音频直链（mp3、m4a、wav 等）直接给真实的 [标题](链接)，聊天会内嵌播放器，无需重复贴链接或生成 show-widget、iframe、HTML。其他视频网页链接只作普通链接。受来源限制时可打开原链接，不保证能内嵌播放，不提取 YouTube 音轨。遵守用户明确要求的输出格式。
     """
 
     struct MiniAppTurnContext: Equatable {
@@ -744,11 +744,6 @@ struct ChatRuntimeContextBuilder {
         if let workspaceMessage = buildWorkspaceSectionMessageV2(allowsGlobalMemory: allowsGlobalMemory) {
             staticSystemSections.append(workspaceMessage)
         }
-        if includeChatMediaModule {
-            staticSystemSections.append(
-                PromptTranscript.shared.sectionMessage(name: "chatMedia", text: Self.mediaCapabilityPrompt)
-            )
-        }
         if includeShortcutAuthoringModule {
             staticSystemSections.append(
                 PromptTranscript.shared.sectionMessage(
@@ -797,6 +792,11 @@ struct ChatRuntimeContextBuilder {
 
         // Preserve any caller-supplied static system fragments (e.g. orchestrationContext, imageGen, crossDeviceRoundtrip).
         staticSystemSections.append(contentsOf: existingSystemMessages)
+        // Direct media requests need rendering guidance even without search/image tools. Keep the prefix stable.
+        let mediaQuery = includeChatMediaModule ? nil : conversationMessages.last(where: { $0.role == .user })
+        if includeChatMediaModule || mediaQuery.map({ ChatMarkdownMediaParser.requestsMedia(Self.realUserText(of: $0)) }) == true {
+            staticSystemSections.append(PromptTranscript.shared.sectionMessage(name: "chatMedia", text: Self.mediaCapabilityPrompt))
+        }
 
         // Layer 5: Dynamic per-turn envelope folded into latest real `user` message (leading text part).
         var dynamicSections: [String] = []

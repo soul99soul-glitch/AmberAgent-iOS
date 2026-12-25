@@ -438,7 +438,7 @@ enum IOSSubAgentOutputProjection {
                 let raw = text.text
                 texts[index] = ChatTaskCommentaryCoalescer.isOrdinaryWaitingText(raw)
                     ? ""
-                    : sanitizeAssistantDisplayTextIfEnvelope(raw)
+                    : ChatLegacyYouTubeWidget.removingDuplicates(from: sanitizeAssistantDisplayTextIfEnvelope(raw))
             } else if skipMetadataBridge {
                 let raw = text.text
                 texts[index] = isKnownSubAgentResultEnvelope(raw) ? (extractUserFacingResult(from: raw) ?? "") : raw

@@ -322,7 +322,8 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
             chunkID: chunk.id,
             orderedMessageIDs: trackedRowIDs,
             tracksChunkInvalidation: true,
-            layoutSignature: chunkLayoutSignature
+            layoutSignature: chunkLayoutSignature,
+            containsLastMessage: chunk.entries.contains(where: \.isLastMessage)
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(chunk.entries) { entry in
