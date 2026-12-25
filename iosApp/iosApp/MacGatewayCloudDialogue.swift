@@ -933,6 +933,7 @@ extension MacGatewayStore {
     }
 
     func routeStreamedScopedDialogueEvent(_ event: MacGatewayCloudDialogueEvent) {
+        RingReadout.shared.receive(event, on: self)
         var staleKeys: [ObjectIdentifier] = []
         for (key, box) in scopedDialogueHistories {
             guard let history = box.history else {
@@ -1058,6 +1059,7 @@ final class ScopedCloudDialogueHistory {
                         store.cloudDialogueEntranceEventIds.insert(event.id)
                     }
                     updated.append(MacGatewayStore.cloudDialogueDisplayEvent(event))
+                    RingReadout.shared.receive(event, on: store)
                     store.finishScopedDialogueTurn(event, conversationId: expected.conversationId)
                 }
             default: continue

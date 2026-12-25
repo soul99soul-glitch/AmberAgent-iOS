@@ -440,8 +440,10 @@ enum VoiceMessageTool {
     @MainActor private static var pending: [String: Task<VoiceClip, Error>] = [:]
 
     @MainActor static func resolve(_ text: String, store: IOSSharedSettingsStore?, eventID: String? = nil,
-                                   attachment: String? = nil) async throws -> VoiceClip {
-        let key = eventID ?? UUID().uuidString
+                                   attachment: String? = nil, gateway: MacGatewayStore = .shared) async throws -> VoiceClip {
+        let key = eventID.map { event in
+            gateway.connection.map { "\($0.gatewayId):\($0.deviceId):\(event)" } ?? event
+        } ?? UUID().uuidString
         if let task = pending[key] { return try await task.value }
         let task = Task {
             let root = eventID == nil ? URL.applicationSupportDirectory : URL.cachesDirectory
@@ -451,9 +453,9 @@ enum VoiceMessageTool {
             if eventID != nil, attachment == nil, let cached = try? await read(systemURL, text: text) { return cached }
             let bytes: Data
             if let attachment {
-                guard let client = MacGatewayStore.shared.client else { throw Failure.unavailable }
+                guard let client = gateway.client else { throw Failure.unavailable }
                 let item = try await client.getRelayItem(id: attachment)
-                guard MacGatewayStore.shared.client === client, item.id == attachment, let raw = item.dataBase64, let data = Data(base64Encoded: raw),
+                guard gateway.client === client, item.id == attachment, let raw = item.dataBase64, let data = Data(base64Encoded: raw),
                       data.count <= MacGatewayClient.relayMaxDecodedBytes else { throw Failure.unavailable }
                 bytes = data
             } else {

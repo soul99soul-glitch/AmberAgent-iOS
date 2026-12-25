@@ -1141,7 +1141,7 @@ final class IOSChatBackgroundGenerationCoordinator {
                 + PersonalTodoToolCatalog.declarations
                 + [LeaveNoteToolCatalog.declaration]
                 + IOSRelayToolCatalog.declarations
-                + [VoiceCallSession.toolDeclaration]
+                + [VoiceCallSession.toolDeclaration, MediaPlaybackTool.declaration]
                 + VoiceCallSession.activeCallToolDeclarations
             if !IOSMiniAppTools.names.isDisjoint(with: fullToolNames) {
                 rebuilt = rebuilt.map(IOSMiniAppTools.addTargetParameter)

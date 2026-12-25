@@ -1794,6 +1794,7 @@ extension MacGatewayStore {
 
     @discardableResult
     func writeBackCrossDeviceCall(_ receipt: CrossDeviceInboxCallReceipt, now: Int64) async -> Bool {
+        RingReadout.shared.relay(id: receipt.callId, status: receipt.status, result: receipt.result, on: self)
         guard receipt.status != "pending", let connection,
               let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[receipt.callId] else { return true }
         let client = self.client

@@ -153,6 +153,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         stop()
+        guard AppAudioFocus.shared.claim(self, pause: { [weak self] in self?.stop() }) else { return }
         acquireAudioKeepAliveIfNeeded(manage: true)
         isSpeaking = true
         lastError = nil
@@ -233,6 +234,10 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     ) {
         if activeStreamingConfig != nil || currentUtterance != nil {
             stop()
+        }
+        if manageAudioKeepAlive && !AppAudioFocus.shared.claim(self, pause: { [weak self] in self?.stop() }) {
+            onFinishedAll?()
+            return
         }
         // Reading applies speed at playback only, including audio synthesized ahead of time.
         var profile = profile
@@ -443,12 +448,12 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         guard !VoiceCallRuntimeRegistry.shared.hasActiveCall else { return }
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         playbackActivationCancellation = cancelled
-        VoiceAudioPipeline.enqueueAudioWork {
+        BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
             guard !cancelled.withLock({ $0 }) else { return }
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             if (try? session.setActive(true)) != nil { BackgroundAudioKeepAlive.recordMediaSessionActivation() }
-        }
+        }, {})
     }
 
     private func cancelPlaybackActivation() {
@@ -464,6 +469,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func releaseAudioKeepAlive() {
+        AppAudioFocus.shared.deactivate(self)
         guard let owner = currentAudioKeepAliveOwner else { return }
         currentAudioKeepAliveOwner = nil
         BackgroundAudioKeepAlive.shared.resume(for: owner)

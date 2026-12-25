@@ -786,6 +786,7 @@ extension IdeaRingTests {
                 guard url.path == "/v2/dialogue/messages" else { throw URLError(.unsupportedURL) }
                 let body = try JSONDecoder().decode(MacGatewayCloudDialogueInputRequest.self, from: XCTUnwrap(request.httpBody))
                 XCTAssertEqual(body.text, "后台消息")
+                XCTAssertEqual(body.turnContext, "单轮口播偏好")
                 let receipt = MacGatewayCloudDialogueReceipt(eventId: "ring", requestId: body.requestId,
                     topicId: "main", workItemIds: [], state: .received, replayed: false, conversationId: body.conversationId)
                 return (try JSONEncoder().encode(receipt), try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200,
@@ -800,7 +801,9 @@ extension IdeaRingTests {
         var accepted: Bool?
         let delivery = IdeaRingDelivery(gateway: gateway, defaults: defaults, modelProvider: { nil }, notify: { accepted = $0 })
         delivery.restoreHost()
-        delivery.submit("后台消息", autoSend: true, time: IdeaRingBackgroundTime(begin: { _, _ in .invalid }))
+        RingReadout.$submission.withValue(.init(id: UUID(), hint: "单轮口播偏好")) {
+            delivery.submit("后台消息", autoSend: true, time: IdeaRingBackgroundTime(begin: { _, _ in .invalid }))
+        }
         for _ in 0..<100 where accepted == nil { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(accepted, true)
         XCTAssertEqual(gateway.cloudDialogueSubmissions.first?.receipt?.eventId, "ring")
@@ -960,6 +963,9 @@ extension IdeaRingTests {
                 case "/v2/devices/mac/calls":
                     let args = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
                     XCTAssertEqual(args?["tool"] as? String, "mac_run_task")
+                    let arguments = try XCTUnwrap(args?["arguments"] as? [String: String])
+                    XCTAssertEqual(arguments["task"], "测试")
+                    XCTAssertEqual(arguments["turnContext"], "单轮口播偏好")
                     data = Data(#"{"callId":"ring-mac","status":"completed","result":{"output":"ok"}}"#.utf8)
                 default: throw URLError(.unsupportedURL)
                 }
@@ -975,7 +981,9 @@ extension IdeaRingTests {
         gateway.composerExecutionTarget = .local
         delivery.restoreHost()
         XCTAssertNil(gateway.onlineCloudMacDevice)
-        delivery.submit("测试", autoSend: true, time: IdeaRingBackgroundTime(begin: { _, _ in .invalid }))
+        RingReadout.$submission.withValue(.init(id: UUID(), hint: "单轮口播偏好")) {
+            delivery.submit("测试", autoSend: true, time: IdeaRingBackgroundTime(begin: { _, _ in .invalid }))
+        }
         for _ in 0..<100 where accepted == nil { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(accepted, true)
         XCTAssertEqual(gateway.onlineCloudMacDevice?.deviceId, "mac")
@@ -1010,5 +1018,222 @@ extension IdeaRingTests {
         XCTAssertEqual(state.steerQueue.map(\.text), ["补充"])
         XCTAssertTrue(model.currentRun.state.steerQueue.isEmpty)
         XCTAssertEqual(model.inputText, "正在编辑")
+    }
+}
+
+extension IdeaRingTests {
+    func testRingSpeechMatrixPersonaAndPrivacyPrecedeVoiceClip() {
+        typealias Policy = RingSpeechPolicy
+        for headphones in [false, true] {
+            for background in [false, true] {
+                XCTAssertEqual(Policy.output(.off, headphones: headphones, background: background), .silent)
+                XCTAssertEqual(Policy.output(.full, headphones: headphones, background: background),
+                               headphones || background ? .full : .silent)
+                XCTAssertEqual(Policy.output(.privacy, headphones: headphones, background: background),
+                               headphones ? .full : (background ? .notice : .silent))
+            }
+            XCTAssertEqual(Policy.personal(.headphones, headphones: headphones), headphones)
+            XCTAssertTrue(Policy.personal(.always, headphones: headphones))
+            XCTAssertFalse(Policy.personal(.neutral, headphones: headphones))
+        }
+        let clip = VoiceClip(url: URL.temporaryDirectory.appending(path: "clip.m4a"), seconds: 1, transcript: "私密语音")
+        XCTAssertEqual(Policy.content(output: .notice, text: "私密正文", clip: clip), .text(Policy.notice))
+        XCTAssertEqual(Policy.content(output: .full, text: "字幕", clip: clip), .voice(clip))
+        XCTAssertNil(Policy.content(output: .silent, text: "字幕", clip: clip))
+        let clean = Policy.speech("第一句。\n```swift\nsecretCode()\n```\n| 甲 | 乙 |\n| --- | --- |\n| secretTable | 1 |\nhttps://example.org/averylongprivateaddress。\n" + String(repeating: "后文很长", count: 80))
+        XCTAssertFalse(clean.contains("secret"))
+        XCTAssertFalse(clean.contains("https"))
+        XCTAssertTrue(clean.hasPrefix("第一句。"))
+        XCTAssertTrue(clean.hasSuffix(Policy.ending))
+        XCTAssertLessThanOrEqual(clean.count, 180)
+    }
+
+    func testRingReadoutBindsOnlyMatchingMessageAndNewPressInvalidatesIt() throws {
+        let readout = RingReadout.shared
+        readout.newPress()
+        defer { readout.newPress() }
+        let user = UIMessage.companion.user(prompt: "短句")
+        let other = UIMessage.companion.user(prompt: "短句")
+        let turn = RingReadout.Turn(id: try XCTUnwrap(readout.turn(background: true)).id, hint: "情景提示")
+        RingReadout.$submission.withValue(turn) { readout.trackLocal(user) }
+        XCTAssertEqual(readout.hint(for: user), "情景提示")
+        XCTAssertNil(readout.hint(for: other))
+        readout.newPress()
+        XCTAssertNil(readout.hint(for: user))
+        RingReadout.$submission.withValue(turn) { readout.trackLocal(other) }
+        XCTAssertNil(readout.hint(for: other))
+    }
+
+    func testPlaybackActionsUseLocalPlayerAndArePreemptedByRingAndCall() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        try WAVAudioEncoder.encodeMono16BitPCM(samples: [Int16](repeating: 0, count: 48_000)).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let media = AgentMediaPlayback(foreground: { false })
+        defer { media.stop() }
+        func invoke(_ action: String, _ address: String? = nil) throws -> [String: Any] {
+            var input = ["action": action, "title": "测试"]
+            input["url"] = address
+            let json = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(media.execute(json).utf8)) as? [String: Any])
+        }
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "data:audio/mp3;base64,123", "https://a:b@example.org/a.mp3"] {
+            XCTAssertEqual(try invoke("play", bad)["error"] as? String, "invalid_url")
+        }
+        for video in ["https://youtu.be/01234567890", "https://example.org/video.mp4"] {
+            XCTAssertEqual(try invoke("play", video)["error"] as? String, "foreground_required")
+        }
+        XCTAssertEqual(try invoke("status")["status"] as? String, "stopped")
+        XCTAssertNil(try invoke("play", url.absoluteString)["error"])
+        let player = try XCTUnwrap(media.player)
+        for _ in 0..<100 where player.rate == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertGreaterThan(player.rate, 0)
+        XCTAssertEqual(try invoke("pause")["status"] as? String, "paused")
+        XCTAssertNil(try invoke("resume")["error"])
+        XCTAssertTrue(player === media.player)
+        let ring = IdeaRingDictation()
+        ring.linkReady = { true }
+        ring.attach(.init(owner: UUID(), read: { .init(conversation: "chat", text: "") }, apply: { _, _ in }))
+        let readout = RingReadout.shared
+        readout.newPress()
+        let original = readout.isBackground
+        readout.isBackground = { true }
+        defer { readout.isBackground = original; readout.newPress() }
+        let user = UIMessage.companion.user(prompt: "本轮")
+        let reply = IOSChatForegroundFixtures.assistantMessage(parts: [
+            try VoiceClip(url: url, seconds: 3, transcript: "语音条").part()
+        ])
+        RingReadout.$submission.withValue(readout.turn(background: true)) { readout.trackLocal(user) }
+        XCTAssertNil(try invoke("resume")["error"])
+        readout.completed([user, reply], baseline: [user])
+        XCTAssertFalse(readout.isAnnouncing)
+        XCTAssertFalse(media.paused)
+
+        readout.newPress()
+        RingReadout.$submission.withValue(readout.turn(background: false)) { readout.trackLocal(user) }
+        let envelope = amberMailboxMessage(envelopeId: "item", authorThreadId: "/root/child", type: "FINAL_ANSWER", payload: "ok")
+        readout.completed([user, envelope, reply], baseline: [user])
+        XCTAssertTrue(readout.isAnnouncing)
+        XCTAssertTrue(media.paused)
+        await Task.yield()
+        ring.receive(.start)
+        XCTAssertFalse(readout.isAnnouncing)
+        XCTAssertTrue(media.paused)
+        XCTAssertEqual(try invoke("resume")["error"] as? String, "audio_busy")
+        let blocked = ChatAudioPlayback()
+        var failures = 0
+        blocked.onFailure = { failures += 1 }
+        blocked.toggle(url: url, fallbackDuration: 3)
+        XCTAssertEqual(failures, 1)
+        XCTAssertFalse(blocked.isPlaying)
+        blocked.stop()
+        ring.cancel()
+        XCTAssertNil(try invoke("resume")["error"])
+        let key = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let settings = IOSSharedSettingsStore(userDefaults: defaults)
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), sharedSettings: settings)
+        let call = VoiceCallSession(ideaRing: ring,
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), asrFactory: { _ in StubVoiceASRService() },
+            transportFactory: { StubVoiceCallTransport() })
+        await call.startCall(viewModel: model, sharedSettings: settings)
+        XCTAssertTrue(media.paused)
+        XCTAssertEqual(try invoke("resume")["error"] as? String, "audio_busy")
+        call.endCall()
+        XCTAssertEqual(try invoke("stop")["status"] as? String, "stopped")
+        XCTAssertNil(media.player)
+        XCTAssertEqual(try invoke("resume")["error"] as? String, "no_media")
+        let message = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Text(text: "[演示](https://example.org/movie.mp4)", metadata: nil)
+        ])
+        XCTAssertEqual(MediaPlaybackTool.recent([message], type: "video"), "https://example.org/movie.mp4")
+        XCTAssertNil(MediaPlaybackTool.recent([message], type: "audio"))
+    }
+
+    func testPlaybackFollowsPlayerAndControlsManualCards() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        try WAVAudioEncoder.encodeMono16BitPCM(samples: [Int16](repeating: 0, count: 48_000)).write(to: url)
+        let media = AgentMediaPlayback(foreground: { true })
+        let card = ChatAudioPlayback()
+        defer { media.stop(); card.stop(); try? FileManager.default.removeItem(at: url) }
+        func invoke(_ action: String, _ address: String? = nil) throws -> [String: Any] {
+            var input = ["action": action]
+            input["url"] = address
+            let json = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(media.execute(json).utf8)) as? [String: Any])
+        }
+        for page in ["https://example.org/watch.html", "https://www.bilibili.com/video/BV1"] {
+            XCTAssertEqual(try invoke("play", page)["error"] as? String, "unsupported_webpage")
+        }
+        let request = try JSONDecoder().decode(MediaPlaybackTool.Request.self, from: Data(#"{"action":"play"}"#.utf8))
+        XCTAssertFalse(try XCTUnwrap(MediaPlaybackTool.source("https://cdn.example.org/stream?id=1", request: request)).video)
+        for action in ["pause", "stop"] {
+            card.toggle(url: url, fallbackDuration: 3)
+            XCTAssertTrue(card.isPlaying)
+            XCTAssertEqual(try invoke(action)["target"] as? String, "card")
+            XCTAssertFalse(card.isPlaying)
+        }
+        XCTAssertNil(try invoke("play", url.absoluteString)["error"])
+        let player = try XCTUnwrap(media.player)
+        for _ in 0..<100 where player.rate == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertGreaterThan(player.rate, 0)
+        player.pause()
+        for _ in 0..<20 where !media.paused { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(try invoke("status")["status"] as? String, "paused")
+        XCTAssertNil(try invoke("resume")["error"])
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: player.currentItem)
+        for _ in 0..<20 where !media.paused { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(try invoke("status")["status"] as? String, "ended")
+        XCTAssertFalse(AppAudioFocus.shared.release(player))
+    }
+
+    func testUnlockBeforeReplySilencesBackgroundTurn() throws {
+        let readout = RingReadout.shared
+        let original = readout.isBackground
+        readout.newPress()
+        defer { readout.isBackground = original; readout.newPress() }
+        let user = UIMessage.companion.user(prompt: "本轮")
+        let turn = try XCTUnwrap(readout.turn(background: true))
+        RingReadout.$submission.withValue(turn) { readout.trackLocal(user) }
+        readout.isBackground = { false }
+        let reply = IOSChatForegroundFixtures.assistantMessage(parts: [UIMessagePart.Text(text: "ok", metadata: nil)])
+        readout.completed([user, reply], baseline: [user])
+        XCTAssertFalse(readout.isAnnouncing)
+    }
+
+    func testRemoteReadoutRequiresMatchingRequestAndIgnoresOldTaskEvents() throws {
+        let key = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let store = MacGatewayStore(defaults: defaults)
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "test", token: "test",
+                                      transport: { _, _ in throw URLError(.unsupportedURL) })
+        store.configureForTesting(connection: .init(gatewayId: "g", name: "Cloud", addrs: ["example.invalid"],
+                                                    port: 443, fingerprint: "test", deviceId: "self"), client: client)
+        let readout = RingReadout.shared
+        readout.newPress()
+        let original = readout.isBackground
+        readout.isBackground = { true }
+        defer { readout.isBackground = original; readout.newPress() }
+        let receipt = MacGatewayCloudDialogueReceipt(eventId: "input", requestId: "request", topicId: "topic",
+                                                     workItemIds: ["work"], state: .received, replayed: false)
+        var event = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(
+            #"{"seq":1,"id":"event","kind":"assistant_reply","role":"assistant","text":"结果","topicId":"topic","workItemId":"work"}"#.utf8))
+        store.cloudDialogueEvents = [event]
+        RingReadout.$submission.withValue(readout.turn(background: true)) { readout.track(.success(receipt), on: store) }
+        XCTAssertFalse(readout.isAnnouncing)
+        XCTAssertTrue(readout.isWaitingInBackground)
+        readout.endWait()
+        XCTAssertFalse(readout.isWaitingInBackground)
+        event.causedByRequestId = "other"
+        readout.receive(event, on: store)
+        XCTAssertFalse(readout.isAnnouncing)
+        event.causedByRequestId = receipt.requestId
+        readout.receive(event, on: store)
+        XCTAssertTrue(readout.isAnnouncing)
+        readout.stop()
+        readout.receive(event, on: store)
+        XCTAssertFalse(readout.isAnnouncing)
     }
 }

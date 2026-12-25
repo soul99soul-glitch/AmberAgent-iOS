@@ -130,6 +130,7 @@ final class IdeaRingDelivery {
                 } else {
                     result = await gateway.sendCloudDialogueMessage(text: text, conversationId: gateway.cloudMainConversationScope)
                 }
+                RingReadout.shared.track(result, on: gateway)
                 if case .success(let receipt) = result, receipt.state != .cancelled, receipt.outcomeUnknown != true { return true }
             } else if let mainID {
                 if let role = targetHost.endpointRole {
@@ -153,16 +154,19 @@ final class IdeaRingDelivery {
             guard !Task.isCancelled, gateway.client === client else { return false }
         }
         if role == .mac, gateway.shouldRouteMacThroughCloud, let mac = gateway.onlineCloudMacDevice {
+            var args: [String: CrossDeviceJSONValue] = ["task": .string(text), "conversationId": .string(conversation)]
+            if let hint = RingReadout.submission?.hint { args["turnContext"] = .string(hint) }
             let result = await gateway.invokeRemoteDeviceCall(
-                deviceId: mac.deviceId, tool: "mac_run_task",
-                arguments: ["task": .string(text), "conversationId": .string(conversation)],
+                deviceId: mac.deviceId, tool: "mac_run_task", arguments: args,
                 waitSeconds: 20, conversationId: conversation
             )
+            RingReadout.shared.trackRelay(result, on: gateway)
             guard case .success(let response) = result else { return false }
             return ["pending", "completed", "ok"].contains(response.status)
         }
         guard gateway.slot(for: role).connection != nil else { return false }
         let result = await gateway.delegateInUnifiedTimeline(to: role, text: text, conversationId: conversation)
+        RingReadout.shared.track(result, on: gateway.slot(for: role))
         guard case .success(let receipt) = result else { return false }
         return receipt.state != .cancelled && receipt.outcomeUnknown != true
     }
@@ -189,6 +193,7 @@ extension ChatViewModel {
         if isCurrent { return sendInboxSuggestion(text) }
         guard configurationIssue == nil else { return false }
         let message = makeUserMessage(prompt: text, images: [])
+        RingReadout.shared.trackLocal(message)
         run.state.messages.append(message)
         guard await persistMessages(state: run.state) else {
             run.state.messages.removeAll { $0.id == message.id }

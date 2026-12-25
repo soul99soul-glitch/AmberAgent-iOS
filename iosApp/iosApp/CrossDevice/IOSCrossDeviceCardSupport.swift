@@ -221,6 +221,7 @@ struct IOSCrossDeviceCardView: View {
     @State private var loadedScreenImage: UIImage?
     @State private var loadedPosterImage: UIImage?
     @State private var resolvedVideoURL: URL?
+    @State private var videoFocus: NSKeyValueObservation?
     @State private var activeVideoPlayer: AVPlayer?
     @State private var presentingVideoPlayer = false
     @State private var isLoadingVideo = false
@@ -354,8 +355,15 @@ struct IOSCrossDeviceCardView: View {
                 NavigationStack {
                     VideoPlayer(player: player)
                         .ignoresSafeArea(edges: .bottom)
-                        .onAppear { player.play() }
-                        .onDisappear { player.pause() }
+                        .onAppear {
+                            videoFocus = AppAudioFocus.shared.watchVideo(player)
+                            if AppAudioFocus.shared.claim(player, pause: { [weak player] in player?.pause() }) { player.play() }
+                        }
+                        .onDisappear {
+                            videoFocus = nil
+                            player.pause()
+                            _ = AppAudioFocus.shared.release(player)
+                        }
                         .navigationTitle(card.title)
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {

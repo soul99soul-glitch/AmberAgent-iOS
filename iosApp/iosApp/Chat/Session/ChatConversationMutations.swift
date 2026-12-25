@@ -2396,6 +2396,7 @@ extension ChatViewModel {
         if !isStartingWatchQuestion && !ChatMessageProjector.isVoiceDelegationTrigger(userMsg) {
             ChatUserSendEntranceGate.arm("local-user:\(messageId)")
         }
+        if RingReadout.submission != nil { RingReadout.shared.trackLocal(userMsg) }
         messages.append(userMsg)
         bumpMessageRevision(reason: .userAppend)
         invalidateSuggestionRequest()

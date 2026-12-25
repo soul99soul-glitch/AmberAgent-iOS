@@ -1133,6 +1133,7 @@ extension ChatView {
                 targetWorkItemId: workItemId,
                 attachments: preparedAttachments
             )
+            if fromRing { RingReadout.shared.track(result, on: targetSlot) }
             guard currentConversationIdString == conversationId,
                   composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
             var currentDraft = fromRing ? ringRemoteDraft(after: result) : (composerInputController.currentText() ?? viewModel.inputText)
@@ -1239,6 +1240,7 @@ extension ChatView {
                 "task": .string(text),
                 "conversationId": .string(conversationId)
             ]
+            if fromRing, let hint = RingReadout.submission?.hint { callArgs["turnContext"] = .string(hint) }
             if !inputRelayIds.isEmpty {
                 callArgs["inputRelayIds"] = .array(inputRelayIds)
             }
@@ -1249,6 +1251,7 @@ extension ChatView {
                 waitSeconds: 20,
                 conversationId: conversationId
             )
+            if fromRing { RingReadout.shared.trackRelay(result, on: store) }
             if fromRing, case .failure = result { IdeaRingDictation.trace("Mac relay failed") }
             switch result {
             case .success(let response):
@@ -1410,6 +1413,7 @@ extension ChatView {
                     attachments: preparedAttachments
                 )
             }
+            if fromRing { RingReadout.shared.track(result, on: store) }
             guard currentConversationIdString == submittedConversationId,
                   composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
             var currentDraft = fromRing ? ringRemoteDraft(after: result) : (composerInputController.currentText() ?? viewModel.inputText)

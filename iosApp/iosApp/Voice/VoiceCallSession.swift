@@ -1415,6 +1415,8 @@ final class VoiceCallSession {
             presentationMode = .immersiveOrb
             return
         }
+        AppAudioFocus.shared.call = self
+        AppAudioFocus.shared.interrupt()
         cuePlayer.stop()
         boundViewModel = viewModel
         boundSettingsStore = sharedSettings

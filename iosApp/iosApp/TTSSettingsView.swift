@@ -1382,6 +1382,8 @@ private struct TTSSettingsNote: View {
 }
 
 private struct IdeaRingSettingsSection: View {
+    @AppStorage(RingSpeechPolicy.modeKey) private var readout = RingSpeechPolicy.Mode.full
+    @AppStorage(RingSpeechPolicy.personaKey) private var persona = RingSpeechPolicy.Persona.headphones
     private let session = IdeaRingSession.shared
 
     private var status: String {
@@ -1466,6 +1468,19 @@ private struct IdeaRingSettingsSection: View {
                 }
                 .frame(minHeight: 56)
                 .padding(.horizontal, 16)
+                TTSSettingsDivider()
+                TTSMenuRow(title: "自动播报", value: readout.rawValue) {
+                    Picker("自动播报", selection: $readout) {
+                        ForEach(RingSpeechPolicy.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }
+                .onChange(of: readout) { _, _ in RingReadout.shared.newPress() }
+                TTSSettingsDivider()
+                TTSMenuRow(title: "外放人设", value: persona.rawValue) {
+                    Picker("外放人设", selection: $persona) {
+                        ForEach(RingSpeechPolicy.Persona.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }
                 TTSSettingsDivider()
                 Toggle("松手后自动发送", isOn: $dictation.autoSend)
                     .frame(minHeight: 56)

@@ -127,6 +127,55 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         XCTAssertEqual(ChatTurnGuidance.automaticLevel(for: "收到", supported: ["off", "auto"], name: { $0 }), "off")
     }
 
+    func testMediaToolAndRingHintReachOnlyTheMatchedTurn() async throws {
+        let (settings, chat) = try automaticChatModel()
+        let user = UIMessage.companion.user(prompt: "听播客")
+        chat.messages = [user]
+        let params = chat.textGenerationParamsForTesting()
+        XCTAssertEqual(params.tools.filter { $0.name == "media_playback" }.count, 1)
+        let snapshot = IOSChatBackgroundMessagesSnapshot([user])
+        let executors = chat.makeBackgroundToolRuntimeForTesting().backgroundToolExecutors(
+            providerSetting: try XCTUnwrap(settings.snapshot.providers.first { $0.name == "Fixture" }),
+            params: params, runId: "ring-test", mediaSnapshot: snapshot)
+        let executor = try XCTUnwrap(executors["media_playback"])
+        struct StatusInvocation: @unchecked Sendable {
+            let executor: any IOSToolExecutor
+            nonisolated func run(_ input: String = #"{"action":"status"}"#) async -> IOSAgentToolOutcome {
+                await executor.execute(name: "media_playback", arguments: input, isUserInitiated: false)
+            }
+        }
+        let result = await StatusInvocation(executor: executor).run()
+        guard case .filled(let json) = result else { return XCTFail("Missing media status") }
+        XCTAssertNotNil((try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])?["status"])
+        snapshot.replace(with: [user, IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Text(text: "[音频](https://example.org/sample.mp3)", metadata: nil)
+        ])])
+        let ring = IdeaRingDictation()
+        ring.linkReady = { true }
+        ring.attach(.init(owner: UUID(), read: { .init(conversation: "chat", text: "") }, apply: { _, _ in }))
+        ring.receive(.start)
+        let play = await StatusInvocation(executor: executor).run(#"{"action":"play"}"#)
+        ring.cancel()
+        guard case .filled(let response) = play else { return XCTFail("Missing media response") }
+        XCTAssertTrue(response.contains("audio_busy"))
+        let readout = RingReadout.shared
+        readout.newPress()
+        defer { readout.newPress() }
+        let turn = try XCTUnwrap(readout.turn(background: true))
+        let hint = try XCTUnwrap(turn.hint)
+        let envelope = amberMailboxMessage(envelopeId: "envelope", authorThreadId: "/root/child", type: "FINAL_ANSWER", payload: "ok")
+        RingReadout.$submission.withValue(turn) { readout.trackLocal(user) }
+        func upload() -> String {
+            chat.messagesByInjectingRuntimeContext([user, envelope], recordRuleHits: true).map { $0.toText() }.joined()
+        }
+        let prompt = upload()
+        XCTAssertTrue(prompt.contains(hint))
+        XCTAssertTrue(prompt.contains(MediaPlaybackTool.name))
+        XCTAssertEqual(chat.messages.first?.toText(), "听播客")
+        readout.newPress()
+        XCTAssertFalse(upload().contains(hint))
+    }
+
     func testMainPromptChoosesOnlineDevicesAndMaintainsExistingToolsInPlace() throws {
         let (_, chat) = try automaticChatModel()
         let user = UIMessage.companion.user(prompt: "今天也记了一笔")

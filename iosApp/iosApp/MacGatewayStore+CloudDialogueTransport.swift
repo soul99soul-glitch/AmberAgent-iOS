@@ -41,13 +41,14 @@ extension MacGatewayStore {
         } else {
             Self.nonEmptyTrimmed(conversationId) ?? effectiveReplyTo?.conversationId ?? cloudDialogueConversationId
         }
-        let request = MacGatewayCloudDialogueInputRequest(
+        var request = MacGatewayCloudDialogueInputRequest(
             requestId: requestId,
             text: effectiveText,
             conversationId: effectiveConversationId,
             replyTo: effectiveReplyTo?.wireRefInput,
             attachments: attachments
         )
+        if existing == nil { request.turnContext = RingReadout.submission?.hint }
         if let validationError = request.validationError {
             return .failure(MacGatewayError.server(validationError))
         }
@@ -157,13 +158,14 @@ extension MacGatewayStore {
         } else {
             Self.nonEmptyTrimmed(conversationId) ?? self.conversationId(forWorkItemId: effectiveWorkItemId)
         }
-        let request = MacGatewayCloudDialogueInputRequest(
+        var request = MacGatewayCloudDialogueInputRequest(
             requestId: requestId,
             text: effectiveText,
             conversationId: effectiveConversationId,
             replyTo: effectiveReplyTo?.wireRefInput,
             attachments: attachments
         )
+        if existing == nil { request.turnContext = RingReadout.submission?.hint }
         if existing?.hasAttachments == true, request.attachments?.isEmpty != false {
             return .failure(MacGatewayError.server(localized("请连同附件一起重新发送")))
         }
@@ -1207,6 +1209,7 @@ extension MacGatewayStore {
         allowHeuristicSoulFallback: Bool = true,
         skipSoulSync: Bool = false
     ) {
+        RingReadout.shared.receive(event, on: self)
         settleCloudPersonaStatus(for: event)
         if event.outcomeUnknown == true,
            [.taskResult, .processEvent, .assistantReply, .stopTooLate].contains(event.kind) {

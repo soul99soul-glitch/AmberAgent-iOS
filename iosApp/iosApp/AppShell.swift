@@ -689,6 +689,7 @@ struct AppShell: View {
 
     var body: some View {
         rootNavigation
+        .overlay { AgentVideoSurface() }
         .environment(rootRouter)
         .environment(conversationStore)
         .environment(chatViewModel)

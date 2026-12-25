@@ -39,6 +39,9 @@ extension ChatViewModel {
             ChatUserSendEntranceGate.arm("local-user:\(entry.messageId)")
         }
         projectQueuedEntry(entry, receipt: routing ? nil : "queued", state: state, reason: .userAppend)
+        if RingReadout.submission != nil, let message = state.messages.last, message.id.toHexDashString() == entry.messageId {
+            RingReadout.shared.trackLocal(message)
+        }
         Task { @MainActor [weak self] in
             guard state.pendingAssistantRegeneration == nil else { return }
             _ = await self?.persistMessages(state: state)

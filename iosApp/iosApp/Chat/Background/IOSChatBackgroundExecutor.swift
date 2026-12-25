@@ -254,6 +254,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                 toolExposureBridge: job.toolExposureBridge,
                 conversationId: job.conversationId,
                 messages: job.displayMessages,
+                mediaSnapshot: job.messagesSnapshot,
                 executionPolicy: job.executionPolicy,
                 dynamicToolSnapshot: job.dynamicToolSnapshot,
                 voiceCallEpoch: voiceCallEpoch
@@ -888,6 +889,7 @@ extension IOSChatBackgroundGenerationCoordinator {
         )
         if succeeded {
             if !isEphemeralSubAgent {
+                RingReadout.shared.completed(finalMessages, baseline: job.runDisplayBaseline)
                 IOSMemoryExtractionCoordinator.shared.enqueue(
                     conversationId: job.conversationId, baseline: job.runDisplayBaseline, completed: finalMessages
                 )

@@ -285,6 +285,7 @@ final class ChatRunTerminalCommit {
             presentation: didPersist && !miniAppFailed ? .completed() : .failed()
         )
         if didPersist, !miniAppFailed, let conversationId {
+            RingReadout.shared.completed(finalSnapshot, baseline: run.displayBaseline)
             bindings.scheduleMemoryExtraction(conversationId, run.displayBaseline, finalSnapshot)
         }
         let baselineIds = Set(run.displayBaseline.map(ChatMessageProjector.messageId(for:)))

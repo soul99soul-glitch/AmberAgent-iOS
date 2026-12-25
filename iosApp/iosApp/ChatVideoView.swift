@@ -1,4 +1,5 @@
 import AVKit
+import os
 import WebKit
 import Observation
 import SwiftUI
@@ -246,6 +247,7 @@ final class ChatVideoPlayback {
     private(set) var player: AVPlayer?
     private(set) var failure: String?
     private var statusObservation: NSKeyValueObservation?
+    private var focusObservation: NSKeyValueObservation?
     private var failureObservation: NSObjectProtocol?
     private var preparationID: UUID?
     private var audioOwner: String?
@@ -292,6 +294,10 @@ final class ChatVideoPlayback {
             guard try await asset.load(.isPlayable) else { throw URLError(.cannotDecodeContentData) }
             try Task.checkCancellation()
             guard preparationID == attempt else { return }
+            guard AppAudioFocus.shared.claim(self, pause: { [weak self] in self?.stop() }) else {
+                failure = "通话或收音中"
+                return
+            }
             let owner = "video-\(attempt.uuidString)"
             audioOwner = owner
             audio.suspend(owner)
@@ -312,7 +318,10 @@ final class ChatVideoPlayback {
             guard preparationID == attempt else { return }
             let item = AVPlayerItem(asset: asset)
             let player = AVPlayer(playerItem: item)
+            _ = AppAudioFocus.shared.release(self)
+            guard AppAudioFocus.shared.claim(player, pause: { [weak player] in player?.pause() }) else { stop(); return }
             self.player = player
+            focusObservation = AppAudioFocus.shared.watchVideo(player)
             statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 guard item.status == .failed else { return }
                 let reason = item.error?.localizedDescription ?? "视频暂时无法播放"
@@ -344,6 +353,9 @@ final class ChatVideoPlayback {
 
     func stop() {
         preparationID = nil
+        focusObservation = nil
+        let held = AppAudioFocus.shared.release(self)
+        let playing = player.map { AppAudioFocus.shared.release($0) } ?? false
         statusObservation = nil
         if let failureObservation { NotificationCenter.default.removeObserver(failureObservation) }
         failureObservation = nil
@@ -353,7 +365,8 @@ final class ChatVideoPlayback {
         guard let owner = audioOwner else { return }
         audioOwner = nil
         let resumeAudio = audio.resume
-        audio.run(audio.deactivate) { resumeAudio(owner) }
+        if held || playing { audio.run(audio.deactivate) { resumeAudio(owner) } }
+        else { resumeAudio(owner) }
     }
 }
 
@@ -495,11 +508,13 @@ final class ChatAudioPlayback {
     private(set) var failure: String?
 
     @ObservationIgnored var onFirstProgress: (@MainActor (Double) -> Void)?
+    @ObservationIgnored var onFailure: (@MainActor () -> Void)?
     @ObservationIgnored var onDidPlayToEnd: (@MainActor () -> Void)?
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var activation: OSAllocatedUnfairLock<Bool>?
     private var loadedURL: URL?
     private var audioOwner: String?
 
@@ -519,14 +534,6 @@ final class ChatAudioPlayback {
             }
             let owner = "audio-\(UUID().uuidString)"
             audioOwner = owner
-            BackgroundAudioKeepAlive.shared.suspend(for: owner)
-            BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
-                let session = AVAudioSession.sharedInstance()
-                try? session.setCategory(.playback, mode: .default)
-                try? session.setActive(true)
-                BackgroundAudioKeepAlive.recordMediaSessionActivation()
-            }, {})
-
             let item = AVPlayerItem(url: url)
             let newPlayer = AVPlayer(playerItem: item)
             player = newPlayer
@@ -536,6 +543,7 @@ final class ChatAudioPlayback {
                     guard let self, self.audioOwner == owner else { return }
                     self.stop()
                     self.failure = "播放失败，点按重试"
+                    self.onFailure?()
                 }
             }
             if start > 0 { seek(to: start) }
@@ -565,15 +573,31 @@ final class ChatAudioPlayback {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.audioOwner == owner else { return }
-                    self.isPlaying = false
+                    self.pause()
                     self.currentTime = 0
                     self.player?.seek(to: .zero)
                     self.onDidPlayToEnd?()
                 }
             }
         }
-        player?.play()
+        guard let player, let audioOwner, AppAudioFocus.shared.claim(self, pause: { [weak self] in self?.pause() }) else {
+            failure = "通话或收音中"
+            onFailure?()
+            return
+        }
+        BackgroundAudioKeepAlive.shared.suspend(for: audioOwner)
         isPlaying = true
+        activation = AppAudioFocus.shared.activate(video: false) { [weak self, weak player] activated in
+            guard let self, let player, self.player === player else { return }
+            self.activation = nil
+            guard activated, !AppAudioFocus.shared.busy else {
+                self.pause()
+                self.failure = "音频暂时不可用"
+                self.onFailure?()
+                return
+            }
+            player.play()
+        }
     }
 
     func seek(to seconds: Double) {
@@ -583,11 +607,17 @@ final class ChatAudioPlayback {
     }
 
     func pause() {
+        activation?.withLock { $0 = false }
+        activation = nil
         player?.pause()
         isPlaying = false
+        AppAudioFocus.shared.deactivate(self)
+        if let audioOwner { BackgroundAudioKeepAlive.shared.resume(for: audioOwner) }
     }
 
     func stop(keepSession: Bool = false) {
+        activation?.withLock { $0 = false }
+        activation = nil
         statusObservation = nil
         isPlaying = false
         currentTime = 0
@@ -603,19 +633,11 @@ final class ChatAudioPlayback {
         player?.replaceCurrentItem(with: nil)
         player = nil
         loadedURL = nil
+        if keepSession { _ = AppAudioFocus.shared.release(self) }
+        else { AppAudioFocus.shared.deactivate(self) }
         if let owner = audioOwner {
             audioOwner = nil
-            if keepSession {
-                BackgroundAudioKeepAlive.shared.resume(for: owner)
-                return
-            }
-            BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            }, {
-                Task { @MainActor in
-                    BackgroundAudioKeepAlive.shared.resume(for: owner)
-                }
-            })
+            BackgroundAudioKeepAlive.shared.resume(for: owner)
         }
     }
 }
@@ -1149,7 +1171,8 @@ private struct ChatYouTubeCard: View {
     }
 }
 
-private struct ChatYouTubePlayer: UIViewRepresentable {
+struct ChatYouTubePlayer: UIViewRepresentable {
+    var agent = false
     let request: URLRequest
     let original: URL
     @Environment(\.openURL) private var openURL
@@ -1159,11 +1182,21 @@ private struct ChatYouTubePlayer: UIViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        configuration.mediaTypesRequiringUserActionForPlayback = agent ? [] : .all
+        let content = configuration.userContentController
+        content.add(context.coordinator, name: "amberVideo")
+        content.addUserScript(WKUserScript(source: """
+        document.addEventListener('play', () => window.webkit.messageHandlers.amberVideo.postMessage('play'), true);
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.scrollView.isScrollEnabled = false
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
+        AppAudioFocus.shared.register(view)
+        if agent {
+            AgentMediaPlayback.shared.web = view
+            if AgentMediaPlayback.shared.paused { view.setAllMediaPlaybackSuspended(true) }
+        }
         view.load(request)
         return view
     }
@@ -1171,15 +1204,22 @@ private struct ChatYouTubePlayer: UIViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) {}
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "amberVideo")
         view.stopLoading()
         view.pauseAllMediaPlayback()
+        _ = AppAudioFocus.shared.release(view)
     }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(loadFailed: $loadFailed) { openURL(original) }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let page = message.webView else { return }
+            AppAudioFocus.shared.webStarted(page)
+        }
+
         let loadFailed: Binding<Bool>
         let openOriginal: @MainActor () -> Void
 

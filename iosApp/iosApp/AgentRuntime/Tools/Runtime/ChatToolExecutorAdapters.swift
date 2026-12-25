@@ -12,6 +12,7 @@ extension ChatToolRuntime {
         /// Job-owned display messages for image enrichment and transcript-scoped tools.
         /// Must be the snapshot that owns this tool call — not a live store read.
         messages: [UIMessage] = [],
+        mediaSnapshot: IOSChatBackgroundMessagesSnapshot? = nil,
         executionPolicy: IOSExecutionPolicySnapshot? = nil,
         dynamicToolSnapshot: IOSDynamicToolCatalogSnapshot? = nil,
         voiceCallEpoch: Int? = nil
@@ -30,6 +31,7 @@ extension ChatToolRuntime {
             toolExposureBridge: toolExposureBridge,
             conversationId: conversationId,
             messages: messages,
+            mediaSnapshot: mediaSnapshot,
             executionPolicy: policy,
             dynamicToolSnapshot: dynamicToolSnapshot,
             voiceCallEpoch: voiceCallEpoch
@@ -43,12 +45,18 @@ extension ChatToolRuntime {
         toolExposureBridge: IosToolExposureBridge?,
         conversationId: KotlinUuid?,
         messages: [UIMessage],
+        mediaSnapshot: IOSChatBackgroundMessagesSnapshot?,
         executionPolicy: IOSExecutionPolicySnapshot?,
         dynamicToolSnapshot: IOSDynamicToolCatalogSnapshot?,
         voiceCallEpoch: Int?
     ) -> [String: any IOSToolExecutor] {
         var executors: [String: any IOSToolExecutor] = [:]
         let availableToolNames = Set(params.tools.map(\.name))
+        if availableToolNames.contains(MediaPlaybackTool.name) {
+            executors[MediaPlaybackTool.name] = IOSClosureToolExecutor { _, input, _ in
+                .filled(AgentMediaPlayback.shared.execute(input, messages: mediaSnapshot?.messages ?? messages))
+            }
+        }
         if availableToolNames.contains(VoiceMessageTool.name) {
             executors[VoiceMessageTool.name] = voiceMessageExecutor()
         }
@@ -892,6 +900,12 @@ extension ChatToolRuntime {
         var executors: [String: any IOSToolExecutor] = [:]
         for tool in params.tools {
             let name = tool.name
+            if name == MediaPlaybackTool.name {
+                executors[name] = IOSClosureToolExecutor { _, input, _ in
+                    .filled(AgentMediaPlayback.shared.execute(input, messages: baseMessagesProvider()))
+                }
+                continue
+            }
             if name == VoiceMessageTool.name {
                 executors[name] = voiceMessageExecutor()
                 continue

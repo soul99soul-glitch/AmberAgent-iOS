@@ -10,6 +10,7 @@ import SwiftUI
 struct MacGatewayCloudDialogueInputRequest: Codable, Equatable, Sendable {
     var requestId: String
     var text: String
+    var turnContext: String? = nil
     var conversationId: String?
     var replyTo: MacGatewayCloudDialogueReplyRefInput? = nil
     var attachments: [MacGatewayDialogueAttachmentInput]? = nil

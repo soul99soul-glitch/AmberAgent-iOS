@@ -236,6 +236,13 @@ extension ChatViewModel {
                 text: "可直接用 mcp_manage 修改并重连 MCP，用 app_config 查询和修改 Amber 设置，用 composer_draft 填写当前输入框。用户明确要求代发时才设 submit=true。"), at: 0)
         }
         let visibleBridgeNames = Set(state.toolExposureBridge?.visibleTools().map(\.name) ?? [])
+        if !state.isOrchestratedChild, let index = RingReadout.lastUserIndex(messages),
+           let hint = RingReadout.shared.hint(for: messages[index]) {
+            uploadableWithGuidance.insert(UIMessage.companion.system(prompt: hint), at: 0)
+        }
+        if visibleBridgeNames.contains(MediaPlaybackTool.name) {
+            uploadableWithGuidance.insert(UIMessage.companion.system(prompt: MediaPlaybackTool.guidance), at: 0)
+        }
         let isMainSession = !state.isOrchestratedChild && !isSpecialistBot
         let hasDelegation = isMainSession && !isHandoffOpenTurn && (fullBridgeNames.contains("spawn_agent") || visibleBridgeNames.contains("spawn_agent"))
         let hasVoiceBoundary = !state.isOrchestratedChild && (fullBridgeNames.contains(VoiceCallTool.name) || visibleBridgeNames.contains(VoiceCallTool.name))
@@ -886,6 +893,9 @@ extension ChatViewModel {
         if modelAbilities.contains(.tool), !state.isOrchestratedChild, !inActiveVoiceCall,
            !excludedToolNames.contains(VoiceMessageTool.name) {
             extraVoiceCallTools.append(VoiceMessageTool.declaration)
+        }
+        if modelAbilities.contains(.tool), !state.isOrchestratedChild, !excludedToolNames.contains(MediaPlaybackTool.name) {
+            extraVoiceCallTools.append(MediaPlaybackTool.declaration)
         }
         let exposureBridge = IosToolExposureBridge(
             tools: cachedCatalog.toolDeclarations + extraGenUiTools + extraVoiceCallTools,

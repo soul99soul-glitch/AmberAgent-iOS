@@ -116,6 +116,7 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
     }
 
     @objc private func enteredBackground() {
+        RingReadout.shared.waitIfNeeded()
         dictation.enteredBackground()
         if central?.isScanning == true { central?.stopScan() }
         guard mayResume else { stop(); return }
@@ -130,6 +131,7 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
 
     @objc func resume() {
         if UIApplication.shared.applicationState == .active {
+            RingReadout.shared.endWait()
             IdeaRingDelivery.shared.useLiveHost()
             backoff.resetBackgroundAttempts()
         }

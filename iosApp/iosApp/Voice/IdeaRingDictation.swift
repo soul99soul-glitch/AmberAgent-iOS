@@ -55,6 +55,7 @@ final class IdeaRingDictation {
     private(set) var connected = false
     private(set) var reconnecting = false
     private(set) var inCall = false
+    @ObservationIgnored private var backgroundPress = false
     private(set) var phase: Phase = .idle
     private(set) var error: String?
     enum CallInputPriority: String {
@@ -129,6 +130,7 @@ final class IdeaRingDictation {
 
     func enteredBackground() {
         guard phase != .idle, backgroundTime == nil else { return }
+        backgroundPress = true
         let time = makeBackgroundTime()
         backgroundTime = time
         time.onExpire = { [weak self] in self?.cancel(reason: "cancel: background expired") }
@@ -199,6 +201,12 @@ final class IdeaRingDictation {
         guard let converter = IdeaRingResampler(pcm16: live != nil) else {
             cancel("音频转换失败", reason: "start rejected: converter")
             return
+        }
+        if !inCall {
+            RingReadout.shared.newPress()
+            AppAudioFocus.shared.interrupt()
+            AppAudioFocus.shared.recording = self
+            backgroundPress = isBackground()
         }
         Self.trace(implicit ? "start: first audio" : "start: key")
         error = nil
@@ -365,11 +373,14 @@ final class IdeaRingDictation {
             call.commitRingTranscript(text)
             return
         }
+        let turn = RingReadout.shared.turn(background: backgroundPress || isBackground())
         if !text.isEmpty, let delivery, origin == nil || isBackground() {
             let time = backgroundTime ?? makeBackgroundTime()
             backgroundTime = nil
             reset()
-            delivery.submit(text, autoSend: autoSend, time: time)
+            RingReadout.$submission.withValue(turn) {
+                delivery.submit(text, autoSend: autoSend, time: time)
+            }
             return
         }
         guard !text.isEmpty, let composer, let draft = composer.read(),
@@ -391,7 +402,9 @@ final class IdeaRingDictation {
             Self.logger.notice("Dictation: draft only, \(reason.rawValue, privacy: .public)")
             composer.apply(combined, false)
         } else {
-            composer.apply(combined.trimmingCharacters(in: .whitespacesAndNewlines), true)
+            RingReadout.$submission.withValue(turn) {
+                composer.apply(combined.trimmingCharacters(in: .whitespacesAndNewlines), true)
+            }
         }
     }
 }
