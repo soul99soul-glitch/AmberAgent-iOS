@@ -253,6 +253,93 @@ class PeerDirectContractTest {
     }
 
     @Test
+    fun blockRunRoutesRespectPlatformCapabilitiesConsentAndRedelivery() = testApplication {
+        val dir = tempDir("peer-block-run")
+        val state = CloudGatewayState(dir)
+        application { configureCloudGateway(state) }
+        try {
+            val mailbox = state.deviceToolMailbox
+            val peers = listOf("android", "harmony", "ios", "macos").associateWith { pair(state, it, it) }
+            val devices = state.loadDevicesStrict().associateBy { it.id }
+            for ((platform, peer) in peers) {
+                val target = devices.getValue(peer.deviceId)
+                val caller = peers.getValue(if (platform == "ios") "android" else "ios")
+                val pin = PeerDirectIdentityInfo(1, spkiPin(platform.hashCode()))
+                val path = "/v2/devices/${target.id}/calls"
+                val request = """{"tool":"block_run","arguments":{"name":"recipe__check","inputs":{}},"waitSeconds":0}"""
+                val invocation = java.util.UUID.randomUUID().toString()
+                val deadline = mailbox.clockMs() + 20_000
+                val envelope = """{"invocationId":"$invocation","deadlineAt":$deadline,"peerRequest":$request}"""
+
+                suspend fun register(v1: Boolean, enabled: Boolean = true, advertised: Boolean = true) {
+                    val caps = DeviceCapabilitiesRequest(
+                        protocol = "device-tool/1", platform = platform,
+                        tools = if (advertised) listOf("block_run") else emptyList(),
+                        consent = mapOf("block_run" to enabled), peerDirect = if (v1) pin else null,
+                    )
+                    val response = client.put("/v2/devices/self/capabilities") {
+                        bearerAuth(peer.token)
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(DeviceCapabilitiesRequest.serializer(), caps))
+                    }
+                    assertEquals(HttpStatusCode.OK, response.status, platform)
+                    assertTrue(mailbox.pollCalls(target, 0).isEmpty(), platform)
+                }
+
+                suspend fun postCall(body: String) = client.post(path) {
+                    bearerAuth(caller.token)
+                    contentType(ContentType.Application.Json)
+                    setBody(body)
+                }
+
+                suspend fun invoke(body: String): ClientDeviceCallResponse {
+                    val response = postCall(body)
+                    assertEquals(HttpStatusCode.OK, response.status, platform)
+                    return json.decodeFromString(response.bodyAsText())
+                }
+
+                if (platform == "android" || platform == "harmony") {
+                    register(v1 = false)
+                    val legacy = invoke(request)
+                    assertEquals("pending", legacy.status)
+                    val item = mailbox.pollCalls(target, 0).single()
+                    assertEquals(legacy.callId, item.callId)
+                    assertEquals(caller.deviceId, item.requesterDeviceId)
+                    assertNull(item.invocationId)
+                    mailbox.submitResult(target, item.callId, app.amber.cloud.gateway.DeviceCallResultRequest("ok"))
+                    assertEquals("peer_direct_unsupported", invoke(envelope).error?.code)
+                    register(v1 = true, advertised = false)
+                    assertEquals("device_unsupported", invoke(envelope).error?.code)
+                    register(v1 = true, enabled = false)
+                    assertEquals("device_denied", invoke(envelope).error?.code)
+                }
+                register(v1 = true)
+                val forbidden = if (platform == "harmony") listOf("screen.snapshot", "device_wake", "miniapp_list")
+                    else listOf("mac_run_task")
+                for (tool in forbidden) {
+                    val rejected = postCall(envelope.replace("block_run", tool))
+                    assertEquals(HttpStatusCode.BadRequest, rejected.status, "$platform/$tool")
+                    assertEquals("invalid_tool", json.parseToJsonElement(rejected.bodyAsText()).jsonObject["error"]?.jsonPrimitive?.content)
+                }
+
+                val accepted = invoke(envelope)
+                assertEquals("pending", accepted.status, platform)
+                assertEquals(accepted.callId, invoke(envelope).callId)
+                val item = mailbox.pollCalls(target, 0).single()
+                assertEquals(accepted.callId, item.callId)
+                assertEquals("block_run", item.tool)
+                assertEquals(JsonPrimitive(1), item.args["depth"])
+                assertEquals(caller.deviceId, item.requesterDeviceId)
+                assertEquals(invocation, item.invocationId)
+                assertEquals(deadline, item.deadlineAt)
+            }
+        } finally {
+            state.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun miniAppRedeliveryOnlyAcceptsIosTargets() = testApplication {
         val dir = tempDir("peer-miniapps")
         val state = CloudGatewayState(dir)

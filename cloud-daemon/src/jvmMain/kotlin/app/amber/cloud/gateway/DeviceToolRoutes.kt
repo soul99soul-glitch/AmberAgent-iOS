@@ -39,12 +39,17 @@ private const val MAX_JSON_SAFE_INT = 9_007_199_254_740_991L
 private const val MAX_REDELIVERY_ENVELOPE_BYTES = 256
 private val SHARED_PEER_TOOLS = setOf(
     "device_status", "device_clipboard_read", "device_clipboard_write", "device_media_search",
-    "device_media_latest", "device_media_read", DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL,
+    "device_media_latest", "device_media_read", ToolRiskPolicy.BLOCK_RUN,
 )
 private val PEER_TOOLS_BY_PLATFORM = mapOf(
-    "android" to SHARED_PEER_TOOLS + setOf("device_wake", "android_virtual_screen_run", DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL),
-    "ios" to SHARED_PEER_TOOLS + ToolRiskPolicy.P3_MINIAPP_TOOLS + setOf("local_calendar_list", "local_reminders_list", "block_run"),
-    "macos" to setOf("block_run"),
+    "android" to SHARED_PEER_TOOLS + setOf(
+        "device_wake", "android_virtual_screen_run", DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL, DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL,
+    ),
+    "harmony" to SHARED_PEER_TOOLS,
+    "ios" to SHARED_PEER_TOOLS + ToolRiskPolicy.P3_MINIAPP_TOOLS + setOf(
+        "local_calendar_list", "local_reminders_list", DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL,
+    ),
+    "macos" to setOf(ToolRiskPolicy.BLOCK_RUN),
 )
 private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds", "conversationId")
 
