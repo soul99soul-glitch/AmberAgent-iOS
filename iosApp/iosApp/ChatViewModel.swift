@@ -326,12 +326,17 @@ final class ChatViewModel {
     /// P1-d: mailbox 活动广播（wait_agent 事件源；steer 打断 wait 的信号点）。
 
     /// 顶部活动岛「等待确认」聚合信号：与 sendMessage 的 pending 门禁集合保持一致。
-    var hasPendingUserGate: Bool {
-        pendingMemoryApproval != nil || pendingSearchApproval != nil ||
-            pendingWebMountApproval != nil || pendingWorkspaceApproval != nil ||
-            pendingIshHandoffApproval != nil || pendingMcpApproval != nil ||
-            pendingCouncilApproval != nil || pendingAskUser != nil ||
-            pendingRecipeApproval != nil || pendingToolOutcomeUnknown != nil
+    var hasPendingUserGate: Bool { hasPendingUserGate(in: currentRun.state) }
+
+    func hasPendingUserGate(in state: ChatConversationRunState) -> Bool {
+        if state.pendingMemoryApproval != nil || state.pendingSearchApproval != nil ||
+            state.pendingWebMountApproval != nil || state.pendingWorkspaceApproval != nil ||
+            state.pendingIshHandoffApproval != nil || state.pendingMcpApproval != nil ||
+            state.pendingCouncilApproval != nil || state.pendingAskUser != nil ||
+            state.pendingRecipeApproval != nil { return true }
+        let id = state.conversationId?.toHexDashString()
+        return IOSChatBackgroundGenerationCoordinator.shared.egressApprovals.request(for: id) != nil ||
+            toolOutcomeUnknownDescriptors.contains { $0.conversationId == id }
     }
 
     /// 顶部活动岛等待连接副标题（取不到则 nil，文案规则：宁缺毋滥）。

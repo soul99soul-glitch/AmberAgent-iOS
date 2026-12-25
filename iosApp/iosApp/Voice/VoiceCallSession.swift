@@ -568,7 +568,8 @@ struct VoiceLyrics {
 @MainActor
 @Observable
 final class VoiceCallSession {
-    static let appSession = VoiceCallSession()
+    static let appSession = VoiceCallSession(ideaRing: IdeaRingSession.shared.dictation)
+    private let ideaRing: IdeaRingDictation?
     static var startInsideApp: ((String) async -> String)?
 
     nonisolated static var toolDeclaration: Tool {
@@ -799,7 +800,15 @@ final class VoiceCallSession {
     /// Default to in-place composer TalkBar (Poki PR #250); user can expand to immersive Orb anytime.
     var presentationMode: VoiceCallPresentationMode = .inlineTalkBar
     var isMuted = false
-    var audioRoute: VoiceAudioRoute = .speaker
+    var audioRoute: VoiceAudioRoute = .speaker {
+        didSet {
+            // Both audio engines publish currentRoute at startup and on routeChangeNotification.
+            if oldValue.isHeadworn != audioRoute.isHeadworn, ringAvailableOrReconnecting,
+               ideaRing?.callInputPriority == .headphones {
+                ringInputChanged()
+            }
+        }
+    }
     var interruptMode: IOSVoiceCallInterruptMode = .auto
     var asrMode: IOSVoiceASRMode = .onDevicePreferred
     var callEngineMode: IOSVoiceCallEngineMode = .cascaded
@@ -1349,6 +1358,7 @@ final class VoiceCallSession {
     }
 
     init(
+        ideaRing: IdeaRingDictation? = nil,
         permissionChecker: any VoiceCallPermissionChecking = DefaultVoiceCallPermissionChecker(),
         approvalGateway: MacGatewayStore = .shared,
         audioPipeline: any VoiceAudioPipelineControlling = VoiceAudioPipeline(),
@@ -1369,6 +1379,7 @@ final class VoiceCallSession {
         fallbackNoticeAutoClearSeconds: TimeInterval = 4.5,
         uptimeProvider: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
+        self.ideaRing = ideaRing
         self.permissionChecker = permissionChecker
         self.approvalGateway = approvalGateway
         self.audioPipeline = audioPipeline
@@ -1389,6 +1400,7 @@ final class VoiceCallSession {
         self.fallbackNoticeAutoClearSeconds = fallbackNoticeAutoClearSeconds
         self.uptimeProvider = uptimeProvider
         wireAudioPipelineCallbacks()
+        ideaRing?.call = self
     }
 
     func startCall(
@@ -1398,6 +1410,7 @@ final class VoiceCallSession {
         isCloudMainDialogueActive: Bool = false,
         agentDisplayName: String = AgentSoulStore.defaultDisplayName
     ) async {
+        ideaRing?.cancelChat()
         guard !isActive else {
             presentationMode = .immersiveOrb
             return
@@ -1569,6 +1582,7 @@ final class VoiceCallSession {
                 MainActor.assumeIsolated {
                     guard let self, self.callGeneration == generation else { return }
                     self.isAudioSessionInterrupted = type == .began
+                    if type == .began { self.ideaRing?.cancel() }
                     if type == .began, let run = self.activePhoneRun {
                         try? IOSPhoneControlController.shared.requestHumanTakeover(runID: run)
                     }
@@ -1578,7 +1592,7 @@ final class VoiceCallSession {
                 }
             }
             do {
-                resolvedTransport.setInputMuted(isMuted)
+                resolvedTransport.setInputMuted(phoneInputMuted)
                 try await resolvedTransport.start()
                 guard callGeneration == generation, isActive else {
                     resolvedTransport.stop()
@@ -1764,9 +1778,12 @@ final class VoiceCallSession {
 
     func toggleMute() {
         isMuted.toggle()
-        if isMuted { resetUserUtterance() }
+        if isMuted {
+            ideaRing?.cancel()
+            resetUserUtterance()
+        }
         if isRealtimeFullDuplex {
-            transport?.setInputMuted(isMuted)
+            transport?.setInputMuted(phoneInputMuted)
             if isMuted && phase == .hearing {
                 phase = .listening
             }
@@ -1808,13 +1825,14 @@ final class VoiceCallSession {
     func updateInterruptMode(_ mode: IOSVoiceCallInterruptMode) {
         guard !isRealtimeFullDuplex, mode != interruptMode else { return }
         interruptMode = mode
-        isPushToTalkActive = false
-        audioPipeline.setMuted(cascadedInputMuted)
         if let store = boundSettingsStore {
             var updated = store.voiceSettings
             updated.callInterruptMode = mode
             store.voiceSettings = updated
         }
+        guard !usesHeadsetInput else { return }
+        isPushToTalkActive = false
+        audioPipeline.setMuted(cascadedInputMuted)
         if mode == .pushToTalk {
             resetPostBargeInPatience()
         }
@@ -1843,8 +1861,12 @@ final class VoiceCallSession {
         }
     }
 
+    var usesPhonePushToTalk: Bool {
+        !usesRingInput && !isRealtimeFullDuplex && captureMode == .pushToTalk
+    }
+
     func beginPushToTalk() {
-        guard !isRealtimeFullDuplex, interruptMode == .pushToTalk, !isPushToTalkActive else { return }
+        guard usesPhonePushToTalk, !isPushToTalkActive else { return }
         guard isActive, phase != .connecting, phase != .reconnecting, !isAudioSessionInterrupted else { return }
         guard !isSpeakingInteractionPrompt else { return }
         if phase == .speaking || ((phase == .thinking || phase == .acting) && transport?.hasActiveDelegation != true) {
@@ -1895,7 +1917,7 @@ final class VoiceCallSession {
             return
         }
 
-        if interruptMode != .pushToTalk {
+        if captureMode != .pushToTalk {
             patience.confirm(at: uptimeProvider())
             asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
         } else {
@@ -1916,7 +1938,7 @@ final class VoiceCallSession {
         updatePipelineSpeakingGate()
         isSpeakingASRActive = false
 
-        if startASRNatively && !isMuted && interruptMode != .pushToTalk {
+        if startASRNatively && !isMuted && captureMode != .pushToTalk {
             startASR()
         }
 
@@ -2140,13 +2162,13 @@ final class VoiceCallSession {
         interruptedSettleTask = nil
         phase = .listening
         isPushToTalkActive = false
-        if interruptMode == .pushToTalk { audioPipeline.setMuted(true) }
+        if captureMode == .pushToTalk { audioPipeline.setMuted(true) }
         isSpeakingASRActive = false
         liveUserTranscript = ""
         if !isRealtimeFullDuplex { pendingUserTranscript = "" }
         resetUserUtterance()
         updatePipelineSpeakingGate()
-        if autoStartASR && !isMuted && interruptMode != .pushToTalk {
+        if autoStartASR && !isMuted && captureMode != .pushToTalk {
             startASR()
         }
     }
@@ -2156,7 +2178,7 @@ final class VoiceCallSession {
         asrRestartTask?.cancel()
         patience.discardDetection()
         resetUserUtterance()
-        asrService?.setPushToTalkMode(interruptMode == .pushToTalk || isPushToTalkActive)
+        asrService?.setPushToTalkMode(captureMode == .pushToTalk || isPushToTalkActive)
         asrService?.setEndpointSilenceFloor(activeEndpointSilenceFloorSeconds)
         asrService?.startListening(languageCode: speechLanguageCode)
     }
@@ -2171,8 +2193,109 @@ final class VoiceCallSession {
             ((phase == .thinking || phase == .acting) && (transport?.hasActiveDelegation == true || activePendingInteraction != nil))
     }
 
+    // User mute applies to both sources. The ring only gates the phone capture.
+    private var ringAvailableOrReconnecting: Bool { ideaRing?.connected == true || ideaRing?.reconnecting == true }
+    var usesHeadsetInput: Bool {
+        ringAvailableOrReconnecting && ideaRing?.callInputPriority == .headphones && audioRoute.isHeadworn
+    }
+
+    private var usesRingInput: Bool { ideaRing?.connected == true && !usesHeadsetInput }
+    // Keep the user's normal interrupt setting for when the ring/headset pair goes away.
+    private var captureMode: IOSVoiceCallInterruptMode { usesHeadsetInput ? .auto : interruptMode }
+    private var phoneInputMuted: Bool { isMuted || usesRingInput }
+
+    func ringInputChanged(connectionOnly: Bool = false) {
+        guard isActive else { return }
+        // With hands-free capture on both sides of a BLE reconnect, keep the current ASR segment.
+        if connectionOnly, audioRoute.isHeadworn, ideaRing?.callInputPriority == .headphones,
+           (interruptMode != .pushToTalk || usesHeadsetInput) { return }
+        if usesHeadsetInput, ideaRing?.inCall == true {
+            ideaRing?.cancel(reason: "cancel: headset selected")
+        }
+        if isRealtimeFullDuplex {
+            transport?.setInputMuted(phoneInputMuted)
+            return
+        }
+        guard didStartCascadedAudioPipeline else { return }
+        isPushToTalkActive = false
+        audioPipeline.setMuted(cascadedInputMuted)
+        updatePipelineSpeakingGate()
+        if usesRingInput || captureMode == .pushToTalk {
+            asrRestartTask?.cancel()
+            asrService?.stopListening()
+            isSpeakingASRActive = false
+            resetUserUtterance()
+            liveUserTranscript = ""
+            if phase == .hearing { phase = .listening }
+        } else if phase == .speaking {
+            updateSpeakingASR()
+        } else {
+            resumeCascadedCapture()
+        }
+    }
+
+    private var acceptsRingInput: Bool {
+        isActive && callStartedAt != nil && phase != .reconnecting
+            && !isMuted && !isAudioSessionInterrupted && !isSpeakingInteractionPrompt && !gracefulHangup.isPending
+    }
+
+    var ringLiveTransport: GeminiLiveVoiceTransport? {
+        guard let live = transport as? GeminiLiveVoiceTransport, live.acceptsRingAudio else { return nil }
+        return live
+    }
+
+    func beginRingInput() -> Bool {
+        // A captured turn can finish recognition even if the ring has since disconnected.
+        guard usesRingInput, acceptsRingInput, transport != nil else { return false }
+        if phase == .speaking || phase == .thinking || phase == .acting {
+            interruptAndListen(startASRNatively: false)
+        }
+        resetUserUtterance()
+        suppressRealtimeDelegationForUserTurn = false
+        captureInteractionAtSpeechStart()
+        liveUserTranscript = ""
+        phase = .hearing
+        return true
+    }
+
+    func ringAudioEnded() {
+        if phase == .hearing { phase = transport?.hasActiveDelegation == true ? .acting : .listening }
+    }
+
+    func cancelRingInput() {
+        resetUserUtterance()
+        ringAudioEnded()
+    }
+
+    func commitRingTranscript(_ text: String) {
+        guard acceptsRingInput, let transport else { cancelRingInput(); return }
+        if !isRealtimeFullDuplex {
+            handleCommittedUserTranscript(text)
+            return
+        }
+        if let live = transport as? GeminiLiveVoiceTransport, !live.acceptsRingAudio {
+            cancelRingInput()
+            showTransientFallbackNotice("语音连接暂不可用")
+            return
+        }
+        handleRealtimeUserTurnCompleted(text, id: nil)
+        guard !suppressRealtimeDelegationForUserTurn else { return }
+        let generation = callGeneration
+        submitTurnTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.callGeneration == generation,
+                  self.transport === transport, !self.isMuted else { return }
+            do {
+                try await transport.submitUserUtterance(text)
+            } catch {
+                guard self.callGeneration == generation, self.transport === transport else { return }
+                self.showTransientFallbackNotice("语音提交失败")
+                if self.phase == .thinking { self.phase = .listening }
+            }
+        }
+    }
+
     private var cascadedInputMuted: Bool {
-        isMuted || (interruptMode == .pushToTalk && !isPushToTalkActive)
+        phoneInputMuted || (captureMode == .pushToTalk && !isPushToTalkActive)
     }
 
     private var canForwardCascadedInput: Bool {
@@ -2180,12 +2303,12 @@ final class VoiceCallSession {
     }
 
     private func resumeCascadedCapture() {
-        if !isMuted && interruptMode != .pushToTalk && acceptsCascadedSpeech { startASR() }
+        if !isMuted && captureMode != .pushToTalk && acceptsCascadedSpeech { startASR() }
     }
 
     private func updateSpeakingASR() {
         guard phase == .speaking else { return }
-        let shouldListen = !isMuted && !isAudioSessionInterrupted && allowsAutomaticBargeIn
+        let shouldListen = !phoneInputMuted && !isAudioSessionInterrupted && allowsAutomaticBargeIn
         guard shouldListen != isSpeakingASRActive else { return }
         isSpeakingASRActive = shouldListen
         if shouldListen {
@@ -2494,7 +2617,7 @@ final class VoiceCallSession {
                 )
                 self.reconnectAttemptError = nil
                 self.attachTransport(nextTransport, callGeneration: generation)
-                nextTransport.setInputMuted(self.isMuted)
+                nextTransport.setInputMuted(self.phoneInputMuted)
 
                 do {
                     try await nextTransport.start()
@@ -2552,6 +2675,7 @@ final class VoiceCallSession {
     }
 
     private func detachRealtimeTransportForReconnect() {
+        ideaRing?.cancel()
         if let run = activePhoneRun { try? IOSPhoneControlController.shared.requestHumanTakeover(runID: run) }
         transportGeneration &+= 1
         proactiveTask?.cancel()
@@ -3434,7 +3558,7 @@ final class VoiceCallSession {
 
     private var allowsAutomaticBargeIn: Bool {
         audioPipeline.supportsAutomaticBargeIn &&
-            VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: interruptMode, route: audioRoute)
+            VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: captureMode, route: audioRoute)
     }
 
     private func makeASRService(mode: IOSVoiceASRMode, sharedSettings: IOSSharedSettingsStore) -> any VoiceASRServiceProtocol {
@@ -3536,13 +3660,14 @@ final class VoiceCallSession {
             resumeAudioAfterStart = false
             pauseReading()
             isAudioSessionInterrupted = true
+            ideaRing?.cancel()
             interruptionRecoveryTask?.cancel()
             interruptionRecoveryTask = nil
             asrRestartTask?.cancel()
             asrRestartTask = nil
             isSpeakingASRActive = false
             isPushToTalkActive = false
-            if interruptMode == .pushToTalk { audioPipeline.setMuted(true) }
+            if captureMode == .pushToTalk { audioPipeline.setMuted(true) }
             resetUserUtterance()
             asrService?.stopListening()
             if phase == .speaking || isSpeakingInteractionPrompt {
@@ -3598,7 +3723,7 @@ final class VoiceCallSession {
     private func wireASRCallbacks() {
         let generation = callGeneration
         asrService?.onPartialTranscript = { [weak self] partial in
-            guard let self, self.callGeneration == generation, !self.isAudioSessionInterrupted,
+            guard let self, !self.usesRingInput, self.callGeneration == generation, !self.isAudioSessionInterrupted,
                   !self.isSpeakingInteractionPrompt, self.acceptsCascadedSpeech else { return }
             let hasVisibleText = !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if hasVisibleText { self.captureInteractionAtSpeechStart() }
@@ -3611,11 +3736,11 @@ final class VoiceCallSession {
             }
         }
         asrService?.onFinalTranscript = { [weak self] finalText in
-            guard let self, self.callGeneration == generation else { return }
+            guard let self, !self.usesRingInput, self.callGeneration == generation else { return }
             self.handleCommittedUserTranscript(finalText)
         }
         asrService?.onError = { [weak self] message in
-            guard let self, self.callGeneration == generation, self.isActive, !self.isSpeakingInteractionPrompt else { return }
+            guard let self, !self.usesRingInput, self.callGeneration == generation, self.isActive, !self.isSpeakingInteractionPrompt else { return }
             self.resetUserUtterance()
             if self.phase == .hearing {
                 self.liveUserTranscript = ""
@@ -3624,7 +3749,7 @@ final class VoiceCallSession {
             self.errorMessage = message
             self.errorHapticToken &+= 1
             self.showTransientFallbackNotice(message)
-            if self.interruptMode == .pushToTalk {
+            if self.captureMode == .pushToTalk {
                 self.enterListeningState(autoStartASR: false)
             } else if self.acceptsCascadedSpeech && !self.isMuted {
                 self.asrRestartTask?.cancel()
@@ -3632,13 +3757,13 @@ final class VoiceCallSession {
                     try? await Task.sleep(for: .milliseconds(600))
                     guard let self, !Task.isCancelled,
                           self.acceptsCascadedSpeech,
-                          !self.isMuted, self.interruptMode != .pushToTalk else { return }
+                          !self.isMuted, self.captureMode != .pushToTalk else { return }
                     self.startASR()
                 }
             }
         }
         asrService?.onFallbackToSystemRequested = { [weak self] notice in
-            guard let self, self.callGeneration == generation, self.isActive else { return }
+            guard let self, !self.usesRingInput, self.callGeneration == generation, self.isActive else { return }
             self.handleASRFallbackToSystemRequested(notice: notice, generation: generation)
         }
     }
@@ -3669,7 +3794,7 @@ final class VoiceCallSession {
                 if self.phase == .speaking {
                     self.isSpeakingASRActive = false
                     self.updateSpeakingASR()
-                } else if self.acceptsCascadedSpeech && (self.interruptMode != .pushToTalk || self.isPushToTalkActive) {
+                } else if self.acceptsCascadedSpeech && (self.captureMode != .pushToTalk || self.isPushToTalkActive) {
                     self.startASR()
                 }
             }
@@ -3996,6 +4121,7 @@ final class VoiceCallSession {
         turns: Int = 0,
         playDisconnectCue: Bool = false
     ) {
+        ideaRing?.cancel()
         if let run = activePhoneRun { IOSPhoneControlController.shared.cancelPhoneRun(runID: run) }
         pauseReading()
         betweenReadingChunks = false

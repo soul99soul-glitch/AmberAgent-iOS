@@ -575,6 +575,7 @@ protocol GeminiLiveAudioEngine: AnyObject {
     var onPlaybackProgress: ((Int, Int) -> Void)? { get set }
     var onRouteChanged: ((VoiceAudioRoute) -> Void)? { get set }
     var onAudioInterruptionChanged: ((Bool) -> Void)? { get set }
+    var onRecoveryFailed: (() -> Void)? { get set }
 
     func start() throws
     func stop()
@@ -610,6 +611,11 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     private var pendingSamples = 0
     private var playbackGeneration = 0
     private var captureGeneration = 0
+    var onRecoveryFailed: (() -> Void)?
+    private var configurationObserver: NSObjectProtocol?
+    private var recovery: Task<Void, Never>?
+    private var interrupted = false
+    private var tapFormat: AVAudioFormat?
     private var routeObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
 
@@ -640,7 +646,10 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         try? session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
         ownsAudioSession = true
-        try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
+        // An explicit speaker override can evict an already active headset route.
+        if !currentAudioRoute().isHeadworn {
+            try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
+        }
 
         let audioEngine = AVAudioEngine()
         let player = AVAudioPlayerNode()
@@ -655,6 +664,16 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
             geminiLiveLogger.debug("Hardware voice processing unavailable")
         }
 
+        try startIO(audioEngine, player: player)
+        self.engine = audioEngine
+        self.playerNode = player
+        self.isStarted = true
+        installAudioSessionObservers()
+        onRouteChanged?(currentAudioRoute())
+    }
+
+    private func startIO(_ audioEngine: AVAudioEngine, player: AVAudioPlayerNode) throws {
+        let inputNode = audioEngine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw GeminiLiveError.setupFailed("麦克风音频格式不可用")
@@ -667,7 +686,8 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         captureGeneration &+= 1
         let generation = captureGeneration
         inputNode.installTap(onBus: 0, bufferSize: 1_024, format: hwFormat) { @Sendable [weak self] buffer, _ in
-            guard let pcm = Self.convertToPCM16k(buffer: buffer, converter: converter, targetFormat: targetFormat),
+            guard buffer.format == converter.inputFormat,
+                  let pcm = Self.convertToPCM16k(buffer: buffer, converter: converter, targetFormat: targetFormat),
                   !pcm.isEmpty else { return }
             let level = Self.pcm16NormalizedRMS(pcm)
             Task { @MainActor [weak self] in
@@ -686,22 +706,64 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         }
         player.play()
 
-        self.engine = audioEngine
-        self.playerNode = player
-        self.isStarted = true
-        installAudioSessionObservers()
-        onRouteChanged?(currentAudioRoute())
+        tapFormat = hwFormat
+    }
+
+    static func needsRecovery(running: Bool, installed: AVAudioFormat?, current: AVAudioFormat) -> Bool {
+        !running || installed != current
+    }
+
+    // Reuse the active session and nodes. Reconfiguring voice processing during a route
+    // transition can trigger another hardware change. Never tear down inside the notification.
+    private func scheduleRecovery() {
+        guard isStarted, !interrupted, recovery == nil else { return }
+        recovery = Task { @MainActor [weak self] in
+            for delay in [150, 450, 900] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, self.isStarted, !self.interrupted, let engine = self.engine,
+                      let player = self.playerNode else { return }
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    if Self.needsRecovery(running: engine.isRunning, installed: self.tapFormat,
+                                          current: engine.inputNode.outputFormat(forBus: 0)) {
+                        self.captureGeneration &+= 1
+                        self.playbackGeneration &+= 1
+                        player.stop()
+                        self.pendingSamples = 0
+                        self.onPlaybackProgress?(self.playedSamples, 0)
+                        self.onOutputLevelChanged?(0)
+                        engine.stop()
+                        if self.tapFormat != nil { engine.inputNode.removeTap(onBus: 0) }
+                        self.tapFormat = nil
+                        try self.startIO(engine, player: player)
+                    } else if !player.isPlaying {
+                        player.play()
+                    }
+                    self.recovery = nil
+                    self.onRouteChanged?(self.currentAudioRoute())
+                    return
+                } catch {
+                    geminiLiveLogger.error("Audio route recovery failed")
+                }
+            }
+            self?.recovery = nil
+            self?.onRecoveryFailed?()
+        }
     }
 
     func stop() {
         removeAudioSessionObservers()
+        recovery?.cancel()
+        recovery = nil
+        interrupted = false
         isStarted = false
         playbackGeneration &+= 1
         captureGeneration &+= 1
         playedSamples = 0
         pendingSamples = 0
         playerNode?.stop()
-        engine?.inputNode.removeTap(onBus: 0)
+        if tapFormat != nil { engine?.inputNode.removeTap(onBus: 0) }
+        tapFormat = nil
         engine?.stop()
         playerNode = nil
         engine = nil
@@ -713,7 +775,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     }
 
     func enqueuePCM24k(_ pcmData: Data) {
-        guard isStarted, let player = playerNode, pcmData.count >= 2 else { return }
+        guard isStarted, !interrupted, engine?.isRunning == true, let player = playerNode, pcmData.count >= 2 else { return }
         let sampleCount = pcmData.count / MemoryLayout<Int16>.size
         guard sampleCount > 0,
               let buffer = AVAudioPCMBuffer(
@@ -763,7 +825,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         onPlaybackProgress?(0, 0)
         guard let player = playerNode else { return }
         player.stop()
-        if isStarted {
+        if isStarted, !interrupted, engine?.isRunning == true {
             player.play()
         }
         onOutputLevelChanged?(0)
@@ -779,6 +841,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     }
 
     func toggleSpeakerRoute() {
+        guard !currentAudioRoute().isHeadworn else { return }
         preferSpeaker.toggle()
         let session = AVAudioSession.sharedInstance()
         try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
@@ -786,12 +849,16 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     }
 
     func currentAudioRoute() -> VoiceAudioRoute {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        Self.route(for: AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType),
+                   fallback: preferSpeaker ? .speaker : .receiver)
+    }
+
+    static func route(for outputs: [AVAudioSession.Port], fallback: VoiceAudioRoute) -> VoiceAudioRoute {
         for output in outputs {
-            switch output.portType {
+            switch output {
             case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
                 return .bluetooth
-            case .headphones, .headsetMic:
+            case .headphones, .headsetMic, .usbAudio:
                 return .headphones
             case .builtInSpeaker:
                 return .speaker
@@ -801,20 +868,29 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
                 continue
             }
         }
-        return preferSpeaker ? .speaker : .receiver
+        return fallback
     }
 
     private func installAudioSessionObservers() {
         removeAudioSessionObservers()
         let nc = NotificationCenter.default
+        configurationObserver = nc.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                 object: engine, queue: nil) { [weak self] note in
+            let source = note.object.map { ObjectIdentifier($0 as AnyObject) }
+            Task { @MainActor [weak self] in
+                guard let self, let engine = self.engine, source == ObjectIdentifier(engine) else { return }
+                self.scheduleRecovery()
+            }
+        }
         routeObserver = nc.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isStarted else { return }
                 self.onRouteChanged?(self.currentAudioRoute())
+                self.scheduleRecovery()
             }
         }
         interruptionObserver = nc.addObserver(
@@ -826,11 +902,13 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
             let interrupted = (type == .began)
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !interrupted, self.isStarted {
-                    try? AVAudioSession.sharedInstance().setActive(true)
-                    try? self.engine?.start()
-                    self.playerNode?.play()
+                guard let self, self.isStarted else { return }
+                self.interrupted = interrupted
+                if interrupted {
+                    self.recovery?.cancel()
+                    self.recovery = nil
+                } else {
+                    self.scheduleRecovery()
                 }
                 self.onAudioInterruptionChanged?(interrupted)
             }
@@ -838,6 +916,10 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     }
 
     private func removeAudioSessionObservers() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         if let routeObserver {
             NotificationCenter.default.removeObserver(routeObserver)
             self.routeObserver = nil
@@ -929,7 +1011,14 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
     private var pendingToolResponses: [[String: Any]] = []
     private var goAwayReconnectTask: Task<Void, Never>?
 
-    private var outgoingAudio: [Data] = []
+    private enum AudioFrame {
+        case pcm(Data)
+        case end
+    }
+    private var outgoingAudio: [AudioFrame] = []
+    private var ringStreaming = false
+    private var ringTranscript = ""
+    private var ringTranscriptFinished = false
     private var audioSendTask: Task<Void, Never>?
     private var inputMuted = false
     private var currentUserTranscript = ""
@@ -1055,6 +1144,44 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             latestInputLevel = 0
             callbacks?.onAudioLevelsChanged?(0, latestOutputLevel)
         }
+    }
+
+    // The phone capture is muted separately. Keep the ring on the same ordered socket writer.
+    var acceptsRingAudio: Bool {
+        inputMuted && isSetupComplete && !isStopped && !isSilentHandoffInProgress && webSocket != nil
+    }
+
+    func appendRingAudio(_ pcm: Data) -> Bool {
+        guard acceptsRingAudio, !pcm.isEmpty, outgoingAudio.count < 100 else { return false }
+        ringStreaming = true
+        outgoingAudio.append(.pcm(pcm))
+        drainOutgoingAudio()
+        return true
+    }
+
+    func finishRingAudio() -> Bool {
+        guard acceptsRingAudio, ringStreaming else { return false }
+        ringStreaming = false
+        outgoingAudio.append(.end)
+        drainOutgoingAudio()
+        // Publish captions only after closing the audio stream, never on cancellation.
+        if !ringTranscript.isEmpty {
+            currentUserTranscript += ringTranscript
+            callbacks?.onUserTranscriptDelta?(nil, ringTranscript)
+            if ringTranscriptFinished { finalizePendingUserTranscriptIfNeeded() }
+        }
+        ringTranscript = ""
+        ringTranscriptFinished = false
+        return true
+    }
+
+    func cancelRingAudio() {
+        guard ringStreaming else { return }
+        ringStreaming = false
+        ringTranscript = ""
+        ringTranscriptFinished = false
+        // Drop only the unfinished press, preserving a previous press's queued end marker.
+        while case .pcm? = outgoingAudio.last { outgoingAudio.removeLast() }
     }
 
     func setRemoteVolume(_ value: Double) {
@@ -1188,7 +1315,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             }
             while !Task.isCancelled, self.webSocket === previous {
                 if !self.hasActiveDelegation, self.pendingToolResponses.isEmpty,
-                   !self.awaitingDelegationCheckpoint, !self.isAssistantSpeaking,
+                   !self.awaitingDelegationCheckpoint, !self.isAssistantSpeaking, !self.ringStreaming,
                    let handle = self.sessionResumptionHandle {
                     await self.performSilentSessionHandoff(from: previous, handle: handle)
                     return
@@ -1248,7 +1375,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             guard !self.inputMuted, self.isSetupComplete || self.isSilentHandoffInProgress else { return }
             // Bound the buffered microphone frames during a socket handoff or stalled send.
             if self.outgoingAudio.count >= 100 { self.outgoingAudio.removeFirst() }
-            self.outgoingAudio.append(pcm16kData)
+            self.outgoingAudio.append(.pcm(pcm16kData))
             self.drainOutgoingAudio()
         }
         audioEngine.onPlaybackProgress = { [weak self] played, pending in
@@ -1263,6 +1390,10 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
         audioEngine.onRouteChanged = { [weak self] route in
             guard let self, !self.isStopped else { return }
             self.callbacks?.onAudioRouteChanged?(route)
+        }
+        audioEngine.onRecoveryFailed = { [weak self] in
+            guard let self, !self.isStopped else { return }
+            self.callbacks?.onUnexpectedDisconnect?("耳机音频切换失败，正在重连", true)
         }
         audioEngine.onAudioInterruptionChanged = { [weak self] interrupted in
             guard let self, !self.isStopped else { return }
@@ -1285,7 +1416,13 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
             while !Task.isCancelled, !self.isSilentHandoffInProgress, self.webSocket === socket, !self.outgoingAudio.isEmpty {
                 let frame = self.outgoingAudio.removeFirst()
                 do {
-                    try await socket.send(jsonObject: GeminiLiveWireProtocol.buildRealtimeAudioMessage(pcm16kData: frame))
+                    switch frame {
+                    case let .pcm(data):
+                        try await socket.send(jsonObject: GeminiLiveWireProtocol.buildRealtimeAudioMessage(pcm16kData: data))
+                    case .end:
+                        // This session uses Gemini's automatic activity detection.
+                        try await socket.send(jsonObject: ["realtimeInput": ["audioStreamEnd": true]])
+                    }
                 } catch {
                     if !Task.isCancelled {
                         self.handleSocketClosed(socket: socket, reason: error.localizedDescription, recoverable: true)
@@ -1297,6 +1434,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
     }
 
     private func stopSendingAudio() {
+        cancelRingAudio()
         audioSendTask?.cancel()
         audioSendTask = nil
         outgoingAudio.removeAll()
@@ -1342,6 +1480,11 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
 
             case .inputTranscription(let text, let finished):
                 guard socket === webSocket else { continue }
+                if ringStreaming {
+                    ringTranscript += text
+                    ringTranscriptFinished = finished
+                    continue
+                }
                 guard !currentUserTranscript.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                 currentUserTranscript += text
                 callbacks?.onUserTranscriptDelta?(nil, text)

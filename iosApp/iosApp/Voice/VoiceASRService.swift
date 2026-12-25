@@ -105,6 +105,9 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
     var onError: ((String) -> Void)?
     var onUnavailable: (() -> Void)?
 
+    // External push-to-talk must drain the recognizer and never submit a partial on error.
+    var requiresFinalResult = false
+
     private var recognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -188,15 +191,26 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
                     if result.isFinal { return }
                 }
                 if let error {
-                    let nsError = error as NSError
-                    if !self.latestPartialText.isEmpty || (nsError.domain == "kAFAssistantErrorDomain" && nsError.code == 1110) {
-                        self.receiveTranscript(self.latestPartialText, isFinal: true)
-                        return
-                    }
-                    self.stopListening()
-                    self.onError?("语音识别中断：\(error.localizedDescription)")
+                    self.receiveRecognitionError(error as NSError)
                 }
             }
+        }
+    }
+
+    func receiveRecognitionError(_ error: NSError) {
+        guard isListening else { return }
+        let noSpeech = error.domain == "kAFAssistantErrorDomain" && error.code == 1110
+        // The converter's tail can open a silent segment after an already finalized sentence.
+        if requiresFinalResult && noSpeech && !didRequestCommit && isPushToTalk && latestPartialText.isEmpty {
+            // Silence while the button is still held ends only this segment. The next buffer opens another.
+            endSegment()
+        } else if requiresFinalResult && noSpeech && didRequestCommit && !accumulatedFinal.isEmpty && latestPartialText.isEmpty {
+            receiveTranscript("", isFinal: true)
+        } else if !requiresFinalResult && (!latestPartialText.isEmpty || noSpeech) {
+            receiveTranscript(latestPartialText, isFinal: true)
+        } else {
+            stopListening()
+            onError?("语音识别中断：\(error.localizedDescription)")
         }
     }
 
@@ -206,6 +220,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
 
     private func receiveTranscript(_ text: String, isFinal: Bool) {
         let transcript = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if requiresFinalResult && isFinal && transcript.isEmpty { latestPartialText = "" }
         if !transcript.isEmpty && transcript != latestPartialText {
             latestPartialText = transcript
             onPartialTranscript?(combinedText)
@@ -254,7 +269,7 @@ final class AppleStreamingASRService: VoiceASRServiceProtocol {
 
     func commitNow() {
         guard isListening, !didRequestCommit else { return }
-        if latestPartialText.isEmpty, let recognitionRequest {
+        if requiresFinalResult || latestPartialText.isEmpty, let recognitionRequest {
             didRequestCommit = true
             recognitionRequest.endAudio()
         } else if combinedText.isEmpty {

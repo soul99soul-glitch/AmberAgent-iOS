@@ -7,13 +7,20 @@ import SwiftUI
 
 extension ChatViewModel {
 
-    func enqueueSteerMessage(text: String, targetRunId: String? = nil, consumesComposer: Bool = true, routing: Bool = false, interruptTools: Bool = false) -> Bool {
+    func enqueueSteerMessage(text: String, targetRunId: String? = nil, consumesComposer: Bool = true, routing: Bool = false, interruptTools: Bool = false,
+                             in target: ChatConversationRun? = nil) -> Bool {
+        let run = target ?? currentRun
+        guard run === currentRun || !consumesComposer else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = consumesComposer ? pendingImages : []
         let selectedFile = consumesComposer ? pendingSelectedFilePreview : nil
         guard !trimmed.isEmpty || !images.isEmpty || selectedFile != nil else { return false }
-        guard isGenerationActive else { return false }
-        let state = currentRun.state
+        let state = run.state
+        if run === currentRun {
+            guard isGenerationActive else { return false }
+        } else {
+            guard let id = state.conversationId, isGenerationActive(conversationId: id) else { return false }
+        }
         ensureSteerQueueLoaded(state: state)
         if !routing { state.clearChildResultWait() }
         let entry = IOSSteerQueueEntry(
@@ -22,12 +29,12 @@ extension ChatViewModel {
             selectedFile: selectedFile.map(IOSSteerQueuedFile.init), targetRunId: targetRunId,
             status: routing ? .routing : .received
         )
-        if let slot = targetRunId.flatMap(currentRun.slot(forRunId:)), slot.isActiveOrQueued, !trimmed.isEmpty {
+        if let slot = targetRunId.flatMap(run.slot(forRunId:)), slot.isActiveOrQueued, !trimmed.isEmpty {
             slot.personaFollowupID = entry.id
             refreshPersonaStatus(for: slot, latest: trimmed, addition: true)
         }
         state.steerQueue.append(entry)
-        persistSteerQueue()
+        inboxIO.persistQueue(state.steerQueue, for: state.conversationId)
         if consumesComposer {
             ChatUserSendEntranceGate.arm("local-user:\(entry.messageId)")
         }
@@ -613,10 +620,6 @@ extension ChatViewModel {
             }
         }
         return drained
-    }
-
-    private func persistSteerQueue() {
-        inboxIO.persistQueue(steerQueue, for: currentConversationId)
     }
 
     func ensureSteerQueueLoaded(state: ChatConversationRunState) {

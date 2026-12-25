@@ -47,8 +47,8 @@ def declared_privacy(path, label):
 
 
 background_modes = info.get("UIBackgroundModes", [])
-if set(background_modes) != {"audio", "processing", "fetch", "remote-notification"}:
-    errors.append("stable background modes must match voice calls, continued processing, plugin refresh, and handoff wakeups")
+if set(background_modes) != {"bluetooth-central", "audio", "processing", "fetch", "remote-notification"}:
+    errors.append("stable background modes must match BLE accessories, voice calls, continued processing, plugin refresh, and handoff wakeups")
 
 
 ats = info.get("NSAppTransportSecurity", {})

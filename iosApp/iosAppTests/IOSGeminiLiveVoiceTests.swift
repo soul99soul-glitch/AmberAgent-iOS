@@ -714,7 +714,7 @@ private struct SkipPermissionPromptChecker: VoiceCallPermissionChecking {
 
 
 @MainActor
-private final class MockGeminiLiveSocket: GeminiLiveWebSocketTransporting {
+final class MockGeminiLiveSocket: GeminiLiveWebSocketTransporting {
     var onMessage: ((Data) -> Void)?
     var onClosed: ((String, Bool) -> Void)?
     var connectedURL: URL?
@@ -754,7 +754,8 @@ private final class MockGeminiLiveSocket: GeminiLiveWebSocketTransporting {
 }
 
 @MainActor
-private final class MockGeminiLiveAudioEngine: GeminiLiveAudioEngine {
+final class MockGeminiLiveAudioEngine: GeminiLiveAudioEngine {
+    var onRecoveryFailed: (() -> Void)?
     var onMicPCM16kChunk: ((Data, Float) -> Void)?
     var onOutputLevelChanged: ((Float) -> Void)?
     var onRouteChanged: ((VoiceAudioRoute) -> Void)?
@@ -776,7 +777,7 @@ private final class MockGeminiLiveAudioEngine: GeminiLiveAudioEngine {
 }
 
 @MainActor
-private final class MockGeminiDelegationExecutor: CodexRealtimeDelegationExecuting {
+final class MockGeminiDelegationExecutor: CodexRealtimeDelegationExecuting {
     var executedPrompts: [String] = []
     var nextResult = CodexRealtimeDelegationOutcome(text: "ok")
     var holdNextResult = false

@@ -69,6 +69,7 @@ extension ChatView {
 
     var inputBar: some View {
         ChatComposerContent { inputBarContent }
+            .background { IdeaRingChatBinding(chat: self) }
             .onChange(of: viewModel.currentRun.state.agentFocusRequest) { _, focus in
                 guard let focus else { return }
                 composerState.isInputFocused = focus
@@ -339,6 +340,8 @@ extension ChatView {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 4)
                         }
+
+                        IdeaRingStatusBar()
 
                         // Apple Music dock：左侧输入胶囊 + 右侧发送键；
                         // 通话激活且处于默认内联态时，输入栏原位平滑变身为 TalkBar（参考 Poki PR #250），
@@ -958,31 +961,59 @@ extension ChatView {
             : composerState.localPendingReplyTo
     }
 
+    // Bind automation to the same endpoint and reply as a manual send, across client reconnects.
+    var ringSendTarget: IdeaRingDictation.SendTarget {
+        let destination = composerDestination
+        let store = MacGatewayStore.shared
+        return .init(destination: destination,
+                     gatewayID: destination.role.flatMap { store.slot(for: $0).connection?.gatewayId },
+                     cloudScope: isCloudMainDialogueActive ? store.cloudMainConversationScope : nil,
+                     reply: composerQuotePreview?.originRef)
+    }
+
     func sendComposerMessage() {
-        let committedText = composerInputController.committedText() ?? viewModel.inputText
+        IdeaRingSession.shared.dictation.cancelChat()
+        submitCommittedComposerMessage(composerInputController.committedText() ?? viewModel.inputText)
+    }
+
+    func submitCommittedComposerMessage(_ committedText: String, fromRing: Bool = false) {
         if committedText != viewModel.inputText {
             viewModel.inputText = committedText
         }
-        guard sendEnabled(for: committedText) else { return }
+        guard sendEnabled(for: committedText) else {
+            if fromRing && (isCloudMainDialogueActive || isUnifiedMacDelegationTargeted) {
+                IdeaRingDictation.trace("blocked: remote composer unavailable")
+            } else if fromRing {
+                switch viewModel.composerSendBlockReason(for: committedText) {
+                case .configuration: IdeaRingDictation.trace("blocked: configuration")
+                case .pendingApproval: IdeaRingDictation.trace("blocked: approval")
+                case .orchestratedThread: IdeaRingDictation.trace("blocked: read-only conversation")
+                default: IdeaRingDictation.trace("blocked: composer unavailable")
+                }
+            }
+            return
+        }
         if let draft = composerState.scopedCloudReply {
             guard !isCloudMainDialogueActive, activeUnifiedDelegationRole == .cloud, composerState.unifiedMacFollowupWorkItemId == nil,
                   draft.scope == MacGatewayDialogueReadScope(store: .shared, conversationId: currentConversationIdString) else {
+                if fromRing { IdeaRingDictation.trace("blocked: reply unavailable") }
                 composerState.cloudDialogueErrorMessage = macGatewayL("请在原会话使用原云端配对发送，或取消引用")
                 return
             }
-            sendCloudDialogueFromComposer(text: committedText, scopedDraft: draft)
+            sendCloudDialogueFromComposer(text: committedText, scopedDraft: draft, fromRing: fromRing)
             return
         }
         if isCloudMainDialogueActive {
-            sendCloudDialogueFromComposer(text: committedText)
+            sendCloudDialogueFromComposer(text: committedText, fromRing: fromRing)
             return
         }
         if isUnifiedMacDelegationTargeted {
             if composerState.localPendingReplyTo != nil {
+                if fromRing { IdeaRingDictation.trace("blocked: reply unavailable") }
                 composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先取消引用再发送")
                 return
             }
-            delegateToMacFromUnifiedTimeline(text: committedText)
+            delegateToMacFromUnifiedTimeline(text: committedText, fromRing: fromRing)
             return
         }
         composerState.sharePrefillNotice = nil
@@ -991,6 +1022,7 @@ extension ChatView {
         if let pendingLocalReply, pendingLocalReply.conversationId != currentConversationIdString ||
             !viewModel.messages.contains(where: { ChatMessageProjector.messageId(for: $0) == pendingLocalReply.eventId }) {
             composerState.localPendingReplyTo = nil
+            if fromRing { IdeaRingDictation.trace("blocked: reply unavailable") }
             composerState.cloudDialogueErrorMessage = macGatewayL("原消息已不可用，草稿已保留")
             return
         }
@@ -1013,24 +1045,38 @@ extension ChatView {
                 )
                 composerState.localPendingReplyTo = nil
             }
+            if fromRing { IdeaRingDictation.trace("local send accepted") }
             dismissKeyboard()
+        } else if fromRing {
+            IdeaRingDictation.trace("blocked: local send rejected")
         }
+    }
+
+    // An immediate ring submission can complete before UIKit receives the programmatic draft.
+    private func ringRemoteDraft(after result: Result<MacGatewayCloudDialogueReceipt, Error>) -> String {
+        switch result {
+        case .failure: IdeaRingDictation.trace("remote submission failed")
+        case .success(let receipt) where receipt.state == .cancelled: IdeaRingDictation.trace("remote task cancelled")
+        case .success: IdeaRingDictation.trace("remote send accepted")
+        }
+        return viewModel.inputText
     }
 
     /// Explicit single-owner delegation to either Cloud or Mac from the unified main timeline.
     /// Routes directly to the selected slot's `MacGatewayClient`, preserves the pending submission
     /// on weak network / receipt loss, and NEVER silently falls back to local execution.
-    private func delegateToMacFromUnifiedTimeline(text: String) {
+    private func delegateToMacFromUnifiedTimeline(text: String, fromRing: Bool) {
         let store = MacGatewayStore.shared
         guard let targetRole = activeUnifiedDelegationRole else { return }
         if targetRole == .mac, store.shouldRouteMacThroughCloud, let cloudMac = store.onlineCloudMacDevice,
            let conversationId = currentConversationIdString, store.client != nil,
            composerState.unifiedMacFollowupWorkItemId == nil {
-            delegateToMacViaCloudDeviceCall(text: text, macDevice: cloudMac, conversationId: conversationId)
+            delegateToMacViaCloudDeviceCall(text: text, macDevice: cloudMac, conversationId: conversationId, fromRing: fromRing)
             return
         }
         let targetSlot = store.slot(for: targetRole)
         guard let conversationId = currentConversationIdString, let targetClient = targetSlot.client else {
+            if fromRing { IdeaRingDictation.trace("blocked: remote not connected") }
             composerState.cloudDialogueErrorMessage = macGatewayL("会话或 \(targetRole.displayName) 配对尚未就绪，草稿已保留")
             return
         }
@@ -1044,6 +1090,7 @@ extension ChatView {
             attachments: hasAttachments ? [MacGatewayDialogueAttachmentInput(mimeType: "application/octet-stream")] : nil
         )
         if let error = validationDraft.validationError {
+            if fromRing { IdeaRingDictation.trace("blocked: invalid remote request") }
             composerState.cloudDialogueErrorMessage = error
             return
         }
@@ -1057,7 +1104,9 @@ extension ChatView {
         scrollToBottomSource = .button
         scrollToBottomTrigger &+= 1
         // Start on the current actor so the validated pairing and draft are still the ones selected at tap.
+        let ringTime = fromRing ? IdeaRingBackgroundTime() : nil
         Task.immediate { @MainActor in
+            defer { ringTime?.finish() }
             defer {
                 if composerState.cloudDialogueSubmitGeneration == submission.generation {
                     composerState.isSubmittingCloudDialogue = false
@@ -1070,6 +1119,7 @@ extension ChatView {
                 )
             } catch {
                 if currentConversationIdString == conversationId {
+                    if fromRing { IdeaRingDictation.trace("blocked: attachment preparation") }
                     composerState.cloudDialogueErrorMessage = error.localizedDescription
                 }
                 return
@@ -1085,7 +1135,7 @@ extension ChatView {
             )
             guard currentConversationIdString == conversationId,
                   composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
-            var currentDraft = composerInputController.currentText() ?? viewModel.inputText
+            var currentDraft = fromRing ? ringRemoteDraft(after: result) : (composerInputController.currentText() ?? viewModel.inputText)
             var currentTarget = composerState.unifiedMacFollowupWorkItemId
             composerState.finishCloudDialogueSubmit(
                 generation: submission.generation, submittedText: text, submittedTargetWorkItemId: workItemId,
@@ -1145,10 +1195,11 @@ extension ChatView {
     private func delegateToMacViaCloudDeviceCall(
         text: String,
         macDevice: IOSPairedDeviceCapabilitiesSnapshot,
-        conversationId: String
+        conversationId: String, fromRing: Bool
     ) {
         let store = MacGatewayStore.shared
         guard let cloudClient = store.client else {
+            if fromRing { IdeaRingDictation.trace("blocked: remote not connected") }
             composerState.cloudDialogueErrorMessage = macGatewayL("云端连接尚未就绪，草稿已保留")
             return
         }
@@ -1161,7 +1212,9 @@ extension ChatView {
         scrollToBottomSource = .button
         scrollToBottomTrigger &+= 1
 
+        let ringTime = fromRing ? IdeaRingBackgroundTime() : nil
         Task { @MainActor in
+            defer { ringTime?.finish() }
             defer { composerState.isSubmittingCloudDialogue = false }
             let inputRelayIds: [CrossDeviceJSONValue]
             do {
@@ -1175,6 +1228,7 @@ extension ChatView {
                 inputRelayIds = prepared.compactMap { $0.relayId.map(CrossDeviceJSONValue.string) }
             } catch {
                 if currentConversationIdString == conversationId {
+                    if fromRing { IdeaRingDictation.trace("blocked: attachment preparation") }
                     composerState.cloudDialogueErrorMessage = error.localizedDescription
                 }
                 return
@@ -1195,17 +1249,21 @@ extension ChatView {
                 waitSeconds: 20,
                 conversationId: conversationId
             )
+            if fromRing, case .failure = result { IdeaRingDictation.trace("Mac relay failed") }
             switch result {
             case .success(let response):
                 let isCurrent = currentConversationIdString == conversationId
                 guard response.status == "pending" || response.status == "completed" || response.status == "ok" else {
                     if isCurrent {
+                        if fromRing { IdeaRingDictation.trace("blocked: Mac rejected request") }
                         composerState.cloudDialogueErrorMessage = macGatewayL("Mac 暂时无法接手任务，草稿已保留")
                     }
                     return
                 }
+                if fromRing { IdeaRingDictation.trace("remote send accepted") }
                 if isCurrent, store.client === cloudClient {
-                    if (composerInputController.currentText() ?? viewModel.inputText).trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                    let currentDraft = fromRing ? viewModel.inputText : (composerInputController.currentText() ?? viewModel.inputText)
+                    if currentDraft.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                         viewModel.inputText = ""
                     }
                     clearSentDialogueAttachments(images: pendingImages, media: pendingMedia, file: pendingFile)
@@ -1259,28 +1317,33 @@ extension ChatView {
         composerState.isInputFocused = true
     }
 
-    private func sendCloudDialogueFromComposer(text: String, scopedDraft: ScopedCloudReplyDraft? = nil) {
+    private func sendCloudDialogueFromComposer(text: String, scopedDraft: ScopedCloudReplyDraft? = nil, fromRing: Bool) {
         let store = MacGatewayStore.shared
         // §5.1: local-only unmirrored quote must NOT silently upload raw text to cloud;
         // keep draft and ask the user to explicitly cancel the quote first.
         if let localReply = composerState.localPendingReplyTo, localReply.originRef.isLocalLedger {
+            if fromRing { IdeaRingDictation.trace("blocked: reply unavailable") }
             composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先点击取消引用再发送到云端")
             return
         }
         let pendingReply = scopedDraft?.reply ?? store.cloudDialoguePendingReplyTo
         if let pendingReply, pendingReply.originRef.isLocalLedger {
+            if fromRing { IdeaRingDictation.trace("blocked: reply unavailable") }
             composerState.cloudDialogueErrorMessage = macGatewayL("这条引用来自未同步的本地消息，请先点击取消引用再发送到云端")
             return
         }
         if scopedDraft == nil, let pendingReply, pendingReply.conversationId != store.cloudMainConversationScope {
+            if fromRing { IdeaRingDictation.trace("blocked: reply unavailable") }
             composerState.cloudDialogueErrorMessage = macGatewayL("请回到原会话引用这条消息")
             return
         }
         if pendingReply != nil, !store.cloudDialogueFeatureSupport.replyRef {
+            if fromRing { IdeaRingDictation.trace("blocked: reply unavailable") }
             composerState.cloudDialogueErrorMessage = macGatewayL("当前云端版本不支持引用回复，请先取消引用后再发送")
             return
         }
         guard let submittedClient = store.client else {
+            if fromRing { IdeaRingDictation.trace("blocked: remote not connected") }
             composerState.cloudDialogueErrorMessage = macGatewayL("云端配对尚未就绪，草稿已保留")
             return
         }
@@ -1303,7 +1366,9 @@ extension ChatView {
         dismissKeyboard()
         if scopedDraft == nil { viewModel.suggestionDraftChanged(text) }
 
+        let ringTime = fromRing ? IdeaRingBackgroundTime() : nil
         Task { @MainActor in
+            defer { ringTime?.finish() }
             defer {
                 if composerState.cloudDialogueSubmitGeneration == submission.generation {
                     composerState.isSubmittingCloudDialogue = false
@@ -1317,6 +1382,7 @@ extension ChatView {
                 )
             } catch {
                 if currentConversationIdString == submittedConversationId {
+                    if fromRing { IdeaRingDictation.trace("blocked: attachment preparation") }
                     composerState.cloudDialogueErrorMessage = error.localizedDescription
                 }
                 return
@@ -1346,7 +1412,7 @@ extension ChatView {
             }
             guard currentConversationIdString == submittedConversationId,
                   composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
-            var currentDraft = composerInputController.currentText() ?? viewModel.inputText
+            var currentDraft = fromRing ? ringRemoteDraft(after: result) : (composerInputController.currentText() ?? viewModel.inputText)
             let currentEffectiveTargetId = effectiveCloudDialogueTargetWorkItemId
             var selectedWorkItemId = scopedDraft == nil ? (store.selectedCloudDialogueWorkItemId ?? currentEffectiveTargetId) : nil
             let isSubmittedTargetStillActive = targetWorkItemId.map {

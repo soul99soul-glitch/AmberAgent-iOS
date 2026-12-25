@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import CoreBluetooth
 
 struct TTSSettingsView: View {
     let sharedSettings: IOSSharedSettingsStore
@@ -58,6 +59,7 @@ struct TTSSettingsView: View {
                         voiceCallSection
                         readingVoiceSection
                         callPreferencesSection
+                        IdeaRingSettingsSection()
                         legacySavedSection
                     }
                     .padding(.bottom, 36)
@@ -1376,5 +1378,101 @@ private struct TTSSettingsNote: View {
 #Preview {
     NavigationStack {
         TTSSettingsView(sharedSettings: IOSSharedSettingsStore())
+    }
+}
+
+private struct IdeaRingSettingsSection: View {
+    private let session = IdeaRingSession.shared
+
+    private var status: String {
+        if let message = session.message ?? session.dictation.error { return message }
+        switch session.state {
+        case .disconnected: return "未连接"
+        case .scanning: return "扫描中"
+        case .authorizing: return "等待语音授权"
+        case .connecting: return "连接中"
+        case .services: return "查找语音服务"
+        case .characteristics: return "查找语音通道"
+        case .subscribing: return "订阅语音"
+        case .ready:
+            switch session.dictation.phase {
+            case .idle: return "已连接待机"
+            case .listening: return "收音中"
+            case .transcribing: return "转写中"
+            }
+        }
+    }
+
+    private func action(_ title: LocalizedStringKey, color: Color = AmberTheme.accent, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Text(title).foregroundStyle(color).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    var body: some View {
+        @Bindable var dictation = session.dictation
+        VStack(spacing: 0) {
+            AmberSectionLabel(text: "其他设置")
+            AmberFormGroup {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("IdeaRing 语音戒指")
+                        Text(verbatim: status + (session.savedID.map { " · " + $0.uuidString.suffix(4) } ?? ""))
+                            .font(.caption)
+                            .foregroundStyle(AmberTheme.muted)
+                    }
+                    Spacer()
+                    switch session.state {
+                    case .disconnected:
+                        if session.savedID != nil {
+                            HStack(spacing: 16) {
+                                action("忘记", color: AmberTheme.muted, perform: session.forget)
+                                action("重连", perform: session.start)
+                            }
+                        } else {
+                            action("扫描", perform: session.start)
+                        }
+                    case .scanning, .authorizing, .connecting, .services, .characteristics, .subscribing:
+                        action("取消", perform: session.disconnect)
+                    case .ready: action("断开", perform: session.disconnect)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                ForEach(session.devices, id: \.identifier) { device in
+                    TTSSettingsDivider()
+                    Button { session.connect(device) } label: {
+                        HStack {
+                            Text(verbatim: "IdeaRing · " + device.identifier.uuidString.suffix(4))
+                            Spacer()
+                            Text("连接")
+                        }
+                        .frame(minHeight: 48)
+                        .padding(.horizontal, 16)
+                    }
+                }
+                TTSSettingsDivider()
+                HStack {
+                    Text("语音模式收音")
+                    Spacer()
+                    Picker("语音模式收音", selection: $dictation.callInputPriority) {
+                        Text("戒指优先").tag(IdeaRingDictation.CallInputPriority.ring)
+                        Text("耳机优先").tag(IdeaRingDictation.CallInputPriority.headphones)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 184)
+                }
+                .frame(minHeight: 56)
+                .padding(.horizontal, 16)
+                TTSSettingsDivider()
+                Toggle("松手后自动发送", isOn: $dictation.autoSend)
+                    .frame(minHeight: 56)
+                    .padding(.horizontal, 16)
+            }
+            .foregroundStyle(AmberTheme.foreground)
+            .tint(AmberTheme.accent)
+        }
     }
 }

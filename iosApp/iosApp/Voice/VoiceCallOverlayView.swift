@@ -282,7 +282,7 @@ struct VoiceCallTalkBarView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Push-to-talk trigger when in cascaded PTT mode
-            if !session.isRealtimeFullDuplex && session.interruptMode == .pushToTalk {
+            if session.usesPhonePushToTalk {
                 Button {
                     if session.isPushToTalkActive {
                         session.endPushToTalk()
@@ -666,7 +666,7 @@ struct VoiceCallImmersiveOverlayView: View {
                     .padding(.horizontal, 24)
                     .padding(.bottom, 16)
 
-                if !session.isRealtimeFullDuplex && session.interruptMode == .pushToTalk {
+                if session.usesPhonePushToTalk {
                     pushToTalkButton
                         .padding(.bottom, 18)
                 }
@@ -1055,7 +1055,7 @@ struct VoiceCallImmersiveOverlayView: View {
     private func handleOrbTap() {
         if canInterrupt {
             session.interruptAndListen()
-        } else if !session.isRealtimeFullDuplex && session.interruptMode == .pushToTalk {
+        } else if session.usesPhonePushToTalk {
             AmberHaptics.trigger(.lightImpact)
             if session.isPushToTalkActive {
                 session.endPushToTalk()

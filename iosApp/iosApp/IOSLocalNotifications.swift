@@ -392,6 +392,15 @@ final class IOSLocalNotificationService {
         center.removePendingRequests(identifiers: [Self.manualReminderIdentifier])
     }
 
+    func notifyIdeaRing(sent: Bool) async {
+        guard await center.authorization() == .allowed,
+              let link = IOSAppDeepLink.url(for: .latestConversation) else { return }
+        try? await center.add(IOSLocalNotificationRequest(
+            identifier: "amber.idearing." + UUID().uuidString, title: "IdeaRing",
+            body: sent ? "已发送给 Amber" : "已存入草稿", fireDate: now(), deepLink: link, playsSound: false
+        ))
+    }
+
     func scheduleAgentNotification(
         title: String,
         body: String,
@@ -1003,6 +1012,7 @@ final class AmberAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency U
     ) -> Bool {
         IOSJevMetricsStore.setApplicationBackgroundState(application.applicationState == .background)
         IOSBackgroundLifecycleLog.bootstrap()
+        IdeaRingSession.launch(restoring: launchOptions?[.bluetoothCentrals] as? [String])
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().setNotificationCategories(AmberNotificationCategories.all)
         WatchConnectivityBridge.shared.startReceiving(

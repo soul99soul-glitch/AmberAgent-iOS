@@ -1961,7 +1961,7 @@ final class IOSVoiceCallSessionTests: XCTestCase {
 // MARK: - Test Doubles
 
 @MainActor
-private struct StubPermissionChecker: VoiceCallPermissionChecking {
+struct StubPermissionChecker: VoiceCallPermissionChecking {
     let granted: Bool
     let message: String?
     let needsSettings: Bool
@@ -1992,7 +1992,7 @@ private final class DeferredVoiceCallPermissionChecker: VoiceCallPermissionCheck
 }
 
 @MainActor
-private final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
+final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
     var currentRoute: VoiceAudioRoute = .speaker
     var supportsAutomaticBargeIn = true
     var isMuted = false
@@ -2036,7 +2036,7 @@ private final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
 }
 
 @MainActor
-private final class StubVoiceASRService: VoiceASRServiceProtocol {
+final class StubVoiceASRService: VoiceASRServiceProtocol {
     var onFallbackToSystemRequested: ((String) -> Void)?
     var onPartialTranscript: ((String) -> Void)?
     var onFinalTranscript: ((String) -> Void)?
@@ -2055,7 +2055,7 @@ private final class StubVoiceASRService: VoiceASRServiceProtocol {
 }
 
 @MainActor
-private final class StubVoiceCallTransport: VoiceCallTransport {
+final class StubVoiceCallTransport: VoiceCallTransport {
     var hasActiveDelegation = false
     var steers: [String] = []
     func steerActiveDelegation(_ instruction: String) -> Bool {

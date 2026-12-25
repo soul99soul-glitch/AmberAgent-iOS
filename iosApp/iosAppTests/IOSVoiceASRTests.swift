@@ -13,6 +13,55 @@ final class IOSVoiceASRTests: XCTestCase {
         return buffer
     }
 
+    func testRingSilentTailPreservesFinalButNeverCommitsPartialOrOtherErrors() throws {
+        for (partial, code) in [("", 1110), ("未定稿", 1110), ("", 203)] {
+            let service = AppleStreamingASRService()
+            var emit: ((String, Bool) -> Void)?
+            var finals: [String] = []
+            var errors = 0
+            service.recognizeForTesting = { emit = $0 }
+            service.onFinalTranscript = { finals.append($0) }
+            service.onError = { _ in errors += 1 }
+            service.requiresFinalResult = true
+            service.setPushToTalkMode(true)
+            service.startListening(languageCode: "zh-CN")
+            emit?("已定稿", true)
+            service.appendAudioBuffer(try audio(frames: 32))
+            if !partial.isEmpty { emit?(partial, false) }
+            service.commitNow()
+            XCTAssertTrue(finals.isEmpty)
+            service.receiveRecognitionError(NSError(domain: "kAFAssistantErrorDomain", code: code))
+            let acceptsTail = partial.isEmpty && code == 1110
+            XCTAssertEqual(finals, acceptsTail ? ["已定稿"] : [])
+            XCTAssertEqual(errors, acceptsTail ? 0 : 1)
+        }
+    }
+
+    func testHeldRingResumesAfterSilentSegmentWithoutSubmittingEarly() throws {
+        let service = AppleStreamingASRService()
+        var segments: [(String, Bool) -> Void] = []
+        var finals: [String] = []
+        service.recognizeForTesting = { segments.append($0) }
+        service.onFinalTranscript = { finals.append($0) }
+        service.onError = { XCTFail($0) }
+        service.requiresFinalResult = true
+        service.setPushToTalkMode(true)
+        service.startListening(languageCode: "zh-CN")
+        let first = try XCTUnwrap(segments.first)
+        first("上半句", true)
+        service.appendAudioBuffer(try audio(frames: 440))
+        let silent = try XCTUnwrap(segments.last)
+        service.receiveRecognitionError(NSError(domain: "kAFAssistantErrorDomain", code: 1110))
+        service.appendAudioBuffer(try audio(frames: 440))
+        XCTAssertEqual(segments.count, 3)
+        silent("迟到", true)
+        XCTAssertTrue(finals.isEmpty)
+        service.commitNow()
+        let last = try XCTUnwrap(segments.last)
+        last("下半句", true)
+        XCTAssertEqual(finals, ["上半句下半句"])
+    }
+
     func testApplePushToTalkAccumulatesSystemFinalsAndWaitsForExplicitCommit() async throws {
         let service = AppleStreamingASRService()
         var segments: [(String, Bool) -> Void] = []
