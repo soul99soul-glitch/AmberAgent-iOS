@@ -29,9 +29,7 @@ enum MacDelegationSemanticInk {
 // MARK: - Stage 2-B: Half-Sheet Read-Only Diff Approval Card (Arquiel Design 2.0 Paper Surface)
 
 /// Half-sheet read-only Diff approval card for L1/L2/L3 Mac approvals.
-/// Strictly enforces the Mac-local redline: when `requiresLocalApproval` is true or remote approval
-/// previously returned HTTP 403, the remote "接受" button is hidden/disabled and iOS clearly instructs
-/// the user to approve on the Mac. Never offers inline text editing.
+/// L3 requires foreground biometrics unless the gateway explicitly requires local approval.
 struct MacReadOnlyDiffApprovalSheet: View {
     let item: MacGatewayApprovalCardItem
     let store: MacGatewayStore
@@ -46,7 +44,6 @@ struct MacReadOnlyDiffApprovalSheet: View {
     /// Only fall back to local-only notice if a legacy gateway explicitly rejected this callId with HTTP 403.
     private var isLocalApprovalRequired: Bool {
         store.wasRejectedAsLocalOnly(sessionKey: item.sessionKey, toolCallId: item.toolCallId)
-            || (item.endpointRole == .mac && item.requiresLocalApproval)
     }
 
     private var requiresBiometricConfirmation: Bool {

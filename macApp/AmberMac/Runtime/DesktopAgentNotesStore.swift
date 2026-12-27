@@ -73,6 +73,18 @@ struct DesktopProactiveCard: Codable, Equatable, Identifiable, Sendable {
     var conversationId: String? = nil
     var receivedAtMs: Int64 = 0
     var feedbackState: String? = nil
+    var read: Bool? = nil
+    var pinned: Bool? = nil
+
+    func applying(_ view: DesktopCloudNoteView?) -> Self {
+        guard let view else { return self }
+        var result = self
+        result.title = view.title ?? title
+        result.text = view.body ?? text
+        result.read = view.read
+        result.pinned = view.pinned
+        return result
+    }
 
     static func fromDialogueEvent(_ event: DesktopCloudDialogueEvent) -> DesktopProactiveCard? {
         guard event.kind == "proactive_message", !event.isLegacySilentNote,
@@ -104,8 +116,15 @@ struct DesktopAgentNotesState: Equatable, Sendable {
     var notes: [DesktopAgentNoteItem] = []
     var retiredArchivedNoteIds: Set<String> = []
     var pinnedCloudSignalIds: Set<String> = []
+    var unpinnedCloudSignalIds: Set<String> = []
     var readCloudSignalIds: Set<String> = []
     var archivedCloudSignalIds: Set<String> = []
+    func isCloudCardPinned(_ id: String, cloudPinned: Bool) -> Bool {
+        pinnedCloudSignalIds.contains(id) || (cloudPinned && !unpinnedCloudSignalIds.contains(id))
+    }
+
+    // nil marks a pre-sync store. Only migrate IDs found in that gateway's own projection.
+    var pendingDismissals: [String: Set<String>]?
 }
 
 private struct PersistedAgentNotesEnvelope: Codable, Sendable {
@@ -113,8 +132,10 @@ private struct PersistedAgentNotesEnvelope: Codable, Sendable {
     var notes: [DesktopAgentNoteItem] = []
     var retiredArchivedNoteIds: [String]? = nil
     var pinnedCloudSignalIds: [String] = []
+    var unpinnedCloudSignalIds: [String]?
     var readCloudSignalIds: [String] = []
     var archivedCloudSignalIds: [String] = []
+    var pendingDismissals: [String: Set<String>]?
 }
 
 enum DesktopAgentNotesError: LocalizedError, Equatable, Sendable {
@@ -245,6 +266,21 @@ final class DesktopAgentNotesStore {
         return item
     }
 
+    func update(id: String, title: String? = nil, body: String? = nil, restore: Bool = false) throws {
+        guard let index = state.notes.firstIndex(where: { $0.id == id }) else { return }
+        var next = state
+        if let title { next.notes[index].title = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength) }
+        if let body { next.notes[index].body = Self.sanitizeMultiLine(body, maxLength: Self.maxBodyLength) }
+        guard !next.notes[index].title.isEmpty, !next.notes[index].body.isEmpty else {
+            throw DesktopAgentNotesError.emptyContent
+        }
+        if restore && next.notes[index].archived {
+            next.notes[index].archived = false
+            next.notes[index].read = true
+        }
+        if next != state { try commit(next) }
+    }
+
     @discardableResult
     func markRead(id: String) throws -> Bool {
         guard let index = state.notes.firstIndex(where: { $0.id == id }) else { return false }
@@ -289,17 +325,17 @@ final class DesktopAgentNotesStore {
     }
 
     @discardableResult
-    func toggleCloudCardPinned(signalId: String) throws -> Bool {
+    func toggleCloudCardPinned(signalId: String, cloudPinned: Bool = false) throws -> Bool {
         guard let key = signalId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyNote else { return false }
         guard !state.archivedCloudSignalIds.contains(key) else { return false }
         var next = state
-        let nowPinned: Bool
-        if next.pinnedCloudSignalIds.contains(key) {
-            next.pinnedCloudSignalIds.remove(key)
-            nowPinned = false
-        } else {
-            next.pinnedCloudSignalIds.insert(key)
-            nowPinned = true
+        let nowPinned = !state.isCloudCardPinned(key, cloudPinned: cloudPinned)
+        next.pinnedCloudSignalIds.remove(key)
+        next.unpinnedCloudSignalIds.remove(key)
+        // Store an override only when the local choice differs from the cloud projection.
+        if nowPinned != cloudPinned {
+            if nowPinned { next.pinnedCloudSignalIds.insert(key) }
+            else { next.unpinnedCloudSignalIds.insert(key) }
         }
         try commit(next)
         return nowPinned
@@ -313,8 +349,56 @@ final class DesktopAgentNotesStore {
         next.archivedCloudSignalIds.insert(key)
         next.readCloudSignalIds.remove(key)
         next.pinnedCloudSignalIds.remove(key)
+        next.unpinnedCloudSignalIds.remove(key)
         try commit(next)
         return true
+    }
+
+    func migrateDismissals(gateway: String, cards: [DesktopProactiveCard]) throws {
+        guard state.pendingDismissals == nil, !state.archivedCloudSignalIds.isEmpty else { return }
+        let matched = state.archivedCloudSignalIds.intersection(cards.map(\.signalId))
+        guard !matched.isEmpty else { return }
+        var next = state
+        next.pendingDismissals = [gateway: matched]
+        try commit(next)
+    }
+
+    /// Commit the visible selection and its pending feedback together. New arrivals stay on the wall.
+    func archiveEntries(_ entries: [DesktopNotesWallEntry], gateway: String?, snapshot: Set<String> = []) throws {
+        let local = Set(entries.filter { !$0.isCloudCard }.map(\.rawId))
+        let cloud = Set(entries.filter(\.isCloudCard).map(\.rawId)).union(snapshot)
+        var next = state
+        for index in next.notes.indices where local.contains(next.notes[index].id) {
+            next.notes[index].archived = true
+            next.notes[index].read = true
+            next.notes[index].pinned = false
+        }
+        if let gateway, !cloud.isEmpty {
+            if next.pendingDismissals == nil { next.pendingDismissals = [:] }
+            next.pendingDismissals?[gateway, default: []].formUnion(cloud)
+        }
+        next.archivedCloudSignalIds.formUnion(cloud)
+        next.readCloudSignalIds.subtract(cloud)
+        next.pinnedCloudSignalIds.subtract(cloud)
+        next.unpinnedCloudSignalIds.subtract(cloud)
+        try commit(next)
+    }
+
+    func restoreCloudNotes(_ ids: Set<String>, gateway: String) throws {
+        let restored = ids.subtracting(state.pendingDismissals?[gateway] ?? [])
+            .intersection(state.archivedCloudSignalIds)
+        guard !restored.isEmpty else { return }
+        var next = state
+        next.archivedCloudSignalIds.subtract(restored)
+        next.readCloudSignalIds.formUnion(restored)
+        try commit(next)
+    }
+
+    func acknowledgeDismissals(_ ids: Set<String>, gateway: String) throws {
+        guard !ids.isEmpty else { return }
+        var next = state
+        next.pendingDismissals?[gateway]?.subtract(ids)
+        try commit(next)
     }
 
     // MARK: - Persistence
@@ -329,8 +413,10 @@ final class DesktopAgentNotesStore {
                 notes: next.notes,
                 retiredArchivedNoteIds: next.retiredArchivedNoteIds.sorted(),
                 pinnedCloudSignalIds: next.pinnedCloudSignalIds.sorted(),
+                unpinnedCloudSignalIds: next.unpinnedCloudSignalIds.sorted(),
                 readCloudSignalIds: next.readCloudSignalIds.sorted(),
-                archivedCloudSignalIds: next.archivedCloudSignalIds.sorted()
+                archivedCloudSignalIds: next.archivedCloudSignalIds.sorted(),
+                pendingDismissals: next.pendingDismissals
             )
             do {
                 try Self.writeAtomically(envelope, to: storageFile)
@@ -359,8 +445,10 @@ final class DesktopAgentNotesStore {
                 retiredArchivedNoteIds: Set(envelope.retiredArchivedNoteIds ?? [])
                     .union(notes.dropFirst(maxStoredNotes).filter(\.archived).map(\.id)),
                 pinnedCloudSignalIds: Set(envelope.pinnedCloudSignalIds.compactMap(\.nilIfBlankNote)),
+                unpinnedCloudSignalIds: Set(envelope.unpinnedCloudSignalIds ?? []),
                 readCloudSignalIds: Set(envelope.readCloudSignalIds.compactMap(\.nilIfBlankNote)),
-                archivedCloudSignalIds: Set(envelope.archivedCloudSignalIds.compactMap(\.nilIfBlankNote))
+                archivedCloudSignalIds: Set(envelope.archivedCloudSignalIds.compactMap(\.nilIfBlankNote)),
+                pendingDismissals: envelope.pendingDismissals
             )
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return DesktopAgentNotesState()
@@ -446,6 +534,8 @@ struct DesktopNotesWallProjection: Equatable, Sendable {
     let gridNotes: [DesktopNotesWallEntry]
     let unreadCount: Int
 
+    var entries: [DesktopNotesWallEntry] { [focusNote].compactMap { $0 } + gridNotes }
+
     var isEmpty: Bool {
         focusNote == nil && gridNotes.isEmpty
     }
@@ -465,7 +555,7 @@ enum DesktopNotesWallBuilder {
             !$0.archived && !$0.read && (!$0.body.trimmingCharacters(in: .newlines).isEmpty
                 || !DesktopNoteMarkdownPreview.stripSyntax(sanitizeNoteTitle($0.title)).isEmpty)
         } + cloudCards.count {
-            $0.feedbackState == nil && !notesState.archivedCloudSignalIds.contains($0.signalId)
+            $0.feedbackState == nil && $0.read != true && !notesState.archivedCloudSignalIds.contains($0.signalId)
                 && !notesState.readCloudSignalIds.contains($0.signalId)
         }
     }
@@ -557,8 +647,8 @@ enum DesktopNotesWallBuilder {
             let cleanTitle = strippedTitle.isEmpty ? "主动发现" : strippedTitle
             if cleanTitle.isEmpty && cleanBody.isEmpty { continue }
 
-            let isRead = feedback != nil || notesState.readCloudSignalIds.contains(card.signalId)
-            let isPinned = notesState.pinnedCloudSignalIds.contains(card.signalId)
+            let isRead = feedback != nil || card.read == true || notesState.readCloudSignalIds.contains(card.signalId)
+            let isPinned = notesState.isCloudCardPinned(card.signalId, cloudPinned: card.pinned == true)
             let convID = card.conversationId.flatMap(UUID.init(uuidString:)) ?? mainConversationId
             let topic = card.topicKey.trimmingCharacters(in: .whitespacesAndNewlines)
 

@@ -62,6 +62,9 @@ targets:
     type: application
     platform: iOS
     sources:
+      - path: ../docs/skills/amber-manual
+        type: folder
+        buildPhase: resources
       - path: iosApp
         excludes:
           - AmberSubscriptions.storekit
@@ -461,6 +464,9 @@ targets:
     type: application
     platform: iOS
     sources:
+      - path: ../docs/skills/amber-manual
+        type: folder
+        buildPhase: resources
       - path: iosApp
         excludes:
           - AmberSubscriptions.storekit

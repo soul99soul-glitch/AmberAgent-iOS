@@ -224,3 +224,124 @@ final class CloudStorylineRenderingTests: XCTestCase {
         XCTAssertEqual(store.storylines.map(\.id), ["b"])
     }
 }
+
+extension CloudStorylineTests {
+    @MainActor @Test func agentManagesPublicStorylines() async throws {
+        let declaration = CloudStorylineTool.declaration
+        #expect(declaration.name == "cloud_storyline_manage")
+        #expect(!declaration.needsApproval)
+        #expect(!declaration.mandatoryApproval)
+        let user = UIMessage.companion.user(prompt: "帮我跟进芯片量产进度")
+        let anchor = user.id.toHexDashString()
+        let messages = [UIMessage.companion.user(prompt: "旧话题"), user]
+        let record = line
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "fp", token: "token",
+                                      transport: { request, _ in
+            let url = try #require(request.url)
+            let json: String
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/v2/proactive/storylines"):
+                json = """
+                {"storylines":[\(record)],"deliveredFacts":[],"silentNotes":[]}
+                """
+            case ("POST", "/v2/proactive/storylines"):
+                let body = try #require(request.httpBody)
+                let fields = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                #expect(fields["localDeviceId"] as? String == "device")
+                #expect(fields["localConversationId"] as? String == "owner")
+                #expect(fields["localAnchorMessageId"] as? String == anchor)
+                #expect(fields["knownFacts"] as? [String] == ["已流片"])
+                #expect(fields["mode"] as? String == "probe")
+                #expect(fields["nextMilestoneAtMs"] as? Int64 == 1900000000000)
+                json = "{\"storyline\":\(record)}"
+            case ("POST", "/v2/proactive/storylines/track:1/mute"):
+                json = #"{"id":"track:1","muted":true}"#
+            default: throw MacGatewayError.invalidResponse
+            }
+            return (Data(json.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+        })
+        var refreshes = 0
+        func run(_ input: String) async throws -> String {
+            try await CloudStorylineTool.execute(input, client: client, device: "device",
+                                                  conversation: "owner", messages: messages) { refreshes += 1 }
+        }
+        let list = try await run(#"{"action":"list"}"#)
+        #expect(list.contains("track:1"))
+        #expect(!list.contains("silentNotes"))
+        #expect(refreshes == 0)
+        let receipt = try await run(#"{"action":"watch","subject":"芯片","angle":"量产","known_fact":"已流片","mode":"probe","next_milestone_ms":1900000000000,"localDeviceId":"wrong","localAnchorMessageId":"wrong","localConversationId":"wrong"}"#)
+        #expect(receipt.contains("track:1"))
+        _ = try await run(#"{"action":"stop","storyline_id":"track:1"}"#)
+        _ = try await run(#"{"action":"mute","storyline_id":"track:1"}"#)
+        #expect(refreshes == 3)
+        await #expect(throws: MacGatewayError.self) {
+            try await CloudStorylineTool.execute(#"{"action":"list"}"#, client: client, device: nil,
+                                                  conversation: "owner", messages: messages) {}
+        }
+    }
+
+    @Test func requestRejectsCredentialsAndInvalidOptions() throws {
+        func request(_ fact: String = "", mode: String = "explicit", milestone: Int64? = nil) throws -> CloudStorylineRequest {
+            try CloudStorylineRequest(subject: "芯片", angle: "量产", fact: fact, device: "d", conversation: "c",
+                                      anchor: "a", original: "帮我跟进芯片量产进度", mode: mode, nextMilestoneAtMs: milestone)
+        }
+        let card = try request()
+        #expect(card.mode == "explicit")
+        #expect(card.nextMilestoneAtMs == nil)
+        #expect(throws: MacGatewayError.self) { try request("api_key=secret_token_123456789") }
+        #expect(throws: MacGatewayError.self) { try request(mode: "bad") }
+        #expect(throws: MacGatewayError.self) { try request(milestone: 0) }
+        #expect(throws: MacGatewayError.self) { try request(String(repeating: "a", count: 151)) }
+    }
+}
+
+extension CloudStorylineTests {
+    @MainActor @Test func dataManageStorylineKeepsIdentityAndSeparatesMutedTopics() async throws {
+        let user = UIMessage.companion.user(prompt: "帮我继续跟进之前那个公开新闻")
+        let anchor = user.id.toHexDashString()
+        let common = #""id":"track:1","subjectKey":"芯片","facet":"进度","canManage":true,"origin":"local","localDeviceId":"d","localConversationId":"owner""#
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "fp", token: "test",
+            transport: { request, _ in
+                let url = try #require(request.url)
+                let json: String
+                switch (request.httpMethod, url.path) {
+                case ("GET", "/v2/proactive/storylines"):
+                    json = #"{"storylines":[{\#(common),"mode":"observe","status":"observing","localAnchorMessageId":"old"}],"silentNotes":[],"deliveredFacts":[]}"#
+                case ("POST", "/v2/proactive/storylines"):
+                    let fields = try #require(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+                    #expect(fields["subjectKey"] as? String == "芯片")
+                    #expect(fields["localAnchorMessageId"] as? String == anchor)
+                    #expect(fields["mode"] as? String == "active")
+                    json = #"{"storyline":{\#(common),"mode":"active","status":"active","localAnchorMessageId":"\#(anchor)"}}"#
+                case ("GET", "/v2/proactive/summary"):
+                    json = #"{"restraint":{"mutedTopics":[{"topicKey":"topic"}]}}"#
+                case ("POST", "/v2/proactive/restraint/unmute"):
+                    json = #"{"restraint":{"mutedTopics":[]}}"#
+                default: throw MacGatewayError.invalidResponse
+                }
+                return (Data(json.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+            })
+        let restored = try await CloudStorylineTool.manage("resume", args: ["id": "track:1"], client: client,
+            device: "d", conversation: "owner", messages: [user], stillConnected: { true })
+        #expect(restored["ok"] as? Bool == true)
+        let denied = try await CloudStorylineTool.manage("resume", args: ["id": "track:1"], client: client,
+            device: "d", conversation: "other", messages: [user], stillConnected: { true })
+        #expect(denied["status"] as? String == "denied")
+        let unmuted = try await CloudStorylineTool.manage("unmute", args: ["id": "topic"], client: client,
+            device: "d", conversation: "owner", messages: [user], stillConnected: { true })
+        #expect(unmuted["ok"] as? Bool == true)
+    }
+}
+
+extension CloudStorylineTests {
+    @Test func rejectsShortPrivateQuotesInQueryAndFacts() {
+        for original in ["我怀孕了", "我的密码是123456"] {
+            for inFact in [false, true] {
+                #expect(throws: MacGatewayError.self) {
+                    try CloudStorylineRequest(subject: inFact ? "新闻" : original, angle: "进展",
+                        fact: inFact ? "原文" + original : "", device: "d", conversation: "c", anchor: "a", original: original)
+                }
+            }
+        }
+    }
+}

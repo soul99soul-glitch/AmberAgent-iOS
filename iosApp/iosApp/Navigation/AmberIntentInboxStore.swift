@@ -368,8 +368,8 @@ final class AmberIntentInboxStore {
         let dismissedTitle = candidates[index].title
         var working = candidates
         working[index].status = .dismissed
+        guard persist(working) else { return false }
         candidates = working
-        persist()
         let fp = TaskCaptureContract.fingerprint(dismissedTitle)
         if !fp.isEmpty {
             let nowMs = Int64((clock().timeIntervalSince1970 * 1_000).rounded())
@@ -478,18 +478,21 @@ final class AmberIntentInboxStore {
 
     // MARK: - Persistence
 
-    private func persist() {
+    @discardableResult
+    private func persist(_ snapshot: [AmberIntentCandidate]? = nil) -> Bool {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970
-        guard let data = try? encoder.encode(candidates) else { return }
-
-        if let fileURL {
-            let directory = fileURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try? data.write(to: fileURL, options: [.atomic])
-        }
-        if let userDefaults {
-            userDefaults.set(data, forKey: userDefaultsKey)
+        do {
+            let data = try encoder.encode(snapshot ?? candidates)
+            if let fileURL {
+                let directory = fileURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try data.write(to: fileURL, options: [.atomic])
+            }
+            userDefaults?.set(data, forKey: userDefaultsKey)
+            return true
+        } catch {
+            return false
         }
     }
 

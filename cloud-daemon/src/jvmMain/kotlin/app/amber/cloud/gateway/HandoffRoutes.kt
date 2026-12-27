@@ -87,7 +87,11 @@ internal fun Application.configureHandoffRoutes(
             }
 
             val outcome = state.withPairedDevice(device) {
-                val created = handoffStore.create(device, req)
+                val created = handoffStore.create(device, req) { item ->
+                    item.roundtripId == null || state.crossDeviceTasks.handoff(
+                        item, item.targetDeviceId?.let(state::findDeviceById)?.name ?: "目标设备",
+                    )
+                }
                 if (created is HandoffCreateOutcome.Created) {
                     val createdItem = created.item
                     state.recordAudit(
@@ -182,6 +186,9 @@ internal fun Application.configureHandoffRoutes(
             val deleted = if (id.isEmpty() || id.length > 128) null else handoffStore.deleteAndReturn(id, device)
             if (deleted == null) {
                 return@delete call.respondError(404, "handoff_not_found")
+            }
+            if (deleted.kind == HandoffStore.KIND_RETURN_RESULT && deleted.roundtripId != null) {
+                state.macMergeStore.acknowledgeReturn(deleted.roundtripId, deleted.id)
             }
             state.recordAudit("handoff-delete", mapOf("device" to device.id, "handoffId" to id))
             val deletedPayload = buildJsonObject {

@@ -21,6 +21,7 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -43,6 +44,11 @@ data class PendingApprovalItem(
     val options: List<String>? = null,
     val createdAtMs: Long,
     val expiresAtMs: Long? = null,
+    val callId: String? = null,
+    val roundtripId: String? = null,
+    val originDeviceId: String? = null,
+    val originConversationId: String? = null,
+    val runId: String? = null,
 )
 
 @Serializable
@@ -68,6 +74,36 @@ data class ApprovalResolveResponse(
     val id: String,
     val status: String,
 )
+
+@Serializable
+private data class DecisionPollRequest(val approvalIds: List<String>)
+
+private fun StoredDeviceApproval.decisionPayload() = buildJsonObject {
+    val remote = remoteDecision && actorDeviceId != null && actorDeviceId != ownerDeviceId &&
+        (status != "approved" || !highRisk && !requiresLocalApproval || foregroundVerified)
+    put("id", id)
+    put("approvalId", id)
+    put("ownerDeviceId", ownerDeviceId)
+    put("sourceDeviceId", ownerDeviceId)
+    put("status", if (status == "denied") "rejected" else status)
+    put("statusOnly", !remote)
+    put("origin", if (remote) "remote_decision" else "status_only")
+    put("toolCallId", toolCallId)
+    runId?.let { put("runId", it) }
+    callId?.let { put("callId", it) }
+    roundtripId?.let { put("roundtripId", it) }
+    workItemId?.let { put("workItemId", it) }
+    originConversationId?.let { put("originConversationId", it) }
+    originDeviceId?.let { put("originDeviceId", it) }
+    resolvedAtMs?.let { put("resolvedAtMs", it) }
+    if (remote) {
+        put("actorDeviceId", actorDeviceId)
+        actorPlatform?.let { put("actorPlatform", it) }
+        put("trustedForeground", foregroundVerified)
+        put("biometricVerified", foregroundVerified)
+        if (status == "answered") answer?.let { put("answer", it) }
+    }
+}
 
 /**
  * Approve Anywhere cross-device pending approval inbox endpoints:
@@ -112,13 +148,42 @@ internal fun Application.configureApprovalsRoutes(
 
     routing {
         get("/v2/approvals/pending") {
-            call.authenticateDevice() ?: return@get
-            val response = state.listPendingApprovals()
+            val device = call.authenticateDevice() ?: return@get
+            val response = state.listPendingApprovals(excludeOwner = device.id)
             call.respondText(
                 json.encodeToString(PendingApprovalsResponse.serializer(), response),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )
+        }
+
+        get("/v2/approvals/{approvalId}") {
+            val device = call.authenticateDevice() ?: return@get
+            state.deviceToolMailbox.expireStaleCalls()
+            val approval = state.macMergeStore.getDeviceApproval(call.parameters["approvalId"].orEmpty())
+                ?.takeIf { it.ownerDeviceId == device.id } ?: return@get call.respondError(404, "approval_not_found")
+            call.respondText(approval.decisionPayload().toString(), ContentType.Application.Json)
+        }
+
+        post("/v2/mac/approvals/decisions/poll") {
+            val device = call.authenticateDevice() ?: return@post
+            val ids = try {
+                val bytes = call.receiveChannel().readBoundedBody(32_768) ?: return@post call.respondError(413, "poll_too_large")
+                json.decodeFromString<DecisionPollRequest>(bytes.decodeToString(throwOnInvalidSequence = true)).approvalIds
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@post call.respondError(400, "invalid_approval_ids")
+            }
+            if (ids.size > 128 || ids.any { it.isBlank() || it.length > 256 }) return@post call.respondError(400, "invalid_approval_ids")
+            state.deviceToolMailbox.expireStaleCalls()
+            val decisions = buildJsonArray {
+                for (id in ids.distinct()) {
+                    val approval = state.macMergeStore.getDeviceApproval(id) ?: continue
+                    if (approval.ownerDeviceId == device.id) add(approval.decisionPayload())
+                }
+            }
+            call.respondText(buildJsonObject { put("decisions", decisions) }.toString(), ContentType.Application.Json)
         }
 
         post("/v2/approvals/{id}/resolve") {
@@ -154,7 +219,7 @@ internal fun Application.configureApprovalsRoutes(
                 answer = req.answer,
                 reason = req.reason,
                 actorDeviceId = device.id,
-                actorPlatform = req.actorPlatform?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: device.platform,
+                actorPlatform = device.platform,
                 trustedForegroundSource = trustedForeground,
                 trustedNativeSurface = trustedNativeSurface,
             )

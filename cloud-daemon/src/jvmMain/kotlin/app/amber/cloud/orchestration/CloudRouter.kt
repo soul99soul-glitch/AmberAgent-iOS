@@ -127,6 +127,7 @@ internal class RouterTurnAuthContext(
     val isHubIsolated: Boolean = false,
     val turnPrivacyState: app.amber.cloud.runtime.TurnPrivacyState? = null,
     val nativeInputId: String? = null,
+    val trustedApprovalSurface: Boolean = true,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<RouterTurnAuthContext>
 }
@@ -228,7 +229,10 @@ class CloudRouter(
     private val json = Json { encodeDefaults = true; explicitNulls = false }
 
     /** Router 专属工具表：只含派单/引导/读取/诊断/召回与形象人设常驻工具，不含任何宿主执行类工具。 */
-    val routerTools: CloudToolRegistry = CloudToolRegistry().also { registerRouterTools(it);RouterControlSchemas.apply(it) }
+    val routerTools: CloudToolRegistry = CloudToolRegistry(capabilities = kernel.toolRegistry.capabilities).also {
+        registerRouterTools(it)
+        RouterControlSchemas.apply(it)
+    }
 
     val forbiddenToolNames: Set<String>
         get() = executionToolNames + kernel.toolRegistry.registeredToolNames() + routerTools.registeredToolNames() + "chat_reply"
@@ -778,9 +782,10 @@ class CloudRouter(
                 name = "agent_soul_update",
                 description = "持久更新跨端共享的形象人设（称呼 display_name、签名 tagline、完整人设 soul_markdown，或 reset_to_default=true 恢复默认 Amber）；立即对所有会话与已配对端生效",
                 highRisk = false,
-                effect = ToolEffect.PURE,
+                effect = ToolEffect.SIDE_EFFECT,
+                ownerOnly = true,
             ) { args ->
-                val ownerAuthorized = currentCoroutineContext()[RouterTurnAuthContext]?.ownerAuthorized ?: true
+                val ownerAuthorized = currentCoroutineContext()[RouterTurnAuthContext]?.ownerAuthorized == true
                 soulStore?.executeToolUpdate(args, ownerAuthorized)
                     ?: buildJsonObject { put("ok", false); put("error", "soul_store_unavailable") }
             }
@@ -792,7 +797,8 @@ class CloudRouter(
             "proactive_wakeup_create", "proactive_wakeup_list", "proactive_wakeup_cancel", "schedule_self_wakeup",
         )
 
-        private val sharedRouterTools = setOf(
+        private val sharedRouterTools = app.amber.cloud.runtime.ToolRiskPolicy.controlTools + setOf(
+            "use_skill",
             "device_context_read",
             "device_tool_invoke",
             "proactive_monitor_create",

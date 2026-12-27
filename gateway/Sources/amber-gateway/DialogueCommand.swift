@@ -35,6 +35,7 @@ struct DialogueCommand {
             let id, kind, text: String
             let workItemId, outcome, causedByInputId: String?
             let requiresLocalApproval: Bool?
+            let external_agent: AmberControl.ExternalAgent?
         }
         let items: [Event]
         let nextCursor: Int64
@@ -49,6 +50,7 @@ struct DialogueCommand {
     private var stream = true
     private var json = false
     private var autoStart = false
+    private var metadata = AmberControl.ExternalAgent()
     private var finished = false
     private var interactive: Bool { chat && isatty(STDIN_FILENO) != 0 }
 
@@ -63,6 +65,23 @@ struct DialogueCommand {
             case "--json" where !chat: json = true
             case "--auto-start": autoStart = true
             case "--no-stream": stream = false
+            case "--no-reply": metadata.expect_reply = false
+            case "--sender-id", "--sender-name", "--intent", "--hop", "--max-hops", "--trace-id", "--reply-mode":
+                guard let value = words.popFirst(), !value.isEmpty, !value.hasPrefix("--") else { throw CLIError.usage }
+                switch word {
+                case "--sender-id": metadata.sender_id = value
+                case "--sender-name": metadata.sender_name = value
+                case "--trace-id": metadata.trace_id = value
+                case "--reply-mode":
+                    guard value == "inline_only" else { throw CLIError.usage }
+                    metadata.reply_mode = value
+                case "--intent":
+                    guard let intent = AmberControl.ExternalAgent.Intent(rawValue: value) else { throw CLIError.usage }
+                    metadata.intent = intent
+                default:
+                    guard let n = Int(value), (0...65535).contains(n), word == "--hop" || n > 0 else { throw CLIError.usage }
+                    if word == "--hop" { metadata.hop = n } else { metadata.max_hops = n }
+                }
             case "--work-item", "--conversation", "--timeout":
                 guard let value = words.popFirst(), !value.isEmpty, !value.hasPrefix("--") else { throw CLIError.usage }
                 if word == "--work-item" { workItem = value }
@@ -121,9 +140,14 @@ struct DialogueCommand {
 
     private func submit(_ text: String?, to id: String?, timeout: TimeInterval = AmberControl.timeout) throws -> Receipt {
         let action: AmberControl.Action = text == nil ? .dialogueStop : (id == nil ? .dialogueMessage : .dialogueFollowup)
-        var body = ["requestId": UUID().uuidString.lowercased()]
-        body["text"] = text
-        body["conversationId"] = conversation
+        struct Body: Encodable {
+            let requestId = UUID().uuidString.lowercased()
+            let text: String?
+            let conversationId: String?
+            let external_agent: AmberControl.ExternalAgent?
+        }
+        let structured = text != nil && metadata != AmberControl.ExternalAgent()
+        let body = Body(text: text, conversationId: conversation, external_agent: structured ? metadata : nil)
         let request = AmberControl.Request(action: action, deviceName: "amber CLI", deviceId: "amber-cli",
             dialogueVersion: "1", workItemId: id, rawBody: try jsonString(body))
         return try client.checked(request, timeout: timeout).decodeBody(Receipt.self)
@@ -209,9 +233,14 @@ struct DialogueCommand {
                     workItem = nil
                     guard event.outcome == "completed" else { throw CLIError(event.text) }
                     if json {
-                        var result = ["workItemId": id, "text": event.text, "outcome": "completed"]
-                        result["conversationId"] = conversation
-                        print(try jsonString(result))
+                        struct Result: Encodable {
+                            let workItemId, text: String
+                            let outcome = "completed"
+                            let conversationId: String?
+                            let external_agent: AmberControl.ExternalAgent?
+                        }
+                        print(try jsonString(Result(workItemId: id, text: event.text,
+                            conversationId: conversation, external_agent: event.external_agent)))
                     } else { print(event.text) }
                     fflush(stdout)
                     return

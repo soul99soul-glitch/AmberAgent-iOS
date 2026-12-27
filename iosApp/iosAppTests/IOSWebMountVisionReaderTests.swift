@@ -4,6 +4,28 @@ import XCTest
 
 @MainActor
 final class IOSWebMountVisionReaderTests: XCTestCase {
+    func testLegacyVisionModelUsesResolvedLevelsAndOnlyCapsNonReasoningRequests() async throws {
+        let provider = RecordingProvider(result: "完成")
+        let reader = IOSWebMountVisionReader(textProvider: provider)
+        let settings = makeSettings(modelId: "doubao-1.6", configureOCR: true, supportsImageInput: true)
+        let model = try XCTUnwrap(settings.getCurrentChatModel())
+        let owner = try XCTUnwrap(ChatProviderConfiguration.provider(for: model, providers: settings.providers))
+        XCTAssertTrue(model.abilities.isEmpty)
+        XCTAssertTrue(model.resolvingTaskAbilities.abilities.contains(.reasoning))
+        XCTAssertTrue(TaskModelSlot.options(model, owner).contains(.high))
+        let key = TaskModelSlot.vision.key
+        let previous = UserDefaults.standard.string(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        for level in [ComposerReasoningOption.off, .high] {
+            UserDefaults.standard.set(level.rawValue, forKey: key)
+            _ = try await reader.read(capture: capture(), question: "检查页面", settings: settings)
+            let params = try XCTUnwrap(provider.params)
+            XCTAssertEqual(params.reasoningLevel, level.reasoningLevel)
+            if level == .off { XCTAssertEqual(params.maxTokens?.intValue, 1_200) }
+            else { XCTAssertNil(params.maxTokens) }
+        }
+    }
+
     func testReadSendsQuestionAndPNGToVisionProviderWithoutTools() async throws {
         let provider = RecordingProvider(result: "截图里看到了登录按钮。")
         let reader = IOSWebMountVisionReader(textProvider: provider)

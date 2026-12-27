@@ -345,3 +345,117 @@ final class IOSForegroundToolExecutorsTests: XCTestCase {
         await input.executor.execute(tool: input.tool, isUserInitiated: false)
     }
 }
+
+extension IOSForegroundToolExecutorsTests {
+    func testStorylineUsesDedicatedExecutorInBothRunModes() async throws {
+        let (runtime, _, _) = makeRuntime()
+        let params = F.makeParams(toolNames: [], tools: [CloudStorylineTool.declaration])
+        let provider = F.makeProviderSetting()
+        let foreground = runtime.foregroundToolExecutors(
+            providerSetting: provider, params: params, runId: "storyline", startedAt: 1, inputDigest: "digest",
+            conversationId: nil, toolExposureBridge: nil, baseMessagesProvider: { [] },
+            approvalPromptBox: ChatToolRuntime.IOSForegroundApprovalPromptBox()
+        )
+        let background = runtime.backgroundToolExecutors(providerSetting: provider, params: params, runId: "storyline")
+        for executors in [foreground, background] {
+            let executor = try XCTUnwrap(executors[CloudStorylineTool.name])
+            let outcome = await Self.executeOffMainActor(UncheckedExecuteInput(
+                executor: executor,
+                tool: makeToolCall(id: UUID().uuidString, name: CloudStorylineTool.name, input: #"{"action":"list"}"#)
+            ))
+            guard case .failed(let message) = outcome else { return XCTFail("缺失原会话时必须拒绝执行") }
+            XCTAssertEqual(message, "找不到原对话。")
+        }
+    }
+}
+
+extension IOSForegroundToolExecutorsTests {
+    func testDisabledEditableToolCannotRunBeforeOrAfterApproval() async throws {
+        let (runtime, _, _) = makeRuntime()
+        var edits = 0
+        runtime.editComposer = { _, _ in edits += 1; return ["ok": true] }
+        let name = "composer_draft"
+        let call = makeToolCall(id: "disabled", name: name, input: #"{"action":"set","text":"forbidden"}"#)
+        let disabled = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [IOSEditableTool.capability(name): IOSAgentPermissionPolicy.disabled.rawValue],
+            globalAutoApproveEnabled: true, highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: false, webSearchEnabled: false)
+        let pending = ChatPendingToolApproval(
+            toolCall: call, providerSetting: F.makeProviderSetting(), params: F.makeParams(toolNames: [name]),
+            runId: "disabled", startedAt: 1, inputDigest: "", conversationId: nil,
+            baseMessages: [F.assistantMessage(parts: [call])], executionPolicy: disabled)
+        _ = await runtime.execute(.init(kind: .advanced, toolCall: call), context: pending)
+        XCTAssertEqual(edits, 0)
+        runtime.dynamicToolLifecycle.sshArguments.stage(runId: pending.runId, toolCallId: call.toolCallId,
+                                                      arguments: call.input, retainForApproval: true)
+        _ = await IOSExecutionPolicyContext.$snapshot.withValue(disabled) {
+            await runtime.finishMcpApproval(pending: pending, allow: true)
+        }
+        XCTAssertEqual(edits, 0)
+        XCTAssertEqual(runtime.dynamicToolLifecycle.sshArguments.count, 0)
+    }
+}
+
+extension IOSForegroundToolExecutorsTests {
+    func testPersistedSpecialistToolCallDeniedInForegroundAndBackground() async throws {
+        let bot = try SpecialistBotStore.shared.create(name: "权限-\(UUID())", instructions: "只读")
+        defer { _ = try? SpecialistBotStore.shared.delete(id: bot.id) }
+        let id = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
+        let (runtime, _, _) = makeRuntime()
+        let params = F.makeParams(toolNames: [], tools: IOSEditableTool.declarations)
+        let provider = F.makeProviderSetting()
+        let background = runtime.backgroundToolExecutors(providerSetting: provider, params: params,
+                                                        runId: "legacy", conversationId: id)
+        for name in ["app_config", "mcp_manage"] {
+            let input = name == "app_config" ? #"{"action":"list_domains"}"# : #"{"action":"list"}"#
+            let call = makeToolCall(id: name, name: name, input: input)
+            let pending = ChatPendingToolApproval(
+                toolCall: call, providerSetting: provider, params: params,
+                runId: "legacy", startedAt: 1, inputDigest: "", conversationId: id,
+                baseMessages: [F.assistantMessage(parts: [call])])
+            let result = await runtime.execute(.init(kind: .advanced, toolCall: call), context: pending)
+            guard case .completed(let messages) = result else { return XCTFail("必须直接拒绝") }
+            let tool = try XCTUnwrap(messages.last?.parts.first as? UIMessagePart.Tool)
+            let output = tool.output.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
+            XCTAssertEqual(ChatToolCallParsing.jsonObject(output)?["status"] as? String, "denied")
+            if let executor = background[name] {
+                let outcome = await Self.executeOffMainActor(UncheckedExecuteInput(executor: executor, tool: call))
+                guard case .denied = outcome else { return XCTFail("恢复后不得运行主会话工具") }
+            }
+        }
+    }
+}
+
+extension IOSForegroundToolExecutorsTests {
+    func testBotAvatarImportDeniedBeforeWorkspaceLookup() async throws {
+        let (runtime, _, _) = makeRuntime()
+        let disabled = IOSExecutionPolicySnapshot(
+            capabilityPolicies: ["ios.workspace.file_read": IOSAgentPermissionPolicy.disabled.rawValue],
+            globalAutoApproveEnabled: true, highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: false, webSearchEnabled: false)
+        let owner = KotlinUuid.companion.random()
+        let bot = try SpecialistBotStore.shared.create(name: "头像-\(UUID())", instructions: "整理")
+        defer { _ = try? SpecialistBotStore.shared.delete(id: bot.id) }
+        for (name, input) in [
+            ("bot_create", #"{"name":"头像助手","instructions":"整理","avatar_path":"/workspace/missing.png"}"#),
+            ("app_config", #"{"action":"set","domain":"persona_bots","id":"\#(bot.id)","values":{"avatarPath":"/workspace/missing.png"}}"#),
+            ("data_manage", #"{"action":"update","domain":"bot","id":"\#(bot.id)","values":{"avatarPath":"/workspace/missing.png"}}"#)
+        ] {
+            let call = makeToolCall(id: name, name: name, input: input)
+            let result = await IOSExecutionPolicyContext.$snapshot.withValue(disabled) {
+                if name == "bot_create" {
+                    return await runtime.dispatchAdvancedToolCall(call, providerSetting: F.makeProviderSetting(),
+                        params: F.makeParams(toolNames: [name]), runId: "workspace-disabled", conversationId: owner)
+                }
+                let request = ChatPendingToolApproval(toolCall: call, providerSetting: F.makeProviderSetting(),
+                    params: F.makeParams(toolNames: [name]), runId: "workspace-disabled", startedAt: 1, inputDigest: "",
+                    conversationId: owner, baseMessages: [F.assistantMessage(parts: [call])], executionPolicy: disabled)
+                return await runtime.executeEditable(request, input: input, confirmed: true)
+            }
+            let response = try XCTUnwrap(ChatToolCallParsing.jsonObject(result))
+            XCTAssertEqual(response["ok"] as? Bool, false, name)
+            XCTAssertTrue(response["status"] as? String == "denied" ||
+                          (response["error"] as? String)?.contains("工作区") == true, "\(name): \(result)")
+        }
+    }
+}

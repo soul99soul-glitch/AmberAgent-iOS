@@ -80,6 +80,10 @@ tasks.register<JavaExec>("runCli") {
 }
 
 tasks.named<ProcessResources>("jvmProcessResources") {
+    from(rootProject.file("docs/skills/amber-manual")) {
+        into("amber-manual")
+        include("SKILL.md", "references/*.md")
+    }
     from(rootProject.file("prompts/soul/v2")) {
         into("prompts/soul/v2")
         include(

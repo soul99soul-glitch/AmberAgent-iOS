@@ -21,6 +21,7 @@ import app.amber.cloud.channel.SenderRole
 import app.amber.cloud.channel.resolveConversationId
 import app.amber.cloud.channels.OwnerBindingManager
 import app.amber.cloud.gateway.CloudGatewayState
+import app.amber.cloud.gateway.isTrustedApprovalSurface
 import app.amber.cloud.gateway.PendingApprovalDto
 import app.amber.cloud.gateway.SessionDto
 import app.amber.cloud.gateway.redactContinuityText
@@ -97,6 +98,8 @@ import app.amber.core.model.toMessageNode
 import app.amber.core.storage.conversation.ConversationFile
 import app.amber.core.storage.conversation.JsonConversationStorage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -538,7 +541,9 @@ class CloudAgentKernel(
         )
     }
 
+    private val allowedControls = ownerToolScope ?: ToolRiskPolicy.controlTools
     private val connectors = ConcurrentHashMap<ChannelKind, ChannelConnector>()
+    private val controlApprovals = ConcurrentHashMap<String, Pair<String, CompletableDeferred<Boolean>>>()
     private val pendingRunsBySessionKey = ConcurrentHashMap<String, PendingRunRecord>()
     private val proactiveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var proactiveJob: Job? = null
@@ -766,7 +771,12 @@ class CloudAgentKernel(
             },
             soulStore = soulStore,
         ).also { r ->
+            r.routerTools.confirmControl = ::confirmControl
             r.brain = ModelRouterBrain(
+                controlToolsAllowed = allowedControls,
+                trustedDevice = { id -> gatewayState.findDeviceById(id)?.isTrustedApprovalSurface(null) == true },
+                memoryEnabled = { id -> logicalConversationMemoryMode(id) == ConversationMemoryMode.ENABLED },
+                autoApproveControls = autoApproveOrdinaryTools,
                 modelClient = modelClient,
                 modelSnapshot = { configurationManager?.snapshot()?.model ?: modelClient },
                 routerTools = { r.routerTools },
@@ -1493,7 +1503,14 @@ class CloudAgentKernel(
         } else {
             CloudPrincipal.ExternalCaller(message.channel.wireName, message.senderId)
         }
-        val staticTools = toolRegistry.declaredTools(executionScope, turnPrincipal).filter { profile == null || it.name in agentRegistry.effectiveTools(profile) }
+        val staticTools = toolRegistry.declaredTools(executionScope, turnPrincipal).filter { tool ->
+            if (tool.name in ToolRiskPolicy.controlTools) {
+                // data_manage needs the native paired sender, not an IM display name.
+                !isSpecialist && message.scope == ConversationScope.DIRECT && tool.name != "data_manage" &&
+                    tool.name in allowedControls &&
+                    (tool.name != "memory_tool" || existing.memoryMode == ConversationMemoryMode.ENABLED)
+            } else profile == null || tool.name in agentRegistry.effectiveTools(profile)
+        }
 
         val availableTools = if (executionScope == ExecutionScope.MAIN_AGENT)
             staticTools + toolRegistry.namedTools(MAIN_AGENT_ID, staticTools.map { it.name }.toSet() - "process_run")
@@ -1543,8 +1560,10 @@ class CloudAgentKernel(
             json.parseToJsonElement(toolCall.input.ifBlank { "{}" }).jsonObject
         }.getOrDefault(JsonObject(emptyMap()))
 
-        val highRisk = toolRegistry.isHighRisk(toolCall.toolName) || ToolRiskPolicy.isBlockCall(toolCall.toolName, parsedArgs)
-        val requiresApproval = highRisk || (!autoApproveOrdinaryTools && isWriteTool(toolCall.toolName))
+        val risk = toolRegistry.riskLevel(toolCall.toolName, parsedArgs)
+        val highRisk = risk == ToolRiskLevel.L3
+        val write = if (toolCall.toolName in ToolRiskPolicy.controlTools) risk != ToolRiskLevel.L1 else isWriteTool(toolCall.toolName)
+        val requiresApproval = highRisk || (!autoApproveOrdinaryTools && write)
         if (requiresApproval) {
             // Defect #2 & #4: Stash raw args in encrypted ephemeral memory, persist only redacted args!
             val redactedArgsJson = approvalHelper.stashPendingToolArgs(toolCall.toolCallId, parsedArgs)
@@ -1732,11 +1751,38 @@ class CloudAgentKernel(
         }
     }
 
+    // Keep the raw arguments in the suspended call. Only a redacted preview leaves this process.
+    private suspend fun confirmControl(name: String, args: JsonObject, conversationId: String): Boolean {
+        val key = "amber:" + UUID.randomUUID()
+        val callId = UUID.randomUUID().toString()
+        val approved = CompletableDeferred<Boolean>()
+        val preview = toolRegistry.approvalPreview(name, args, cloudExecution = true)
+        controlApprovals[key] = callId to approved
+        try {
+            approvalHelper.upsertPendingApprovalSession(
+                sessionKey = key, subject = "云端管理", summary = "请确认这次变更", origin = "interactive",
+                conversationId = conversationId, toolCallId = callId, toolName = name,
+                redactedArgsJson = CredentialRedactor.redact(args.toString()),
+                highRisk = preview.riskLevel == ToolRiskLevel.L3.wireName,
+                riskLevel = preview.riskLevel, targetDevice = preview.targetDevice,
+                targetSummary = preview.targetSummary, diffPreview = preview.diffPreview,
+                requiresLocalApproval = preview.requiresLocalApproval,
+            )
+            return withTimeoutOrNull(120_000L) { approved.await() } == true
+        } finally {
+            controlApprovals.remove(key)
+            approvalHelper.clearApprovalSession(key, if (approved.isCompleted) "completed" else "stopped")
+        }
+    }
+
     private suspend fun onGatewayDecision(
         sessionKey: String,
         toolCallId: String,
         allow: Boolean,
     ): Boolean {
+        controlApprovals[sessionKey]?.let { (expectedId, decision) ->
+            return toolCallId == expectedId && decision.complete(allow)
+        }
         val pending = pendingRunsBySessionKey.remove(sessionKey) ?: return false
         if (pending.toolCallId != toolCallId) {
             approvalHelper.wipePendingToolArgs(pending.toolCallId)
@@ -1751,6 +1797,11 @@ class CloudAgentKernel(
                     scope = pending.scope,
                     principal = pending.principal,
                     conversationId = pending.conversationId.toString(),
+                    approvalGrant = if (pending.toolName in ToolRiskPolicy.controlTools) {
+                        val once = java.util.concurrent.atomic.AtomicBoolean()
+                        CloudToolRegistry.ApprovalGrant(pending.conversationId.toString(), toolCallId,
+                            pending.toolName, approvalHelper.argsDigest(rawArgs)) { once.compareAndSet(false, true) }
+                    } else null,
                 )
                 val redactedOutput = CredentialRedactor.redact(outputElement.toString())
                 approvalHelper.updateStoredToolOutcome(
@@ -1825,6 +1876,8 @@ class CloudAgentKernel(
     }
 
     private fun registerBuiltinTools() {
+        toolRegistry.register(CloudAppConfigTool.definition(this))
+        toolRegistry.register(CloudDataManageTool.definition(this))
         CloudBuiltinTools.registerAll(
             toolRegistry = toolRegistry,
             conversationStorage = conversationStorage,

@@ -135,7 +135,6 @@ struct MacGatewayApprovalRow: View {
 
     private var isLocalOnly: Bool {
         store.wasRejectedAsLocalOnly(sessionKey: approval.sessionKey, toolCallId: approval.toolCallId)
-            || (store.endpointRole == .mac && store.requiresLocalApprovalOnly(sessionKey: approval.sessionKey, toolCallId: approval.toolCallId))
     }
 
     var approvalCardItem: MacGatewayApprovalCardItem {
@@ -220,8 +219,8 @@ struct MacGatewayApprovalRow: View {
 
         if !isLocalOnly {
             MacGatewayCapsuleButton(
-                title: macGatewayL(approval.highRisk ? "验证并批准" : "批准"),
-                accessibilityLabel: macGatewayL(approval.highRisk ? "验证并批准" : "批准") + " " + approval.tool
+                title: macGatewayL(approvalCardItem.riskTier == .l3 || approval.highRisk ? "验证并批准" : "批准"),
+                accessibilityLabel: macGatewayL(approvalCardItem.riskTier == .l3 || approval.highRisk ? "验证并批准" : "批准") + " " + approval.tool
             ) { decide(true) }
         }
     }

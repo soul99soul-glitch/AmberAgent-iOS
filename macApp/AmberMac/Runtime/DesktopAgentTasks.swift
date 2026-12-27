@@ -57,8 +57,21 @@ struct DesktopAgentTask: Identifiable, Codable, Equatable, Sendable {
     var approval: DesktopToolApproval?
     var transactions: [DesktopToolTransaction] = []
     var error: String?
+    var unattended: Bool?
+    var responseID: UUID?
+    var route: DesktopTaskRoute?
+    var recipeSteps: [DesktopTaskStep]?
     var requestDigests: [String]?
+    enum ExecutionSource: String, Codable, Sendable { case chat, scheduled, delegation, recipe, background }
+    var executionSource: ExecutionSource?
     var resultText: String?
+
+    var hasIndependentWork: Bool {
+        if let executionSource { return executionSource != .chat || recipeSteps?.isEmpty == false }
+        // Legacy chats can lack a response ID, even when they have many tool calls.
+        return route != nil || unattended == true || recipeSteps?.isEmpty == false ||
+            resultText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
 
     fileprivate func withoutArchivedToolPayloads() -> Self {
         guard transactions.contains(where: { $0.resultPayload != nil || $0.canonicalInvocation != nil }) else { return self }
@@ -201,7 +214,11 @@ actor DesktopAgentJournal {
 }
 
 /// Which tool calls run without a prompt. High risk is decided only by DesktopToolRegistry.isHighRisk.
+enum DesktopApprovalScope { case once, conversation, global }
+
 struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
+    // Delegated work has no scheduling tools. Permission is re-evaluated at each call.
+    var followsMacProfile: Bool? = nil
     var autoApproveOrdinary: Bool
     var autoApproveHighRisk: Bool
     /// When set, only these tools may auto-run; anything else still asks (and an unattended run will wait).
@@ -236,7 +253,7 @@ enum DesktopTrustProfile: String, CaseIterable, Identifiable, Codable, Sendable 
 
     var title: String {
         switch self {
-        case .cautious: "谨慎确认"
+        case .cautious: "逐次确认"
         case .dailyAuto: "日常自动"
         case .fullAutonomy: "完全托管"
         }
@@ -246,7 +263,7 @@ enum DesktopTrustProfile: String, CaseIterable, Identifiable, Codable, Sendable 
         switch self {
         case .cautious: "修改数据或调用外部服务前先问你"
         case .dailyAuto: "常用读取与日常操作自动放行，高风险与外发操作先问你"
-        case .fullAutonomy: "日常与高风险操作自动放行，遇外部不可信内容后的外发仍需确认"
+        case .fullAutonomy: "包括终端、删除和外部服务在内的操作自动执行"
         }
     }
 
@@ -274,6 +291,7 @@ final class DesktopAgentTasks {
     static let autoApproveHighRiskDefaultsKey = "desktop.agent-auto-approve-high-risk"
 
     private(set) var records: [DesktopAgentTask] = []
+    private static let decisionWriteError = "无法保存审批决定，工具尚未执行，请重试。"
     private(set) var errorMessage: String?
     var toolsEnabled: Bool {
         didSet { defaults.set(toolsEnabled, forKey: Self.toolsEnabledDefaultsKey) }
@@ -297,6 +315,7 @@ final class DesktopAgentTasks {
     var trustProfile: DesktopTrustProfile {
         get { DesktopTrustProfile.resolved(autoApprove: autoApprove, autoApproveHighRisk: autoApproveHighRisk) }
         set {
+            trustedConversations.removeAll()
             let flags = newValue.storageFlags
             if autoApprove != flags.autoApprove { autoApprove = flags.autoApprove }
             if autoApproveHighRisk != flags.autoApproveHighRisk { autoApproveHighRisk = flags.autoApproveHighRisk }
@@ -309,7 +328,31 @@ final class DesktopAgentTasks {
         defaults.set(resolved.rawValue, forKey: Self.trustProfileDefaultsKey)
     }
 
-    /// The interactive policy: the two global switches.
+    private var trustedConversations: Set<UUID> = []
+    @ObservationIgnored private var independentRuns: Set<UUID> = []
+
+    func effectiveProfile(for owner: UUID) -> DesktopTrustProfile {
+        trustedConversations.contains(owner) ? .fullAutonomy : trustProfile
+    }
+
+    func canExtendApproval(_ run: DesktopAgentTask) -> Bool {
+        !independentRuns.contains(run.id) && effectiveProfile(for: run.conversationID) != .fullAutonomy
+    }
+
+    func delegatedPolicy(for owner: UUID) -> DesktopApprovalPolicy {
+        let flags = effectiveProfile(for: owner).storageFlags
+        var policy = DesktopApprovalPolicy(autoApproveOrdinary: flags.autoApprove, autoApproveHighRisk: flags.autoApproveHighRisk,
+            allowedTools: flags.autoApproveHighRisk ? nil : DesktopToolRegistry.l2ReversibleWriteTools)
+        policy.followsMacProfile = true
+        return policy
+    }
+
+    func effectivePolicy(for owner: UUID, policy: DesktopApprovalPolicy?) -> DesktopApprovalPolicy {
+        if let policy { return policy.followsMacProfile == true ? delegatedPolicy(for: owner) : policy }
+        let flags = effectiveProfile(for: owner).storageFlags
+        return DesktopApprovalPolicy(autoApproveOrdinary: flags.autoApprove, autoApproveHighRisk: flags.autoApproveHighRisk)
+    }
+
     var globalApprovalPolicy: DesktopApprovalPolicy {
         DesktopApprovalPolicy(autoApproveOrdinary: autoApprove || autoApproveHighRisk, autoApproveHighRisk: autoApproveHighRisk)
     }
@@ -340,6 +383,7 @@ final class DesktopAgentTasks {
     @ObservationIgnored var unattendedConversations: [UUID: String] = [:]
     /// Approval lifecycle of unattended runs, for reporting to the Mac Gateway: (conversation, approval or nil when answered).
     @ObservationIgnored var onWorkspaceRead: (@MainActor (UUID, String, String) -> Void)?
+    @ObservationIgnored weak var reportingBridge: DesktopCloudMacBridge?
     @ObservationIgnored var onUnattendedApproval: (@MainActor (UUID, DesktopToolApproval?) -> Void)?
     @ObservationIgnored var onUnattendedApprovalDecision: (@MainActor (UUID, String, Bool, String?) -> Void)?
 
@@ -387,24 +431,40 @@ final class DesktopAgentTasks {
 
     func waitUntilLoaded() async { await loading?.value }
 
-    func begin(id: UUID = UUID(), conversationID: UUID, title: String, cancel: @escaping @MainActor () -> Void) async throws -> UUID {
+    func begin(id: UUID = UUID(), conversationID: UUID, title: String, responseID: UUID? = nil, route: DesktopTaskRoute? = nil, source: DesktopAgentTask.ExecutionSource? = nil, independentPolicy: Bool = false, cancel: @escaping @MainActor () -> Void) async throws -> UUID {
         await loading?.value
         guard !loadFailed else { throw DesktopRuntimeError.message("任务记录不可读，请先修复读取问题。") }
         let record = DesktopAgentTask(id: id, conversationID: conversationID, title: String(title.prefix(100)),
-            status: .running, createdAt: Date(), updatedAt: Date())
+            status: .running, createdAt: Date(), updatedAt: Date(), unattended: unattendedConversations[conversationID] != nil,
+            responseID: responseID, route: route,
+            executionSource: source ?? (route != nil ? .delegation : unattendedConversations[conversationID] != nil
+                ? .scheduled : responseID == nil ? .background : .chat))
         try await journal.save(record)
+        if independentPolicy { independentRuns.insert(id) }
         publish(record)
         cancellations[id] = cancel
         return id
     }
 
-    func publish(_ record: DesktopAgentTask) {
+    func updateRecipeProgress(_ id: UUID, steps: [DesktopTaskStep]) {
+        guard var run = records.first(where: { $0.id == id && $0.status == .running }) else { return }
+        run.recipeSteps = steps
+        publish(run)
+    }
+
+    func publish(_ incoming: DesktopAgentTask) {
+        var record = incoming
         if let index = records.firstIndex(where: { $0.id == record.id }) {
+            if record.recipeSteps == nil, let plan = records[index].recipeSteps,
+               record.transactions.count == records[index].transactions.count || plan.contains(where: { $0.status == "running" }) {
+                record.recipeSteps = plan
+            }
             guard records[index] != record else { return }
             records.remove(at: index)
         }
         let index = records.firstIndex { $0.updatedAt.timeIntervalSince(record.updatedAt) < 0 } ?? records.endIndex
         records.insert(record, at: index)
+        if record.route != nil { reportingBridge?.reportExecution(record) }
         if storesArchivedToolPayloads && record.status != .running && record.status != .waiting {
             var finished = 0
             for position in records.indices where records[position].status != .running && records[position].status != .waiting {
@@ -421,6 +481,9 @@ final class DesktopAgentTasks {
         guard !invalidated.contains(runID) else { throw CancellationError() }
         let record = try await journal.change(runID) { $0.status = .waiting; $0.approval = approval }
         publish(record)
+        if record.route != nil || unattendedConversations[record.conversationID] != nil {
+            reportingBridge?.reportApproval(record)
+        }
         if let name = unattendedConversations[record.conversationID] {
             if let notifications {
                 Task { await notifications.notifyApproval(runID: runID, conversationID: record.conversationID, taskName: name, approval: approval) }
@@ -447,14 +510,15 @@ final class DesktopAgentTasks {
 
     /// The task's value is whether this decision was the one applied (false: already answered, run gone, or unsaved).
     @discardableResult
-    func decide(runID: UUID, allow: Bool, answer: String? = nil) -> Task<Bool, Never>? {
-        guard let approval = records.first(where: { $0.id == runID })?.approval,
-              let operation = applyDecision(runID: runID, approval: approval, allow: allow, answer: answer) else { return nil }
+    func decide(runID: UUID, toolID: String? = nil, allow: Bool, answer: String? = nil, scope: DesktopApprovalScope = .once) -> Task<Bool, Never>? {
+        guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
+              toolID == nil || toolID == approval.id,
+              let operation = applyDecision(runID: runID, approval: approval, allow: allow, answer: answer, scope: scope) else { return nil }
         return Task { await operation.value == .applied }
     }
 
     private func applyDecision(
-        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?, fromCloud: Bool = false
+        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?, scope: DesktopApprovalScope = .once, fromCloud: Bool = false
     ) -> Task<DesktopApprovalDecisionResult, Never>? {
         guard !invalidated.contains(runID), cancellations[runID] != nil,
               !allow || approval.name != "ask_user" || answer?.isEmpty == false,
@@ -467,11 +531,20 @@ final class DesktopAgentTasks {
                     $0.approval = nil; $0.status = .running
                 }
                 guard cancellations[runID] != nil, !invalidated.contains(runID) else { return .stale }
+                if errorMessage == Self.decisionWriteError { errorMessage = nil }
+                if allow, approval.question == nil, !DesktopToolRegistry.alwaysAsks(approval.name), canExtendApproval(record) {
+                    switch scope {
+                    case .once: break
+                    case .conversation: trustedConversations.insert(record.conversationID)
+                    case .global: trustProfile = .fullAutonomy
+                    }
+                }
                 // Only the exact call id receives this one-use decision. Another call must ask again.
                 decisions[runID, default: [:]][approval.id] = allow
                 if allow, let answer { approvalAnswers[runID, default: [:]][approval.id] = answer }
                 publish(record)
                 notifications?.clearApproval(runID: runID)
+                if !fromCloud { reportingBridge?.handleUnattendedApprovalDecision(runID: runID, toolCallId: approval.id, allow: allow, answer: answer) }
                 if unattendedConversations[record.conversationID] != nil {
                     onUnattendedApproval?(record.conversationID, nil)
                     if !fromCloud { onUnattendedApprovalDecision?(runID, approval.id, allow, answer) }
@@ -481,7 +554,7 @@ final class DesktopAgentTasks {
             } catch DesktopApprovalDecisionResult.stale {
                 return .stale
             } catch {
-                errorMessage = "无法保存审批决定，工具尚未执行，请重试。"
+                errorMessage = Self.decisionWriteError
                 return .storageFailed
             }
         }
@@ -500,13 +573,14 @@ final class DesktopAgentTasks {
         allow: Bool,
         answer: String? = nil,
         fromCloud: Bool = false,
-        verifiedIndependentRemoteActor: Bool = false
+        verifiedIndependentRemoteActor: Bool = false,
+        verifiedGatewayApp: Bool = false
     ) async -> DesktopApprovalDecisionResult {
         await loading?.value
         guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
               approval.id == toolID else { return .stale }
         if allow, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 {
-            guard fromCloud && verifiedIndependentRemoteActor else { return .stale }
+            guard (fromCloud && verifiedIndependentRemoteActor) || (!fromCloud && verifiedGatewayApp) else { return .stale }
         }
         if deciding.contains(runID) { return .busy }
         // Waits for the decision to be written, so a remote caller's next status read already reflects it.
@@ -526,6 +600,7 @@ final class DesktopAgentTasks {
             }
         } catch { errorMessage = "无法保存任务终态，请保留应用并检查存储权限。" }
         waiters.removeValue(forKey: runID)?.resume(returning: false)
+        independentRuns.remove(runID)
         cancellations[runID] = nil
         decisions[runID] = nil
         approvalAnswers[runID] = nil

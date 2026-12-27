@@ -51,7 +51,7 @@ struct SettingsHomeView: View {
     private var modelServiceEntries: [SettingsHomeEntry] {
         [
             .init(title: "服务商", systemImage: "server.rack", route: .providers),
-            .init(title: "模型与提示词", systemImage: "cpu", route: .modelDefaults),
+            .init(title: "默认模型", systemImage: "cpu", route: .modelDefaults),
             .init(title: "搜索服务", systemImage: "magnifyingglass", route: .searchServices),
             .init(title: "语音服务", systemImage: "speaker.wave.2", route: .ttsSettings)
         ]

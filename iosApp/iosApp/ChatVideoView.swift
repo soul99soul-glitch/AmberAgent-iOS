@@ -585,7 +585,9 @@ final class ChatAudioPlayback {
             onFailure?()
             return
         }
-        BackgroundAudioKeepAlive.shared.suspend(for: audioOwner)
+        let readout = RingReadout.shared.owns(self)
+        BackgroundAudioKeepAlive.shared.suspend(for: audioOwner, keepingSession: readout && RingReadout.shared.isBackground())
+        if readout { onFirstProgress = { _ in RingReadout.shared.playbackStarted() } }
         isPlaying = true
         activation = AppAudioFocus.shared.activate(video: false) { [weak self, weak player] activated in
             guard let self, let player, self.player === player else { return }
@@ -611,8 +613,7 @@ final class ChatAudioPlayback {
         activation = nil
         player?.pause()
         isPlaying = false
-        AppAudioFocus.shared.deactivate(self)
-        if let audioOwner { BackgroundAudioKeepAlive.shared.resume(for: audioOwner) }
+        AppAudioFocus.shared.deactivate(self, resuming: audioOwner)
     }
 
     func stop(keepSession: Bool = false) {
@@ -633,12 +634,13 @@ final class ChatAudioPlayback {
         player?.replaceCurrentItem(with: nil)
         player = nil
         loadedURL = nil
-        if keepSession { _ = AppAudioFocus.shared.release(self) }
-        else { AppAudioFocus.shared.deactivate(self) }
-        if let owner = audioOwner {
-            audioOwner = nil
-            BackgroundAudioKeepAlive.shared.resume(for: owner)
+        if keepSession {
+            _ = AppAudioFocus.shared.release(self)
+            if let audioOwner { BackgroundAudioKeepAlive.shared.resume(for: audioOwner) }
+        } else {
+            AppAudioFocus.shared.deactivate(self, resuming: audioOwner)
         }
+        audioOwner = nil
     }
 }
 

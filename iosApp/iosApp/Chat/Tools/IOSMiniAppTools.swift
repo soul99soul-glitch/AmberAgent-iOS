@@ -107,7 +107,34 @@ extension IOSMiniAppRepository {
                     result = app.miniAppMetadata
                     result["icon"] = app.iconEmoji.map(IOSMiniAppJSONValue.string) ?? .null
                     result["category"] = .string(app.category)
-                    result.merge(try chunk(app.htmlContent, offset: args["offset"])) { _, new in new }
+                    result["versions"] = .array(versions(appId: id).map { .number(Double($0.versionNumber)) })
+                    let source = IOSCredentialRedactor.redactCredentials(app.htmlContent)
+                    result.merge(try chunk(source, offset: args["offset"])) { _, new in new }
+                case "miniapp_rename", "miniapp_delete", "miniapp_export":
+                    guard level == "edit", delegatedId == nil else { throw MiniAppFailure.denied }
+                    if name == "miniapp_rename" {
+                        let title = ((args["name"] ?? args["title"])?.stringValue ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !title.isEmpty, title.count <= 40 else { throw MiniAppFailure.invalid }
+                        try rename(id: id, title: title, description: app.description)
+                        guard let saved = get(id), saved.title == title else { throw MiniAppFailure.storage }
+                        result = saved.miniAppMetadata
+                    } else if name == "miniapp_delete" {
+                        try delete(id: id)
+                        result = ["appId": .string(id), "deleted": .bool(true)]
+                    } else {
+                        result = ["source": .string(IOSCredentialRedactor.redactCredentials(app.htmlContent))]
+                    }
+                case "miniapp_rollback":
+                    guard level == "edit", delegatedId == nil else { throw MiniAppFailure.denied }
+                    guard case .number(let version) = args["version"], let number = Int(exactly: version),
+                          case .number(let expected) = args["expectedBaseVersion"], let base = Int(exactly: expected)
+                    else { throw MiniAppFailure.invalid }
+                    guard app.version == base else { throw MiniAppFailure.conflict }
+                    let restored = number == base ? app : try restoreVersion(appId: id, versionNumber: number)
+                    guard let restored else { throw MiniAppFailure.notFound }
+                    result = restored.miniAppMetadata
+                    result["changed"] = .bool(restored.version != base)
                 case "miniapp_update":
                     guard level == "edit" else { throw MiniAppFailure.denied }
                     result = try updateCode(app, args)
@@ -154,7 +181,8 @@ extension IOSMiniAppRepository {
 
 private extension IOSMiniAppRecord {
     var miniAppMetadata: MiniAppFields {
-        ["appId": .string(id), "title": .string(title), "description": .string(description),
+        ["appId": .string(id), "title": .string(IOSCredentialRedactor.redactCredentials(title)),
+         "description": .string(IOSCredentialRedactor.redactCredentials(description)),
          "version": .number(Double(version)), "htmlHash": .string(htmlHash),
          "permissions": .array(permissions.map { .string($0) })]
     }
@@ -162,6 +190,51 @@ private extension IOSMiniAppRecord {
 
 @MainActor
 extension ChatToolRuntime {
+    func manageMiniApp(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval) async throws -> Fields {
+        let allowed: Set<String>
+        switch action {
+        case "list": allowed = ["query"]
+        case "read": allowed = ["view", "store", "key", "prefix", "cursor", "offset"]
+        case "update": allowed = ["expectedBaseVersion", "output"]
+        case "data_write": allowed = ["store", "key", "op", "value", "ifMatch"]
+        case "bind": allowed = ["botId", "access"]
+        case "rollback": allowed = ["version", "expectedBaseVersion"]
+        case "rename": allowed = ["name", "title"]
+        case "export", "delete": allowed = []
+        default: return ["ok": false, "status": "unsupported"]
+        }
+        var values = args["values"] as? Fields ?? [:]
+        guard Set(values.keys).isSubset(of: allowed), action != "rename" || values.count == 1
+        else { return ["ok": false, "status": "unsupported"] }
+        let id = (args["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard action == "list" || !id.isEmpty else { throw InvalidEdit("缺少原小应用 id") }
+        if !id.isEmpty { values["appId"] = id }
+        if action == "read", values["view"] == nil { values["view"] = "keys" }
+        // data_manage has already applied its approval gate. Reuse the native execution path for
+        // ownership, delegation scope, relay checks, data grants and optimistic writes.
+        let call = toolCall(name: "miniapp_" + action, input: IOSWorkspaceStore.json(values))
+        let response = await performMiniAppAfterApproval(call, conversationId: pending.conversationId,
+                                                         messages: pending.baseMessages)
+        guard let result = ChatToolCallParsing.jsonObject(response) else { throw InvalidEdit("小应用回执无效") }
+        if action == "export", result["ok"] as? Bool == true {
+            guard let source = result["source"] as? String else { throw InvalidEdit("小应用导出内容缺失") }
+            return try await exportMiniApp(source, pending)
+        }
+        return result
+    }
+
+    func exportMiniApp(_ redactedSource: String, _ pending: ChatPendingToolApproval) async throws -> Fields {
+        await workspaceStore.hydrateAsyncIfNeeded()
+        try Task.checkCancellation()
+        guard isToolCapabilityEnabledNow("workspace_file_write", policy: pending.executionPolicy)
+        else { return ["ok": false, "status": "denied"] }
+        let output = await workspaceStore.executeTool(toolName: "workspace_file_write", input: IOSWorkspaceStore.json([
+            "content": redactedSource, "path": "miniapp-\(UUID().uuidString).html", "overwrite": false
+        ]))
+        guard let result = ChatToolCallParsing.jsonObject(output) else { throw InvalidEdit("工作区回执无效") }
+        return result
+    }
+
     var miniAppPolicy: IOSMiniAppBridgePolicy {
         let settings = sharedSettings.agentRuntime.miniApp
         return IOSMiniAppBridgePolicy(miniAppEnabled: settings.enabled, sharedStoreEnabled: settings.sharedStoreEnabled)
@@ -175,9 +248,14 @@ extension ChatToolRuntime {
 
     func executeMiniApp(_ call: UIMessagePart.Tool, conversationId: KotlinUuid?, messages: [UIMessage],
                         approved: Bool) async -> String {
+        guard approved || !needsMiniAppApproval(call.toolName) else { return #"{"ok":false,"error":"denied"}"# }
+        return await performMiniAppAfterApproval(call, conversationId: conversationId, messages: messages)
+    }
+
+    private func performMiniAppAfterApproval(_ call: UIMessagePart.Tool, conversationId: KotlinUuid?,
+                                             messages: [UIMessage]) async -> String {
         let denied = #"{"ok":false,"error":"denied"}"#
-        guard let conversationId, let service = orchestrationToolService,
-              approved || !needsMiniAppApproval(call.toolName) else { return denied }
+        guard let conversationId, let service = orchestrationToolService else { return denied }
         let owner = conversationId.toHexDashString()
         let config = IOSOrchestrationConfigurationCodec.orchestrationConfiguration(from: messages)
         let parent: String?

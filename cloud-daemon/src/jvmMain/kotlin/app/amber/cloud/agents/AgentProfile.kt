@@ -24,6 +24,9 @@ data class AgentProfile(
     val routingKeywords: List<String> = emptyList(),
     val revision: Int = 0,
     val hubTemplate: HubTemplate = HubTemplate.GENERAL,
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val deleted: Boolean = false,
 )
 
 @Serializable

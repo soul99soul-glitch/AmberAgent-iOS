@@ -484,6 +484,7 @@ struct ChatToolStepModel: Identifiable {
         PersonalTodoToolCatalog.addToolName: "记录待办",
         PersonalTodoToolCatalog.completeToolName: "更新待办状态",
         PersonalTodoToolCatalog.listToolName: "查看待办列表",
+        CloudStorylineTool.name: "云端跟进",
         LeaveNoteToolCatalog.toolName: "留一条便签",
         IOSShortcutRunnerToolCatalog.toolName: "运行快捷指令",
         IOSRelayToolCatalog.deviceListToolName: "查看已配对设备",
@@ -632,6 +633,13 @@ struct ChatToolStepModel: Identifiable {
             return Self.localized("正在更新待办状态")
         case PersonalTodoToolCatalog.listToolName:
             return Self.localized("正在查看待办列表")
+        case CloudStorylineTool.name:
+            switch subAgentArgs(from: input)?["action"] as? String {
+            case "watch": return "在交给云端持续盯着"
+            case "stop": return "在帮你停掉这条跟进"
+            case "mute": return "在帮你静音这条跟进"
+            default: return "在看云端跟进列表"
+            }
         case LeaveNoteToolCatalog.toolName:
             return Self.localized("正在写便签")
         case IOSShortcutRunnerToolCatalog.toolName:

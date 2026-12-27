@@ -144,6 +144,12 @@ final class IOSWakeScheduler {
         return task
     }
 
+    func refreshPlan(id: String) async {
+        notifications?.removePendingRequests(identifiers: [reminderID(id)])
+        notifications?.removeDeliveredRequests(identifiers: [reminderID(id)])
+        await refreshScheduling()
+    }
+
     func runTask(id: String) async -> IOSWakeExecutionReport {
         do {
             try store.requestExecution(id: id)

@@ -266,15 +266,18 @@ final class DesktopIntelligentUIHost {
     /// Deleting the user reply, regenerating the assistant reply, or switching branches clears stale receipts.
     func refreshReceipts(messages: [DesktopMessage], conversationID: UUID) {
         let conversationKey = conversationID.uuidString.lowercased()
+        let recorded = recordedEntries.filter { $0.submission.source.conversationID.lowercased() == conversationKey }
+        var next = receipts.filter { $0.key.conversationID.lowercased() != conversationKey }
+        guard !recorded.isEmpty || messages.contains(where: { $0.role == .user && $0.mayHaveSubmission }) else {
+            if next != receipts { receipts = next }
+            return
+        }
         var messageIndices: [String: Int] = [:]
         for (index, message) in messages.enumerated() {
             messageIndices[message.id.uuidString.lowercased()] = index
         }
-        var next = receipts.filter { $0.key.conversationID.lowercased() != conversationKey }
         let entriesByMessageID = Dictionary(
-            recordedEntries
-                .filter { $0.submission.source.conversationID.lowercased() == conversationKey }
-                .map { ($0.userMessageID.lowercased(), $0.submission) },
+            recorded.map { ($0.userMessageID.lowercased(), $0.submission) },
             uniquingKeysWith: { _, latest in latest }
         )
 
@@ -359,11 +362,19 @@ extension DesktopWorkspace {
     func refreshIntelligentUIReceipts(for conversationID: UUID) {
         guard let conversation = conversations.first(where: { $0.id == conversationID }) else { return }
         intelligentUIHost.refreshReceipts(messages: conversation.messages, conversationID: conversationID)
+        // Empty branches must still retire receipts from previously selected variants.
+        guard conversation.messages.contains(where: { message in
+            message.role == .user && (message.mayHaveNativeEvent || message.parts.contains { $0.genUiEventJSON != nil })
+        }) else {
+            genUINativeHost.refreshReceipts(conversationID: conversationID.uuidString, activeBranchMessages: [])
+            return
+        }
+        let branchID = conversation.genUINativeBranchID
         let branchMessages = conversation.messages.map { msg in
             GenUINativeHost.BranchReceiptMessage(
                 messageID: msg.id.uuidString,
                 roleIsUser: msg.role == .user,
-                branchNodeID: conversation.genUINativeBranchID,
+                branchNodeID: branchID,
                 eventReceipts: DesktopGenUIWave2Runtime.extractEventReceipts(from: msg)
             )
         }

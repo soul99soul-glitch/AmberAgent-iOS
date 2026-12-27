@@ -1,4 +1,6 @@
 import Darwin
+import ImageIO
+import UniformTypeIdentifiers
 import Foundation
 import Observation
 import os
@@ -13,11 +15,15 @@ struct SpecialistBot: Codable, Identifiable, Equatable, Hashable, Sendable {
     let id: String
     var name: String
     var avatarEmoji: String
+    fileprivate(set) var avatarFileName: String?
     var tagline: String
     var instructions: String
     let conversationId: String
     var createdAtMs: Int64
     var updatedAtMs: Int64
+    var archived = false
+    var pinned = false
+    var modelID: String?
     var unreadCount: Int
     var lastMessagePreview: String
     var lastMessageAtMs: Int64
@@ -50,7 +56,8 @@ struct SpecialistBot: Codable, Identifiable, Equatable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, avatarEmoji, tagline, instructions, conversationId
+        case archived, pinned, modelID
+        case id, name, avatarEmoji, avatarFileName, tagline, instructions, conversationId
         case createdAtMs, updatedAtMs, unreadCount, lastMessagePreview, lastMessageAtMs, recentReplyMessageIds
     }
 
@@ -59,11 +66,15 @@ struct SpecialistBot: Codable, Identifiable, Equatable, Hashable, Sendable {
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         avatarEmoji = try c.decodeIfPresent(String.self, forKey: .avatarEmoji) ?? SpecialistBotStore.defaultAvatarEmoji
+        avatarFileName = try c.decodeIfPresent(String.self, forKey: .avatarFileName)
         tagline = try c.decodeIfPresent(String.self, forKey: .tagline) ?? ""
         instructions = try c.decodeIfPresent(String.self, forKey: .instructions) ?? ""
         conversationId = try c.decode(String.self, forKey: .conversationId)
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
         updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
+        archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        modelID = try c.decodeIfPresent(String.self, forKey: .modelID)
         unreadCount = max(0, try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0)
         lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview) ?? ""
         lastMessageAtMs = try c.decodeIfPresent(Int64.self, forKey: .lastMessageAtMs) ?? 0
@@ -72,6 +83,7 @@ struct SpecialistBot: Codable, Identifiable, Equatable, Hashable, Sendable {
 }
 
 enum SpecialistBotStoreError: LocalizedError, Equatable {
+    case invalidAvatar
     case emptyName
     case reservedMainName(String)
     case duplicateName(String)
@@ -80,6 +92,7 @@ enum SpecialistBotStoreError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .invalidAvatar: return "无法读取头像，请选择有效的图片文件。"
         case .emptyName:
             return IOSAppLocalization.string("Bot 名称不能为空", defaultValue: "Bot 名称不能为空")
         case .reservedMainName(let name):
@@ -131,7 +144,7 @@ final class SpecialistBotStore {
 
     func miniAppBotId(_ conversationId: String) throws -> String? {
         guard !directoryUnavailable, !conversationId.isEmpty,
-              !retiredConversations.contains(conversationId.lowercased()) else { throw MiniAppFailure.denied }
+              !retiredConversations.contains(AmberHubStore.shared.wakeMemoryOwner(for: conversationId).lowercased()) else { throw MiniAppFailure.denied }
         return findByConversationId(conversationId)?.id
     }
 
@@ -195,7 +208,7 @@ final class SpecialistBotStore {
     func rememberMainConversationIfApplicable(_ conversationId: String?) {
         guard let clean = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !clean.isEmpty,
-              findByConversationId(clean) == nil else {
+              canSyncPrimary(clean) else {
             return
         }
         if mainConversationId != clean {
@@ -206,7 +219,7 @@ final class SpecialistBotStore {
     // MARK: - Queries
 
     func list() -> [SpecialistBot] {
-        bots
+        bots.filter { !$0.archived }.sorted { $0.pinned && !$1.pinned }
     }
 
     func findById(_ id: String?) -> SpecialistBot? {
@@ -220,21 +233,23 @@ final class SpecialistBotStore {
         guard let clean = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
             return nil
         }
-        return bots.first { $0.conversationId.caseInsensitiveCompare(clean) == .orderedSame }
+        let owner = AmberHubStore.shared.wakeMemoryOwner(for: clean)
+        return bots.first { $0.conversationId.caseInsensitiveCompare(owner) == .orderedSame }
     }
 
     func findByIdOrName(_ query: String?) -> SpecialistBot? {
         guard let clean = query?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
             return nil
         }
-        if let byId = bots.first(where: { $0.id.caseInsensitiveCompare(clean) == .orderedSame }) {
+        if let byId = bots.first(where: { !$0.archived && $0.id.caseInsensitiveCompare(clean) == .orderedSame }) {
             return byId
         }
-        return bots.first { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+        return bots.first { !$0.archived && $0.name.caseInsensitiveCompare(clean) == .orderedSame }
     }
 
     func canSyncPrimary(_ id: String) -> Bool {
-        !directoryUnavailable && !retiredConversations.contains(id.lowercased()) && findByConversationId(id) == nil
+        let owner = AmberHubStore.shared.wakeMemoryOwner(for: id)
+        return !directoryUnavailable && !retiredConversations.contains(owner.lowercased()) && findByConversationId(id) == nil
     }
 
     func memoryAgentId(for conversationId: String?) -> String {
@@ -248,7 +263,7 @@ final class SpecialistBotStore {
     func hasUnreadExcluding(currentConversationId: String?) -> Bool {
         let normalizedCurrent = currentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return bots.contains { bot in
-            bot.unreadCount > 0 && bot.conversationId.lowercased() != normalizedCurrent
+            !bot.archived && bot.unreadCount > 0 && bot.conversationId.lowercased() != normalizedCurrent
         }
     }
 
@@ -282,6 +297,19 @@ final class SpecialistBotStore {
         avatarEmoji: String = SpecialistBotStore.defaultAvatarEmoji,
         tagline: String = ""
     ) throws -> SpecialistBot {
+        try insert(name: name, instructions: instructions, avatarEmoji: avatarEmoji, tagline: tagline, fileName: nil)
+    }
+
+    @discardableResult
+    func create(name: String, instructions: String, avatarEmoji: String = SpecialistBotStore.defaultAvatarEmoji,
+                tagline: String = "", avatar: SpecialistBotAvatarChange) async throws -> SpecialistBot {
+        let fileName = try await stageAvatar(avatar)
+        defer { removeAvatar(fileName) }
+        return try insert(name: name, instructions: instructions, avatarEmoji: avatarEmoji, tagline: tagline, fileName: fileName)
+    }
+
+    private func insert(name: String, instructions: String, avatarEmoji: String, tagline: String,
+                        fileName: String?) throws -> SpecialistBot {
         let cleanName = Self.clamp(name.trimmingCharacters(in: .whitespacesAndNewlines), limit: Self.maxNameLength)
         guard !cleanName.isEmpty else { throw SpecialistBotStoreError.emptyName }
         guard !Self.isReservedMainName(cleanName) else {
@@ -297,7 +325,7 @@ final class SpecialistBotStore {
         guard !cleanInstructions.isEmpty else { throw SpecialistBotStoreError.emptyInstructions }
 
         let now = clock()
-        let bot = SpecialistBot(
+        var bot = SpecialistBot(
             id: idGenerator(),
             name: cleanName,
             avatarEmoji: Self.normalizeEmoji(avatarEmoji),
@@ -310,6 +338,7 @@ final class SpecialistBotStore {
             lastMessagePreview: "",
             lastMessageAtMs: 0
         )
+        bot.avatarFileName = fileName
         try commit(bots + [bot])
         return bot
     }
@@ -322,6 +351,24 @@ final class SpecialistBotStore {
         tagline: String? = nil,
         instructions: String? = nil
     ) throws -> SpecialistBot? {
+        try edit(id: id, name: name, avatarEmoji: avatarEmoji, tagline: tagline, instructions: instructions,
+                 keepAvatar: true, fileName: nil)
+    }
+
+    @discardableResult
+    func update(id: String, name: String? = nil, avatarEmoji: String? = nil, tagline: String? = nil,
+                instructions: String? = nil, avatar: SpecialistBotAvatarChange) async throws -> SpecialistBot? {
+        if case .keep = avatar {
+            return try update(id: id, name: name, avatarEmoji: avatarEmoji, tagline: tagline, instructions: instructions)
+        }
+        let fileName = try await stageAvatar(avatar)
+        defer { removeAvatar(fileName) }
+        return try edit(id: id, name: name, avatarEmoji: avatarEmoji, tagline: tagline, instructions: instructions,
+                        keepAvatar: false, fileName: fileName)
+    }
+
+    private func edit(id: String, name: String?, avatarEmoji: String?, tagline: String?, instructions: String?,
+                      keepAvatar: Bool, fileName: String?) throws -> SpecialistBot? {
         guard let existingIndex = bots.firstIndex(where: { $0.id == id }) else {
             return nil
         }
@@ -358,7 +405,7 @@ final class SpecialistBotStore {
             resolvedInstructions = existing.instructions
         }
 
-        if resolvedName == existing.name &&
+        if keepAvatar, resolvedName == existing.name &&
             resolvedEmoji == existing.avatarEmoji &&
             resolvedTagline == existing.tagline &&
             resolvedInstructions == existing.instructions {
@@ -372,10 +419,57 @@ final class SpecialistBotStore {
         updated.instructions = resolvedInstructions
         updated.updatedAtMs = clock()
 
-        var nextList = bots
-        nextList[existingIndex] = updated
-        try commit(nextList)
-        return updated
+        if !keepAvatar { updated.avatarFileName = fileName }
+        let saved = try save(updated, index: existingIndex)
+        if !keepAvatar { removeAvatar(existing.avatarFileName) }
+        return saved
+    }
+
+    func setState(id: String, pinned: Bool? = nil, archived: Bool? = nil, modelID: String? = nil) throws -> SpecialistBot? {
+        guard let index = bots.firstIndex(where: { $0.id == id }) else { return nil }
+        var updated = bots[index]
+        if let pinned { updated.pinned = pinned }
+        if let archived { updated.archived = archived }
+        if let modelID { updated.modelID = modelID.isEmpty ? nil : modelID }
+        guard updated != bots[index] else { return updated }
+        updated.updatedAtMs = clock()
+        return try save(updated, index: index)
+    }
+
+    func avatarURL(_ fileName: String?) -> URL? {
+        guard let fileName, let storageURL, fileName.hasSuffix(".png"),
+              UUID(uuidString: String(fileName.dropLast(4))) != nil else { return nil }
+        return storageURL.deletingLastPathComponent()
+            .appendingPathComponent("SpecialistBotAvatars", isDirectory: true)
+            .appendingPathComponent(fileName)
+    }
+
+    private func removeAvatar(_ name: String?) {
+        guard let url = avatarURL(name), !bots.contains(where: { $0.avatarFileName == name }) else { return }
+        do { try FileManager.default.removeItem(at: url) }
+        catch CocoaError.fileNoSuchFile { }
+        catch { specialistBotLogger.warning("Could not remove replaced Bot avatar") }
+        Task { await AmberPersonaMotionFrameCache.shared.invalidate(url: url) }
+    }
+
+    // Finish the large write before looking up a mutable index or reading the latest Bot.
+    // On validation or commit failure the caller removes only the unreferenced file.
+    private func stageAvatar(_ avatar: SpecialistBotAvatarChange) async throws -> String? {
+        guard case .replace(let image) = avatar else { return nil }
+        let name = UUID().uuidString + ".png"
+        guard let url = avatarURL(name) else { throw SpecialistBotStoreError.storageWriteFailed("") }
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try image.data.write(to: url, options: .atomic)
+        }.value
+        return name
+    }
+
+    private func save(_ bot: SpecialistBot, index: Int) throws -> SpecialistBot {
+        var next = bots
+        next[index] = bot
+        try commit(next)
+        return bot
     }
 
     @discardableResult
@@ -385,6 +479,7 @@ final class SpecialistBotStore {
         }
         let nextList = bots.filter { $0.id != id }
         try commit(nextList, retiring: existing.conversationId)
+        removeAvatar(existing.avatarFileName)
         if let active = activeViewedConversationId,
            active.caseInsensitiveCompare(existing.conversationId) == .orderedSame {
             activeViewedConversationId = nil
@@ -664,5 +759,81 @@ final class SpecialistBotStore {
         lines.append("- 如需与其他专职 Bot 配合，可调用 `bot_list` 查看成员并用 `bot_send_message` 协作；如需向主化身「\(safeMainName)」汇报，可调用 `bot_send_message(target=\"main\", ...)`。你无权创建新的专职 Bot，也无法修改主化身的全局形象人设。")
         lines.append(ASSISTANT_BUBBLE_SPLIT_PROMPT)
         return lines.joined(separator: "\n")
+    }
+}
+
+enum SpecialistBotAvatarChange: Sendable {
+    case keep, clear, replace(SpecialistBotPortrait)
+
+    @MainActor static func workspaceImage(_ value: Any?, workspace: IOSWorkspaceStore = .shared) async throws -> Self {
+        guard let value else { return .keep }
+        guard let raw = value as? String else { throw SpecialistBotStoreError.invalidAvatar }
+        let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if path.isEmpty { return .clear }
+        await workspace.hydrateAsyncIfNeeded()
+        guard let record = workspace.fileRecord(idOrPath: path) else { throw SpecialistBotStoreError.invalidAvatar }
+        let url = try workspace.packageFileURL(for: record)
+        return .replace(try await Task.detached(priority: .userInitiated) {
+            try SpecialistBotPortrait(SpecialistBotPortrait.readInput(from: url))
+        }.value)
+    }
+}
+
+/// A bounded square image, with the original animation timing for multi-frame sources.
+struct SpecialistBotPortrait: Sendable {
+    let data: Data
+    let firstFrame: CGImage
+
+    static let maxInputBytes = 12 * 1024 * 1024
+    static let maxFrames = 120
+    static let maxOutputBytes = 8 * 1024 * 1024
+
+    static func readInput(from url: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let data = try handle.read(upToCount: maxInputBytes + 1), data.count <= maxInputBytes else {
+            throw SpecialistBotStoreError.invalidAvatar
+        }
+        return data
+    }
+
+    init(_ input: Data) throws {
+        guard input.count <= Self.maxInputBytes,
+              let source = AmberAnimatedImageDecoder.imageSource(data: input),
+              CGImageSourceGetCount(source) <= Self.maxFrames,
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let metadata = AmberAnimatedImageDecoder.inspectMetadata(source: source) else {
+            throw SpecialistBotStoreError.invalidAvatar
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString,
+                                                                  metadata.frameCount, nil) else {
+            throw SpecialistBotStoreError.invalidAvatar
+        }
+        if metadata.isAnimated {
+            CGImageDestinationSetProperties(destination, [
+                kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGLoopCount: 0]
+            ] as CFDictionary)
+        }
+        var first: CGImage?
+        for index in 0..<metadata.frameCount {
+            guard output.length <= Self.maxOutputBytes else { throw SpecialistBotStoreError.invalidAvatar }
+            try autoreleasepool {
+                guard let frame = AmberAnimatedImageDecoder.decodeThumbnail(from: source, at: index, maxPixelSize: 320)?.cgImage
+                else { throw SpecialistBotStoreError.invalidAvatar }
+                let side = min(frame.width, frame.height)
+                let crop = CGRect(x: (frame.width - side) / 2, y: (frame.height - side) / 2, width: side, height: side)
+                guard let square = frame.cropping(to: crop) else { throw SpecialistBotStoreError.invalidAvatar }
+                if index == 0 { first = square }
+                let delay = Double(metadata.frameDelaysMs[index]) / 1000
+                let options = [kCGImagePropertyPNGDictionary: [kCGImagePropertyAPNGDelayTime: delay]]
+                CGImageDestinationAddImage(destination, square, metadata.isAnimated ? options as CFDictionary : nil)
+            }
+        }
+        guard CGImageDestinationFinalize(destination), output.length <= Self.maxOutputBytes, let first else {
+            throw SpecialistBotStoreError.invalidAvatar
+        }
+        data = output as Data
+        firstFrame = first
     }
 }

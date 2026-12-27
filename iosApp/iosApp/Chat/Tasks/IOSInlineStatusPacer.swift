@@ -6,6 +6,19 @@ import Observation
 let IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS: TimeInterval = 3.0
 let IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_MS: Int64 = 3_000
 
+/// Shared by the Apple clients. Only elapsed time selects the copy, never buffered prose.
+enum InlineReplyStatus {
+    private static let phrases = ["还在写呢…", "在理后面的思路…", "接着往下写…", "在斟酌怎么说…"]
+    private static let thinkingPhrases = ["还在想呢…", "在理思路…", "再琢磨一下…"]
+
+    static func writing(elapsed: TimeInterval, silence: TimeInterval = 0, thinking: Bool = false) -> String {
+        if silence >= 30 { return "等待响应" }
+        let choices = thinking ? thinkingPhrases : phrases
+        let index = Int(max(0, elapsed) / (2 * IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS))
+        return choices[index % choices.count]
+    }
+}
+
 /// Pure leading+trailing throttle state machine for single-line inline working status labels:
 /// - First status of an active turn displays immediately (0ms delay).
 /// - Rapid updates arriving within `minIntervalMs` coalesce to the latest incoming status

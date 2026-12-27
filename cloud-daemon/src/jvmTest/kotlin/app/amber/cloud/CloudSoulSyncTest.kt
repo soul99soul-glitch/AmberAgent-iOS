@@ -329,7 +329,8 @@ class CloudSoulSyncTest {
             val sys = messages.first().toText()
             systemPromptsSeen += sys
             assertTrue(tools.any { it.name == "agent_soul_get" }, "Router 必须常驻声明 agent_soul_get")
-            assertTrue(tools.any { it.name == "agent_soul_update" }, "Router 必须常驻声明 agent_soul_update")
+            val collaborator = messages.any { "路人篡改" in it.toText() } && messages.none { "宋太祖" in it.toText() }
+            assertEquals(!collaborator, tools.any { it.name == "agent_soul_update" }, "仅主人可以修改人设")
             assertTrue(sys.contains("<host-core-discipline"), "System prompt must include host-core-discipline")
             assertContains(sys, "agent_soul_update")
 

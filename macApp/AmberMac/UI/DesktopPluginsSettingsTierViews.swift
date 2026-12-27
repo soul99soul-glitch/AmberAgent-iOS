@@ -752,8 +752,7 @@ extension DesktopPluginsSettingsView {
                 return
             }
             let id = try plugins.importPlugin(from: url, approvePermissions: true)
-            selection = .ext(id)
-            loadDraftSettings()
+            show(.ext(id))
             setStatus("已成功导入并启用插件「\(id)」。", isError: false)
         } catch {
             setStatus(error.localizedDescription, isError: true)

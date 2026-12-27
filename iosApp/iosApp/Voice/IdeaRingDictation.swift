@@ -166,6 +166,7 @@ final class IdeaRingDictation {
         backgroundTime?.finish()
         backgroundTime = nil
         generation &+= 1
+        if AppAudioFocus.shared.recording === self { AppAudioFocus.shared.recording = nil }
         live = nil
         inCall = false
         timer?.cancel()
@@ -191,6 +192,7 @@ final class IdeaRingDictation {
             guard connected, call.beginRingInput() else { Self.trace("start rejected: call"); return }
             inCall = true
             live = call.ringLiveTransport
+            live?.beginRingAudio()
         } else if !isBackground(), let composer {
             guard let draft = composer.read() else { Self.trace("start rejected: chat unavailable"); return }
             origin = draft

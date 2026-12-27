@@ -290,7 +290,7 @@ enum IOSConversationExporter {
         }.joined(separator: "\n\n")
     }
 
-    static func entries(from messages: [UIMessage]) -> [Entry] {
+    static func entries(from messages: [UIMessage], redactCredentials: Bool = false) -> [Entry] {
         messages.compactMap { message in
             let role: Entry.Role
             switch message.role {
@@ -301,7 +301,8 @@ enum IOSConversationExporter {
             let imageCount = message.parts.filter { $0 is UIMessagePart.Image }.count
             let trimmed = shareText(for: message).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty || imageCount > 0 else { return nil }
-            return Entry(role: role, text: trimmed, imageCount: imageCount)
+            let text = redactCredentials ? IOSCredentialRedactor.redactCredentials(trimmed) : trimmed
+            return Entry(role: role, text: text, imageCount: imageCount)
         }
     }
 
@@ -342,10 +343,12 @@ enum IOSConversationExporter {
     static func export(
         format: IOSConversationExportFormat,
         title rawTitle: String,
-        messages: [UIMessage]
+        messages: [UIMessage],
+        redactCredentials: Bool = false
     ) async throws -> URL {
-        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Amber 对话" : rawTitle
-        let entries = entries(from: messages)
+        let name = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Amber 对话" : rawTitle
+        let title = redactCredentials ? IOSCredentialRedactor.redactCredentials(name) : name
+        let entries = entries(from: messages, redactCredentials: redactCredentials)
         guard !entries.isEmpty else { throw ExportError.empty }
         let data: Data
         switch format {

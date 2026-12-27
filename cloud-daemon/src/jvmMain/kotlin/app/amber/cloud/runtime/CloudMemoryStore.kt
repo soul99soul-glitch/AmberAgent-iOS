@@ -80,7 +80,7 @@ data class MemoryBatchResponseDto(
 }
 
 @Serializable
-private data class ScopedCloudMemory(
+internal data class ScopedCloudMemory(
     val agentId: String = GLOBAL_MEMORY_AGENT_ID,
     val record: MemoryRecord,
     val tags: List<String> = emptyList(),
@@ -264,6 +264,8 @@ class CloudMemoryStore(
         pinned: Boolean = false,
         agentId: String = GLOBAL_MEMORY_AGENT_ID,
         tags: List<String> = emptyList(),
+        confidence: Float = 1f,
+        expiresAt: Long? = null,
     ): MemoryRecord {
         if (CredentialRedactor.isPlaceholderCredential(content)) {
             throw PlaceholderCredentialException("拒绝将占位符凭据写入长期记忆")
@@ -284,27 +286,32 @@ class CloudMemoryStore(
                 (entry.originDeviceId == "cloud" || entry.originDeviceId.isBlank()) &&
                 normalizeContent(entry.record.content) == normalized
         }
-        val existingIndex = (matches.firstOrNull { !it.value.record.archived }
-            ?: matches.firstOrNull { syncEligible && it.value.rev > 0L })?.index ?: -1
+        val existingIndex = matches.firstOrNull { !it.value.record.archived }?.index ?: -1
+        // Re-extraction is not an explicit restore. Do not create a fresh active twin,
+        // even when the archived original is device-owned, short-lived or local-only.
+        if (existingIndex < 0) {
+            val archived = matches.firstOrNull()?.value ?: entries.firstOrNull {
+                !it.deleted && it.agentId == agentId && it.record.archived &&
+                    normalizeContent(it.record.content) == normalized
+            }
+            if (archived != null) return archived.record
+        }
 
         val record = if (existingIndex >= 0) {
             val existingEntry = entries[existingIndex]
             val existing = existingEntry.record
             val nextPinned = pinned || existing.pinned
-            val syncedChanged = existingEntry.rev > 0 && (nextPinned != existing.pinned || existing.archived)
+            val syncedChanged = existingEntry.rev > 0 && nextPinned != existing.pinned
             val nextRev = if (syncedChanged) ++memoryRev else existingEntry.rev
             val updated = existing.copy(
                 updatedAt = if (existingEntry.rev == 0L || syncedChanged) now else existing.updatedAt,
                 lastReinforcedAt = now,
                 pinned = nextPinned,
-                archived = false,
             )
             entries[existingIndex] = existingEntry.copy(
                 record = updated,
-                // Reinforcement must not silently strip the privacy or ownership marker.
-                tags = (tags.map(CredentialRedactor::redact) + existingEntry.tags.filter {
-                    it == RAPPORT_TAG || !safeMemoryText(it)
-                }).distinct(),
+                // Reinforcement is not an explicit tag edit. Keep user labels and privacy markers.
+                tags = (existingEntry.tags + tags.map(CredentialRedactor::redact)).distinct(),
                 uid = existingEntry.uid.ifBlank { newUid() },
                 rev = nextRev,
                 firstUnchangedRev = if (syncedChanged) null else existingEntry.firstUnchangedRev,
@@ -321,6 +328,8 @@ class CloudMemoryStore(
                 kind = kind,
                 assistantId = DEFAULT_ASSISTANT_ID.toString(),
                 sourceConversationId = sourceConversationId,
+                confidence = confidence,
+                expiresAt = expiresAt,
                 pinned = pinned,
                 createdAt = now,
                 updatedAt = now,
@@ -346,6 +355,46 @@ class CloudMemoryStore(
         ).first
         persistEnvelope(nextEnvelope)
         return record
+    }
+
+    /** The tool holds this store's monitor across selection, CAS and the single atomic write. */
+    internal fun toolSnapshot(agentId: String): List<ScopedCloudMemory> {
+        check(Thread.holdsLock(this))
+        return loadEnvelope().entries.filter { it.agentId == agentId && !it.deleted }
+    }
+
+    internal fun memoryClockMs(): Long = clockMs()
+
+    internal fun commitToolChanges(
+        agentId: String,
+        changes: Map<Int, ScopedCloudMemory>,
+    ): List<ScopedCloudMemory> {
+        check(Thread.holdsLock(this))
+        val current = loadEnvelope()
+        var rev = current.memoryRev
+        val now = clockMs()
+        var visibilityChanged = false
+        val updated = current.entries.map { old ->
+            if (old.deleted || old.agentId != agentId) return@map old
+            val next = changes[old.record.id] ?: return@map old
+            require(old.uid == next.uid && old.agentId == next.agentId)
+            val publish = if (next.deleted) old.rev > 0 else
+                isSyncEligible(agentId, next.record.scope, next.record.kind) &&
+                    !DeviceToolInvokeExecutor.isSensitiveMemoryText(next.record.content)
+            if (old.rev > 0 && !publish) visibilityChanged = true
+            // A local-only row uses its strictly increasing modification time as its CAS version.
+            next.copy(
+                record = next.record.copy(updatedAt = maxOf(now, old.record.updatedAt + 1)),
+                rev = if (publish) ++rev else old.rev,
+                firstUnchangedRev = null,
+                deletedAtMs = if (next.deleted) now else null,
+            )
+        }
+        val edited = current.copy(entries = updated, memoryRev = rev)
+        // A demotion to short-term retracts the published UID using the existing sync protocol.
+        val final = if (visibilityChanged) reconcilePublishedRecords(edited) else edited
+        persistEnvelope(final)
+        return final.entries.filter { it.agentId == agentId && it.record.id in changes }
     }
 
     @Synchronized
@@ -866,7 +915,7 @@ class CloudMemoryStore(
     @Synchronized
     fun recallForPrompt(
         query: String,
-        limit: Int = 8,
+        limit: Int = DEFAULT_RECALL_CANDIDATES,
         agentId: String = GLOBAL_MEMORY_AGENT_ID,
         memoryPolicy: AgentMemoryPolicy = AgentMemoryPolicy.SHARED_WITH_GLOBAL,
         requireMatch: Boolean = false,
@@ -1038,6 +1087,7 @@ class CloudMemoryStore(
     )
 
     companion object {
+        internal const val DEFAULT_RECALL_CANDIDATES = 8
         const val MAX_SYNC_CONTENT_LENGTH = 8_000
         const val MAX_CHANGES_LIMIT = 200
         const val MAX_BATCH_OPS = 50

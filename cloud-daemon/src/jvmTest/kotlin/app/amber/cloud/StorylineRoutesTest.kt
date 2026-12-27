@@ -24,6 +24,7 @@ import io.ktor.client.request.delete
 import io.ktor.client.request.header
 import io.ktor.client.request.get
 import io.ktor.client.request.post
+import io.ktor.client.request.patch
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.server.testing.testApplication
@@ -171,6 +172,9 @@ class StorylineRoutesTest {
             assertEquals("董事会将开会", fact.getValue("summary").jsonPrimitive.content)
             assertEquals("excerpt", fact.getValue("access").jsonPrimitive.content)
             assertEquals(1, sync.getValue("silentNotes").jsonArray.size)
+            val snapshot = read("/v2/proactive/notes/snapshot")
+            assertTrue(snapshot.getValue("throughSeq").jsonPrimitive.content.toLong() >= 0)
+            assertEquals(listOf("story-signal", "note-1"), snapshot.getValue("signalIds").jsonArray.map { it.jsonPrimitive.content })
             val summary = read("/v2/proactive/summary")
             assertEquals(1, summary.getValue("activeStorylinesCount").jsonPrimitive.int)
             assertEquals(sync.getValue("silentNotes"), summary.getValue("silentNotes"))
@@ -179,6 +183,23 @@ class StorylineRoutesTest {
             assertEquals(404, client.post("/v2/proactive/signals/story-signal/feedback") {
                 bearerAuth(phone.token); setBody("""{"action":"mute_topic"}""")
             }.status.value)
+
+            suspend fun dismiss(signalId: String, action: String = "dismiss") =
+                client.post("/v2/proactive/signals/$signalId/feedback") {
+                    bearerAuth(phone.token)
+                    setBody("""{"action":"$action"}""")
+                }
+            assertEquals(404, dismiss("note-2").status.value)
+            assertEquals(404, dismiss("note-3").status.value)
+            assertEquals(404, dismiss("note-1", "mute_topic").status.value)
+            assertEquals(200, dismiss("note-1").status.value)
+            assertEquals(200, dismiss("note-1").status.value)
+            assertTrue(read().getValue("silentNotes").jsonArray.isEmpty())
+            assertTrue(read("/v2/proactive/summary").getValue("silentNotes").jsonArray.isEmpty())
+            assertEquals(listOf("story-signal"), read("/v2/proactive/notes/snapshot").getValue("signalIds").jsonArray.map { it.jsonPrimitive.content })
+            assertEquals(listOf("note-1"), kernel.orchestrationStore.dialogue.listDismissedProactiveSignalIds())
+            gate.recordSilentDiscovery(SilentDiscoveryNote("note-4", loop.details.topicKey, "便签", "新进展", 20, "quiet_hours", now))
+            assertEquals("note-4", read().getValue("silentNotes").jsonArray.single().jsonObject.getValue("signalId").jsonPrimitive.content)
 
             assertEquals(200, client.post("$path/$id/mute") { bearerAuth(mac.token) }.status.value)
             assertNull(store.getLoop(id)?.details?.searchQuery)
@@ -189,6 +210,17 @@ class StorylineRoutesTest {
                 assertTrue(afterMute.getValue(key).jsonArray.isEmpty())
             }
             assertTrue(read("/v2/proactive/summary").getValue("silentNotes").jsonArray.isEmpty())
+            val resume = """{"action":"resume","values":{"questionSummary":"新进度","searchQuery":"公开主题 进度"}}"""
+            suspend fun edit(body: String, token: String = mac.token) = client.patch("$path/$id") {
+                bearerAuth(token); setBody(body)
+            }.status.value
+            assertEquals(404, edit(resume, phone.token))
+            assertEquals(400, edit("""{"action":"resume","domain":"device","values":{}}"""))
+            assertEquals(200, edit(resume))
+            assertEquals("新进度", store.getLoop(id)?.details?.questionSummary)
+            assertEquals(409, edit(resume))
+            assertEquals(200, edit("""{"action":"update","values":{"searchQuery":"新进展"}}"""))
+            assertEquals("新进展", store.getLoop(id)?.details?.searchQuery)
             kernel.conversationStorage.saveConversation(Conversation(
                 PRIMARY_CONVERSATION_ID, DEFAULT_ASSISTANT_ID, messageNodes = emptyList(), memoryMode = ConversationMemoryMode.DISABLED,
             ))

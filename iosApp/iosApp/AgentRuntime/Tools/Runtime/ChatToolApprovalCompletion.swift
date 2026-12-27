@@ -316,9 +316,10 @@ extension ChatToolRuntime {
         preparedSoulImport: IOSPreparedSoulImport? = nil,
         preparedMcpImport: IOSPreparedMcpImport? = nil
     ) async -> [UIMessage] {
-        let rawSSHArguments = dynamicToolLifecycle.sshArguments.take(
+        let staged = dynamicToolLifecycle.sshArguments.takeEntry(
             runId: pending.runId, toolCallId: pending.toolCall.toolCallId
         )
+        let rawSSHArguments = staged?.arguments
         let eventTestHash = dynamicToolLifecycle.takeEventTestHash(
             runId: pending.runId, toolCallId: pending.toolCall.toolCallId
         )
@@ -386,8 +387,10 @@ extension ChatToolRuntime {
                     resultText = IOSBlockCall.failure("审批已过期或对应能力已停用。")
                 }
             } else if IOSEditableTool.names.contains(pending.toolCall.toolName) {
-                if let rawSSHArguments {
-                    resultText = await executeEditable(pending, input: rawSSHArguments)
+                if await !allowsEditableTool(pending.toolCall.toolName, conversationId: pending.conversationId) {
+                    resultText = IOSWorkspaceStore.json(["ok": false, "status": "denied", "error": "当前会话无权使用此工具或对应能力已停用。"])
+                } else if let rawSSHArguments {
+                    resultText = await executeEditable(pending, input: rawSSHArguments, confirmed: true, reviewedCloud: staged?.reviewedCloud)
                 } else {
                     resultText = IOSWorkspaceStore.json(["ok": false, "error": "审批已过期，请重新发起。"])
                 }

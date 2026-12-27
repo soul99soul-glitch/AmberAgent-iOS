@@ -9,12 +9,12 @@ struct DesktopSkillToolScope: Sendable {
     }
     func permits(_ name: String) -> Bool {
         if ["tool_search", "tools_list", "use_skill", "agent_soul_get", "agent_soul_update",
-            VoiceMessageTool.name, "quote_reply", "react_to_message", "bot_create", "bot_list", "bot_send_message", VoiceCallTool.name,
+            VoiceMessageTool.name, "quote_reply", "media_playback", "react_to_message", "bot_create", "bot_set_avatar", "bot_list", "bot_send_message", VoiceCallTool.name,
             DesktopCurrentTime.toolName, CurrentLocationTool.name,
             DesktopPersonalTodoTools.addToolName,
             DesktopPersonalTodoTools.completeToolName,
             DesktopPersonalTodoTools.listToolName,
-            DesktopLeaveNoteTool.toolName,
+            DesktopLeaveNoteTool.toolName, DesktopStorylineTool.name,
             CrossDeviceToolNames.deviceList,
             DesktopCrossDevicePhase2ToolNames.sendToDevice,
             CrossDeviceToolNames.deviceCall,
@@ -123,11 +123,20 @@ enum DesktopToolRegistry {
         agentSoulUpdateDeclaration,
         reactToMessageDeclaration,
         botCreateDeclaration,
+        botSetAvatarDeclaration,
         botListDeclaration,
         botSendMessageDeclaration,
         DesktopCurrentTime.toolDeclaration,
         DesktopToolDeclaration(name: CurrentLocationTool.name, description: CurrentLocationTool.description,
                                parametersJSON: CurrentLocationTool.schema, needsApproval: false),
+        DesktopToolDeclaration(name: "app_config",
+            description: "读取或更改本机设置。先 list_domains，再 get 指定 domain 的白名单，set/upsert 用 values 或 key/value。返回生效时机及回读值。凭据只查是否配置。",
+            parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"value":{},"values":{"type":"object"}},"required":["action"],"additionalProperties":false}"#,
+            needsApproval: false),
+        DesktopToolDeclaration(name: "data_manage",
+            description: "按明确编号管理本机数据。先 list/read 再按 id 操作，改动字段放 values。待办、便签、Bot、会话可归档恢复。todo.clear_completed 和 note.clear 需 ids（1–50 条）。device 可改名、同步、unpair 本机云连接，source=gateway 可 list/revoke 本机配对设备。storyline 恢复需 values.questionSummary 和 searchQuery。收件箱处理不能代替审批。",
+            parametersJSON: #"{"type":"object","properties":{"domain":{"type":"string","enum":["todo","note","bot","device","conversation","inbox","storyline","schedule","artifact","recipe"]},"action":{"type":"string"},"id":{"type":"string"},"values":{"type":"object"},"state":{"type":"string","enum":["active","archived","all"]},"source":{"type":"string"},"ids":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string"}},"revision":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["domain","action"],"additionalProperties":false}"#,
+            needsApproval: false),
         DesktopPersonalTodoTools.addDeclaration,
         DesktopPersonalTodoTools.completeDeclaration,
         DesktopPersonalTodoTools.listDeclaration,
@@ -249,7 +258,14 @@ enum DesktopToolRegistry {
     static let botCreateDeclaration = DesktopToolDeclaration(
         name: "bot_create",
         description: "创建一个持久化本机专职小 Bot，拥有独立会话与专属职责提示词（仅主化身会话可调用；专职 Bot 与子代理不可调用）。可选附带 initial_message 让其立即在后台并行开工，免审批。",
-        parametersJSON: #"{"type":"object","properties":{"name":{"type":"string","description":"专职 Bot 简短清晰的名称（如 管钱助手、英语陪练、日程助理）"},"instructions":{"type":"string","description":"专职 Bot 的完整职责说明、工作方式、边界与口吻提示词（rolePrompt）"},"role_prompt":{"type":"string","description":"instructions 的兼容别名"},"avatar_emoji":{"type":"string","description":"可选单个 Emoji 头像（默认 🤖）"},"avatarEmoji":{"type":"string","description":"avatar_emoji 的兼容别名"},"tagline":{"type":"string","description":"可选一句话职责定位"},"initial_message":{"type":"string","description":"可选首条交办任务，创建后立即异步派发给新 Bot"},"initialMessage":{"type":"string","description":"initial_message 的兼容别名"}},"required":["name","instructions"],"additionalProperties":false}"#,
+        parametersJSON: #"{"type":"object","properties":{"name":{"type":"string","description":"专职 Bot 简短清晰的名称（如 管钱助手、英语陪练、日程助理）"},"instructions":{"type":"string","description":"专职 Bot 的完整职责说明、工作方式、边界与口吻提示词（rolePrompt）"},"role_prompt":{"type":"string","description":"instructions 的兼容别名"},"avatar_path":{"type":"string","description":"当前会话工作区图片的相对路径，最大 20 MB"},"avatar_emoji":{"type":"string","description":"可选单个 Emoji 头像（默认 🤖）"},"avatarEmoji":{"type":"string","description":"avatar_emoji 的兼容别名"},"tagline":{"type":"string","description":"可选一句话职责定位"},"initial_message":{"type":"string","description":"可选首条交办任务，创建后立即异步派发给新 Bot"},"initialMessage":{"type":"string","description":"initial_message 的兼容别名"}},"required":["name","instructions"],"additionalProperties":false}"#,
+        needsApproval: false
+    )
+
+    static let botSetAvatarDeclaration = DesktopToolDeclaration(
+        name: "bot_set_avatar",
+        description: "为本机专职 Bot 更换或清除自定义头像，仅主化身可调用。",
+        parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","description":"专职 Bot 的 id 或名称"},"avatar_path":{"type":"string","description":"当前会话工作区图片相对路径，最大 20 MB。传空字符串恢复默认头像"}},"required":["target","avatar_path"],"additionalProperties":false}"#,
         needsApproval: false
     )
 
@@ -326,7 +342,35 @@ enum DesktopToolRegistry {
             || ["recipes_list", "scripts_list", "script_read", "script_write", "script_delete"].contains(name)
     }
 
+    static func requiresControlConfirmation(_ name: String, arguments: String) -> Bool {
+        guard ["memory_tool", "app_config", "data_manage"].contains(name),
+              let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
+        else { return false }
+        let action = (args["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let domain = (args["domain"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["delete", "remove", "clear", "purge", "logout", "unlink", "unpair", "unbind", "revoke", "clear_completed", "export"].contains(action) { return true }
+        if name == "memory_tool" {
+            if args["local_only"] as? Bool == false { return true }
+            if action == "edit", args["local_only"] as? Bool != true, args["dry_run"] as? Bool != true,
+               let scope = args["scope"] as? String, ["long_term", "core"].contains(scope) { return true }
+        }
+        if name == "app_config" {
+            guard !["get", "list_domains"].contains(action) else { return false }
+            if domain == "settings", args["key"] as? String == "launchAtLogin" ||
+                (args["values"] as? [String: Any])?["launchAtLogin"] != nil { return true }
+            return ["permissions", "cloud", "sync", "providers", "extensions", "memory", "proactive",
+                    "ssh_hosts", "rules_automation", "execution"].contains(domain)
+        }
+        if name == "data_manage" {
+            if domain == "storyline" && ["resume", "unmute"].contains(action) { return true }
+            if domain == "schedule" { return !["list", "read", "get", "status"].contains(action) }
+            return domain == "recipe" && ["update", "enable", "rollback"].contains(action)
+        }
+        return false
+    }
+
     static func isHighRisk(_ name: String, arguments: String = "{}") -> Bool {
+        if requiresControlConfirmation(name, arguments: arguments) { return true }
         if name.hasPrefix("script__") || name == "script_write" || name == "script_delete" { return true }
         if name == "plugin_trigger_control" { return effect(for: name, arguments: arguments) != .pure }
         // A plugin tool writes into another system (calendar, bot, document), so it carries the same gate as
@@ -350,6 +394,7 @@ enum DesktopToolRegistry {
         "agent_soul_update",
         "react_to_message",
         "bot_create",
+        "bot_set_avatar",
         "bot_send_message",
         "todo_add",
         "todo_complete",
@@ -361,7 +406,7 @@ enum DesktopToolRegistry {
         DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
         CrossDeviceToolNames.deviceSendFile,
         CrossDeviceToolNames.delegateTo,
-        "memory_tool",
+        "memory_tool", "app_config", "data_manage",
         "memory_write",
     ]
 
@@ -548,10 +593,13 @@ enum DesktopToolRegistry {
              "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
              GenUINativeSurface.renderNativeToolName,
              GenUINativeSurface.renderLiveToolName: return .pure
+        case DesktopStorylineTool.name:
+            let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
+            return args?["action"] as? String == "list" ? .networkRead : .sideEffect
         case "plugin_trigger_control":
             let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
             return args?["action"] as? String == "status" ? .pure : .sideEffect
-        case "agent_soul_update", "react_to_message", "bot_create", "bot_send_message",
+        case "agent_soul_update", "react_to_message", "bot_create", "bot_set_avatar", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
         case "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
              CrossDeviceToolNames.deviceList,
@@ -561,6 +609,10 @@ enum DesktopToolRegistry {
              CrossDeviceToolNames.deviceCall, CrossDeviceToolNames.deviceScreenSnapshot,
              DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
              CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.delegateTo: return .sideEffect
+        case "app_config", "data_manage":
+            let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
+            let action = args?["action"] as? String ?? ""
+            return ["list_domains", "list", "get", "read", "status", "sync_status"].contains(action) ? .pure : .idempotent
         case "memory_tool": return memoryEffect(arguments)
         case VoiceCallTool.name:
             return VoiceCallTool.Request.parse(arguments)?.action == .status ? .pure : .sideEffect
@@ -572,8 +624,8 @@ enum DesktopToolRegistry {
         guard let data = arguments.data(using: .utf8), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let action = object["action"] as? String else { return .sideEffect }
         switch action.lowercased() {
-        case "list", "read", "search", "query", "status": return .pure
-        case "edit", "update", "delete", "remove": return .idempotent
+        case "list", "read", "search", "query", "status", "wiki_read", "wiki_search", "wiki_history": return .pure
+        case "edit", "update", "delete", "remove", "archive", "unarchive", "pin", "unpin": return .idempotent
         default: return .sideEffect
         }
     }
@@ -661,11 +713,29 @@ extension DesktopToolRegistry {
 
     static var knowledgeDeclarations: [DesktopToolDeclaration] {
         [DesktopToolRegistry.declaration("skills_list", "列出本地技能和启用状态。", properties: [:]),
-         DesktopToolRegistry.declaration("use_skill", "读取已启用技能的SKILL.md指令；其中的工具建议不授予权限。", properties: ["name": "string"], required: ["name"]),
+         DesktopToolRegistry.declaration("use_skill", "读取已启用技能的 SKILL.md。内置手册可用 path 读取 references/*.md。工具建议不授予权限。", properties: ["name": "string", "path": "string"], required: ["name"]),
          DesktopToolRegistry.declaration("skill_enable", "启用已导入技能，需要用户批准。", properties: ["name": "string"], required: ["name"], approval: true),
          DesktopToolRegistry.declaration("skill_disable", "停用技能，需要用户批准。", properties: ["name": "string"], required: ["name"], approval: true),
-         DesktopToolDeclaration(name: "memory_tool", description: "读取或维护长期记忆；写入需要用户批准，保存来源会话/消息。",
-            parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["list","read","search","query","create","edit","delete"]},"id":{"type":"integer"},"query":{"type":"string"},"content":{"type":"string"},"scope":{"type":"string"},"kind":{"type":"string"},"sourceConversationId":{"type":"string"},"sourceMessageIds":{"type":"array","items":{"type":"string"}}},"required":["action"],"additionalProperties":false}"#, needsApproval: true)]
+         DesktopToolDeclaration(name: "memory_tool",
+            description: "按当前化身维护记忆。list/search 默认 active。archive/unarchive/pin/unpin 用 id 或 1–50 条 items，可附 revision；delete 真删除。merge 以首条为目标并归档其余。expiresAt 为毫秒，0 清除。create/edit 可设 tags、local_only，标签保存在本机。Wiki 手写内容用 content，回滚用 target_revision。",
+            parametersJSON: #"""
+            {
+              "type":"object","required":["action"],"additionalProperties":false,
+              "properties":{
+                "action":{"type":"string","enum":["list","read","search","query","status","create","edit","delete","archive","unarchive","pin","unpin","merge","wiki_read","wiki_search","wiki_edit","wiki_history","wiki_revert"]},
+                "id":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":0},
+                "items":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":0}}}},
+                "state":{"type":"string","enum":["active","archived","all"]},
+                "scope":{"type":"string","enum":["core","long_term","short_term","all"]},
+                "kind":{"type":"string"},"query":{"type":"string"},"q":{"type":"string"},"text":{"type":"string"},"limit":{"type":"integer"},
+                "content":{"type":"string"},"sourceConversationId":{"type":"string"},"sourceMessageIds":{"type":"array","items":{"type":"string"}},
+                "tags":{"type":"array","maxItems":20,"items":{"type":"string","minLength":1,"maxLength":40}},"local_only":{"type":"boolean"},
+                "supersedesIds":{"type":"array","items":{"type":"integer","minimum":1}},
+                "pinned":{"type":"boolean"},"archived":{"type":"boolean"},"confidence":{"type":"number","minimum":0,"maximum":1},
+                "expiresAt":{"type":"integer","minimum":0},"dry_run":{"type":"boolean"},"target_revision":{"type":"integer","minimum":1}
+              }
+            }
+            """#, needsApproval: true)]
     }
 
 }

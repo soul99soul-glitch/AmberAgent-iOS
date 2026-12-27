@@ -52,13 +52,16 @@ extension ChatToolRuntime {
     ) -> [String: any IOSToolExecutor] {
         var executors: [String: any IOSToolExecutor] = [:]
         let availableToolNames = Set(params.tools.map(\.name))
+        if availableToolNames.contains(CloudStorylineTool.name) {
+            executors[CloudStorylineTool.name] = storylineExecutor(conversationId: conversationId) { messages }
+        }
         if availableToolNames.contains(MediaPlaybackTool.name) {
             executors[MediaPlaybackTool.name] = IOSClosureToolExecutor { _, input, _ in
                 .filled(AgentMediaPlayback.shared.execute(input, messages: mediaSnapshot?.messages ?? messages))
             }
         }
         if availableToolNames.contains(VoiceMessageTool.name) {
-            executors[VoiceMessageTool.name] = voiceMessageExecutor()
+            executors[VoiceMessageTool.name] = voiceMessageExecutor { mediaSnapshot?.messages ?? messages }
         }
         if availableToolNames.contains(VoiceCallTool.name) {
             executors[VoiceCallTool.name] = voiceCallToolExecutor(conversationId: conversationId, epoch: voiceCallEpoch)
@@ -667,7 +670,9 @@ extension ChatToolRuntime {
             executors[name] = IOSToolCallClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] tool in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
                 let args = ChatToolCallParsing.jsonObject(tool.input) ?? [:]
-                guard name != "composer_draft", self.isAdvancedToolEnabled(name),
+                guard name != "composer_draft",
+                      await self.allowsEditableTool(name, conversationId: conversationId),
+                      !IOSEditableTool.requiresConfirmation(name, args),
                       self.effectiveHighRiskAutoApproveEnabled || !IOSEditableTool.needsApproval(name, args) else {
                     return .denied("请回到 App 前台确认后再试")
                 }
@@ -900,6 +905,10 @@ extension ChatToolRuntime {
         var executors: [String: any IOSToolExecutor] = [:]
         for tool in params.tools {
             let name = tool.name
+            if name == CloudStorylineTool.name {
+                executors[name] = storylineExecutor(conversationId: conversationId, messages: baseMessagesProvider)
+                continue
+            }
             if name == MediaPlaybackTool.name {
                 executors[name] = IOSClosureToolExecutor { _, input, _ in
                     .filled(AgentMediaPlayback.shared.execute(input, messages: baseMessagesProvider()))
@@ -907,7 +916,7 @@ extension ChatToolRuntime {
                 continue
             }
             if name == VoiceMessageTool.name {
-                executors[name] = voiceMessageExecutor()
+                executors[name] = voiceMessageExecutor(messages: baseMessagesProvider)
                 continue
             }
             if name == VoiceCallTool.name {
@@ -1003,9 +1012,36 @@ extension ChatToolRuntime {
         return observedExecutors(executors, runId: runId)
     }
 
-    private func voiceMessageExecutor() -> any IOSToolExecutor {
+    private func storylineExecutor(
+        conversationId: KotlinUuid?, messages: @escaping @MainActor () -> [UIMessage]
+    ) -> any IOSToolExecutor {
+        IOSClosureToolExecutor { [weak self] _, input, _ in
+            guard let self, let conversationId else { return .failed("找不到原对话。") }
+            let owner = conversationId.toHexDashString()
+            guard !SpecialistBotStore.shared.isSpecialistBotConversation(owner),
+                  await self.orchestrationToolService?.isOrchestratedChild(conversationId: conversationId) != true
+            else { return .failed("仅本机主对话可管理跟进。") }
+            let cloud = MacGatewayStore.shared.slot(for: .cloud)
+            do {
+                return .filled(try await CloudStorylineTool.execute(
+                    input, client: cloud.client, device: cloud.connection?.deviceId,
+                    conversation: owner, messages: messages()
+                ) { await CloudProactiveStore.shared.refreshStorylines() })
+            } catch { return .failed(error.localizedDescription) }
+        }
+    }
+
+    private func voiceMessageExecutor(messages: @escaping @MainActor () -> [UIMessage]) -> any IOSToolExecutor {
         IOSClosureToolExecutor { [sharedSettings] _, input, _ in
-            await VoiceMessageTool.execute(input, store: sharedSettings)
+            // Capture the input before synthesis. A new press or steer can arrive while awaiting it.
+            let snapshot = messages()
+            let user = RingReadout.lastUserIndex(snapshot).map { snapshot[$0] }
+            let result = await VoiceMessageTool.execute(input, store: sharedSettings)
+            if let user, case .filledParts(let parts) = result,
+               let audio = parts.first as? UIMessagePart.Audio, let clip = VoiceClip(audio) {
+                RingReadout.shared.voiceSent(clip, replyingTo: user)
+            }
+            return result
         }
     }
 

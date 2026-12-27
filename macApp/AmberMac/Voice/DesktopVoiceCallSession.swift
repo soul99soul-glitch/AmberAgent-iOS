@@ -360,6 +360,7 @@ final class DesktopVoiceCallSession {
         guard let sentID = workspace.appendVisibleVoiceCallTextMessage(text, document: document, in: convID) else {
             return false
         }
+        noteUserInteraction()
         if phase == .speaking || (!isRealtimeFullDuplex && (phase == .thinking || phase == .acting)) {
             interruptAndListen(startASRNatively: false)
         }
@@ -396,6 +397,7 @@ final class DesktopVoiceCallSession {
         }
 
         if isRealtimeFullDuplex {
+            gracefulHangup.realtimeTurnBegan()
             sendRealtimeContext("用户在通话中打字说，请直接用语音回应：\n\(prompt)", channel: .speakable)
         } else {
             submitCascadedTurn(prompt, visibleMessageID: sentID)
@@ -546,7 +548,7 @@ final class DesktopVoiceCallSession {
             guard let self, self.callGeneration == generation, self.isActive else { return }
             self.isTTSStillPlaying = false
             self.updatePipelineSpeakingGate()
-            if self.didBeginUserUtterance || self.reading.state != .reading {
+            if self.gracefulHangup.isPending || self.didBeginUserUtterance || self.reading.state != .reading {
                 self.pauseReading()
                 self.handleTTSPlaybackFinishedAll()
                 return
@@ -567,6 +569,7 @@ final class DesktopVoiceCallSession {
             } while self?.isRealtimeFullDuplex == true && (self?.levelMeter.outputLevel ?? 0) >= 0.015
             guard let self, !Task.isCancelled, self.callGeneration == generation,
                   self.isActive, self.reading.state == .reading else { return }
+            self.pacing.interacted(at: self.now(), user: false)
             self.reading.apply(.skip)
             if self.reading.current != nil {
                 self.playReadingChunk()
@@ -592,6 +595,19 @@ final class DesktopVoiceCallSession {
     @ObservationIgnored private var activeConversationID: UUID?
     @ObservationIgnored private var callGeneration = 0
     @ObservationIgnored private let gracefulHangup = VoiceCallGracefulHangup()
+    @ObservationIgnored private let now: @MainActor () -> Date
+    @ObservationIgnored private var pacing = VoiceCallPacing(start: .now)
+    @ObservationIgnored private var automaticHangup = false
+    @ObservationIgnored private var proactiveSpeech: Task<Void, Never>?
+    @ObservationIgnored private var lastHangupProgress: TimeInterval = 0
+
+    func notePlaybackProgress(started: Bool = false) {
+        guard gracefulHangup.isPending else { return }
+        let now = uptimeProvider()
+        guard started || now - lastHangupProgress >= 5 else { return }
+        lastHangupProgress = now
+        gracefulHangup.playbackBegan()
+    }
     @ObservationIgnored private var durationTimerTask: Task<Void, Never>?
     @ObservationIgnored private var thinkingCueTask: Task<Void, Never>?
     @ObservationIgnored private var interruptedSettleTask: Task<Void, Never>?
@@ -642,6 +658,7 @@ final class DesktopVoiceCallSession {
         transportFactory: (() -> any VoiceCallTransport)? = nil,
         sleepPreventer: any DesktopVoiceCallSleepPreventing = DesktopProcessVoiceCallActivity(),
         fallbackNoticeAutoClearSeconds: TimeInterval = 4.5,
+        now: @escaping @MainActor () -> Date = { Date() },
         uptimeProvider: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.permissionChecker = permissionChecker
@@ -651,6 +668,7 @@ final class DesktopVoiceCallSession {
         self.customTransportFactory = transportFactory
         self.sleepPreventer = sleepPreventer
         self.fallbackNoticeAutoClearSeconds = fallbackNoticeAutoClearSeconds
+        self.now = now
         self.uptimeProvider = uptimeProvider
         wireAudioPipelineCallbacks()
     }
@@ -814,6 +832,7 @@ final class DesktopVoiceCallSession {
                 self.levelMeter.outputLevel = outputLevel
                 if self.isRealtimeFullDuplex {
                     self.gracefulHangup.updateRealtimeOutput(level: outputLevel)
+                    if outputLevel >= 0.015 { self.notePlaybackProgress() }
                 }
             },
             onAudioRouteChanged: { [weak self] route in
@@ -955,15 +974,23 @@ final class DesktopVoiceCallSession {
             endCall()
             return VoiceCallTool.result("ended")
         }
+        automaticHangup = false
+        requestGracefulHangup()
+        return VoiceCallTool.result("ending")
+    }
+
+    private func requestGracefulHangup() {
         let generation = callGeneration
+        if isRealtimeFullDuplex && !gracefulHangup.isPending {
+            gracefulHangup.realtimeTurnBegan()
+        }
         gracefulHangup.request(realtime: isRealtimeFullDuplex) { [weak self] in
             guard let self, self.callGeneration == generation else { return }
             self.endCall()
         }
-        if !isRealtimeFullDuplex, phase.acceptsUserSpeech, !isTTSStillPlaying {
+        if !isRealtimeFullDuplex, phase.acceptsUserSpeech, !isTTSStillPlaying, speechPlayer?.isSpeaking != true {
             gracefulHangup.finish(after: .milliseconds(800))
         }
-        return VoiceCallTool.result("ending")
     }
 
     func endCall() {
@@ -1123,6 +1150,7 @@ final class DesktopVoiceCallSession {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         defer { didBeginUserUtterance = false }
         guard isActive, !trimmed.isEmpty else { return }
+        noteUserInteraction()
 
         if reading.state == .reading, phase == .speaking {
             interruptAndListen(startASRNatively: false)
@@ -1140,6 +1168,7 @@ final class DesktopVoiceCallSession {
             speechPlayer?.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
             submitTurnTask?.cancel()
             transport?.cancelCurrentTurn()
+            isTTSStillPlaying = false
             resetPostBargeInPatience()
             liveUserTranscript = trimmed
             liveAgentCaption = ""
@@ -1306,14 +1335,16 @@ final class DesktopVoiceCallSession {
         if phase == .listening || phase == .interrupted || phase == .speaking {
             phase = .hearing
         }
-        if pendingUserBuffer.isEmpty { provisionalUserMessageID = nil }
+        if pendingUserBuffer.isEmpty {
+            gracefulHangup.realtimeTurnBegan()
+            provisionalUserMessageID = nil
+        }
         pendingUserBuffer.append(delta)
         liveUserTranscript = String(pendingUserBuffer.suffix(120))
     }
 
     private func handleRealtimeUserTurnCompleted(_ transcript: String, id _: String?) {
         guard isActive else { return }
-        gracefulHangup.realtimeTurnBegan()
         clearFallbackNotice()
         let buffered = pendingUserBuffer
         pendingUserBuffer = ""
@@ -1322,13 +1353,18 @@ final class DesktopVoiceCallSession {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedText = trimmed.isEmpty ? buffered.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
         liveUserTranscript = ""
+        guard !resolvedText.isEmpty else {
+            if phase == .hearing { phase = .listening }
+            return
+        }
+        gracefulHangup.realtimeTurnBegan()
+        noteUserInteraction()
         if isDelegationInFlight {
             phase = .acting
         } else if (existingUserMsgId == nil || !buffered.isEmpty) && (phase == .hearing || phase == .listening || phase == .interrupted) {
             phase = .thinking
         }
 
-        guard !resolvedText.isEmpty else { return }
         if reading.state == .reading && phase == .speaking {
             interruptAndListen(startASRNatively: false)
         }
@@ -1388,7 +1424,7 @@ final class DesktopVoiceCallSession {
 
     private func handleRealtimePhaseChanged(_ nextPhase: VoiceCallPhase) {
         guard isActive else { return }
-        if phase == .speaking && nextPhase != .speaking {
+        if phase == .speaking && nextPhase != .speaking && nextPhase != .acting {
             gracefulHangup.realtimeTurnFinished()
         }
         phase = nextPhase
@@ -1441,6 +1477,7 @@ final class DesktopVoiceCallSession {
             }
             return
         }
+        notePlaybackProgress(started: !hasReceivedTextInCurrentTurn)
         if !hasReceivedTextInCurrentTurn {
             hasReceivedTextInCurrentTurn = true
             thinkingCueTask?.cancel()
@@ -1472,6 +1509,7 @@ final class DesktopVoiceCallSession {
     private func handleAssistantTurnCompleted(transcript: String = "", acknowledgement: Bool = false) {
         guard isActive else { return }
         if isRealtimeFullDuplex {
+            pacing.interacted(at: now(), user: false)
             let isAcknowledgement = acknowledgement || isDelegationInFlight
             let buffered = isAcknowledgement ? realtimeAcknowledgementBuffer : realtimeAssistantBuffer
             let finalText = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1485,8 +1523,8 @@ final class DesktopVoiceCallSession {
             } else {
                 pendingUserBuffer = ""
                 realtimeAssistantBuffer = ""
+                gracefulHangup.realtimeTurnFinished()
             }
-            gracefulHangup.realtimeTurnFinished()
             liveAgentCaption = ""
             phase = isDelegationInFlight ? .acting : .listening
             return
@@ -1515,6 +1553,7 @@ final class DesktopVoiceCallSession {
         thinkingCueTask = nil
         resetPostBargeInPatience()
         speechPlayer?.interrupt(fadeOutMs: 0)
+        isTTSStillPlaying = false
         errorMessage = message
         activeStatusLine = nil
         showTransientFallbackNotice(message)
@@ -1546,7 +1585,12 @@ final class DesktopVoiceCallSession {
     private func handleTTSPlaybackFinishedAll() {
         isTTSStillPlaying = false
         guard isActive, didAgentFinishStreamingText else { return }
-        gracefulHangup.finish(after: hasReceivedTextInCurrentTurn ? .zero : .milliseconds(800))
+        pacing.interacted(at: now(), user: false)
+        if gracefulHangup.isPending {
+            gracefulHangup.finish()
+            // A user can still resume a quiet call during the automatic goodbye's tail.
+            if !automaticHangup { return }
+        }
         fallbackNotice = speechPlayer?.fallbackNotice
         if isSpeakingASRActive, patience.detected, didBeginUserUtterance {
             isSpeakingASRActive = false
@@ -1781,29 +1825,88 @@ final class DesktopVoiceCallSession {
         return true
     }
 
-    private func deliverDeviceReplyIfIdle() {
-        guard reading.state != .reading, phase == .listening, !isDelegationInFlight, !isTTSStillPlaying,
-              !didBeginUserUtterance, pendingUserBuffer.isEmpty, levelMeter.outputLevel < 0.015,
-              realtimeAssistantBuffer.isEmpty, realtimeAcknowledgementBuffer.isEmpty,
-              let transport else { return }
-        deviceReplies.deliver(to: transport, realtime: isRealtimeFullDuplex) { text in
-            hasReceivedTextInCurrentTurn = false
-            didAgentFinishStreamingText = false
-            liveAgentCaption = ""
-            beginReplySpeech()
-            handleAssistantTextDelta(text)
-            handleAssistantTurnCompleted()
+    private func noteUserInteraction() {
+        pacing.interacted(at: now(), user: true)
+        proactiveSpeech?.cancel()
+        if automaticHangup {
+            automaticHangup = false
+            gracefulHangup.reset()
+        }
+    }
+
+    private var canSpeakProactively: Bool {
+        phase == .listening && !gracefulHangup.isPending && reading.state != .reading &&
+            !isDelegationInFlight && transport?.hasActiveDelegation != true &&
+            !isTTSStillPlaying && speechPlayer?.isSpeaking != true && !isPushToTalkActive &&
+            !didBeginUserUtterance && pendingUserBuffer.isEmpty && levelMeter.outputLevel < 0.015 &&
+            (!isRealtimeFullDuplex || isMuted || levelMeter.inputLevel < 0.08) &&
+            realtimeAssistantBuffer.isEmpty && realtimeAcknowledgementBuffer.isEmpty
+    }
+
+    private func speakCallMessage(_ text: String) {
+        hasReceivedTextInCurrentTurn = false
+        didAgentFinishStreamingText = false
+        liveAgentCaption = ""
+        beginReplySpeech()
+        handleAssistantTextDelta(text)
+        handleAssistantTurnCompleted()
+    }
+
+    @discardableResult
+    private func deliverDeviceReplyIfIdle() -> Bool {
+        guard canSpeakProactively, let transport else { return false }
+        return deviceReplies.deliver(to: transport, realtime: isRealtimeFullDuplex, speak: speakCallMessage)
+    }
+
+    func pollProactiveVoice() {
+        guard canSpeakProactively, !deliverDeviceReplyIfIdle(), let transport,
+              let workspace = boundWorkspace, let owner = activeConversationID else { return }
+        let hasWork = workspace.isConversationGenerating(owner) || workspace.agentTasks.records.contains {
+            $0.conversationID == owner && ($0.status == .waiting || $0.status == .running)
+        }
+        guard let pulse = pacing.pulse(now: now(), busy: false, hasWork: hasWork) else { return }
+        let text: String
+        switch pulse {
+        case .checkIn:
+            text = "我还在呢，你慢慢来。"
+        case .goodbye:
+            text = "我先挂啦，想聊的时候再叫我。"
+            automaticHangup = true
+        case .companion, .offerExtension:
+            return
+        }
+
+        if !isRealtimeFullDuplex {
+            persistAssistantTranscript(text)
+            speakCallMessage(text)
+            if automaticHangup { requestGracefulHangup() }
+            return
+        }
+
+        // Arm before sending so a fast turn completion cannot be mistaken for the previous turn.
+        if automaticHangup { requestGracefulHangup() }
+        let generation = callGeneration
+        proactiveSpeech?.cancel()
+        proactiveSpeech = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, self?.callGeneration == generation else { return }
+            do {
+                try await transport.sendProactive("请轻声自然地说这句话，不调用工具：\(text)")
+            } catch {
+                guard !Task.isCancelled, let self, self.callGeneration == generation else { return }
+                if self.automaticHangup { self.endCall() }
+            }
         }
     }
 
     private func startDurationTimer() {
+        pacing = VoiceCallPacing(start: now())
         durationTimerTask?.cancel()
         durationTimerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled, self.isActive else { return }
                 self.elapsedSeconds += 1
-                self.deliverDeviceReplyIfIdle()
+                self.pollProactiveVoice()
             }
         }
     }
@@ -1817,6 +1920,10 @@ final class DesktopVoiceCallSession {
         reading = DesktopVoiceReading()
         callGeneration &+= 1
         gracefulHangup.reset()
+        automaticHangup = false
+        proactiveSpeech?.cancel()
+        proactiveSpeech = nil
+        isTTSStillPlaying = false
         asrRestartTask?.cancel()
         asrRestartTask = nil
         submitTurnTask?.cancel()

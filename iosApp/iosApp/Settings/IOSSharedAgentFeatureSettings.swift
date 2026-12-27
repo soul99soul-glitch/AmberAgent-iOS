@@ -129,7 +129,7 @@ extension IOSSharedSettingsStore {
     // MARK: - Skill enablement write-back
 
     var currentAssistantEnabledSkillNames: Set<String> {
-        Set(IosSettingsMutations.shared.currentAssistantEnabledSkillNames(settings: snapshot))
+        Set(IosSettingsMutations.shared.currentAssistantEnabledSkillNames(settings: snapshot)).union([AmberManual.name])
     }
 
     func isSkillEnabled(_ name: String) -> Bool {

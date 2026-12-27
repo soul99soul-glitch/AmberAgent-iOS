@@ -107,7 +107,7 @@ public final class UnixSocketServer {
     private let maxRequestSize: Int
     private let path: String
     private let queue: DispatchQueue
-    private let handler: (Data) -> Data?
+    private let handler: (Data, pid_t?) -> Data?
     private var fd: Int32 = -1
     private var source: DispatchSourceRead?
     /// Inode of the socket file this server bound; `stop` only unlinks the path if it is still ours, so a
@@ -118,7 +118,7 @@ public final class UnixSocketServer {
         self.path = path
         self.queue = queue
         self.maxRequestSize = 64 * 1024
-        self.handler = { handler($0) ? UnixSocketClient.ack : nil }
+        self.handler = { data, _ in handler(data) ? UnixSocketClient.ack : nil }
     }
 
     public init(path: String, queue: DispatchQueue, maxRequestSize: Int = UnixSocketServer.maxMessageSize,
@@ -126,7 +126,15 @@ public final class UnixSocketServer {
         self.path = path
         self.queue = queue
         self.maxRequestSize = maxRequestSize
-        self.handler = respond
+        self.handler = { data, _ in respond(data) }
+    }
+
+    public init(path: String, queue: DispatchQueue, maxRequestSize: Int,
+                respondWithPeer: @escaping (Data, pid_t?) -> Data?) {
+        self.path = path
+        self.queue = queue
+        self.maxRequestSize = maxRequestSize
+        self.handler = respondWithPeer
     }
 
     public func start() throws {
@@ -206,7 +214,10 @@ public final class UnixSocketServer {
                 return
             }
         }
-        guard message.count <= maxRequestSize, let reply = handler(message) else { return }
+        var pid: pid_t = 0
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        let known = getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 && pid > 0
+        guard message.count <= maxRequestSize, let reply = handler(message, known ? pid : nil) else { return }
         var offset = 0
         let writeDeadline = Date().addingTimeInterval(0.5)
         while offset < reply.count {

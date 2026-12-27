@@ -127,4 +127,42 @@ final class IOSRecipeLifecycleTests: IOSRecipeIntegrationTestCase {
         XCTAssertEqual(IOSToolEffectClassMapping.forToolName("recipe_delete", input: "{}"), .sideEffect)
     }
 
+
+    func testDataManageRecipeCASAndRollback() async throws {
+        let root = tempRoot()
+        let store = makeStore(root: root)
+        let workspace = makeWorkspaceStore(root: root)
+        let (_, dao) = makeDatabase(root: root)
+        let runtime = makeRuntime(root: root, ledger: IOSAgentRunLedger(dao: dao), workspaceStore: workspace)
+        let name = "catalog_probe"
+        let base = try apply(store: store, json: try listingRecipeJSON(version: "1.0.0"))
+        let path = "/workspace/recipes/catalog_probe/recipe.json"
+        try await seedWorkspaceRecipe(workspace: workspace, json: listingRecipeV2JSON(version: "2.0.0"))
+        let validation = await runtime.recipeToolService.execute(toolName: "recipe_validate",
+            arguments: IOSWorkspaceStore.json(["workspace_path": path]))
+        let candidate = try XCTUnwrap(parse(validation)?["candidate_hash"] as? String)
+        let args: [String: Any] = ["id": name, "domain": "recipe", "action": "update",
+            "values": ["expected_hash": base, "candidate_hash": candidate, "workspace_path": path]]
+        var stale = args
+        stale["id"] = "different"
+        XCTAssertThrowsError(try runtime.recipeToolService.prepareRecipeUpdate(stale))
+        let call = makeRecipeToolCall(name: "data_manage", input: IOSWorkspaceStore.json(args))
+        let pending = pendingContext(for: call, runId: "update")
+        let output = await executeRecipeCall(runtime: runtime, toolCall: call, snapshot: nil, bridge: nil, runId: "update")
+        guard case .waitingForApproval(.recipe(let request)) = output, case .recipeImport = request.payload else {
+            return XCTFail("Expected the existing recipe candidate approval")
+        }
+        XCTAssertEqual(try store.readLiveRecipe(name: name).hash, base)
+        let prepared = try XCTUnwrap(runtime.takePreparedRecipeImportForApproval(toolCallId: call.toolCallId))
+        _ = await runtime.finishRecipeImportApproval(pending: pending, allow: true, prepared: prepared)
+        let read = try await runtime.manageRecipe("read", ["id": name], pending)
+        XCTAssertEqual(read["hash"] as? String, candidate)
+        XCTAssertEqual(read["rollback_hash"] as? String, base)
+        let disabled = try await runtime.manageRecipe("disable", ["id": name, "values": ["expected_hash": candidate]], pending)
+        XCTAssertEqual(disabled["enabled"] as? Bool, false)
+        let rollback = try await runtime.manageRecipe("rollback", ["id": name,
+            "values": ["expected_hash": candidate, "rollback_hash": base]], pending)
+        XCTAssertEqual(rollback["status"] as? String, "restored")
+        XCTAssertEqual(try store.readLiveRecipe(name: name).hash, base)
+    }
 }

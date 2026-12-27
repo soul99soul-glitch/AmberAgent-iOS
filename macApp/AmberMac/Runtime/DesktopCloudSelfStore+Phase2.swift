@@ -12,6 +12,7 @@ extension DesktopCloudSelfStore {
         startEventStream(connection: connection, token: token)
         startDeviceEventConsumer()
         Task { @MainActor [weak self] in
+            await self?.macCloudBridge?.reconcile()
             await self?.refreshPeerSessionCheckpoints()
         }
         macCloudBridge?.startLocalHookCollectionIfLegacyDaemonStopped()
@@ -73,7 +74,7 @@ extension DesktopCloudSelfStore {
         let stream = eventStreamClient ?? DesktopCloudEventStreamClient()
         stream.deviceState = NSApp?.isActive == true ? "active" : "background"
         stream.onFrame = { [weak self] frame in
-            await self?.handleSSEFrame(frame)
+            await self?.handleSSEFrame(frame) ?? false
         }
         stream.onStateChange = { [weak self] newState in
             self?.handleSSEStateChange(newState)
@@ -105,6 +106,10 @@ extension DesktopCloudSelfStore {
         sseState = newState
         switch newState {
         case .connected:
+            Task { [weak self] in
+                await self?.refreshPairedDevicesCapabilities()
+                await self?.syncNoteArchives()
+            }
             chatSync.schedule(self)
             if cloudFullMemorySyncEnabled, let client {
                 Task { [weak self] in
@@ -124,6 +129,7 @@ extension DesktopCloudSelfStore {
             deviceToolLoop?.setSSEConnected(true)
             macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.5)
             Task { @MainActor [weak self] in
+                await self?.macCloudBridge?.reconcile()
                 await self?.activeRoundtripResumeHandler?()
             }
         case .unsupported404:
@@ -164,14 +170,15 @@ extension DesktopCloudSelfStore {
 
     // MARK: - SSE Event Frame Dispatcher (testable directly without network)
 
-    func handleSSEFrame(_ frame: DesktopCloudSSEFrame) async {
+    @discardableResult
+    func handleSSEFrame(_ frame: DesktopCloudSSEFrame) async -> Bool {
         guard let rawData = frame.data.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: rawData)) as? [String: Any] else {
-            return
+            return true
         }
         let eventType = (root["type"] as? String) ?? frame.event
         let payloadAny = root["payload"] ?? root
-        guard let payloadData = try? JSONSerialization.data(withJSONObject: payloadAny) else { return }
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: payloadAny) else { return true }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         let conversationId = root["conversationId"] as? String
@@ -180,8 +187,12 @@ extension DesktopCloudSelfStore {
         case "approval.created":
             let now = Int64(Date().timeIntervalSince1970 * 1_000)
             guard var item = try? decoder.decode(DesktopPendingApprovalItem.self, from: payloadData),
-                  (item.expiresAtMs ?? .max) > now else { return }
+                  (item.expiresAtMs ?? .max) > now else { return true }
             approvalRefreshGeneration += 1
+            if isLocalApproval(item) {
+                pendingCrossDeviceApprovals.removeAll { $0.id == item.id }
+                return true
+            }
             item.conversationId = item.conversationId ?? conversationId
             pendingCrossDeviceApprovals = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: [item],
@@ -193,7 +204,7 @@ extension DesktopCloudSelfStore {
                 let card = makeApprovalCard(item)
                 let deviceId = connection?.deviceId
                 if let deviceId, CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: deviceId, now: now)[card.cardId] != nil {
-                    return
+                    return true
                 }
                 if await activeCrossDeviceCardInserter?(card, item.conversationId) == true,
                    let deviceId, connection?.deviceId == deviceId {
@@ -211,7 +222,11 @@ extension DesktopCloudSelfStore {
             }
 
         case "approval.resolved", "approval.status_synced":
-            guard let resolved = try? decoder.decode(DesktopSSEApprovalResolvedPayload.self, from: payloadData) else { return }
+            guard let resolved = try? decoder.decode(DesktopSSEApprovalResolvedPayload.self, from: payloadData) else { return true }
+            if eventType == "approval.resolved", let bridge = macCloudBridge {
+                let outcome = await bridge.consumeResolution(resolved)
+                if outcome == .storageFailed || outcome == .busy { return false }
+            }
             approvalRefreshGeneration += 1
             pendingCrossDeviceApprovals.removeAll { $0.id == resolved.id }
             let mappedStatus: CrossDeviceCard.Status = switch resolved.status.lowercased() {
@@ -220,23 +235,17 @@ extension DesktopCloudSelfStore {
             default: .failed
             }
             await activeCrossDeviceCardStatusUpdater?("approval:\(resolved.id)", mappedStatus)
-            // H-03: `approval.status_synced` and status-only/localSync echoes only update UI state / collapse inbox cards;
-            // they must never resume a locally waiting approval.
-            let isStatusOnly = eventType == "approval.status_synced" || resolved.isStatusOnlySync
-            if !isStatusOnly {
-                _ = await macCloudBridge?.applyCloudApprovalResolution(resolved)
-            }
 
         case "handoff.created":
             // Cloud SSE can carry only an ID. Fetch the full, target-filtered record.
             guard (payloadAny as? [String: Any])?["expiresAtMs"] is NSNumber,
                   let item = try? decoder.decode(DesktopUnifiedHandoffItem.self, from: payloadData) else {
                 await refreshIncomingHandoffs()
-                return
+                return true
             }
             if item.isReturnResult {
                 _ = await receiveReturnResultHandoff(item, notifyIfInactive: true)
-                return
+                return true
             }
             handoffRefreshGeneration += 1
             if await autoAcceptIncomingHandoff(item) {
@@ -265,7 +274,7 @@ extension DesktopCloudSelfStore {
             }
 
         case "handoff.deleted":
-            guard let deleted = try? decoder.decode(DesktopSSEIdPayload.self, from: payloadData) else { return }
+            guard let deleted = try? decoder.decode(DesktopSSEIdPayload.self, from: payloadData) else { return true }
             handoffRefreshGeneration += 1
             incomingHandoffs.removeAll { $0.id == deleted.id }
             unifiedIncomingHandoffs.removeAll { $0.id == deleted.id }
@@ -273,7 +282,7 @@ extension DesktopCloudSelfStore {
 
         case "relay.created":
             guard let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData),
-                  item.textPreview != CrossDeviceRoundtripAttachment.relayText else { return }
+                  item.textPreview != CrossDeviceRoundtripAttachment.relayText else { return true }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByKey(
                 incoming: [item],
                 existing: relayInboxItems,
@@ -317,13 +326,13 @@ extension DesktopCloudSelfStore {
             }
 
         case "relay.deleted":
-            guard let deleted = try? decoder.decode(DesktopSSEIdPayload.self, from: payloadData) else { return }
+            guard let deleted = try? decoder.decode(DesktopSSEIdPayload.self, from: payloadData) else { return true }
             relayInboxItems.removeAll { $0.id == deleted.id }
 
         case "device_call.queued":
             guard let dict = payloadAny as? [String: Any],
                   let callId = dict["callId"] as? String,
-                  let tool = dict["tool"] as? String else { return }
+                  let tool = dict["tool"] as? String else { return true }
             let rawArgs = (dict["args"] as? [String: Any]) ?? [:]
             let deadlineAt = (dict["deadlineAt"] as? NSNumber)?.int64Value
                 ?? (tool == "block_run" ? 0 : Int64(Date().timeIntervalSince1970 * 1_000) + 30_000)
@@ -332,12 +341,14 @@ extension DesktopCloudSelfStore {
                 tool: tool,
                 args: rawArgs.mapValues(AnySendableValue.from(jsonObject:)),
                 deadlineAt: deadlineAt,
-                requesterDeviceId: dict["requesterDeviceId"] as? String
+                requesterDeviceId: dict["requesterDeviceId"] as? String,
+                originConversationId: (dict["originConversationId"] ?? dict["conversationId"]) as? String,
+                workItemId: dict["workItemId"] as? String
             )
             deviceToolLoop?.enqueueFromSSE(item)
 
         case "device_call.completed":
-            guard let callResp = try? decoder.decode(CrossDeviceCallResponse.self, from: payloadData) else { return }
+            guard let callResp = try? decoder.decode(CrossDeviceCallResponse.self, from: payloadData) else { return true }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
             let receipt = CrossDeviceInboxCallReceipt(
                 callId: callResp.callId,
@@ -367,21 +378,21 @@ extension DesktopCloudSelfStore {
             }
 
         case "lan_ticket.issued":
-            guard let ticketEvent = try? decoder.decode(DesktopLanTicketIssuedEvent.self, from: payloadData) else { return }
+            guard let ticketEvent = try? decoder.decode(DesktopLanTicketIssuedEvent.self, from: payloadData) else { return true }
             startLanAccelServerIfNeeded()
             lanAccelServer?.ticketStore.register(ticketEvent)
 
         case "dialogue.event":
-            guard let dialogueEvent = try? decoder.decode(DesktopCloudDialogueEvent.self, from: payloadData) else { return }
+            guard let dialogueEvent = try? decoder.decode(DesktopCloudDialogueEvent.self, from: payloadData) else { return true }
             dialogueSession?.applySSEDialogueEvent(dialogueEvent)
             await pollDelegatedResults()
 
         case "dialogue.process":
-            guard let proc = try? decoder.decode(DesktopSSEDialogueProcessPayload.self, from: payloadData) else { return }
+            guard let proc = try? decoder.decode(DesktopSSEDialogueProcessPayload.self, from: payloadData) else { return true }
             liveDialogueProcessText = proc.statusText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : proc.statusText
 
         case "device.presence":
-            guard let snap = try? decoder.decode(DesktopCloudClient.PairedDeviceCapabilitiesSnapshot.self, from: payloadData) else { return }
+            guard let snap = try? decoder.decode(DesktopCloudClient.PairedDeviceCapabilitiesSnapshot.self, from: payloadData) else { return true }
             pairedDevicesCapabilities = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: [snap],
                 existing: pairedDevicesCapabilities,
@@ -393,24 +404,28 @@ extension DesktopCloudSelfStore {
         case "memory.sync":
             if cloudFullMemorySyncEnabled { await syncMemoryNow() }
         case "sync.hint":
-            guard let hint = try? decoder.decode(DesktopSSESyncHintPayload.self, from: payloadData) else { return }
+            guard let hint = try? decoder.decode(DesktopSSESyncHintPayload.self, from: payloadData) else { return true }
             switch hint.domain.lowercased() {
             case "soul": await syncSoulNow()
             case "memory": if hasAnyMemorySyncEnabled { await syncMemoryNow() }
             case "todos": _ = await syncCloudTodos()
             case "rules": await refreshRules()
-            case "proactive": await refreshProactiveSummary()
+            case "proactive":
+                await refreshProactiveSummary()
+                await dialogueSession?.refreshProactiveCards()
             default: break
             }
 
         case "orchestration.step_updated":
-            guard let orchCard = try? decoder.decode(DesktopOrchestrationCard.self, from: payloadData) else { return }
+            guard let orchCard = try? decoder.decode(DesktopOrchestrationCard.self, from: payloadData) else { return true }
             _ = await activeOrchestrationCardInserter?(orchCard, conversationId)
 
         case "stream.reset":
+            await refreshPairedDevicesCapabilities()
+            await macCloudBridge?.reconcile()
             chatSync.schedule(self)
             if cloudFullMemorySyncEnabled { await syncMemoryNow() }
-            guard let reset = try? decoder.decode(DesktopSSEStreamResetPayload.self, from: payloadData) else { return }
+            guard let reset = try? decoder.decode(DesktopSSEStreamResetPayload.self, from: payloadData) else { return true }
             eventStreamClient?.resetCursor(to: reset.latestEventSeq)
             if cloudFeatureAvailability.crossDeviceInboxSupported {
                 _ = await pollCrossDeviceInboxOnce()
@@ -424,6 +439,7 @@ extension DesktopCloudSelfStore {
         default:
             break
         }
+        return true
     }
 
     func insertDeviceCallReceipt(_ receipt: CrossDeviceInboxCallReceipt, owner: CrossDevicePendingCall, now: Int64) async -> Bool {

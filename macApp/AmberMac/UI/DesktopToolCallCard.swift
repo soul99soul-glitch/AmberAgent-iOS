@@ -121,7 +121,7 @@ struct DesktopToolCallCard: View {
                         .foregroundStyle(hovering || expanded ? DesktopTheme.ink : DesktopTheme.inkSecondary)
                         .lineLimit(1)
                         .layoutPriority(1)
-                    if let detail = activity.detail {
+                    if expanded, let detail = activity.detail {
                         Text(detail)
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(DesktopTheme.inkTertiary)
@@ -146,8 +146,8 @@ struct DesktopToolCallCard: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .help(activity.summary)
-            .accessibilityLabel("\(expanded ? "收起" : "展开")：\(activity.title)\(activity.detail.map { " " + $0 } ?? "")")
+            .help(expanded ? activity.summary : activity.title)
+            .accessibilityLabel("\(expanded ? "收起" : "展开")：\(expanded ? activity.summary : activity.title)")
         }
 
         @ViewBuilder private var statusIcon: some View {
@@ -191,6 +191,7 @@ struct DesktopToolCallCard: View {
 /// Reusable single-line status label paced by `DesktopInlineStatusPacer` (3.0s leading+trailing throttle,
 /// immediate clear on terminal/stop).
 struct DesktopPacedInlineStatusText: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let active: Bool
     let rawStatus: String?
     var fallbackStatus: String? = nil
@@ -232,7 +233,7 @@ struct DesktopPacedInlineStatusText: View {
     var body: some View {
         Text(displayedText)
             .contentTransition(.opacity)
-            .animation(.easeInOut(duration: 0.18), value: displayedText)
+            .animation(.easeInOut(duration: reduceMotion ? 0.1 : 0.18), value: displayedText)
             .onAppear {
                 pacer.update(active: active, rawStatus: rawStatus, fallbackStatus: fallbackStatus)
             }
@@ -255,6 +256,7 @@ struct DesktopPacedInlineStatusText: View {
 /// Replaces per-tool cards in the transcript so multi-step ReAct progress updates in a single line.
 struct DesktopTurnToolProgressBar: View, Equatable {
     let progress: DesktopTurnToolProgress
+    var historyOnly = false
     let conversationID: UUID
     let messageID: UUID
     let collaborations: DesktopCollaborations?
@@ -268,7 +270,7 @@ struct DesktopTurnToolProgressBar: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.messageID == rhs.messageID && lhs.conversationID == rhs.conversationID
-            && lhs.progress == rhs.progress && lhs.collaborations === rhs.collaborations
+            && lhs.progress == rhs.progress && lhs.historyOnly == rhs.historyOnly && lhs.collaborations === rhs.collaborations
             && lhs.queryContext == rhs.queryContext && lhs.maxWidth == rhs.maxWidth
     }
 
@@ -303,14 +305,16 @@ struct DesktopTurnToolProgressBar: View, Equatable {
         let allVideos = presentations.flatMap(\.videos)
         let allAudios = presentations.flatMap(\.audios)
         let member = dispatchedMember
-        let headline = member.map { "\(DesktopPixelAgent.displayName($0.name))出发帮你查" } ?? progress.headline
+        let headline = historyOnly ? "查看步骤" : member.map { "\(DesktopPixelAgent.displayName($0.name))出发帮你查" } ?? (expanded ? progress.headline : progress.compactHeadline)
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 if reduceMotion { expanded.toggle() }
                 else { withAnimation(.smooth(duration: 0.24)) { expanded.toggle() } }
             } label: {
                 HStack(spacing: 7) {
-                    if let member {
+                    if historyOnly {
+                        Image(systemName: "list.bullet")
+                    } else if let member {
                         DesktopPixelAgentIcon(name: member.name, size: 18, running: member.status == .running)
                     } else if let returned = presentations.last?.returns.first(where: { $0.status == .completed })?.name,
                        progress.status == .complete {
@@ -319,7 +323,7 @@ struct DesktopTurnToolProgressBar: View, Equatable {
                         statusIcon
                     }
                     DesktopPacedInlineStatusText(
-                        active: progress.isStreaming && progress.status == .running,
+                        active: !historyOnly && progress.isStreaming && progress.status == .running,
                         rawStatus: headline,
                         inactiveText: headline
                     )
@@ -412,7 +416,8 @@ struct DesktopTurnToolProgressBar: View, Equatable {
                                 Text(detailItems.prefix(2).map { "\($0.label)：\($0.value)" }.joined(separator: " · "))
                                     .font(.system(size: 11))
                                     .foregroundStyle(DesktopTheme.inkTertiary)
-                                    .lineLimit(2)
+                                    .lineLimit(detailItems.first?.label == "命令" ? nil : 2)
+                                    .textSelection(.enabled)
                             }
                             if let outputSummary, !outputSummary.isEmpty {
                                 Text(outputSummary)

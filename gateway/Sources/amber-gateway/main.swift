@@ -47,6 +47,8 @@ default:
     日常交互
       ask [prompt] [--work-item ID] [--conversation ID] [--timeout 秒]
           [--json] [--no-stream] [--auto-start]   省略 prompt 时读 stdin
+          [--sender-id ID] [--sender-name 名称] [--trace-id ID] [--intent ask|notify|ack]
+          [--no-reply] [--reply-mode inline_only] [--hop N] [--max-hops N]
       chat [--conversation ID] [--auto-start]    /new /stop /approvals /exit
       approvals [list|approve ID|deny ID|answer ID 文本] [--json]
       schedules [list|run ID|enable ID|disable ID] [--json]

@@ -81,7 +81,10 @@ final class IOSContextCompactionCoordinator {
 
     private let textProvider: any IOSAgentTextProvider
 
-    init(textProvider: any IOSAgentTextProvider = OpenAIKmpProviderAdapter()) {
+    private let defaults: UserDefaults
+
+    init(textProvider: any IOSAgentTextProvider = OpenAIKmpProviderAdapter(), defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.textProvider = textProvider
     }
 
@@ -512,7 +515,7 @@ final class IOSContextCompactionCoordinator {
         let preferredProvider = preferredCompressionModel.flatMap {
             ChatProviderConfiguration.provider(for: $0, providers: settings.providers)
         }
-        let canUsePreferred = preferredProvider.map(Self.supportsTextGeneration) ?? false
+        let canUsePreferred = preferredProvider.map { $0.enabled && Self.supportsTextGeneration($0) } ?? false
         var compressionModel = canUsePreferred ? (preferredCompressionModel ?? model) : model
         var rawProvider = canUsePreferred ? (preferredProvider ?? fallbackProvider) : fallbackProvider
 
@@ -602,9 +605,10 @@ final class IOSContextCompactionCoordinator {
                 previousCompactContext: previousCompactContext,
                 mustNotLose: mustNotLose
             )
-        let raw = try await generateCompactSummary(
+            let raw = try await generateCompactSummary(
                 provider: rawProvider,
-                model: compressionModel,
+                reasoningLevel: TaskModelSlot.compression.level(settings: settings, model: compressionModel, provider: rawProvider, defaults: defaults),
+                model: compressionModel.resolvingTaskAbilities,
                 prompt: prompt,
                 conversationId: conversationKey
             )
@@ -667,6 +671,7 @@ final class IOSContextCompactionCoordinator {
 
     private func generateCompactSummary(
         provider rawProvider: ProviderSetting,
+        reasoningLevel: ReasoningLevel,
         model: Model,
         prompt: String,
         conversationId: String
@@ -682,7 +687,7 @@ final class IOSContextCompactionCoordinator {
                     topP: nil,
                     maxTokens: nil,
                     tools: [],
-                    reasoningLevel: ReasoningLevel.off,
+                    reasoningLevel: reasoningLevel,
                     customHeaders: ChatProviderConfiguration.requestHeaders(
                         for: provider,
                         model: model.customHeaders,

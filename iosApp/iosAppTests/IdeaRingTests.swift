@@ -72,6 +72,86 @@ final class IdeaRingTests: XCTestCase {
         XCTAssertNil(IdeaRingSession.audioChannel(in: service))
     }
 
+    func testBatteryLevelRequiresOneByteInRange() {
+        for byte: UInt8 in [0, 50, 100] {
+            XCTAssertEqual(IdeaRingSession.Battery.parse(Data([byte])), Int(byte))
+        }
+        for data: Data? in [nil, Data(), Data([101]), Data([255]), Data([50, 0])] {
+            XCTAssertNil(IdeaRingSession.Battery.parse(data))
+        }
+    }
+
+    func testRingBatteryNotificationsUpdateWithoutStandardService() {
+        let battery = IdeaRingSession.Battery()
+        XCTAssertTrue(battery.consumeRingLevel(Data([0, 0x2A, 0x12, 0, 0x64])))
+        XCTAssertEqual(battery.percent, 100)
+        XCTAssertTrue(battery.consumeRingLevel(Data([0, 0x2A, 0x12, 0, 0x63])))
+        XCTAssertEqual(battery.percent, 99)
+        for packet in [
+            Data([0, 0x2A, 0x12, 0]), Data([0, 0x2A, 0x12, 0, 20, 0]),
+            Data([0, 0x2A, 0x12, 1, 20]), Data([0, 0x2A, 0x13, 0, 20]),
+            Data([0, 0x2A, 0x12, 0, 101])
+        ] {
+            XCTAssertFalse(battery.consumeRingLevel(packet))
+            XCTAssertEqual(battery.percent, 99)
+        }
+        XCTAssertTrue(battery.consumeRingLevel(Data([0, 0x2A, 0x12, 0, 0])))
+        XCTAssertEqual(battery.percent, 0)
+        battery.clear()
+        XCTAssertNil(battery.percent)
+    }
+
+    func testRingBatteryDoesNotConsumePressAudioOrRelease() {
+        let battery = IdeaRingSession.Battery()
+        let audio = [UInt8]([0, 9, 0x71, 8, 220, 0, 31, 1, 2, 3]) + payload
+        for packet in [Data([0, 9, 0x61, 0, 0]), Data(audio), Data([0, 9, 0x71, 4]), Data([0, 9, 0x61, 0, 5])] {
+            XCTAssertFalse(battery.consumeRingLevel(packet))
+        }
+        XCTAssertNil(battery.percent)
+    }
+
+    func testAudioRestoresReadyWithoutBatteryService() {
+        typealias Ring = IdeaRingSession
+        let service = CBMutableService(type: CBUUID(string: "BAE80001-4F05-4503-8E65-3AF1F7329D1F"), primary: true)
+        let audio = CBMutableCharacteristic(type: CBUUID(string: "BAE80011-4F05-4503-8E65-3AF1F7329D1F"),
+                                            properties: .notify, value: nil, permissions: [])
+        let other = CBMutableCharacteristic(type: CBUUID(string: "2A19"), properties: .notify, value: nil, permissions: [])
+        service.characteristics = [audio, other]
+        XCTAssertNil(Ring.Battery.service(in: [service]))
+        XCTAssertNil(Ring.Battery().select(in: service))
+        XCTAssertEqual(Ring.restorationStep(state: .connected, hasService: true,
+                                            hasAudio: Ring.audioChannel(in: service) != nil, notifying: true), .ready)
+    }
+
+    func testBatteryUpdatesRejectFailedReadsAndLateNotificationsAfterDisconnect() {
+        let battery = IdeaRingSession.Battery()
+        let service = CBMutableService(type: CBUUID(string: "180F"), primary: true)
+        let level = CBMutableCharacteristic(type: CBUUID(string: "2A19"), properties: [.read, .notify],
+                                             value: nil, permissions: .readable)
+        XCTAssertTrue(IdeaRingSession.Battery.service(in: [service]) === service)
+        XCTAssertNil(battery.select(in: service))
+        service.characteristics = [level]
+        XCTAssertTrue(battery.select(in: service) === level)
+        XCTAssertNil(battery.percent)
+        level.value = Data([85])
+        battery.update(from: level, error: nil)
+        XCTAssertEqual(battery.percent, 85)
+        battery.update(from: level, error: NSError(domain: "test", code: 1))
+        XCTAssertNil(battery.percent)
+        level.value = Data([101])
+        battery.update(from: level, error: nil)
+        XCTAssertNil(battery.percent)
+        for byte: UInt8 in [21, 20, 0] {
+            level.value = Data([byte])
+            battery.update(from: level, error: nil)
+            XCTAssertEqual(battery.percent, Int(byte))
+        }
+        battery.clear()
+        XCTAssertNil(battery.channel)
+        battery.update(from: level, error: nil)
+        XCTAssertNil(battery.percent)
+    }
+
     func testHighNibbleFirstContinuousDecoderResetsAndClamps() throws {
         var decoder = IdeaRingADPCM()
         XCTAssertNil(decoder.decode(payload.dropLast()))
@@ -500,6 +580,12 @@ extension IdeaRingTests {
         call.beginPushToTalk()
         XCTAssertTrue(microphone.isMuted)
         call.updateInterruptMode(.auto)
+        transport.callbacks?.onHostNotice?("切换提示")
+        ring.receive(.start)
+        XCTAssertEqual(ring.phase, .listening)
+        XCTAssertEqual(call.phase, .hearing)
+        XCTAssertEqual(transport.cancelCount, 0)
+        ring.receive(.cancel)
         transport.callbacks?.onAssistantTextDelta("正在播报")
         XCTAssertEqual(call.phase, .speaking)
         ring.receive(.start)
@@ -610,10 +696,26 @@ extension IdeaRingTests {
         XCTAssertEqual(inputs().last?["audioStreamEnd"] as? Bool, true)
         XCTAssertEqual(call.turnCount, 1)
         socket.emitJSON(["serverContent": ["turnComplete": true]])
+        let frame: [String: Any] = ["serverContent": ["modelTurn": ["parts": [
+            ["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": Data([1, 2]).base64EncodedString()]]
+        ]]]]
+        socket.emitJSON(frame)
+        socket.emitJSON(["serverContent": ["turnComplete": true]])
+        let before = audio.flushCount
         ring.receive(.start)
+        XCTAssertEqual(audio.flushCount, before + 1, "Queued PCM can outlive the server turn")
+        XCTAssertEqual(call.phase, .hearing)
+        let played = audio.enqueuedPCM.count
+        socket.emitJSON(frame)
+        XCTAssertEqual(audio.enqueuedPCM.count, played)
         ring.receive(.audio(45, payload))
         ring.receive(.audio(47, payload))
         socket.emitJSON(["serverContent": ["inputTranscription": ["text": "残句", "finished": true]]])
+        socket.emitJSON(["serverContent": ["interrupted": true]])
+        XCTAssertEqual(call.phase, .hearing)
+        socket.emitJSON(["serverContent": ["turnComplete": true]])
+        XCTAssertEqual(call.phase, .hearing)
+        XCTAssertEqual(call.turnCount, 1)
         ring.receive(.release)
         try await Task.sleep(for: .milliseconds(600))
         XCTAssertEqual(inputs().filter { $0["audioStreamEnd"] != nil }.count, 2)
@@ -624,7 +726,12 @@ extension IdeaRingTests {
         socket.emitJSON(["serverContent": ["turnComplete": true]])
         for _ in 0..<20 where call.phase != .listening { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(call.phase, .listening)
+        socket.emitJSON(["serverContent": ["outputTranscription": ["text": "前一轮未完的字幕"]]])
+        XCTAssertEqual(call.phase, .speaking)
         ring.receive(.start)
+        socket.emitJSON(["serverContent": ["interrupted": true]])
+        XCTAssertEqual(call.phase, .hearing)
+        XCTAssertEqual(model.messages.filter { $0.role == .assistant && $0.toText().contains("前一轮未完的字幕") }.count, 1)
         ring.receive(.audio(48, payload))
         ring.receive(.cancel)
         XCTAssertEqual(inputs().filter { $0["audioStreamEnd"] != nil }.count, 2)
@@ -1044,8 +1151,22 @@ extension IdeaRingTests {
         XCTAssertFalse(clean.contains("secret"))
         XCTAssertFalse(clean.contains("https"))
         XCTAssertTrue(clean.hasPrefix("第一句。"))
-        XCTAssertTrue(clean.hasSuffix(Policy.ending))
-        XCTAssertLessThanOrEqual(clean.count, 180)
+        XCTAssertTrue(clean.hasSuffix(String(repeating: "后文很长", count: 80)))
+    }
+
+    func testRingSpeechPreservesLongRepliesAndBoundsExceptionalInput() {
+        let reply = String(repeating: "走过小桥，沿河边慢慢散步。", count: 160) + "最后就到家了。"
+        let speech = RingSpeechPolicy.speech(reply)
+        XCTAssertEqual(speech.count, reply.count)
+        XCTAssertTrue(speech.hasSuffix("最后就到家了。"))
+        var chunker = StreamingSentenceChunker()
+        let chunks = chunker.append(speech) + chunker.finish()
+        XCTAssertTrue(chunks.joined() == reply)
+
+        let exceptional = RingSpeechPolicy.speech("开头。" + String(repeating: "长", count: 12_000))
+        XCTAssertGreaterThan(exceptional.count, reply.count)
+        XCTAssertLessThanOrEqual(exceptional.count, 6_000)
+        XCTAssertTrue(exceptional.hasSuffix(RingSpeechPolicy.ending))
     }
 
     func testRingReadoutBindsOnlyMatchingMessageAndNewPressInvalidatesIt() throws {
@@ -1103,6 +1224,7 @@ extension IdeaRingTests {
             try VoiceClip(url: url, seconds: 3, transcript: "语音条").part()
         ])
         RingReadout.$submission.withValue(readout.turn(background: true)) { readout.trackLocal(user) }
+        XCTAssertTrue(readout.isWaitingInBackground)
         XCTAssertNil(try invoke("resume")["error"])
         readout.completed([user, reply], baseline: [user])
         XCTAssertFalse(readout.isAnnouncing)
@@ -1114,7 +1236,10 @@ extension IdeaRingTests {
         readout.completed([user, envelope, reply], baseline: [user])
         XCTAssertTrue(readout.isAnnouncing)
         XCTAssertTrue(media.paused)
-        await Task.yield()
+        XCTAssertTrue(readout.isWaitingInBackground)
+        for _ in 0..<100 where readout.isWaitingInBackground { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(readout.isWaitingInBackground)
+        XCTAssertTrue(readout.isAnnouncing)
         ring.receive(.start)
         XCTAssertFalse(readout.isAnnouncing)
         XCTAssertTrue(media.paused)
@@ -1188,6 +1313,178 @@ extension IdeaRingTests {
         XCTAssertFalse(AppAudioFocus.shared.release(player))
     }
 
+    func testLockScreenFetchesScopedVoiceOnlyCompletionAndRelayWithoutVisibleChat() async throws {
+        let key = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let store = MacGatewayStore(defaults: defaults)
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "test", token: "test",
+            transport: { request, _ in
+                let url = try XCTUnwrap(request.url)
+                let data: Data
+                switch url.path {
+                case "/v2/dialogue/events":
+                    XCTAssertTrue(url.query?.contains("conversationId=chat") == true)
+                    XCTAssertTrue(url.query?.contains("after=42") == true)
+                    var event = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(
+                        #"{"seq":43,"id":"reply","kind":"task_result","role":"assistant","text":"","outcome":"completed","conversationId":"chat","topicId":"topic","workItemId":"work","causedByRequestId":"request"}"#.utf8))
+                    event.voiceMessage = .init(version: "voice-msg-v1", transcript: "测试", estimatedDurationSeconds: nil,
+                                               maxDurationSeconds: 60, audioAttachmentId: nil, pureVoice: true)
+                    data = try JSONEncoder().encode(MacGatewayCloudDialogueEventsPage(items: [event], nextCursor: 43))
+                case "/v2/devices/calls/call":
+                    data = try JSONEncoder().encode(CrossDeviceCallResponse(callId: "call", status: "ok",
+                        result: .object(["summary": .string("测试")])))
+                default: throw URLError(.unsupportedURL)
+                }
+                return (data, try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+            })
+        store.configureForTesting(connection: .init(gatewayId: "g", name: "Cloud", addrs: ["example.invalid"],
+            port: 443, fingerprint: "test", deviceId: "self"), client: client)
+        let readout = RingReadout.shared
+        let original = readout.isBackground
+        readout.isBackground = { true }
+        defer { readout.isBackground = original; readout.newPress() }
+        for relay in [false, true] {
+            readout.newPress()
+            RingReadout.$submission.withValue(readout.turn(background: true)) {
+                if relay {
+                    readout.trackRelay(.success(.init(callId: "call", status: "pending")), on: store)
+                } else {
+                    readout.track(.success(.init(eventId: "input", requestId: "request", topicId: "topic",
+                        workItemIds: ["work"], state: .received, replayed: false, conversationId: "chat", observedSeq: 42)), on: store)
+                }
+            }
+            for _ in 0..<100 where !readout.isAnnouncing { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(readout.isAnnouncing)
+            readout.newPress()
+            XCTAssertFalse(readout.isWaitingInBackground)
+            XCTAssertFalse(readout.isAnnouncing)
+        }
+    }
+
+    func testBackgroundTextReadoutStartsWithoutChangingMixableSession() async throws {
+        let readout = RingReadout.shared
+        let original = readout.isBackground
+        readout.newPress()
+        readout.isBackground = { true }
+        defer { readout.newPress(); readout.isBackground = original }
+        let user = UIMessage.companion.user(prompt: "本轮")
+        RingReadout.$submission.withValue(readout.turn(background: true)) { readout.trackLocal(user) }
+        XCTAssertTrue(readout.isWaitingInBackground)
+        let keepAlive = BackgroundAudioKeepAlive.shared
+        keepAlive.setRingWaiting(true)
+        for _ in 0..<150 where !keepAlive.isActive { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(keepAlive.isActive)
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.mode, .default)
+        XCTAssertTrue(session.categoryOptions.contains(.mixWithOthers))
+        let reply = IOSChatForegroundFixtures.assistantMessage(parts: [UIMessagePart.Text(text: "现在开始播放第一句话，随后还会有第二句话。", metadata: nil)])
+        readout.completed([user, reply], baseline: [user])
+        // The system TTS didStart callback ends the wait. Registration alone is insufficient.
+        for _ in 0..<300 where readout.isWaitingInBackground { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(readout.isWaitingInBackground)
+        XCTAssertTrue(readout.isAnnouncing)
+        XCTAssertEqual(session.mode, .default)
+        XCTAssertTrue(session.categoryOptions.contains(.mixWithOthers))
+    }
+
+    func testForegroundVoiceReadoutAndReplayReturnGenerationToMixableAudio() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        try WAVAudioEncoder.encodeMono16BitPCM(samples: [Int16](repeating: 0, count: 48_000)).write(to: url)
+        let keepAlive = BackgroundAudioKeepAlive.shared
+        let agent = AgentMediaPlayback(foreground: { true })
+        let readout = RingReadout.shared
+        let original = readout.isBackground
+        readout.isBackground = { false }
+        defer {
+            readout.newPress()
+            readout.isBackground = original
+            agent.stop()
+            keepAlive.stop()
+            try? FileManager.default.removeItem(at: url)
+        }
+        let user = UIMessage.companion.user(prompt: "测试")
+        let voice = try VoiceClip(url: url, seconds: 3, transcript: "测试").part()
+        let reply = IOSChatForegroundFixtures.assistantMessage(parts: [voice])
+        keepAlive.start()
+        enum Source { case readout, replay, speech }
+        for source in [Source.readout, .replay, .speech] {
+            for _ in 0..<150 where !keepAlive.isActive { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(keepAlive.isActive)
+            if source == .replay {
+                _ = agent.execute(#"{"action":"play","media_type":"voice"}"#, messages: [reply])
+                XCTAssertNotNil(agent.source)
+            } else {
+                readout.withVoiceReply { readout.trackLocal(user) }
+                if source == .speech {
+                    // An unavailable local clip falls back to reading its transcript.
+                    let missing = VoiceClip(url: url.appendingPathExtension("missing"), seconds: 3, transcript: "请稍等，现在正在朗读语音内容。")
+                    readout.voiceSent(missing, replyingTo: user)
+                } else {
+                    readout.completed([user, reply], baseline: [user])
+                }
+                XCTAssertTrue(readout.isAnnouncing)
+            }
+            let session = AVAudioSession.sharedInstance()
+            if source == .speech {
+                for _ in 0..<150 where session.mode != .spokenAudio { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(session.mode, .spokenAudio)
+                XCTAssertTrue(session.categoryOptions.contains(.duckOthers))
+            } else {
+                for _ in 0..<100 where session.categoryOptions.contains(.mixWithOthers) {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertFalse(session.categoryOptions.contains(.mixWithOthers))
+            }
+            if source == .replay { agent.stop() } else { readout.stop() }
+            for _ in 0..<150 where !keepAlive.isActive { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(keepAlive.isActive)
+            XCTAssertEqual(session.mode, .default)
+            XCTAssertTrue(session.categoryOptions.contains(.mixWithOthers), "source=\(source)")
+            XCTAssertFalse(session.categoryOptions.contains(.duckOthers))
+        }
+    }
+
+    func testFreshVoiceReplyPlaysOnForegroundSpeakerOnlyOnce() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        try WAVAudioEncoder.encodeMono16BitPCM(samples: [Int16](repeating: 0, count: 48_000)).write(to: url)
+        let readout = RingReadout.shared
+        let original = readout.isBackground
+        defer { readout.newPress(); readout.isBackground = original; try? FileManager.default.removeItem(at: url) }
+        readout.isBackground = { false }
+        readout.newPress()
+        let user = UIMessage.companion.user(prompt: "测试")
+        let voice = try VoiceClip(url: url, seconds: 3, transcript: "测试").part()
+        let reply = IOSChatForegroundFixtures.assistantMessage(parts: [voice])
+        RingReadout.$submission.withValue(readout.turn(background: false)) { readout.trackLocal(user) }
+        readout.completed([user, reply], baseline: [user])
+        XCTAssertTrue(readout.isAnnouncing)
+        readout.stop()
+        readout.completed([user, reply], baseline: [user])
+        XCTAssertFalse(readout.isAnnouncing)
+    }
+
+    func testTypedReplyNeverReadsPlainTextOrLateVoiceFromPreviousTurn() throws {
+        let readout = RingReadout.shared
+        let original = readout.isBackground
+        defer { readout.newPress(); readout.isBackground = original }
+        readout.isBackground = { true }
+        let first = UIMessage.companion.user(prompt: "第一轮")
+        let second = UIMessage.companion.user(prompt: "第二轮")
+        readout.withVoiceReply { readout.trackLocal(first) }
+        readout.withVoiceReply { readout.trackLocal(second) }
+        XCTAssertFalse(readout.isWaitingInBackground)
+        let clip = VoiceClip(url: URL.temporaryDirectory.appending(path: "old.caf"), seconds: 1, transcript: "迟到")
+        readout.voiceSent(clip, replyingTo: first)
+        XCTAssertFalse(readout.isAnnouncing)
+        readout.completed([second, UIMessage.companion.assistant(prompt: "文字")], baseline: [second])
+        XCTAssertFalse(readout.isAnnouncing)
+        readout.withVoiceReply { readout.trackLocal(second) }
+        readout.newPress()
+        readout.voiceSent(clip, replyingTo: second)
+        XCTAssertFalse(readout.isAnnouncing)
+    }
+
     func testUnlockBeforeReplySilencesBackgroundTurn() throws {
         let readout = RingReadout.shared
         let original = readout.isBackground
@@ -1199,6 +1496,36 @@ extension IdeaRingTests {
         readout.isBackground = { false }
         let reply = IOSChatForegroundFixtures.assistantMessage(parts: [UIMessagePart.Text(text: "ok", metadata: nil)])
         readout.completed([user, reply], baseline: [user])
+        XCTAssertFalse(readout.isAnnouncing)
+    }
+
+    func testTypedCloudReplyWaitsThroughIntermediateTextForVoice() throws {
+        let key = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let store = MacGatewayStore(defaults: defaults)
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "test", token: "test",
+                                      transport: { _, _ in throw URLError(.unsupportedURL) })
+        store.configureForTesting(connection: .init(gatewayId: "g", name: "Cloud", addrs: ["example.invalid"],
+                                                    port: 443, fingerprint: "test", deviceId: "self"), client: client)
+        let readout = RingReadout.shared
+        defer { readout.newPress() }
+        let receipt = MacGatewayCloudDialogueReceipt(eventId: "input", requestId: "request", topicId: "topic",
+                                                     workItemIds: ["work"], state: .received, replayed: false)
+        let text = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(
+            #"{"seq":1,"id":"text","kind":"assistant_reply","role":"assistant","text":"第一段回复","topicId":"topic","workItemId":"work","causedByRequestId":"request"}"#.utf8))
+        var voice = try JSONDecoder().decode(MacGatewayCloudDialogueEvent.self, from: Data(
+            #"{"seq":2,"id":"voice","kind":"task_result","outcome":"completed","role":"assistant","text":"最后回复","topicId":"topic","workItemId":"work","causedByRequestId":"request"}"#.utf8))
+        readout.withVoiceReply { readout.track(.success(receipt), on: store) }
+        readout.receive(text, on: store)
+        XCTAssertFalse(readout.isAnnouncing)
+        XCTAssertFalse(readout.isWaitingInBackground)
+        voice.voiceMessage = .init(version: "voice-msg-v1", transcript: "晚安", estimatedDurationSeconds: nil,
+                                   maxDurationSeconds: 60, audioAttachmentId: nil, pureVoice: true)
+        readout.receive(voice, on: store)
+        XCTAssertTrue(readout.isAnnouncing)
+        readout.stop()
+        readout.receive(voice, on: store)
         XCTAssertFalse(readout.isAnnouncing)
     }
 

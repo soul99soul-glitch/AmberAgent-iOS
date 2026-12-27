@@ -33,7 +33,7 @@ import Foundation
             if let dialogue, try !dialogue.acquireWriter() { return }
             try paths.ensureDirectories()
             let server = UnixSocketServer(path: paths.amberSocket.path, queue: queue,
-                maxRequestSize: AmberControl.maxDialogueRequestBytes, respond: Self.bridge { [weak self] in await self?.handle($0) })
+                maxRequestSize: AmberControl.maxDialogueRequestBytes, respondWithPeer: Self.bridge { [weak self] in await self?.handle($0, peerPID: $1) })
             try server.start()
             self.server = server
         } catch {
@@ -56,12 +56,12 @@ import Foundation
 
     /// The socket queue blocks for the reply while the work runs on the main actor (never the other way round,
     /// so this cannot deadlock: the main actor never waits on the socket queue).
-    nonisolated private static func bridge(_ work: @escaping @MainActor @Sendable (Data) async -> Data?) -> @Sendable (Data) -> Data? {
-        { data in
+    nonisolated private static func bridge(_ work: @escaping @MainActor @Sendable (Data, pid_t?) async -> Data?) -> @Sendable (Data, pid_t?) -> Data? {
+        { data, pid in
             let semaphore = DispatchSemaphore(value: 0)
             nonisolated(unsafe) var reply: Data?
             Task { @MainActor in
-                reply = await work(data)
+                reply = await work(data, pid)
                 semaphore.signal()
             }
             // Answer before the daemon gives up: "busy" is true, whereas "Amber 未运行" would not be.
@@ -72,9 +72,29 @@ import Foundation
         }
     }
 
-    func handle(_ data: Data) async -> Data? {
+    // Only the bundled CLI is an intermediary. Direct socket clients own their own identity.
+    nonisolated private static func peerID(_ pid: pid_t?) -> String? {
+        func executable(_ pid: pid_t) -> String? {
+            var bytes = [CChar](repeating: 0, count: 4096)
+            guard proc_pidpath(pid, &bytes, UInt32(bytes.count)) > 0 else { return nil }
+            return URL(fileURLWithPath: String(cString: bytes)).resolvingSymlinksInPath().path
+        }
+        guard let pid, let path = executable(pid) else { return nil }
+        let bundled = Bundle.main.executableURL?.deletingLastPathComponent()
+            .appendingPathComponent("amber-gateway").resolvingSymlinksInPath().path
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        if path == bundled, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+           let caller = executable(pid_t(info.pbi_ppid)) {
+            return Secrets.sha256(caller)
+        }
+        return Secrets.sha256(path)
+    }
+
+    func handle(_ data: Data, peerPID: pid_t? = nil) async -> Data? {
         let response: AmberControl.Response
-        if let request = try? GatewayJSON.decoder().decode(AmberControl.Request.self, from: data) {
+        if var request = try? GatewayJSON.decoder().decode(AmberControl.Request.self, from: data) {
+            request.localPeerID = request.deviceId == "amber-cli" ? Self.peerID(peerPID) : nil
             let hasAttachments = request.action == .dialogueMessageWithAttachments || request.action == .dialogueFollowupWithAttachments
             if !hasAttachments && data.count > UnixSocketServer.maxMessageSize {
                 response = .failure(413, "payload_too_large")
@@ -190,6 +210,22 @@ import Foundation
         }
     }
 
+    private func proofFailure(_ request: AmberControl.Request, body: DesktopApprovalResolveRequest? = nil) -> (String, String)? {
+        guard let id = request.deviceId, !id.isEmpty, let proof = request.approvalProof, proof.nativeApp else {
+            return ("native_app_required", "请在已配对的原生 App 内批准。")
+        }
+        if let body, body.actorDeviceId != id || body.actorPlatform != proof.platform.rawValue {
+            return ("approval_actor_mismatch", "审批设备与当前配对不一致。")
+        }
+        guard proof.foreground, body == nil || body?.trustedForeground == true else {
+            return ("foreground_required", "请回到 App 前台批准。")
+        }
+        guard proof.biometric, body == nil || body?.biometricVerified == true else {
+            return ("biometric_required", "请先通过生物识别验证。")
+        }
+        return nil
+    }
+
     private func decide(_ request: AmberControl.Request) async -> AmberControl.Response {
         let audit = AuditLog(url: paths.audit)
         let decisionText = request.allow == true ? "allow" : "deny"
@@ -222,7 +258,7 @@ import Foundation
             return .failure(409, "这次审批已经结束")
         }
         let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
-        if allow && meta.requiresLocalApproval {
+        if allow && meta.requiresLocalApproval, let failure = proofFailure(request) {
             audit.record("amber-decision-result", [
                 "task": key,
                 "run": run.id.uuidString.lowercased(),
@@ -235,17 +271,19 @@ import Foundation
                 "outcome": "rejected_high_risk",
                 "device": request.deviceName ?? ""
             ])
-            return .failure(
-                403,
-                "高风险操作（\(meta.riskLevel.rawValue)）只能在 Mac 本机核对后批准",
+            var response = AmberControl.Response.failure(
+                403, failure.1,
                 riskLevel: meta.riskLevel.rawValue,
                 targetDevice: meta.targetDevice,
                 targetSummary: meta.targetSummary,
                 diffPreview: meta.diffPreview,
                 requiresLocalApproval: true
             )
+            response.code = failure.0
+            return response
         }
-        let applied = await tasks.resolveRemoteDecision(runID: run.id, toolID: call, allow: allow)
+        let applied = await tasks.resolveRemoteDecision(runID: run.id, toolID: call, allow: allow,
+                                                        verifiedGatewayApp: proofFailure(request) == nil)
         guard applied == .applied else {
             if applied == .storageFailed { return .failure(500, "无法保存审批决定，请重试") }
             audit.record("amber-decision-result", [
@@ -297,7 +335,7 @@ import Foundation
                     id: unifiedApprovalId(runID: run.id, toolCallId: approval.id),
                     kind: question == nil ? "tool_approval" : "ask_user",
                     sessionId: sessionKey,
-                    workItemId: run.id.uuidString.lowercased(),
+                    workItemId: workspace?.dialogueWorkItemByConversation[run.conversationID],
                     toolCallId: approval.id,
                     toolName: approval.name,
                     detail: question?.question ?? meta.targetSummary ?? approval.arguments,
@@ -357,20 +395,22 @@ import Foundation
         if decision == "answer" && answer?.isEmpty != false { return .failure(400, "empty_answer") }
         let allow = decision != "deny"
         let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
-        if allow && meta.requiresLocalApproval {
-            return .failure(
-                403,
-                "高风险操作（\(meta.riskLevel.rawValue)）只能在 Mac 本机核对后批准",
+        if allow && meta.requiresLocalApproval, let failure = proofFailure(request, body: req) {
+            var response = AmberControl.Response.failure(
+                403, failure.1,
                 riskLevel: meta.riskLevel.rawValue,
                 targetDevice: meta.targetDevice,
                 targetSummary: meta.targetSummary,
                 diffPreview: meta.diffPreview,
                 requiresLocalApproval: true
             )
+            response.code = failure.0
+            return response
         }
         let canonicalId = unifiedApprovalId(runID: run.id, toolCallId: approval.id)
         let result = await tasks.resolveRemoteDecision(runID: run.id, toolID: approval.id, allow: allow,
-                                                       answer: decision == "answer" ? answer : nil)
+                                                       answer: decision == "answer" ? answer : nil,
+                                                       verifiedGatewayApp: proofFailure(request, body: req) == nil)
         let statusText: String
         switch result {
         case .applied:

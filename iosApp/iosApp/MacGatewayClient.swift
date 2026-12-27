@@ -739,6 +739,11 @@ actor MacGatewayClient {
         case 403:
             if let fields = (try? JSONSerialization.jsonObject(with: response.data)) as? [String: Any] {
                 if fields["code"] as? String == "remote_l3_approval_suspended" { return .localApprovalRequired(suspended: true) }
+                // The L3 metadata flag is also present on retryable foreground / biometric failures.
+                if let code = fields["code"] as? String,
+                   ["native_app_required", "approval_actor_mismatch", "foreground_required", "biometric_required"].contains(code) {
+                    return .forbidden(fields["error"] as? String ?? macGatewayL("请在已配对的 App 前台重新验证"))
+                }
                 if fields["code"] as? String == "requires_local_approval" || fields["requiresLocalApproval"] as? Bool == true {
                     return .localApprovalRequired(suspended: false)
                 }

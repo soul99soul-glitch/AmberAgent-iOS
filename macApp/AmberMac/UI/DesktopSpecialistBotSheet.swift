@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 enum DesktopSpecialistBotEditorMode: Identifiable, Equatable {
     case create
@@ -21,6 +23,10 @@ struct DesktopSpecialistBotEditorSheet: View {
 
     @State private var name: String = ""
     @State private var avatarEmoji: String = DesktopSpecialistBotStore.defaultAvatarEmoji
+    @State private var avatarChange: DesktopBotAvatarChange = .unchanged
+    @State private var pickingFile = false
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var loadingAvatar = false
     @State private var tagline: String = ""
     @State private var rolePrompt: String = ""
     @State private var errorMessage: String?
@@ -52,22 +58,47 @@ struct DesktopSpecialistBotEditorSheet: View {
                 Spacer()
             }
 
-            // Avatar Emoji Row
+            HStack(spacing: 12) {
+                if case .replace(let image) = avatarChange {
+                    Image(decorative: image.poster, scale: 1).resizable().scaledToFill()
+                        .frame(width: 52, height: 52).clipShape(Circle())
+                } else {
+                    DesktopBotAvatar(emoji: avatarEmoji, asset: savedAvatar, size: 52)
+                }
+                PhotosPicker(selection: $selectedPhoto, matching: .images, preferredItemEncoding: .current) {
+                    Label("相册", systemImage: "photo")
+                }
+                Button("选取文件…") { pickingFile = true }
+                if hasImage {
+                    Button("恢复默认") { avatarChange = .clear; errorMessage = nil }
+                }
+                if loadingAvatar { ProgressView().controlSize(.small) }
+            }
+            .disabled(loadingAvatar)
+            .fileImporter(isPresented: $pickingFile, allowedContentTypes: [.image]) { result in
+                switch result {
+                case .success(let url):
+                    importAvatar { try DesktopAvatarImport(url: url) }
+                case .failure(let error):
+                    errorMessage = error.localizedDescription
+                }
+            }
+            .onChange(of: selectedPhoto) { _, item in
+                guard let item else { return }
+                selectedPhoto = nil
+                importAvatar {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        throw DesktopRuntimeError.message("无法从相册读取这张图片。")
+                    }
+                    return try DesktopAvatarImport(data: data)
+                }
+            }
+
             VStack(alignment: .leading, spacing: 8) {
-                Text("头像 Emoji")
+                Text(hasImage ? "备用 Emoji" : "头像 Emoji")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                 HStack(spacing: 8) {
-                    ZStack {
-                        Circle()
-                            .fill(DesktopTheme.paperDeep)
-                            .frame(width: 34, height: 34)
-                        Circle()
-                            .strokeBorder(DesktopTheme.honeyEdge, lineWidth: 1)
-                            .frame(width: 34, height: 34)
-                        Text(DesktopSpecialistBotStore.normalizeEmoji(avatarEmoji))
-                            .font(.system(size: 17))
-                    }
                     TextField("Emoji", text: $avatarEmoji)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 64)
@@ -150,7 +181,7 @@ struct DesktopSpecialistBotEditorSheet: View {
                     save()
                 }
                 .buttonStyle(.desktopProminent)
-                .disabled(!isValidDraft)
+                .disabled(!isValidDraft || loadingAvatar)
                 .keyboardShortcut(.return, modifiers: .command)
             }
         }
@@ -184,23 +215,49 @@ struct DesktopSpecialistBotEditorSheet: View {
         }
     }
 
+    private var savedAvatar: DesktopAvatarAsset? {
+        guard case .unchanged = avatarChange else { return nil }
+        return editingBot?.avatarAsset
+    }
+
+    private var hasImage: Bool {
+        if case .replace = avatarChange { return true }
+        return savedAvatar != nil
+    }
+
+    private func importAvatar(_ read: @escaping @Sendable () async throws -> DesktopAvatarImport) {
+        loadingAvatar = true
+        errorMessage = nil
+        Task {
+            defer { loadingAvatar = false }
+            do {
+                let image = try await Task.detached(priority: .userInitiated) { try await read() }.value
+                avatarChange = .replace(image)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func save() {
         errorMessage = nil
         do {
             if let bot = editingBot {
-                _ = try workspace.updateSpecialistBot(
+                guard try workspace.updateSpecialistBot(
                     id: bot.id,
                     name: name,
                     avatarEmoji: avatarEmoji,
                     tagline: tagline,
-                    rolePrompt: rolePrompt
-                )
+                    rolePrompt: rolePrompt,
+                    avatar: avatarChange
+                ) != nil else { throw DesktopRuntimeError.message("这位专职 Bot 已移除。") }
             } else {
                 _ = try workspace.createSpecialistBot(
                     name: name,
                     rolePrompt: rolePrompt,
                     avatarEmoji: avatarEmoji,
                     tagline: tagline,
+                    avatar: avatarChange,
                     selectImmediately: true
                 )
             }

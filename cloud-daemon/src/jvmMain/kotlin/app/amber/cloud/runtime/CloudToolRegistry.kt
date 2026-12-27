@@ -97,6 +97,7 @@ class CapabilityConfig(
 class CloudToolRegistry(
     val capabilities: CapabilityConfig = CapabilityConfig(),
 ) {
+    internal var confirmControl: (suspend (String, JsonObject, String) -> Boolean)? = null
     internal var blocks: CloudBlocks? = null
     internal var execution: TaskExecutionTools? = null
 
@@ -328,6 +329,10 @@ class CloudToolRegistry(
             }
         }
 
+        val turn = currentCoroutineContext()[app.amber.cloud.orchestration.RouterTurnAuthContext]
+        if (turn?.trustedApprovalSurface == false && (def.ownerOnly || toolName in ToolRiskPolicy.controlTools)) {
+            return blockError("untrusted_approval_surface", false)
+        }
         if (def.ownerOnly && !isOwnerAuthorized(def, scope, principal)) {
             return buildJsonObject {
                 put("ok", false); put("fatal", true)
@@ -340,14 +345,31 @@ class CloudToolRegistry(
             }
         }
 
-        if (toolName == "memory_write") {
-            val turnAuth = kotlinx.coroutines.currentCoroutineContext()[app.amber.cloud.orchestration.RouterTurnAuthContext]
-            if (turnAuth?.turnPrivacyState?.usedPrivateDeviceData == true) {
+        if (toolName == "memory_write" || toolName == "memory_tool") {
+            if (turn?.turnPrivacyState?.usedPrivateDeviceData == true) {
                 return buildJsonObject {
                     put("ok", false); put("fatal", true)
                     put("error", "private_source_memory_write_forbidden")
                     put("message", "包含私人设备数据来源的轮次禁止自动写入长期记忆")
                 }
+            }
+        }
+
+        if (toolName in ToolRiskPolicy.controlTools) {
+            if (scope != ExecutionScope.MAIN_AGENT || principal !is CloudPrincipal.OwnerUser || path.isNotEmpty() ||
+                context != null || (turn != null && (!turn.directPrivateOwnerTurn || turn.isHubIsolated ||
+                    turn.turnPrivacyState?.usedPrivateDeviceData == true))) return blockError("control_forbidden")
+            val level = riskLevel(toolName, args)
+            if (level == ToolRiskLevel.L3 || level == ToolRiskLevel.L2 && !autoApproveWrites) {
+                val allowed = if (turn != null) {
+                    confirmControl?.invoke(toolName, args, turn.conversationId) == true
+                } else {
+                    approvalGrant != null && approvalGrant.toolName == toolName &&
+                        approvalGrant.workItemId == conversationId &&
+                        approvalGrant.argsDigest == OrchestrationHash.sha256Hex(args.toString()) &&
+                        approvalGrant.consumeOnce()
+                }
+                if (!allowed) return blockError("approval_required", false)
             }
         }
 

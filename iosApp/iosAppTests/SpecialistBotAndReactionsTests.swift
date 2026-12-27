@@ -6,6 +6,104 @@ import XCTest
 @testable import iosApp
 
 final class BotCollaborationSchemaTests: XCTestCase {
+    @MainActor
+    func testSpecialistAvatarStorageAndWorkspaceTool() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let metadata = root.appendingPathComponent("bots.json")
+        try Data(#"{"version":1,"bots":[{"id":"legacy","name":"旧助手","conversationId":"old","future":true}]}"#.utf8)
+            .write(to: metadata)
+        let store = SpecialistBotStore(storageURL: metadata)
+        let legacy = try XCTUnwrap(store.findById("legacy"))
+        XCTAssertNil(legacy.avatarFileName)
+        XCTAssertEqual(legacy.avatarEmoji, SpecialistBotStore.defaultAvatarEmoji)
+        XCTAssertNil(store.avatarURL("../../other.png"))
+        XCTAssertThrowsError(try SpecialistBotPortrait(Data("not an image".utf8)))
+
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 360)).image { context in
+            UIColor.systemOrange.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 480, height: 360))
+        }
+        let file = root.appendingPathComponent("avatar.jpg")
+        try XCTUnwrap(image.jpegData(compressionQuality: 0.9)).write(to: file)
+        let workspace = IOSWorkspaceStore(baseDirectory: root)
+        let record = try await workspace.importFile(url: file)
+        let path = "/workspace/" + record.workspacePath
+        let tools = BotCollaborationCoordinator(specialistBotStore: store, workspace: workspace)
+        let result = await tools.execute(toolName: "bot_create",
+            arguments: IOSWorkspaceStore.json(["name":"图像助手","instructions":"图像整理","avatar_path":path]),
+            conversationId: UUID().uuidString)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(result)?["ok"] as? Bool, true)
+        let bot = try XCTUnwrap(store.findByIdOrName("图像助手"))
+        let url = try XCTUnwrap(store.avatarURL(bot.avatarFileName))
+        let saved = try XCTUnwrap(UIImage(contentsOfFile: url.path)?.cgImage)
+        XCTAssertEqual(saved.width, saved.height)
+        XCTAssertLessThanOrEqual(saved.width, 320)
+        XCTAssertEqual(SpecialistBotStore(storageURL: metadata).findById(bot.id)?.avatarFileName, bot.avatarFileName)
+        XCTAssertEqual(try store.update(id: bot.id, tagline: "新定位")?.avatarFileName, bot.avatarFileName)
+        let replacement = try await SpecialistBotAvatarChange.workspaceImage(path, workspace: workspace)
+        store.atomicWriteOverrideForTesting = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        do {
+            _ = try await store.update(id: bot.id, avatar: replacement)
+            XCTFail("磁盘写入失败时必须拒绝更换头像")
+        } catch {
+            XCTAssertNotNil(error as? SpecialistBotStoreError)
+        }
+        XCTAssertThrowsError(try store.delete(id: bot.id))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: url.deletingLastPathComponent().path), [url.lastPathComponent])
+        store.atomicWriteOverrideForTesting = nil
+        try await ChatToolRuntime.writePersona(["avatarPath": path], id: bot.id, deleting: false,
+                                               bots: store, workspace: workspace, soul: .shared)
+        let changed = try XCTUnwrap(store.findById(bot.id))
+        let next = try XCTUnwrap(store.avatarURL(changed.avatarFileName))
+        XCTAssertNotEqual(url, next)
+        XCTAssertFalse(fm.fileExists(atPath: url.path))
+        try await ChatToolRuntime.writePersona(["avatarPath": ""], id: bot.id, deleting: false,
+                                               bots: store, workspace: workspace, soul: .shared)
+        XCTAssertNil(store.findById(bot.id)?.avatarFileName)
+        XCTAssertFalse(fm.fileExists(atPath: next.path))
+        XCTAssertNil(SpecialistBotStore(storageURL: metadata).findById(bot.id)?.avatarFileName)
+        _ = try await store.update(id: bot.id, avatar: replacement)
+        try store.delete(id: bot.id)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: url.deletingLastPathComponent().path).isEmpty)
+        XCTAssertTrue(fm.fileExists(atPath: workspace.fileURL(for: record).path))
+    }
+
+    @MainActor
+    func testSpecialistAvatarEditorPreview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SpecialistBotStore(storageURL: root.appendingPathComponent("bots.json"))
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 160)).image { context in
+            UIColor.systemIndigo.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 160, height: 160))
+            UIImage(systemName: "moon.stars.fill")?.withTintColor(.white, renderingMode: .alwaysOriginal)
+                .draw(in: CGRect(x: 40, y: 40, width: 80, height: 80))
+        }
+        let picture = try SpecialistBotPortrait(XCTUnwrap(image.pngData()))
+        let bot = try await store.create(name: "观星助手", instructions: "记录每日星空。", avatar: .replace(picture))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        for item in [nil, bot] {
+            let host = UIHostingController(rootView: SpecialistBotEditorSheet(bot: item, store: store, onSaved: { _ in }))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .milliseconds(450))
+            host.view.layoutIfNeeded()
+            let shot = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
+            }
+            let attachment = XCTAttachment(image: shot)
+            attachment.name = item == nil ? "BotCreate" : "BotEdit"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     func testBotCollaborationParameters() throws {
         let tools = BotCollaborationToolCatalog.declarations
         func check(_ name: String, fields: Set<String>, required: [String]) throws {
@@ -19,7 +117,7 @@ final class BotCollaborationSchemaTests: XCTestCase {
             XCTAssertEqual(Set(properties.keys), fields, name)
         }
         try check("bot_send_message", fields: ["target", "message", "reply_to_sender"], required: ["target", "message"])
-        try check("bot_create", fields: ["name", "instructions", "avatar_emoji", "tagline", "initial_message"],
+        try check("bot_create", fields: ["name", "instructions", "avatar_emoji", "avatar_path", "tagline", "initial_message"],
                   required: ["name", "instructions"])
         try check("bot_list", fields: [], required: [])
     }
@@ -1058,5 +1156,37 @@ struct SpecialistBotAndReactionsTests {
         #expect(card.body == longDetail)
         // Raw message text for LLM context remains completely untouched.
         #expect(relayMsg.toText() == rawRelayText)
+    }
+}
+
+extension BotCollaborationSchemaTests {
+    @MainActor
+    func testWakeLineKeepsBotScopeAndCannotExposeMainTools() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "bot-wake.\(UUID())"))
+        let bots = SpecialistBotStore(storageURL: nil, userDefaults: defaults)
+        let bot = try bots.create(name: "专职", instructions: "整理")
+        let parent = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
+        let line = KotlinUuid.companion.random()
+        let lineId = line.toHexDashString()
+        AmberHubStore.shared.bindWakeMemoryOwner(bot.conversationId, for: lineId)
+        XCTAssertEqual(bots.findByConversationId(lineId.uppercased())?.id, bot.id)
+        XCTAssertEqual(bots.memoryAgentId(for: lineId), "bot:\(bot.id)")
+        XCTAssertTrue(bots.isSpecialistBotConversation(lineId))
+        XCTAssertFalse(bots.canSyncPrimary(lineId))
+        XCTAssertEqual(try bots.miniAppBotId(lineId), bot.id)
+        bots.rememberMainConversationIfApplicable(lineId)
+        XCTAssertNil(bots.mainConversationId)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults),
+                               sharedSettings: IOSSharedSettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        for id in [parent, line] {
+            let state = vm.runRegistry.current(for: id).state
+            _ = vm.makeTextGenerationParams(state: state, specialistBotStore: bots)
+            let names = try XCTUnwrap(state.toolExposureBridge).fullToolDeclarations().map(\.name)
+            XCTAssertTrue(IOSEditableTool.names.isDisjoint(with: names))
+            XCTAssertFalse(names.contains(BotCollaborationToolCatalog.createToolName))
+        }
+        try bots.delete(id: bot.id)
+        XCTAssertNil(IOSMemoryToolExecutor.allowedAgentId(for: lineId, bots: bots))
+        XCTAssertThrowsError(try bots.miniAppBotId(lineId))
     }
 }

@@ -707,4 +707,33 @@ final class WakeNotificationCenter: IOSLocalNotificationCenter {
             requests[id]?.playsSound = enabled
         }
     }
+
+}
+
+extension IOSWakeSchedulerTests {
+    func testDataManageSchedulePreservesOwnerAndPausesDispatch() async throws {
+        let (store, url) = try makeStore()
+        let initial = try plan(store, fireAt: date, event: "ready")
+        XCTAssertThrowsError(try store.revise(id: initial.id, conversationID: UUID().uuidString, enabled: false))
+        XCTAssertThrowsError(try store.revise(id: initial.id, conversationID: conversationID, title: "  "))
+        XCTAssertEqual(store.task(id: initial.id), initial)
+        let changed = try store.revise(id: initial.id, conversationID: conversationID, enabled: false,
+                                       title: "继续检查", intervalMinutes: 30)
+        XCTAssertEqual(changed.fireAt, date.addingTimeInterval(1800))
+        XCTAssertEqual(changed.origin, initial.origin)
+        XCTAssertEqual(changed.requestID, initial.requestID)
+        XCTAssertEqual(changed.status, .paused)
+        let restored = IOSWakeTaskStore(fileURL: url, now: { self.date })
+        try restored.receive(event: "ready", content: "first")
+        XCTAssertNil(restored.task(id: initial.id)?.eventReceivedAt)
+        XCTAssertThrowsError(try restored.requestExecution(id: initial.id))
+        _ = try restored.revise(id: initial.id, conversationID: conversationID, enabled: true)
+        let scheduler = IOSWakeScheduler(store: restored, now: { self.date }, startRun: { _, _ in .started })
+        let report = await scheduler.runTask(id: initial.id)
+        let runID = try XCTUnwrap(report.runIDs.first)
+        XCTAssertThrowsError(try restored.deletePlan(id: initial.id, conversationID: conversationID))
+        _ = try restored.finish(runID: runID, status: .completed, message: "完成")
+        try restored.deletePlan(id: initial.id, conversationID: conversationID)
+        XCTAssertTrue(IOSWakeTaskStore(fileURL: url).tasks.isEmpty)
+    }
 }

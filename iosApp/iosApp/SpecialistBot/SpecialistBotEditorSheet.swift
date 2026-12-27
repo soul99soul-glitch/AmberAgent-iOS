@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 /// Native SwiftUI sheet for creating, editing, or deleting an on-device Specialist Bot.
 struct SpecialistBotEditorSheet: View {
@@ -16,6 +18,11 @@ struct SpecialistBotEditorSheet: View {
     @State private var instructions: String
     @State private var errorMessage: String?
     @State private var showingDeleteConfirm = false
+    @State private var avatar: SpecialistBotAvatarChange = .keep
+    @State private var photo: PhotosPickerItem?
+    @State private var showsPhotos = false
+    @State private var showsFiles = false
+    @State private var importing = false
 
     private var isEditing: Bool { bot != nil }
 
@@ -81,11 +88,39 @@ struct SpecialistBotEditorSheet: View {
                             defaultValue: isEditing ? "保存" : "创建"
                         )
                     ) {
-                        saveBot()
+                        importing = true
+                        Task {
+                            defer { importing = false }
+                            await saveBot()
+                        }
                     }
                     .fontWeight(.semibold)
                     .foregroundStyle(AmberTheme.accent)
+                    .disabled(importing)
                     .accessibilityIdentifier("specialistBot.editor.save")
+                }
+            }
+            .photosPicker(isPresented: $showsPhotos, selection: $photo, matching: .images,
+                          preferredItemEncoding: .current)
+            .onChange(of: photo) { _, item in
+                guard let item else { return }
+                photo = nil
+                importAvatar {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        throw SpecialistBotStoreError.invalidAvatar
+                    }
+                    return data
+                }
+            }
+            .fileImporter(isPresented: $showsFiles, allowedContentTypes: [.image]) { result in
+                switch result {
+                case .success(let url):
+                    importAvatar {
+                        let access = url.startAccessingSecurityScopedResource()
+                        defer { if access { url.stopAccessingSecurityScopedResource() } }
+                        return try SpecialistBotPortrait.readInput(from: url)
+                    }
+                case .failure(let error): errorMessage = error.localizedDescription
                 }
             }
             .confirmationDialog(
@@ -103,34 +138,101 @@ struct SpecialistBotEditorSheet: View {
         }
     }
 
+    private func importAvatar(_ load: @escaping @Sendable () async throws -> Data) {
+        importing = true
+        errorMessage = nil
+        Task {
+            defer { importing = false }
+            do {
+                let image = try await Task.detached(priority: .userInitiated) {
+                    let data = try await load()
+                    return try SpecialistBotPortrait(data)
+                }.value
+                avatar = .replace(image)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private var existingURL: URL? {
+        guard case .keep = avatar else { return nil }
+        return store.avatarURL(bot?.avatarFileName)
+    }
+
+    private var preview: CGImage? {
+        guard case .replace(let image) = avatar else { return nil }
+        return image.firstFrame
+    }
+
     private var emojiSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(IOSAppLocalization.string("头像图标", defaultValue: "头像图标"))
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(AmberTheme.muted)
-                .padding(.horizontal, 4)
-
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 10) {
-                ForEach(SpecialistBotStore.presetEmojis, id: \.self) { preset in
-                    let isSelected = avatarEmoji.trimmingCharacters(in: .whitespacesAndNewlines) == preset
-                    Button {
-                        avatarEmoji = preset
-                        errorMessage = nil
-                    } label: {
-                        Text(preset)
-                            .font(.system(size: 22))
-                            .frame(width: 44, height: 44)
-                            .background(
-                                isSelected ? AmberTheme.accent.opacity(0.14) : AmberTheme.surface,
-                                in: Circle()
-                            )
-                            .overlay {
-                                Circle()
-                                    .stroke(isSelected ? AmberTheme.accent : AmberTheme.borderSoft, lineWidth: isSelected ? 1.5 : 0.8)
+            HStack(spacing: 14) {
+                Group {
+                    if existingURL != nil || preview != nil {
+                        SpecialistBotAvatarView(url: existingURL, emoji: avatarEmoji, diameter: 62, preview: preview)
+                    } else {
+                        TextField("🤖", text: $avatarEmoji)
+                            .font(.system(size: 30))
+                            .multilineTextAlignment(.center)
+                            .frame(width: 62, height: 62)
+                            .accessibilityLabel("头像表情")
+                            .onChange(of: avatarEmoji) { _, value in
+                                if value.count > 8 { avatarEmoji = String(value.prefix(8)) }
+                                errorMessage = nil
                             }
                     }
-                    .buttonStyle(.plain)
                 }
+                .background(AmberTheme.surface, in: Circle())
+                .overlay { if importing { ProgressView() } }
+                Menu {
+                    Button("从相册选择", systemImage: "photo") { showsPhotos = true }
+                    Button("从文件选择", systemImage: "folder") { showsFiles = true }
+                } label: {
+                    Label(existingURL == nil && preview == nil ? "自定义头像" : "更换头像", systemImage: "camera")
+                        .font(.subheadline.weight(.medium))
+                }
+                .accessibilityIdentifier("specialistBot.editor.avatar")
+                Spacer()
+                if existingURL != nil || preview != nil {
+                    Button("恢复默认") {
+                        avatar = .clear
+                        errorMessage = nil
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(AmberTheme.muted)
+                }
+            }
+            .disabled(importing)
+            .tint(AmberTheme.accent)
+
+            if existingURL == nil && preview == nil {
+                emojiGrid
+            }
+        }
+    }
+
+    private var emojiGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 10) {
+            ForEach(SpecialistBotStore.presetEmojis, id: \.self) { preset in
+                let isSelected = avatarEmoji.trimmingCharacters(in: .whitespacesAndNewlines) == preset
+                Button {
+                    avatarEmoji = preset
+                    errorMessage = nil
+                } label: {
+                    Text(preset)
+                        .font(.system(size: 22))
+                        .frame(width: 44, height: 44)
+                        .background(
+                            isSelected ? AmberTheme.accent.opacity(0.14) : AmberTheme.surface,
+                            in: Circle()
+                        )
+                        .overlay {
+                            Circle()
+                                .stroke(isSelected ? AmberTheme.accent : AmberTheme.borderSoft, lineWidth: isSelected ? 1.5 : 0.8)
+                        }
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -144,18 +246,6 @@ struct SpecialistBotEditorSheet: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    TextField("🤖", text: $avatarEmoji)
-                        .font(.title3)
-                        .multilineTextAlignment(.center)
-                        .frame(width: 44, height: 36)
-                        .background(AmberTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .onChange(of: avatarEmoji) { _, newValue in
-                            if newValue.count > 8 {
-                                avatarEmoji = String(newValue.prefix(8))
-                            }
-                            errorMessage = nil
-                        }
-
                     TextField(
                         IOSAppLocalization.string("名称（如：管钱助手、英语陪练）", defaultValue: "名称（如：管钱助手、英语陪练）"),
                         text: $name
@@ -258,23 +348,25 @@ struct SpecialistBotEditorSheet: View {
         .accessibilityIdentifier("specialistBot.editor.delete")
     }
 
-    private func saveBot() {
+    private func saveBot() async {
         do {
             let saved: SpecialistBot?
             if let bot {
-                saved = try store.update(
+                saved = try await store.update(
                     id: bot.id,
                     name: name,
                     avatarEmoji: avatarEmoji,
                     tagline: tagline,
-                    instructions: instructions
+                    instructions: instructions,
+                    avatar: avatar
                 )
             } else {
-                saved = try store.create(
+                saved = try await store.create(
                     name: name,
                     instructions: instructions,
                     avatarEmoji: avatarEmoji,
-                    tagline: tagline
+                    tagline: tagline,
+                    avatar: avatar
                 )
             }
             if let saved {
@@ -304,6 +396,45 @@ struct SpecialistBotEditorSheet: View {
             }
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Shared by the editor, active chat, switcher, messages, reactions and notes.
+struct SpecialistBotAvatarView: View {
+    let url: URL?
+    let emoji: String
+    let diameter: CGFloat
+    var preview: CGImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var scale
+    @State private var loaded: (url: URL, image: UIImage?)?
+
+    var body: some View {
+        ZStack {
+            if let preview {
+                Image(decorative: preview, scale: 1).resizable().scaledToFill()
+            } else if let url, loaded?.url != url {
+                Circle().fill(AmberTheme.accentTint)
+            } else if let url, let frame = loaded?.image {
+                AmberPersonaMotionAvatarView(url: url, firstFrame: frame, resolvedSlot: .working,
+                                             diameter: diameter + 2, isPaused: reduceMotion || diameter <= 20)
+            } else {
+                Text(verbatim: emoji.nilIfBlank ?? SpecialistBotStore.defaultAvatarEmoji)
+                    .font(.system(size: diameter * 0.5))
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .clipShape(Circle())
+        .overlay { Circle().strokeBorder(AmberTheme.borderSoft, lineWidth: 0.6) }
+        .accessibilityHidden(true)
+        .task(id: url) {
+            guard let url else { loaded = nil; return }
+            let pixels = AmberPersonaMotionAvatarView.targetPixelSize(diameter: diameter + 2, displayScale: scale)
+            let frame = await AmberPersonaMotionFrameCache.shared.frame(for: url, at: 0, maxPixelSize: pixels)
+            guard !Task.isCancelled else { return }
+            loaded = (url, frame)
         }
     }
 }

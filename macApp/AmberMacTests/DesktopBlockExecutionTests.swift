@@ -55,6 +55,73 @@ import SwiftUI
         try blocks.recipes.setEnabled(name, enabled: true)
     }
 
+    func testAskUserOnlyAvailableForLocalInteractiveTurns() throws {
+        for (context, allowed) in [
+            (DesktopRunContext(conversationID: owner, toolsEnabled: true), true),
+            (DesktopRunContext(conversationID: owner, toolsEnabled: true, isDeviceToolTask: true), false),
+            (DesktopRunContext(conversationID: owner, toolsEnabled: true, roundtripId: "rt"), false),
+            (DesktopRunContext(conversationID: owner, toolsEnabled: true, isSpecialistBot: true), false)
+        ] {
+            let executor = try provider.standaloneExecutor(id: runID, context: context)
+            XCTAssertEqual(executor.declarations.contains { $0.name == "ask_user" }, allowed)
+            XCTAssertTrue(executor.declarations.contains { $0.name == "terminal_exec" })
+        }
+    }
+
+    func testInspectorFollowsOnlyNewApprovalIDs() {
+        let first = DesktopCloudMacBridge.canonicalApprovalId(runID: runID, toolCallId: "same")
+        let other = DesktopCloudMacBridge.canonicalApprovalId(runID: UUID(), toolCallId: "same")
+        for tab in DesktopInspectorTab.allCases {
+            XCTAssertEqual(tab.updatedForApprovals(previous: [], current: [first]), .activity)
+            XCTAssertEqual(tab.updatedForApprovals(previous: [first], current: [other]), .activity)
+            XCTAssertEqual(tab.updatedForApprovals(previous: [first], current: [first]), tab)
+            XCTAssertEqual(tab.updatedForApprovals(previous: [first, other], current: [other]), tab)
+            XCTAssertEqual(tab.updatedForApprovals(previous: [first], current: []), tab)
+        }
+    }
+
+    func testPairedRoundtripAndDelegationUseLiveScopedTrust() async throws {
+        let tasks = provider.tasks
+        tasks.trustProfile = .dailyAuto
+        let launch = tasks.delegatedPolicy(for: owner)
+        let executor = try provider.standaloneExecutor(id: runID, context: DesktopRunContext(
+            conversationID: owner, toolsEnabled: true, roundtripId: "rt-verified"))
+        XCTAssertFalse(executor.taintState.isTainted)
+        tasks.trustProfile = .fullAutonomy
+        let taint = DesktopTurnTaintState()
+        taint.recordToolCompletionIfUntrusted(toolName: "scrape_web")
+        XCTAssertTrue(taint.isTainted)
+        for number in 1...2 {
+            let result = try await provider.executeToolForTesting(runID: runID, owner: owner,
+                name: "terminal_exec", argumentsJSON: #"{"command":"echo ok"}"#, callID: "exec-\(number)",
+                approvalPolicy: launch, taintState: taint)
+            XCTAssertTrue(result.succeeded, result.message)
+            XCTAssertNil(tasks.records.first?.approval)
+        }
+        tasks.trustProfile = .dailyAuto
+        let pending = try await provider.executeToolForTesting(runID: runID, owner: owner,
+            name: "terminal_exec", argumentsJSON: #"{"command":"echo ask"}"#, callID: "pending",
+            approvalPolicy: launch, taintState: taint)
+        XCTAssertFalse(pending.succeeded)
+        XCTAssertNil(tasks.decide(runID: runID, toolID: "expired", allow: true, scope: .global))
+        let allowed = await tasks.decide(runID: runID, toolID: "pending", allow: true, scope: .conversation)?.value
+        XCTAssertEqual(allowed, true)
+        XCTAssertEqual(tasks.trustProfile, .dailyAuto)
+        XCTAssertEqual(tasks.effectiveProfile(for: UUID()), .dailyAuto)
+        let next = try await provider.executeToolForTesting(runID: runID, owner: owner,
+            name: "terminal_exec", argumentsJSON: #"{"command":"echo next"}"#, callID: "next",
+            approvalPolicy: launch, taintState: taint)
+        XCTAssertTrue(next.succeeded, next.message)
+        let scheduled = DesktopApprovalPolicy(autoApproveOrdinary: false, autoApproveHighRisk: false)
+        XCTAssertFalse(tasks.effectivePolicy(for: owner, policy: scheduled).autoApproves("terminal_exec"))
+        tasks.trustProfile = .cautious
+        XCTAssertEqual(tasks.effectiveProfile(for: owner), .cautious)
+        try await tasks.requestApproval(runID: runID, approval: .init(id: "all", name: "terminal_exec", arguments: "{}", reason: ""))
+        let allowedAll = await tasks.decide(runID: runID, toolID: "all", allow: true, scope: .global)?.value
+        XCTAssertEqual(allowedAll, true)
+        XCTAssertEqual(tasks.effectiveProfile(for: UUID()), .fullAutonomy)
+    }
+
     func testCallPathCountsOnlyBlocksAndRestoresSiblings() async throws {
         try await DesktopBlockStack.withBlock("recipe__root") {
             try await DesktopBlockStack.withBlock("script__child") {
@@ -250,6 +317,69 @@ import SwiftUI
         XCTAssertFalse(executor.currentDeclarations.contains { $0.name == "script__restricted" })
         do { _ = try await call("scripts_list"); XCTFail("disabled core") }
         catch is DesktopBlockFailure {}
+    }
+
+    func testDynamicInspectorPriorityPrivacyAndTodoActions() async throws {
+        let now = Date()
+        XCTAssertTrue(DesktopActivityModule.ranked(todos: nil, schedules: nil, activity: nil).isEmpty)
+        XCTAssertEqual(DesktopActivityModule.ranked(todos: now, schedules: now.addingTimeInterval(1), activity: now.addingTimeInterval(-1)),
+                       [.schedules, .todos, .activity])
+        let tasks = provider.tasks
+        tasks.trustProfile = .dailyAuto
+        let waiting = try await tasks.begin(conversationID: owner, title: "回复 iPhone", route: .roundtrip("rt"), cancel: {})
+        let example = #"{"query":"terminal_job_start Remote SSH profile"}"#
+        let tool = DesktopToolCall(id: "discovery", name: "tool_search", input: example, status: .complete)
+        let progress = try XCTUnwrap(DesktopTurnToolProgress(tools: [tool], isStreaming: false, hasReplyText: false))
+        XCTAssertFalse(progress.headline.contains("terminal_job_start"))
+        XCTAssertFalse(progress.compactHeadline.contains("SSH"))
+        let command = String(repeating: "echo  hello\n", count: 25)
+        let details = DesktopToolHumanDetailFormatter.humanDetailItems(for: "terminal_exec",
+            arguments: try DesktopJSON.encode(["command": command]))
+        XCTAssertEqual(details.first?.value, command)
+        let run = try await tasks.journal.change(waiting) {
+            $0.transactions = [.init(id: tool.id, name: tool.name, argsDigest: "x", effect: "pure",
+                                      state: "finished", outcome: "completed", canonicalInvocation: example)]
+        }
+        tasks.publish(run)
+        let steps = DesktopTaskStep.project(run)
+        let line = DesktopHumanStatusPhrase.taskLine(phase: "running", steps: steps)
+        XCTAssertFalse(line.contains("SSH"))
+        XCTAssertEqual(steps.map(\.title), ["查找可用方法"])
+        try await tasks.requestApproval(runID: waiting, approval: .init(id: "cmd", name: "terminal_exec",
+            arguments: #"{"command":"echo hello"}"#, reason: "请核对命令"))
+        let chat = try await tasks.begin(conversationID: owner, title: "晚上好", cancel: {})
+        await tasks.finish(chat, status: .completed)
+        let idle = try XCTUnwrap(tasks.records.first { $0.id == chat })
+        XCTAssertFalse(DesktopActivityModule.includes(idle))
+        let personal = DesktopPersonalTodoStore()
+        let a = try personal.add(title: "Q3 媒体付费选题")
+        let b = try personal.add(title: "整理本周的笔记")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = DesktopConversation(title: "待办")
+        let workspace = DesktopWorkspace(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            storage: DesktopMemoryConversationStorage([model]), provider: provider, initialConversations: [model],
+            agentTasks: tasks, personalTodos: personal, plugins: plugins)
+        XCTAssertEqual(workspace.inspectorRuns.map(\.id), [waiting, runID!])
+        let view = NSHostingView(rootView: DesktopInspectorActivityTab(workspace: workspace, onOpenTasks: {},
+            onOpenScheduleBoard: {}, onOpenNotesWall: {}, onFocusComposer: {}).frame(width: 284))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 284, height: 640), styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(450))
+        view.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let image = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let attachment = XCTAttachment(data: image, uniformTypeIdentifier: "public.png")
+        attachment.name = "Inspector"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        try personal.setCompleted(id: a.id, completed: true)
+        try personal.delete(id: b.id)
+        XCTAssertEqual(personal.findById(a.id)?.completed, true)
+        XCTAssertNil(personal.findById(b.id))
+        XCTAssertNotNil(personal.state.deletedTimestamps[b.id])
+        await tasks.finish(waiting, status: .cancelled)
     }
 
     func testRenderedRecipeForm() async throws {

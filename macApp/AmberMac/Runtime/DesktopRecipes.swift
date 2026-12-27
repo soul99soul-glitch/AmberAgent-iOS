@@ -266,9 +266,21 @@ final class DesktopRecipeStore {
         try manifest.validated(registeredTools: availableTools)
         guard manifest.name == name, let index = recipes.firstIndex(where: { $0.id == name }) else { throw recipeError("Recipe 不存在或编辑改变了 name。") }
         let canonical = try manifest.canonicalJSON()
-        try Data(canonical.utf8).write(to: try folder(name).appendingPathComponent("recipe.json"), options: .atomic)
+        let dir = try folder(name)
+        if canonical != recipes[index].json {
+            try Data(recipes[index].json.utf8).write(to: dir.appendingPathComponent("previous.json"), options: .atomic)
+        }
+        try Data(canonical.utf8).write(to: dir.appendingPathComponent("recipe.json"), options: .atomic)
         recipes[index] = DesktopInstalledRecipe(manifest: manifest, json: canonical, enabled: recipes[index].enabled)
     }
+    func rollbackRecipe(name: String) throws {
+        let previous = try folder(name).appendingPathComponent("previous.json")
+        guard FileManager.default.fileExists(atPath: previous.path) else {
+            throw recipeError("尚无可回滚的 Recipe 版本。")
+        }
+        try saveRecipe(name: name, json: String(contentsOf: previous, encoding: .utf8))
+    }
+
     func setEnabled(_ name: String, enabled: Bool) throws {
         try ready()
         guard let index = recipes.firstIndex(where: { $0.id == name }) else { throw recipeError("Recipe 不存在。") }
@@ -288,9 +300,11 @@ final class DesktopRecipeStore {
 
     // The injected dispatcher retains its ordinary approval, tool scope and ledger checks.
     func run(name: String, inputs: [String: DesktopRecipeJSONValue],
+        progress: (([DesktopTaskStep]) -> Void)? = nil,
         execute: @escaping @MainActor @Sendable (String, String) async throws -> String) async -> DesktopRecipeRunResult {
         var completed: [String] = [], skipped: [String] = [], errors: [String: String] = [:]
         var active: String?
+        var plan = [DesktopTaskStep]()
         do {
             try ready()
             try Task.checkCancellation()
@@ -301,14 +315,22 @@ final class DesktopRecipeStore {
             do { try manifest.validated(registeredTools: availableTools) }
             catch { throw DesktopBlockFailure(error.localizedDescription) }
             var bindings = DesktopRecipeBindings(inputs: try manifest.resolvedInputs(inputs))
-            for step in manifest.steps {
+            if progress != nil {
+                plan = manifest.steps.enumerated().map {
+                    DesktopTaskStep(stepId: "r\($0.offset + 1)", title: DesktopHumanStatusPhrase.stepTitle($0.element.tool), status: "pending")
+                }
+            }
+            for (index, step) in manifest.steps.enumerated() {
                 active = step.id
+                if progress != nil { plan[index].status = "running" }
                 try Task.checkCancellation()
                 if let condition = step.when, try !bindings.matches(condition) {
                     skipped.append(step.id)
+                    if let progress { plan[index].status = "skipped"; progress(plan) }
                     bindings.outputs[step.id] = .null
                     continue
                 }
+                progress?(plan)
                 let arguments = try step.arguments.mapValues { value in
                     try manifest.isV2 ? bindings.resolve(value) : resolveLegacy(value, bindings)
                 }
@@ -325,6 +347,10 @@ final class DesktopRecipeStore {
                     errors[step.id] = error.localizedDescription
                     bindings.outputs[step.id] = .null
                 }
+                if let progress {
+                    plan[index].status = errors[step.id] == nil ? "done" : "failed"
+                    progress(plan)
+                }
                 try Task.checkCancellation()
             }
             active = nil
@@ -334,6 +360,10 @@ final class DesktopRecipeStore {
             return DesktopRecipeRunResult(outputs: final, completedSteps: completed, failedStep: nil, error: nil,
                 skipped: skipped, errors: errors)
         } catch {
+            if let progress, let index = plan.firstIndex(where: { $0.status == "running" }) {
+                plan[index].status = "failed"
+                progress(plan)
+            }
             let failure: DesktopBlockFailure?
             if error is CancellationError { failure = DesktopBlockFailure("Recipe 已取消。") }
             else if let block = error as? DesktopBlockFailure { failure = block }

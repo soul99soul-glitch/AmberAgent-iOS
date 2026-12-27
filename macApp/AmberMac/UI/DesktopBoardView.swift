@@ -133,10 +133,15 @@ struct DesktopBoardView: View {
 
     private func approvalBlock(_ item: AmberControl.BoardItem, _ approval: AmberControl.BoardItem.Approval) -> some View {
         let isCrossDevice = DesktopToolRegistry.fullAutonomousCrossDeviceTools.contains(approval.tool)
-        let arguments = fullArguments(item, approval) ?? approval.detail ?? ""
+        let matches = workspace.agentTasks.records.filter {
+            $0.conversationID == item.conversationId.flatMap(UUID.init(uuidString:)) && $0.status == .waiting
+                && $0.approval?.id == approval.toolCallId && $0.approval?.name == approval.tool
+        }
+        let bound = matches.count == 1 ? matches.first : nil
+        let arguments = bound?.approval?.arguments ?? approval.detail ?? ""
         let title = isCrossDevice
             ? DesktopToolHumanDetailFormatter.humanTitle(for: approval.tool, arguments: arguments)
-            : approval.tool
+            : DesktopHumanStatusPhrase.stepTitle(approval.tool)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(title).font(.system(size: 12)).foregroundStyle(DesktopTheme.ink)
@@ -153,7 +158,7 @@ struct DesktopBoardView: View {
                         .foregroundStyle(DesktopTheme.inkSecondary)
                         .textSelection(.enabled)
                 }
-            } else if approval.highRisk, let full = fullArguments(item, approval) {
+            } else if approval.highRisk, let full = bound?.approval?.arguments {
                 ScrollView {
                     Text(full).font(.system(size: 11, design: .monospaced)).foregroundStyle(DesktopTheme.inkSecondary)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -164,9 +169,11 @@ struct DesktopBoardView: View {
                     .textSelection(.enabled)
             }
             HStack(spacing: 8) {
-                Button("拒绝") { decide(item, approval, allow: false) }
-                if approval.tool != "ask_user", !approval.highRisk || fullArguments(item, approval) != nil {
-                    Button("批准") { decide(item, approval, allow: true) }.buttonStyle(.desktopProminent)
+                if let bound {
+                    Button("拒绝") { decide(bound.id, approval, allow: false) }
+                    if approval.tool != "ask_user" {
+                        Button("批准") { decide(bound.id, approval, allow: true) }.buttonStyle(.desktopProminent)
+                    }
                 }
             }
         }
@@ -201,18 +208,10 @@ struct DesktopBoardView: View {
         }
     }
 
-    private func fullArguments(_ item: AmberControl.BoardItem, _ approval: AmberControl.BoardItem.Approval) -> String? {
-        guard let conversation = item.conversationId.flatMap(UUID.init(uuidString:)) else { return nil }
-        return workspace.agentTasks.records.first { $0.conversationID == conversation && $0.approval?.id == approval.toolCallId }?.approval?.arguments
-    }
-
-    private func decide(_ item: AmberControl.BoardItem, _ approval: AmberControl.BoardItem.Approval, allow: Bool) {
-        guard let conversation = item.conversationId.flatMap(UUID.init(uuidString:)),
-              let run = workspace.agentTasks.records.first(where: { $0.conversationID == conversation && $0.approval?.id == approval.toolCallId })
-        else { return }
+    private func decide(_ runID: UUID, _ approval: AmberControl.BoardItem.Approval, allow: Bool) {
         // On the Mac the person is at the keyboard with the full call in front of them, so high risk can be approved here.
         Task {
-            let applied = await workspace.agentTasks.decide(runID: run.id, allow: allow)?.value ?? false
+            let applied = await workspace.agentTasks.decide(runID: runID, toolID: approval.toolCallId, allow: allow)?.value ?? false
             refresh()
             if !applied { message = workspace.agentTasks.errorMessage ?? "此审批已经结束。" }
         }

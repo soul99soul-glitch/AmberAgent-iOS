@@ -8,6 +8,7 @@ enum ChatTopBarPanel: Equatable {
     case notices
     case recap
     case approval(id: String)
+    case deviceTask(id: String)
     case continuity(ChatTopBarContinuityCandidate)
     case whisper(ChatTopBarWhisperCandidate)
     case dewdrop(ChatTopBarDewdropCardContent)
@@ -15,7 +16,7 @@ enum ChatTopBarPanel: Equatable {
 
     var dockSignalID: String? {
         switch self {
-        case .approval(let id): id
+        case .approval(let id), .deviceTask(let id): id
         case .continuity(let candidate): candidate.id
         case .whisper(let candidate): candidate.id
         case .dewdrop(let card): card.dismissID
@@ -200,6 +201,9 @@ struct ChatTopBarView<Dialogue: View>: View {
             }
         }
         .onChange(of: panel, initial: true) { oldPanel, panel in
+            if case .deviceTask = oldPanel, panel?.dockSignalID?.hasPrefix("device-task:") != true {
+                dynamicDockContext?.topBarDynamicSignals.selectedDeviceTaskID = nil
+            }
             tapRegions.isPanelOpen = panel != nil
             if !tapRegions.isPanelOpen { tapRegions.panel = .null }
             if panel != nil { requestedDewdrop = nil }
@@ -700,6 +704,11 @@ struct ChatTopBarView<Dialogue: View>: View {
     @ViewBuilder
     private var contextualFloatingPanel: some View {
         switch panel {
+        case .deviceTask:
+            if let dynamicDockContext {
+                ChatDeviceTaskPanel(store: .shared, conversationID: conversationID,
+                                    controller: dynamicDockContext.topBarDynamicSignals, close: { panel = nil })
+            }
         case .approval:
             inPlaceApprovalFloatingCard
         case .continuity(let candidate):
@@ -1049,7 +1058,9 @@ struct ChatTopBarView<Dialogue: View>: View {
         if let requestedDewdrop, requestedDewdrop.dismissID != newID {
             self.requestedDewdrop = nil
         }
-        if let openedID = panel?.dockSignalID, openedID != newID {
+        if case .deviceTask = panel, let newID, newID.hasPrefix("device-task:") {
+            panel = .deviceTask(id: newID)
+        } else if let openedID = panel?.dockSignalID, openedID != newID {
             panel = nil
         }
     }
@@ -1058,6 +1069,13 @@ struct ChatTopBarView<Dialogue: View>: View {
         switch state {
         case .hidden:
             panel = nil
+        case .deviceTask(let task):
+            if panel?.dockSignalID == task.signalID {
+                panel = nil
+            } else {
+                dynamicDockContext?.topBarDynamicSignals.selectedDeviceTaskID = task.id
+                panel = .deviceTask(id: task.signalID)
+            }
         case .approval(let id, _, let isCrossDevice, let notice):
             if isCrossDevice {
                 panel = panel?.dockSignalID == id ? nil : .approval(id: id)

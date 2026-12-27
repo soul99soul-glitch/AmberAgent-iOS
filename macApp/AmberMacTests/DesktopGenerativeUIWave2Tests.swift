@@ -283,6 +283,21 @@ final class DesktopGenerativeUIWave2Tests: XCTestCase {
         XCTAssertEqual(surface.nodes["root"]?["bind"]?.stringValue, "/computed/total")
     }
 
+    func testSpeechSelectsFinalizedGenUIAndOnlyCurrentTurn() throws {
+        let raw = DesktopMessage(role: .assistant, text: blueprintFence, state: .complete, parts: [.text(blueprintFence)])
+        let owned = DesktopMessage(role: .assistant, text: "好的")
+        var conversation = DesktopConversation()
+        conversation.messages = [DesktopMessage(role: .assistant, text: "旧回复"), owned, raw]
+        conversation.messages[2] = DesktopGenUIWave2Runtime.finalizeAssistantGenUIFences(
+            in: raw, succeeded: true, enabled: true)
+        let replies = conversation.assistantsForSpeech(assistantID: raw.id, owned: [owned.id])
+        XCTAssertEqual(replies.map(\.id), [owned.id, raw.id])
+        XCTAssertTrue(raw.plainDisplayText.contains("```genui"))
+        let text = try XCTUnwrap(replies.last?.plainDisplayText)
+        XCTAssertTrue(text.contains("先给预算结论"))
+        XCTAssertFalse(text.contains("```genui"))
+    }
+
     func testTerminalFenceFinalizationDirectBindingAndHidesToolCallsProjection() throws {
         let assistantID = UUID()
         let rawMsg = DesktopMessage(

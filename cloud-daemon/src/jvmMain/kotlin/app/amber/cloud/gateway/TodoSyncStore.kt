@@ -82,6 +82,31 @@ class TodoSyncStore(
         data class Invalid(val status: Int, val error: String) : BatchOutcome
     }
 
+    /** A tool write shares the batch lock so a concurrent sync cannot be overwritten by a stale edit. */
+    internal fun change(device: PairedDevice, id: String, edit: (SyncTodoItem) -> SyncTodoItem): SyncTodoItem? = synchronized(lock) {
+        val old = itemsById[id]?.item?.takeIf { it.deletedAtMs == null } ?: return null
+        val updated = edit(old)
+        if (updated == old) return old
+        val time = maxOf(clockMs(), Math.addExact(old.updatedAtMs, 1))
+        val item = updated.copy(updatedAtMs = time, deletedAtMs = updated.deletedAtMs?.let { time }, sourceDeviceId = device.id)
+        require(mergeBatch(device, listOf(item)) is BatchOutcome.Merged)
+        itemsById[id]?.item
+    }
+
+    /** Re-check completion under the sync lock. Reopened and archived items must survive a stale selection. */
+    internal fun clearCompleted(device: PairedDevice, ids: Set<String>): List<String> = synchronized(lock) {
+        require(ids.size in 1..50)
+        val now = clockMs()
+        val selected = ids.mapNotNull { id ->
+            val old = itemsById[id]?.item?.takeIf { it.deletedAtMs == null && it.status == "done" }
+                ?: return@mapNotNull null
+            val time = maxOf(now, Math.addExact(old.updatedAtMs, 1))
+            old.copy(updatedAtMs = time, deletedAtMs = time, sourceDeviceId = device.id)
+        }
+        if (selected.isNotEmpty()) require(mergeBatch(device, selected) is BatchOutcome.Merged)
+        selected.map { it.id }
+    }
+
     fun mergeBatch(device: PairedDevice, incoming: List<SyncTodoItem>): BatchOutcome {
         if (incoming.size > MAX_BATCH_ITEMS) {
             return BatchOutcome.Invalid(400, "too_many_todos")

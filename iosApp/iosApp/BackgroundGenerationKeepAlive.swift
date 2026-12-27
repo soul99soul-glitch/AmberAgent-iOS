@@ -950,7 +950,7 @@ final class BackgroundGenerationKeepAlive {
             idleReleaseTask = nil
             locationKeepAlive.setNeeded(true)
             if isAudioKeepAliveEnabled() {
-                if !audioKeepAlive.isStartingOrActive { audioKeepAlive.start() }
+                if !audioKeepAlive.hasPlaybackIntent || !audioKeepAlive.isStartingOrActive { audioKeepAlive.start() }
             } else if audioKeepAlive.hasPlaybackIntent {
                 audioKeepAlive.stop()
             }

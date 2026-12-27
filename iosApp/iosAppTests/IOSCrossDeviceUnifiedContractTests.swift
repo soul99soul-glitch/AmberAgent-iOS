@@ -764,11 +764,12 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        let origin = UUID().uuidString.lowercased()
         let inboxJSON = """
         {
           "now": 1765000100000,
           "approvals": [{
-            "id": "apr-dup-1", "kind": "tool_approval", "toolCallId": "tc-1",
+            "id": "apr-dup-1", "originConversationId": "\(origin)", "kind": "tool_approval", "toolCallId": "tc-1",
             "toolName": "mac_run_task", "detail": "运行测试", "highRisk": false,
             "riskLevel": "L2", "requiresLocalApproval": false,
             "sourceDeviceId": "mac-1", "sourcePlatform": "macos",
@@ -797,7 +798,6 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         store.client = makeStubClient { _ in (200, Data(inboxJSON.utf8)) }
 
         let deviceId = try XCTUnwrap(store.connection?.deviceId)
-        let origin = UUID().uuidString.lowercased()
         CrossDevicePendingCall.save(["call-dup-1": .init(conversationId: origin,
             deviceId: "mac-1", deviceName: "Mac Studio", tool: "device_status")], to: defaults, deviceId: deviceId)
         var insertedCards: [CrossDeviceCard] = []
@@ -806,7 +806,8 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         store.activeCrossDeviceCardInserter = { card, owner in
             if card.kind == .result, failFirstWrite { return false }
             insertedCards.append(card)
-            if let owner { receiptOwners.append(owner) }
+            if card.kind == .approval { XCTAssertEqual(owner, origin) }
+            if card.kind == .result, let owner { receiptOwners.append(owner) }
             return true
         }
 
@@ -827,6 +828,7 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(store.recentCallReceipts.count, 1)
         // Spec §5.2: incoming pending handoffs are auto-continued/surfaced via top bar instead of projecting a timeline card.
         XCTAssertEqual(insertedCards.count, 3, "Approval, file, and call result cards are each written once across retries and boundary replay")
+        XCTAssertEqual(Set(insertedCards.map(\.kind)), [.approval, .file, .result])
         XCTAssertFalse(insertedCards.contains { $0.kind == .handoff })
     }
 

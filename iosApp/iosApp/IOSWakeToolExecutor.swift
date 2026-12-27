@@ -294,11 +294,12 @@ enum IOSWakeToolExecutor {
         return outcome
     }
 
-    private static func cancelDualGuaranteedReminder(
+    @discardableResult
+    fileprivate static func cancelDualGuaranteedReminder(
         requestID: String,
         cloudWakeupCancel: CloudWakeupCancelHandler?,
         localNotificationCenter: (any IOSLocalNotificationCenter)?
-    ) async {
+    ) async -> Bool {
         let fallbackId = localFallbackNotificationIdentifier(forRequestID: requestID)
         let center: any IOSLocalNotificationCenter = localNotificationCenter ?? IOSUserNotificationCenterAdapter()
         center.removePendingRequests(identifiers: [fallbackId])
@@ -311,9 +312,11 @@ enum IOSWakeToolExecutor {
                 try await client.cancelProactiveWakeup(id: id)
             }
         }()
-        if let resolvedCancel {
-            try? await resolvedCancel(stableCloudId)
-        }
+        guard let resolvedCancel else { return false }
+        do {
+            try await resolvedCancel(stableCloudId)
+            return true
+        } catch { return false }
     }
 
     private static func userOrigin(in messages: [UIMessage]) -> IOSWakeOrigin? {
@@ -366,5 +369,61 @@ enum IOSWakeToolExecutor {
 
     private static func failure(_ tool: String, _ reason: String) -> String {
         IOSWorkspaceStore.json(["ok": false, "tool": tool, "status": "failed", "reason": reason])
+    }
+}
+
+extension ChatToolRuntime {
+    func manageSchedule(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval) async throws -> Fields {
+        guard let owner = pending.conversationId?.toHexDashString(),
+              let id = args["id"] as? String,
+              let task = wakeScheduler.tasks(conversationID: owner).first(where: { $0.id == id }) else {
+            throw IOSWakeError.missingTask
+        }
+        let values = args["values"] as? Fields ?? [:]
+        let unsupported: Fields = ["ok": false, "status": "unsupported"]
+        guard values.isEmpty || action == "update" else { return unsupported }
+        let store = wakeScheduler.store
+        var result: Fields = ["id": id, "ok": true, "scope": "local"]
+        switch action {
+        case "delete":
+            try store.deletePlan(id: id, conversationID: owner)
+            result["status"] = "deleted"
+        case "run_now":
+            let report = await wakeScheduler.runTask(id: id)
+            result["ok"] = report.startedCount > 0 || report.deferredCount > 0
+            result["status"] = report.startedCount > 0 ? "started" : report.deferredCount > 0 ? "pending" : "failed"
+            result["summary"] = report.summary
+            if report.failedCount > 0 { return result }
+        case "update", "enable", "disable":
+            struct Patch: Decodable {
+                var title, prompt, fireAt, watchCondition: String?
+                var intervalMinutes: Int?
+                var requiresForeground, stopWhenTriggered: Bool?
+            }
+            let fields: Set<String> = ["title","prompt","fire_at","interval_minutes","watch_condition",
+                                       "requires_foreground","stop_when_triggered"]
+            guard action != "update" || (!values.isEmpty && Set(values.keys).isSubset(of: fields)
+                  && !values.values.contains(where: { $0 is NSNull })) else { return unsupported }
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let patch = try decoder.decode(Patch.self, from: JSONSerialization.data(withJSONObject: values))
+            let fireAt = patch.fireAt.flatMap(IOSWakeToolExecutor.date)
+            guard patch.fireAt == nil || fireAt != nil else { throw InvalidEdit("fire_at 需要带时区的 ISO8601 时间") }
+            let updated = try store.revise(id: id, conversationID: owner, enabled: action == "update" ? nil : action == "enable",
+                title: patch.title, prompt: patch.prompt, fireAt: fireAt, intervalMinutes: patch.intervalMinutes,
+                watchCondition: patch.watchCondition, stopWhenTriggered: patch.stopWhenTriggered, requiresForeground: patch.requiresForeground)
+            result["status"] = updated.status.rawValue
+            if task == updated { return result }
+        default: return unsupported
+        }
+        if action != "run_now" { await wakeScheduler.refreshPlan(id: id) }
+        // A timed one-shot may also have an independent notification and APNs mirror.
+        // Cancel the stale mirror, never send new user text when editing a local task.
+        if task.fireAt != nil, !task.isRecurringWatch, task.status == .scheduled {
+            let cancelled = await IOSWakeToolExecutor.cancelDualGuaranteedReminder(
+                requestID: task.requestID, cloudWakeupCancel: nil, localNotificationCenter: nil)
+            result["previous_cloud_reminder"] = cancelled ? "cancelled" : "unconfirmed"
+        }
+        return result
     }
 }

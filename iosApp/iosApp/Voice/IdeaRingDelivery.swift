@@ -84,9 +84,11 @@ final class IdeaRingDelivery {
 
     func submit(_ text: String, autoSend: Bool, time: IdeaRingBackgroundTime) {
         let host = restoredHost
+        if autoSend { RingReadout.shared.beginSubmission() }
         let task = Task { @MainActor in
             defer { time.finish() }
             let sent = await deliver(text, autoSend: autoSend, restoredHost: host)
+            RingReadout.shared.finishSubmission()
             guard !Task.isCancelled else { return }
             time.onExpire = nil
             IdeaRingDictation.trace(sent ? "background: accepted" : "background: draft")
@@ -190,7 +192,7 @@ extension ChatViewModel {
             let target = slot?.runId ?? IOSChatBackgroundGenerationCoordinator.shared.activeRunId(conversationId: id)
             return enqueueSteerMessage(text: text, targetRunId: target, consumesComposer: false, in: run)
         }
-        if isCurrent { return sendInboxSuggestion(text) }
+        if isCurrent { return sendInboxSuggestion(text, fromRing: true) }
         guard configurationIssue == nil else { return false }
         let message = makeUserMessage(prompt: text, images: [])
         RingReadout.shared.trackLocal(message)
@@ -201,7 +203,7 @@ extension ChatViewModel {
         }
         if autoGenerateResponses && !Task.isCancelled {
             generateResponse(inputDigest: chatInputDigest(for: text), conversationId: id,
-                             anchorUserMessageId: ChatMessageProjector.messageId(for: message), personaMessage: text)
+                             anchorUserMessageId: ChatMessageProjector.messageId(for: message), personaMessage: text, voiceInput: true)
         }
         return true
     }

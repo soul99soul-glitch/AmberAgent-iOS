@@ -6,6 +6,10 @@ enum DesktopInspectorTab: String, CaseIterable, Identifiable {
     case persona
     case runtime
 
+    func updatedForApprovals(previous: Set<String>, current: Set<String>) -> Self {
+        current.isSubset(of: previous) ? self : .activity
+    }
+
     var id: String { rawValue }
 
     var order: Int {
@@ -87,6 +91,7 @@ struct DesktopInspector: View {
     var onOpenSearchSettings: () -> Void = {}
     var onCreateSpecialistBot: () -> Void = {}
     var avatarHandoffActive = false
+    var activityRequest = 0
 
     private static let storedTabKey = "desktop.inspector.tab"
 
@@ -148,16 +153,10 @@ struct DesktopInspector: View {
         }
     }
 
-    private var hasActivityIndicator: Bool {
-        workspace.notesWallUnreadCount > 0 || workspace.agentTasks.records.contains { $0.approval != nil }
-    }
-
-    private var hasRuntimeApprovalIndicator: Bool {
-        guard let selectedID = workspace.selectedID else { return false }
-        return workspace.agentTasks.records.contains { $0.conversationID == selectedID && $0.approval != nil }
-    }
-
     var body: some View {
+        let pendingIDs = Set(workspace.agentTasks.records.compactMap { run in
+            run.approval.map { DesktopCloudMacBridge.canonicalApprovalId(runID: run.id, toolCallId: $0.id) }
+        })
         VStack(spacing: 0) {
             DesktopInspectorPersonaHeader(
                 workspace: workspace,
@@ -171,12 +170,17 @@ struct DesktopInspector: View {
 
             DesktopInspectorTabBar(
                 selected: selectedTab,
-                activityDot: hasActivityIndicator,
-                runtimeDot: hasRuntimeApprovalIndicator,
+                activityDot: workspace.notesWallUnreadCount > 0 || !pendingIDs.isEmpty,
                 onSelect: selectTab
             )
             .padding(.horizontal, 16)
             .padding(.bottom, 12)
+            .onChange(of: pendingIDs) { previous, current in
+                selectTab(selectedTab.updatedForApprovals(previous: previous, current: current))
+            }
+            .onChange(of: activityRequest, initial: true) { _, value in
+                if value > 0, !workspace.inspectorRuns.isEmpty { selectTab(.activity) }
+            }
 
             Rectangle()
                 .fill(DesktopTheme.hairline)
@@ -318,17 +322,8 @@ private struct DesktopInspectorPersonaHeader: View {
             ZStack(alignment: .bottomTrailing) {
                 if let activeBot {
                     Button(action: onOpenPersona) {
-                        ZStack {
-                            Circle()
-                                .fill(DesktopTheme.paperDeep)
-                                .frame(width: 76, height: 76)
-                            Circle()
-                                .strokeBorder(DesktopTheme.honeyEdge, lineWidth: 1)
-                                .frame(width: 76, height: 76)
-                            Text(activeBot.avatarEmoji)
-                                .font(.system(size: 34))
-                        }
-                        .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.05), radius: 10, y: 4)
+                        DesktopBotAvatar(bot: activeBot, size: 76)
+                            .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.05), radius: 10, y: 4)
                     }
                     .buttonStyle(.plain)
                     .help("编辑专职 Bot 职责")
@@ -493,7 +488,6 @@ private struct DesktopPersonaStageAvatar: View {
 private struct DesktopInspectorTabBar: View {
     let selected: DesktopInspectorTab
     let activityDot: Bool
-    let runtimeDot: Bool
     let onSelect: (DesktopInspectorTab) -> Void
     @State private var hoveredTab: DesktopInspectorTab?
     @Environment(\.colorScheme) private var scheme
@@ -506,8 +500,7 @@ private struct DesktopInspectorTabBar: View {
             ForEach(DesktopInspectorTab.allCases) { tab in
                 let isSelected = selected == tab
                 let isHovered = hoveredTab == tab
-                let showDot = (tab == .activity && activityDot && !isSelected)
-                    || (tab == .runtime && runtimeDot && !isSelected)
+                let showDot = tab == .activity && activityDot && !isSelected
                 Button {
                     onSelect(tab)
                 } label: {
@@ -603,7 +596,7 @@ private struct DesktopInspectorTabBar: View {
 
 // MARK: - Tab 1: Scheduled Tasks & Autonomous Activity Timeline
 
-private struct DesktopInspectorActivityTab: View {
+struct DesktopInspectorActivityTab: View {
     @Bindable var workspace: DesktopWorkspace
     let onOpenTasks: () -> Void
     let onOpenScheduleBoard: () -> Void
@@ -613,7 +606,7 @@ private struct DesktopInspectorActivityTab: View {
 
     private struct TimelineEntry: Identifiable {
         enum Kind {
-            case toolTask(status: DesktopAgentStatus, needsApproval: Bool, calls: Int)
+            case toolTask(DesktopAgentStatus)
             case note(source: DesktopAgentNoteSourceKind, unread: Bool)
         }
 
@@ -625,25 +618,31 @@ private struct DesktopInspectorActivityTab: View {
         let action: () -> Void
     }
 
+    @State private var creatingSchedule = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var timelineGroups: [(title: String, items: [TimelineEntry])] {
         var entries: [TimelineEntry] = []
 
-        for task in workspace.agentTasks.records.prefix(16) {
-            let detail: String
-            if let approval = task.approval {
-                detail = "待批准 · \(approval.name)"
-            } else if task.status == .running {
-                detail = task.transactions.isEmpty ? "正在执行" : "执行中 · \(task.transactions.count) 次调用"
-            } else {
-                detail = "\(Self.taskStatusLabel(task.status)) · \(task.transactions.count) 次调用"
-            }
+        var scheduledRuns = Set<UUID>()
+        for schedule in workspace.scheduler?.tasks ?? [] {
+            guard let run = schedule.lastRun, let date = run.finishedAt,
+                  run.status == .completed || run.status == .failed else { continue }
+            if let id = run.agentRunID { scheduledRuns.insert(id) }
+            let status: DesktopAgentStatus = run.status == .completed ? .completed : .failed
+            entries.append(TimelineEntry(id: "schedule:\(run.id)", date: date, title: schedule.name,
+                detail: "定时任务 · " + Self.taskStatusLabel(status), kind: .toolTask(status), action: onOpenScheduleBoard))
+        }
+        for task in workspace.agentTasks.records.lazy.filter(DesktopActivityModule.includes).prefix(16) {
+            if scheduledRuns.contains(task.id) { continue }
+            let detail = "\(Self.taskStatusLabel(task.status)) · \(task.transactions.count) 次调用"
             entries.append(
                 TimelineEntry(
                     id: "task:\(task.id.uuidString)",
                     date: task.updatedAt,
                     title: task.title.isEmpty ? "工具执行任务" : task.title,
                     detail: detail,
-                    kind: .toolTask(status: task.status, needsApproval: task.approval != nil, calls: task.transactions.count),
+                    kind: .toolTask(task.status),
                     action: onOpenTasks
                 )
             )
@@ -686,7 +685,39 @@ private struct DesktopInspectorActivityTab: View {
     }
 
     var body: some View {
+        let runs = workspace.inspectorRuns
+        let todos = workspace.personalTodos.list().filter { !$0.isDoneBucket && $0.kind == .todo }
+        let schedules = workspace.scheduler?.tasks ?? []
+        let groups = timelineGroups
+        let modules = DesktopActivityModule.ranked(
+            todos: todos.map { Date(timeIntervalSince1970: Double($0.updatedAtMs) / 1000) }.max(),
+            schedules: schedules.map { $0.lastRun?.finishedAt ?? $0.lastRun?.startedAt ?? $0.createdAt }.max(),
+            activity: groups.first?.items.first?.date)
         VStack(alignment: .leading, spacing: 14) {
+            if let error = workspace.agentTasks.errorMessage {
+                Text(error).foregroundStyle(DesktopTheme.danger).font(.callout)
+            }
+            ForEach(runs) { item in
+                DesktopInspectorTaskRow(item: item, workspace: workspace, focus: onFocusComposer)
+            }
+            ForEach(modules, id: \.self) { module in
+                switch module {
+                case .todos:
+                    DesktopInspectorCard(title: "待办", glyph: .pinTack, tone: .terracotta, badge: "\(todos.count)") {
+                        ForEach(todos) { todo in todoRow(todo) }
+                    }
+                case .schedules:
+                    DesktopInspectorCard(title: "定时任务", glyph: .clockOrbit, tone: .amber, badge: scheduledTasksBadge) {
+                        scheduledTasksContent
+                    }
+                case .activity:
+                    DesktopInspectorCard(title: "自主动态与跟进", glyph: .botPlane, tone: .jade,
+                        badge: workspace.notesWallUnreadCount > 0 ? "\(workspace.notesWallUnreadCount) 未读" : nil,
+                        trailingActionTitle: "动态墙", trailingAction: onOpenNotesWall) {
+                        autonomousTimelineContent(groups)
+                    }
+                }
+            }
             // Live Plugin Agenda Islands (e.g. 今日飞书日程)
             ForEach(workspace.plugins.inspectorSnapshots) { snapshot in
                 DesktopInspectorCard(
@@ -724,30 +755,49 @@ private struct DesktopInspectorActivityTab: View {
                 }
             }
 
-            // Scheduled Tasks Card
-            DesktopInspectorCard(
-                title: "预定任务",
-                glyph: .clockOrbit,
-                tone: .amber,
-                badge: scheduledTasksBadge,
-                trailingActionTitle: workspace.scheduler != nil ? "看板" : nil,
-                trailingAction: workspace.scheduler != nil ? onOpenScheduleBoard : nil
-            ) {
-                scheduledTasksContent
+            HStack(spacing: 7) {
+                if workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard) {
+                    Button("+ 新建定时") { creatingSchedule = true }
+                    Text("·")
+                    Button("看板 ↗", action: onOpenScheduleBoard)
+                    Text("·")
+                }
+                Button("动态墙 ↗", action: onOpenNotesWall)
             }
-
-            // Autonomous Activity & Tool Execution Timeline Card
-            DesktopInspectorCard(
-                title: "自主动态",
-                glyph: .botPlane,
-                tone: .jade,
-                badge: workspace.notesWallUnreadCount > 0 ? "\(workspace.notesWallUnreadCount) 未读" : nil,
-                trailingActionTitle: "动态墙",
-                trailingAction: onOpenNotesWall
-            ) {
-                autonomousTimelineContent
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(DesktopTheme.inkSecondary)
+            .frame(maxWidth: .infinity)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: modules)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: runs.map(\.id))
+        .sheet(isPresented: $creatingSchedule) {
+            if let scheduler = workspace.scheduler {
+                DesktopScheduledTasksView(workspace: workspace, scheduler: scheduler,
+                    initialSelection: DesktopScheduledTasksView.newTaskMarker)
             }
         }
+    }
+
+    private func todoRow(_ item: DesktopPersonalTodoItem) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                do { try workspace.personalTodos.setCompleted(id: item.id, completed: true) }
+                catch { workspace.errorMessage = error.localizedDescription }
+            } label: { Image(systemName: "checkmark.circle") }
+                .accessibilityLabel("完成「\(item.title)」")
+            Text(item.title).font(.system(size: 12.5, weight: .medium)).lineLimit(2)
+            Spacer(minLength: 0)
+            Button("开始处理") { Task { await workspace.startInspectorTodo(item); onFocusComposer() } }
+                .foregroundStyle(DesktopTheme.accent)
+            Button {
+                do { try workspace.personalTodos.delete(id: item.id) }
+                catch { workspace.errorMessage = error.localizedDescription }
+            } label: { Image(systemName: "xmark") }
+                .accessibilityLabel("取消待办「\(item.title)」")
+        }
+        .font(.system(size: 11.5))
+        .buttonStyle(.plain)
     }
 
     private var scheduledTasksBadge: String? {
@@ -759,40 +809,25 @@ private struct DesktopInspectorActivityTab: View {
     @ViewBuilder
     private var scheduledTasksContent: some View {
         if let scheduler = workspace.scheduler {
-            if scheduler.tasks.isEmpty {
-                HStack(spacing: 8) {
-                    Text("还没有定时或事件触发任务")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                    Spacer(minLength: 4)
-                    Button("新建…", action: onOpenScheduleBoard)
+            let ordered = scheduler.tasks.sorted { lhs, rhs in
+                let lActive = scheduler.running.contains(lhs.id) || lhs.enabled
+                let rActive = scheduler.running.contains(rhs.id) || rhs.enabled
+                if lActive != rActive { return lActive }
+                let lNext = lhs.nextRunAt?.timeIntervalSinceReferenceDate ?? .greatestFiniteMagnitude
+                let rNext = rhs.nextRunAt?.timeIntervalSinceReferenceDate ?? .greatestFiniteMagnitude
+                if lNext != rNext { return lNext < rNext }
+                return lhs.createdAt.timeIntervalSince(rhs.createdAt) < 0
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(ordered.prefix(5)) { task in
+                    scheduledTaskRow(task, scheduler: scheduler)
+                }
+                if scheduler.tasks.count > 5 {
+                    Button("查看全部 \(scheduler.tasks.count) 个任务…", action: onOpenScheduleBoard)
                         .buttonStyle(.desktopActionPill)
-                }
-            } else {
-                let ordered = scheduler.tasks.sorted { lhs, rhs in
-                    let lActive = scheduler.running.contains(lhs.id) || lhs.enabled
-                    let rActive = scheduler.running.contains(rhs.id) || rhs.enabled
-                    if lActive != rActive { return lActive }
-                    let lNext = lhs.nextRunAt?.timeIntervalSinceReferenceDate ?? .greatestFiniteMagnitude
-                    let rNext = rhs.nextRunAt?.timeIntervalSinceReferenceDate ?? .greatestFiniteMagnitude
-                    if lNext != rNext { return lNext < rNext }
-                    return lhs.createdAt.timeIntervalSince(rhs.createdAt) < 0
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(ordered.prefix(5)) { task in
-                        scheduledTaskRow(task, scheduler: scheduler)
-                    }
-                    if scheduler.tasks.count > 5 {
-                        Button("查看全部 \(scheduler.tasks.count) 个任务…", action: onOpenScheduleBoard)
-                            .buttonStyle(.desktopActionPill)
-                            .padding(.top, 2)
-                    }
+                        .padding(.top, 2)
                 }
             }
-        } else {
-            Text("定时任务调度器当前未启用。")
-                .font(.system(size: 12))
-                .foregroundStyle(DesktopTheme.inkTertiary)
         }
     }
 
@@ -852,38 +887,20 @@ private struct DesktopInspectorActivityTab: View {
     }
 
     @ViewBuilder
-    private var autonomousTimelineContent: some View {
-        let groups = timelineGroups
-        if groups.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("暂无自主行动与工具执行记录。发起工具任务、定时巡检或主动发现后会按时间汇总于此。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("打开任务工作台…", action: onOpenTasks)
-                    .buttonStyle(.desktopActionPill)
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 14) {
-                ForEach(groups, id: \.title) { group in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(group.title)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .padding(.leading, 2)
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(group.items) { entry in
-                                timelineRow(entry)
-                            }
+    private func autonomousTimelineContent(_ groups: [(title: String, items: [TimelineEntry])]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(groups, id: \.title) { group in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(group.title)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .padding(.leading, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(group.items) { entry in
+                            timelineRow(entry)
                         }
                     }
                 }
-                HStack(spacing: 8) {
-                    Button("任务工作台…", action: onOpenTasks)
-                        .buttonStyle(.desktopActionPill)
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 2)
             }
         }
     }
@@ -923,14 +940,10 @@ private struct DesktopInspectorActivityTab: View {
     @ViewBuilder
     private func timelineIndicator(for kind: TimelineEntry.Kind) -> some View {
         switch kind {
-        case .toolTask(let status, let needsApproval, _):
-            if needsApproval || status == .running {
-                DesktopPulse()
-            } else {
-                Circle()
-                    .fill(status == .completed ? DesktopTheme.success : (status == .failed ? DesktopTheme.danger : DesktopTheme.inkTertiary.opacity(0.6)))
-                    .frame(width: 6, height: 6)
-            }
+        case .toolTask(let status):
+            Circle()
+                .fill(status == .completed ? DesktopTheme.success : (status == .failed ? DesktopTheme.danger : DesktopTheme.inkTertiary.opacity(0.6)))
+                .frame(width: 6, height: 6)
         case .note(_, let unread):
             Circle()
                 .fill(unread ? DesktopTheme.accent : DesktopTheme.honeyEdge)
@@ -1384,9 +1397,8 @@ private struct DesktopInspectorRuntimeTab: View {
     }
 
     private var approvalPolicyLabel: String {
-        if workspace.agentTasks.autoApproveHighRisk { return "全自动批准" }
-        if workspace.agentTasks.autoApprove { return "普通工具自动" }
-        return "逐项询问"
+        let tasks = workspace.agentTasks
+        return (workspace.selectedID.map { tasks.effectiveProfile(for: $0) } ?? tasks.trustProfile).title
     }
 
     @ViewBuilder

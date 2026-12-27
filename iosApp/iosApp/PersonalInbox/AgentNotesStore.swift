@@ -361,6 +361,52 @@ final class AgentNotesStore {
         return item
     }
 
+    func update(id: String, title: String? = nil, body: String? = nil, read: Bool? = nil,
+                pinned: Bool? = nil, archived: Bool? = nil) throws -> AgentNoteItem? {
+        guard let index = state.notes.firstIndex(where: { $0.id == id }) else { return nil }
+        var next = state
+        var note = next.notes[index]
+        if let title { note.title = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength) }
+        if let body {
+            note.body = Self.sanitizeMultiLine(body, maxLength: Self.maxBodyLength)
+            guard !note.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AgentNotesStoreError.emptyContent }
+        }
+        if let read { note.read = read }
+        if let pinned { note.pinned = pinned }
+        if let archived {
+            note.archived = archived
+            note.read = true
+            if archived { next.archivedNoteIds.insert(id) } else { next.archivedNoteIds.remove(id) }
+        }
+        next.notes[index] = note
+        if next != state { try commit(next) }
+        return note
+    }
+
+    func clearLocalNotes() throws -> Int {
+        var next = state
+        let count = next.notes.count
+        next.archivedNoteIds.formUnion(next.notes.map(\.id))
+        next.notes.removeAll()
+        if next != state { try commit(next) }
+        return count
+    }
+
+    // Local wall state only. Restoring a card never submits new feedback or replays a signal.
+    func setCloudState(id: String, pinned: Bool? = nil, archived: Bool? = nil, read: Bool = false) throws {
+        var next = state
+        if let pinned {
+            next.pinnedCloudSignalIds.removeAll { $0 == id }
+            if pinned { next.pinnedCloudSignalIds = Self.capOrderedUnique(next.pinnedCloudSignalIds + [id]) }
+        }
+        if let archived {
+            next.archivedCloudSignalIds.removeAll { $0 == id }
+            if archived { next.archivedCloudSignalIds.append(id) }
+        }
+        if read || archived != nil { next.readCloudSignalIds = Self.capOrderedUnique(next.readCloudSignalIds + [id]) }
+        if next != state { try commit(next) }
+    }
+
     @discardableResult
     func markRead(_ id: String) -> Bool {
         guard let index = state.notes.firstIndex(where: { $0.id == id }) else { return false }

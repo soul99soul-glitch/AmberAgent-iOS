@@ -45,51 +45,6 @@ struct DesktopStorylineShelf: View {
     }
 }
 
-struct DesktopWatchPublicTopicSheet: View {
-    let store: DesktopCloudSelfStore
-    let connection: DesktopCloudConnection
-    let owner: UUID
-    let anchor: DesktopMessage
-    @Environment(\.dismiss) private var dismiss
-    @State private var subject = ""
-    @State private var facet = ""
-    @State private var knownFact = ""
-    @State private var failure: String?
-    @State private var submitting = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("跟进公开动态").font(.headline)
-            TextField("公开主题或检索词", text: $subject)
-            TextField("关注哪方面", text: $facet)
-            TextField("已知的公开进展（可选）", text: $knownFact)
-            if let failure { Text(failure).font(.caption).foregroundStyle(.secondary) }
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("交给云端跟进") {
-                    submitting = true
-                    Task {
-                        defer { submitting = false }
-                        do {
-                            let request = try DesktopCloudStorylineRequest(subject: subject, facet: facet, knownFact: knownFact,
-                                deviceID: connection.deviceId, conversationID: owner, anchor: anchor)
-                            try await store.createStoryline(request, source: connection)
-                            dismiss()
-                        } catch { failure = error.localizedDescription }
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(subject.isEmpty || facet.isEmpty)
-            }
-        }
-        .disabled(submitting)
-        .interactiveDismissDisabled(submitting)
-        .padding(20)
-        .frame(width: 380)
-    }
-}
-
 struct DesktopLocalStorylineQuote: View {
     let workspace: DesktopWorkspace
     let event: DesktopCloudDialogueEvent

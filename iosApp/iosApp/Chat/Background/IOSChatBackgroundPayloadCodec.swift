@@ -216,12 +216,26 @@ extension IOSChatBackgroundGenerationCoordinator {
                 NSLog("[AmberChatBG] Missing current background model for \(requestId)")
                 return nil
             }
+            // A persisted run may outlive its cloud pairing.
+            let removeStoryline = (payload.visibleToolNames.contains(CloudStorylineTool.name)
+                || payload.fullToolNames.contains(CloudStorylineTool.name))
+                && (MacGatewayStore.shared.slot(for: .cloud).connection == nil
+                    || SpecialistBotStore.shared.isSpecialistBotConversation(payload.conversationId.toHexDashString()))
+            // Orchestrated launches persist a non-nil child timeout. Validate the
+            // live edge again at invocation, including for legacy checkpoints.
+            let allowEditable = IOSEditableTool.allowed(in: payload.conversationId.toHexDashString(),
+                                                       isOrchestratedChild: payload.subAgentTimeoutSeconds != nil)
+            func permitted(_ name: String) -> Bool {
+                if removeStoryline && name == CloudStorylineTool.name { return false }
+                return !IOSEditableTool.names.contains(name)
+                    || (allowEditable && dependencies.toolRuntime.isToolCapabilityEnabledNow(name))
+            }
             let visibleTools = Self.rehydratedVisibleTools(
                 names: payload.visibleToolNames,
                 legacyTools: payload.params.tools,
                 additionalDeclarations: dependencies.toolRuntime.mcpExpandedDeclarations()
             )
-            let params = persistedParams.replacingTools(visibleTools)
+            let params = persistedParams.replacingTools(visibleTools.filter { permitted($0.name) })
             let executionPolicy: IOSExecutionPolicySnapshot?
             if let policyJSON = payload.executionPolicyJson {
                 guard let decodedPolicy = IOSExecutionPolicySnapshot.decode(json: policyJSON) else {
@@ -256,7 +270,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                     allowsNativeFence: payload.generativeUiAllowsNativeFence
                 ),
                 generativeUiFallbackAttempted: payload.generativeUiFallbackAttempted,
-                fullToolNames: payload.fullToolNames,
+                fullToolNames: payload.fullToolNames.filter(permitted),
                 dynamicToolSnapshot: nil,
                 executionPolicy: executionPolicy,
                 subAgentTimeoutSeconds: payload.subAgentTimeoutSeconds?.doubleValue,
@@ -328,7 +342,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             customBodies: configuredModel.customBodies,
             inputModalities: configuredModel.inputModalities,
             outputModalities: configuredModel.outputModalities,
-            abilities: configuredModel.abilities,
+            abilities: configuredModel.resolvingTaskAbilities.abilities,
             tools: configuredModel.tools,
             contextWindowTokens: configuredModel.contextWindowTokens,
             providerOverwrite: configuredModel.providerOverwrite
@@ -360,9 +374,9 @@ extension IOSChatBackgroundGenerationCoordinator {
             + ([IOSMessageReactionToolCatalog.declaration].filter { names.contains($0.name) })
             + IOSCurrentTimeToolCatalog.declarations.filter { names.contains($0.name) }
             + PersonalTodoToolCatalog.declarations.filter { names.contains($0.name) }
-            + ([LeaveNoteToolCatalog.declaration].filter { names.contains($0.name) })
+            + ([LeaveNoteToolCatalog.declaration, CloudStorylineTool.declaration].filter { names.contains($0.name) })
             + IOSRelayToolCatalog.declarations.filter { names.contains($0.name) }
-            + ([VoiceCallSession.toolDeclaration, MediaPlaybackTool.declaration].filter { names.contains($0.name) })
+            + ([VoiceCallSession.toolDeclaration, VoiceMessageTool.declaration, MediaPlaybackTool.declaration].filter { names.contains($0.name) })
             + VoiceCallSession.activeCallToolDeclarations.filter { names.contains($0.name) }
             + additionalDeclarations
         let byName = Dictionary(declarations.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })

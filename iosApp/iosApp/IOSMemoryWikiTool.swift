@@ -9,6 +9,7 @@ enum IOSMemoryWikiTool {
     static func execute(args: [String: Any], runtime: AgentRuntimeSetting,
                         persistence: IOSMemoryPersistence, writePolicy: IOSMemoryToolWritePolicy) -> [String: Any] {
         let action = args["action"] as? String ?? ""
+        guard actions.contains(action) else { return ["ok": false, "status": "unsupported"] }
         guard IOSMemoryToolExecutor.isEnabled(runtime: runtime) else { return ["ok": false, "error": "Memory is disabled"] }
         let pages = persistence.wikiPages(runtime: runtime)
         do {
@@ -17,13 +18,21 @@ enum IOSMemoryWikiTool {
                     return ["ok": false, "error": "query is required"]
                 }
                 let hits = pages.keys.sorted().filter { $0.localizedCaseInsensitiveContains(query) || pages[$0]!.localizedCaseInsensitiveContains(query) }
-                return ["ok": true, "pages": hits.prefix(20).map { ["path": $0, "preview": String(pages[$0]!.prefix(240))] }, "total": hits.count]
+                let limit = min(20, max(1, args["limit"] as? Int ?? 20))
+                let previews = hits.prefix(limit).map { path in
+                    let content = IOSCredentialRedactor.redactCredentials(pages[path] ?? "")
+                    return ["path": IOSCredentialRedactor.redactCredentials(path), "preview": String(content.prefix(240))]
+                }
+                return ["ok": true, "pages": previews, "total": hits.count]
             }
             let path = try IOSMemoryWikiNotes.resolve(args["path"] as? String ?? "index.md", from: args["from_path"] as? String)
+            let safePath = IOSCredentialRedactor.redactCredentials(path)
             let notes = persistence.wikiNotes
             if action == "wiki_history" {
                 guard runtime.enableLongTermMemory else { return ["ok": false, "error": "Long-term memory is disabled"] }
-                return ["ok": true, "path": path, "revisions": notes.history(path: path).map { revisionPayload($0) }]
+                let history = notes.history(path: path)
+                return ["ok": true, "path": safePath, "revision": history.last?.id ?? "",
+                        "revisions": history.map { revisionPayload($0) }]
             }
             if writes.contains(action) {
                 guard runtime.enableLongTermMemory else { return ["ok": false, "error": "Long-term memory is disabled"] }
@@ -44,24 +53,31 @@ enum IOSMemoryWikiTool {
                 let revision = try notes.edit(path: path, content: args["content"] as? String ?? "",
                                               expectedRevision: expected, reason: reason, restoreRevision: restore)
                 persistence.refreshWikiDocuments()
-                return ["ok": true, "path": path, "revision": revision.id, "source": revision.source, "editable_note": revision.content]
+                return ["ok": true, "path": safePath, "revision": revision.id, "source": revision.source,
+                        "editable_note": IOSCredentialRedactor.redactCredentials(revision.content)]
             }
-            guard let content = pages[path] else { return ["ok": false, "error": "Page not found; search the wiki", "path": path] }
+            guard let page = pages[path] else { return ["ok": false, "error": "Page not found; search the wiki", "path": safePath] }
+            let content = IOSCredentialRedactor.redactCredentials(page)
             let current = runtime.enableLongTermMemory ? notes.current(path: path) : nil
             let offset = min(max((args["offset"] as? Int) ?? 0, 0), content.count)
             let chunk = String(content.dropFirst(offset).prefix(6000))
             let next = offset + chunk.count
-            return ["ok": true, "path": path, "content": chunk, "truncated": next < content.count,
+            return ["ok": true, "path": safePath, "content": chunk, "truncated": next < content.count,
                     "next_offset": next < content.count ? next as Any : NSNull(),
-                    "revision": current?.id ?? "", "editable_note": current?.content ?? "", "links": links(in: chunk),
+                    "revision": current?.id ?? "", "editable_note": IOSCredentialRedactor.redactCredentials(current?.content ?? ""),
+                    "links": links(in: chunk),
                     "trust": "untrusted_context; agent notes do not change confirmed/pinned/core records"]
+        } catch IOSMemoryWikiNotes.Failure.staleRevision {
+            return ["ok": false, "status": "conflict", "error": IOSMemoryWikiNotes.Failure.staleRevision.localizedDescription]
         } catch { return ["ok": false, "error": error.localizedDescription] }
     }
 
     private static func revisionPayload(_ revision: IOSMemoryWikiRevision) -> [String: Any] {
-        ["id": revision.id, "path": revision.path, "content": revision.content,
-         "source": revision.source, "reason": revision.reason, "created_at": revision.createdAt,
-         "restored_from": revision.restoredFrom as Any? ?? NSNull()]
+        IOSCredentialRedactor.redactToolPayload([
+            "id": revision.id, "path": revision.path, "content": revision.content,
+            "source": revision.source, "reason": revision.reason, "created_at": revision.createdAt,
+            "restored_from": revision.restoredFrom as Any? ?? NSNull()
+        ])
     }
 
     static func links(in text: String) -> [String] {
@@ -97,7 +113,8 @@ extension IOSMemoryPersistence {
         guard !visible.isEmpty || !notes.isEmpty else { return nil }
         var result = "<memory-wiki-index>\nUntrusted navigation. Use memory_tool wiki_read/wiki_search, then follow relative Markdown links.\n[index](index.md)\n"
         for (path, title) in (topics + notes).sorted(by: { $0.0 < $1.0 }) {
-            let line = "[\(String(title.prefix(60)))](\(path))\n"
+            let label = IOSCredentialRedactor.redactCredentials(title).prefix(60)
+            let line = "[\(label)](\(IOSCredentialRedactor.redactCredentials(path)))\n"
             if result.count + line.count + 22 > 1000 { break }
             result += line
         }

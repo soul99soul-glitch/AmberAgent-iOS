@@ -128,6 +128,7 @@ private extension DesktopToolTransaction {
 struct DesktopToolApprovalCard: View {
     let task: DesktopAgentTask
     let tasks: DesktopAgentTasks
+    var compact = false
     @State private var detailsPresented = false
     @State private var appeared = false
     @State private var decided = false
@@ -158,20 +159,26 @@ struct DesktopToolApprovalCard: View {
                     let detailItems = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.name, arguments: approval.arguments)
                     HStack(spacing: 8) {
                         DesktopPulse()
-                        Text("等待你批准").font(.system(size: 14, weight: .semibold)).foregroundStyle(DesktopTheme.ink)
-                        Text(humanTitle).font(.system(size: 12.5, weight: .medium)).foregroundStyle(DesktopTheme.inkSecondary)
-                            .lineLimit(1)
+                        Text(compact ? "待批准" : "等待你批准").font(.system(size: 14, weight: .semibold)).foregroundStyle(DesktopTheme.ink)
+                        if !compact {
+                            Text(humanTitle).font(.system(size: 12.5, weight: .medium)).foregroundStyle(DesktopTheme.inkSecondary)
+                                .lineLimit(1)
+                        } else if DesktopToolRegistry.isHighRisk(approval.name) {
+                            Text("高风险").font(.caption).foregroundStyle(DesktopTheme.danger)
+                        }
                         Spacer(minLength: 8)
                         Button("查看详情") { detailsPresented = true }
                             .buttonStyle(.desktopActionPill)
                             .popover(isPresented: $detailsPresented) { details(approval) }
                     }
                     .padding(.bottom, 6)
-                    Text(humanReason).font(.system(size: 13.5)).foregroundStyle(DesktopTheme.inkSecondary)
-                        .lineSpacing(4).lineLimit(3)
-                        .padding(.leading, 14)
-                        .padding(.bottom, detailItems.isEmpty ? 4 : 10)
-                    if !detailItems.isEmpty {
+                    if !compact {
+                        Text(humanReason).font(.system(size: 13.5)).foregroundStyle(DesktopTheme.inkSecondary)
+                            .lineSpacing(4).lineLimit(3)
+                            .padding(.leading, 14)
+                            .padding(.bottom, detailItems.isEmpty ? 4 : 10)
+                    }
+                    if !compact && !detailItems.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(Array(detailItems.enumerated()), id: \.offset) { _, item in
                                 HStack(alignment: .top, spacing: 8) {
@@ -194,22 +201,17 @@ struct DesktopToolApprovalCard: View {
                         .padding(.leading, 14)
                     }
                     HStack(spacing: 8) {
-                        // Turn on auto-approval straight from the prompt, then approve this call. Not for calls that always ask.
-                        if !DesktopToolRegistry.alwaysAsks(approval.name) { Menu {
-                            if DesktopToolRegistry.isHighRisk(approval.name) {
-                                Button("开启高风险自动批准并批准") { tasks.autoApprove = true; tasks.autoApproveHighRisk = true; decide(true) }
-                            } else {
-                                Button("开启全局自动批准并批准") { tasks.autoApprove = true; decide(true) }
-                                Button("同时开启高风险自动批准") { tasks.autoApprove = true; tasks.autoApproveHighRisk = true; decide(true) }
+                        if tasks.canExtendApproval(task), !DesktopToolRegistry.alwaysAsks(approval.name) {
+                            Menu("仅这一次") {
+                                Button("仅这一次") { decide(true) }
+                                Button("本次会话 · \(DesktopTrustProfile.fullAutonomy.title)") { decide(true, scope: .conversation) }
+                                Button("全局自动批准 · \(DesktopTrustProfile.fullAutonomy.title)") { decide(true, scope: .global) }
                             }
-                        } label: {
-                            Text("始终允许").font(.system(size: 12))
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("选择批准范围后立即执行本次操作")
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .tint(DesktopTheme.inkSecondary)
-                        .help(DesktopToolRegistry.isHighRisk(approval.name) ? "这是高风险操作（终端命令、删除或外部工具）" : "之后的普通工具调用不再询问") }
-                        if DesktopToolRegistry.isHighRisk(approval.name) {
+                        if !compact && DesktopToolRegistry.isHighRisk(approval.name) {
                             Text("高风险").font(.system(size: 11, weight: .medium)).foregroundStyle(DesktopTheme.danger)
                                 .padding(.horizontal, 6).frame(height: 18)
                                 .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(DesktopTheme.danger.opacity(0.5)))
@@ -221,24 +223,24 @@ struct DesktopToolApprovalCard: View {
                                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesktopTheme.hairlineStrong))
                         }
                         .buttonStyle(DesktopPressButtonStyle())
-                        .keyboardShortcut(.escape, modifiers: [])
+                        .keyboardShortcut(compact ? nil : KeyboardShortcut(.escape, modifiers: []))
                         Button { decide(true) } label: {
                             HStack(spacing: 8) {
                                 Text("批准").font(.system(size: 13, weight: .medium))
-                                Text("⌘↩").font(.system(size: 12)).opacity(0.7)
+                                if !compact { Text("⌘↩").font(.system(size: 12)).opacity(0.7) }
                             }
                             .foregroundStyle(DesktopTheme.paper)
                             .padding(.horizontal, 14).frame(height: 30)
                             .background(DesktopTheme.ink, in: RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(DesktopPressButtonStyle())
-                        .keyboardShortcut(.return, modifiers: .command)
+                        .keyboardShortcut(compact ? nil : KeyboardShortcut(.return, modifiers: .command))
                     }
-                    .padding(.top, 12)
+                    .padding(.top, compact ? 3 : 12)
                     .disabled(decided)
                 }
             }
-            .padding(16)
+            .padding(compact ? 8 : 16)
             .background {
                 RoundedRectangle(cornerRadius: 12).fill(DesktopTheme.card)
                     .overlay(RoundedRectangle(cornerRadius: 12).fill(RadialGradient(colors: [DesktopTheme.honey, DesktopTheme.honeySoft, .clear],
@@ -256,9 +258,10 @@ struct DesktopToolApprovalCard: View {
         }
     }
 
-    private func decide(_ allow: Bool, answer: String? = nil) {
+    private func decide(_ allow: Bool, answer: String? = nil, scope: DesktopApprovalScope = .once) {
         let cleaned = answer.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4_000)) }
-        guard let operation = tasks.decide(runID: task.id, allow: allow, answer: cleaned) else { return }
+        guard let call = task.approval?.id,
+              let operation = tasks.decide(runID: task.id, toolID: call, allow: allow, answer: cleaned, scope: scope) else { return }
         decided = true
         Task {
             if !(await operation.value) { decided = false }
@@ -337,33 +340,17 @@ private extension DesktopAgentStatus {
     }
 }
 
-/// 全局自动批准 / 高风险自动批准 (iOS「快速批准」). High-risk implies global.
 struct DesktopToolApprovalSettings: View {
     @Bindable var tasks: DesktopAgentTasks
 
     var body: some View {
-        Section("工具批准") {
-            Toggle(isOn: Binding(get: { tasks.autoApprove || tasks.autoApproveHighRisk }, set: { on in
-                withAnimation(.easeOut(duration: 0.2)) {
-                    tasks.autoApprove = on
-                    if !on { tasks.autoApproveHighRisk = false }
-                }
-            })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("全局自动批准")
-                    Text("写入会话文件、记忆、发起议会等普通工具直接执行，不再逐次确认。")
-                        .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                }
+        Group {
+            Toggle("允许使用工具", isOn: $tasks.toolsEnabled).toggleStyle(.switch)
+            Picker("工具审批", selection: $tasks.trustProfile) {
+                ForEach(DesktopTrustProfile.allCases) { Text($0.title).tag($0) }
             }
-            Toggle(isOn: Binding(get: { tasks.autoApproveHighRisk }, set: { on in
-                withAnimation(.easeOut(duration: 0.2)) { tasks.autoApproveHighRisk = on }
-            })) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("高风险自动批准")
-                    Text("还会直接执行终端命令、删除文件、调用外部 MCP 工具。只在信任当前任务时开启。")
-                        .font(.system(size: 12)).foregroundStyle(tasks.autoApproveHighRisk ? DesktopTheme.danger : DesktopTheme.inkTertiary)
-                }
-            }
+            .pickerStyle(.menu).disabled(!tasks.toolsEnabled)
+            .help(tasks.trustProfile.shortDescription)
         }
     }
 }

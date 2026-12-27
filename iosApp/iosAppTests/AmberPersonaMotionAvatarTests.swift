@@ -7,6 +7,18 @@ import XCTest
 @MainActor
 final class AmberPersonaMotionAvatarTests: XCTestCase {
 
+    func testSpecialistBotAnimatedPortrait() throws {
+        let gif = try makeSyntheticVariableDelayGIF(delaysSeconds: [0.08, 0.16], side: 120)
+        let portrait = try SpecialistBotPortrait(gif)
+        for bytes in [portrait.data, try SpecialistBotPortrait(portrait.data).data] {
+            let source = try XCTUnwrap(AmberAnimatedImageDecoder.imageSource(data: bytes))
+            let meta = try XCTUnwrap(AmberAnimatedImageDecoder.inspectMetadata(source: source))
+            XCTAssertEqual(meta.frameCount, 2)
+            XCTAssertEqual(meta.frameDelaysMs, [80, 160])
+            XCTAssertNotNil(AmberAnimatedImageDecoder.decodeThumbnail(from: source, at: 1, maxPixelSize: 96))
+        }
+    }
+
     /// Synthesizes an in-memory variable-delay GIF so CI/sandbox tests never depend on external files.
     private func makeSyntheticVariableDelayGIF(delaysSeconds: [Double], side: Int = 80) throws -> Data {
         let data = NSMutableData()
@@ -342,5 +354,15 @@ final class AmberPersonaMotionAvatarTests: XCTestCase {
         await cache.clearAll()
         let clearedCount = await cache.cachedSlotCount()
         XCTAssertEqual(clearedCount, 0)
+    }
+}
+
+extension AmberPersonaMotionAvatarTests {
+    func testSpecialistPortraitRejectsExcessFramesAndOversizedInput() throws {
+        let frames = try makeSyntheticVariableDelayGIF(delaysSeconds: Array(repeating: 0.12, count: 201), side: 4)
+        XCTAssertThrowsError(try SpecialistBotPortrait(frames))
+        var oversized = try makeSyntheticVariableDelayGIF(delaysSeconds: [0.12], side: 4)
+        oversized.append(Data(count: 16 * 1024 * 1024))
+        XCTAssertThrowsError(try SpecialistBotPortrait(oversized))
     }
 }

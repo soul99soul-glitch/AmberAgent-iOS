@@ -4,7 +4,7 @@ import SwiftUI
 /// - Zero settings forms or toggles in the main view (only a quiet Settings icon button in the header)
 /// - Full-width editorial Focus Postcard for the top pinned / unread note
 /// - 2-column staggered warm paper sticky-note waterfall below
-/// - Click opens a detail sheet reusing `DesktopMarkdown` with "接着聊", "置顶 / 取消置顶", and "知道了"
+/// - Click opens a detail sheet reusing `DesktopMarkdown` with "接着聊", "置顶 / 取消置顶", and "归档"
 /// - Strictly no Sparkles / star icons anywhere.
 struct DesktopNotesWallView: View {
     @Bindable var workspace: DesktopWorkspace
@@ -13,6 +13,14 @@ struct DesktopNotesWallView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedNoteID: String?
     @State private var noteToContinue: DesktopNotesWallEntry?
+    private struct Selection {
+        let entries: [DesktopNotesWallEntry]
+        let gateway: String?
+        let snapshot: Set<String>
+    }
+    @State private var preparing = false
+    @State private var clearing: Selection?
+    @State private var archiveError: String?
 
     private var projection: DesktopNotesWallProjection {
         workspace.notesWallProjection()
@@ -78,7 +86,26 @@ struct DesktopNotesWallView: View {
         .task(id: workspace.cloudSelf?.dialogueSession.map(ObjectIdentifier.init)) {
             await workspace.cloudSelf?.refreshProactiveSummary()
             await workspace.cloudSelf?.dialogueSession?.refreshProactiveCards()
+            await workspace.cloudSelf?.syncNoteArchives()
         }
+        .confirmationDialog("归档当前全部便签？", isPresented: Binding(
+            get: { clearing != nil }, set: { if !$0 { clearing = nil } }
+        ), titleVisibility: .visible, presenting: clearing) { selection in
+            Button("全部归档") {
+                guard workspace.cloudSelf?.connection?.gatewayId == selection.gateway else {
+                    archiveError = "云端连接已切换，请重新清空。"
+                    return
+                }
+                do { try archive(selection.entries, snapshot: selection.snapshot) }
+                catch { archiveError = error.localizedDescription }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("云端便签会同步归档，不影响定时任务和正在关注的事项。")
+        }
+        .alert("未能归档便签", isPresented: Binding(
+            get: { archiveError != nil }, set: { if !$0 { archiveError = nil } }
+        )) { Button("好", role: .cancel) {} } message: { Text(archiveError ?? "") }
         .sheet(isPresented: Binding(
             get: { selectedNoteID != nil && projection.findById(selectedNoteID) != nil },
             set: { if !$0 { selectedNoteID = nil } }
@@ -100,7 +127,7 @@ struct DesktopNotesWallView: View {
                     },
                     onTogglePin: { try togglePin(entry) },
                     onArchive: {
-                        try archiveEntry(entry)
+                        try archive([entry])
                         selectedNoteID = nil
                     },
                     onDismiss: {
@@ -109,6 +136,7 @@ struct DesktopNotesWallView: View {
                 )
             }
         }
+        .environment(workspace.specialistBots)
     }
 
     private var header: some View {
@@ -122,6 +150,32 @@ struct DesktopNotesWallView: View {
                     .foregroundStyle(DesktopTheme.inkTertiary)
             }
             Spacer()
+            if let cloud = workspace.cloudSelf, cloud.archiveSyncFailed {
+                Button("重试同步归档") { Task { await cloud.syncNoteArchives() } }
+                    .buttonStyle(.borderless)
+            }
+            if !projection.isEmpty {
+                Button("清空便签", systemImage: "archivebox") {
+                    preparing = true
+                    let entries = projection.entries
+                    let cloud = workspace.cloudSelf
+                    let gateway = cloud?.connection?.gatewayId
+                    Task {
+                        defer { preparing = false }
+                        do {
+                            var snapshot = Set<String>()
+                            if gateway != nil {
+                                guard let client = cloud?.client else { throw DesktopCloudError.invalidResponse }
+                                snapshot = try await client.noteArchiveSnapshot()
+                                guard cloud?.client === client else { throw DesktopCloudError.invalidResponse }
+                            }
+                            clearing = Selection(entries: entries, gateway: gateway, snapshot: snapshot)
+                        } catch { archiveError = "未能确认云端便签范围，请连接后重试。" }
+                    }
+                }
+                    .disabled(preparing)
+                    .buttonStyle(.borderless)
+            }
             SettingsLink {
                 Image(systemName: "gearshape")
                     .font(.system(size: 13.5, weight: .medium))
@@ -187,17 +241,20 @@ struct DesktopNotesWallView: View {
 
     private func togglePin(_ entry: DesktopNotesWallEntry) throws {
         if entry.isCloudCard {
-            _ = try workspace.agentNotes.toggleCloudCardPinned(signalId: entry.rawId)
+            _ = try workspace.agentNotes.toggleCloudCardPinned(signalId: entry.rawId, cloudPinned: entry.cloudCard?.pinned == true)
         } else {
             _ = try workspace.agentNotes.togglePinned(id: entry.rawId)
         }
     }
 
-    private func archiveEntry(_ entry: DesktopNotesWallEntry) throws {
-        if entry.isCloudCard {
-            _ = try workspace.agentNotes.archiveCloudCard(signalId: entry.rawId)
-        } else {
-            _ = try workspace.agentNotes.archive(id: entry.rawId)
+    private func archive(_ entries: [DesktopNotesWallEntry], snapshot: Set<String> = []) throws {
+        let cloud = workspace.cloudSelf
+        if let cloud, let gateway = cloud.connection?.gatewayId {
+            try workspace.agentNotes.migrateDismissals(gateway: gateway, cards: cloud.proactiveCards)
+        }
+        try workspace.agentNotes.archiveEntries(entries, gateway: cloud?.connection?.gatewayId, snapshot: snapshot)
+        if !snapshot.isEmpty || entries.contains(where: \.isCloudCard) {
+            Task { await cloud?.syncNoteArchives() }
         }
     }
 
@@ -245,7 +302,7 @@ private struct FocusPostcardView: View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    NoteAuthorAvatarView(isMainPersona: entry.isMainPersona, emoji: entry.authorAvatarEmoji, size: 32)
+                    NoteAuthorAvatarView(entry: entry, size: 32)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(entry.authorName)
                             .font(.system(size: 13, weight: .semibold))
@@ -337,7 +394,7 @@ private struct StickyGridCardView: View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    NoteAuthorAvatarView(isMainPersona: entry.isMainPersona, emoji: entry.authorAvatarEmoji, size: 22)
+                    NoteAuthorAvatarView(entry: entry, size: 22)
                     Text(entry.authorName)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(DesktopTheme.inkTertiary)
@@ -411,7 +468,7 @@ private struct DesktopNoteDetailSheet: View {
 
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
-                NoteAuthorAvatarView(isMainPersona: entry.isMainPersona, emoji: entry.authorAvatarEmoji, size: 36)
+                NoteAuthorAvatarView(entry: entry, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.authorName)
                         .font(.system(size: 14, weight: .semibold))
@@ -491,7 +548,7 @@ private struct DesktopNoteDetailSheet: View {
 
                 Spacer()
 
-                Button("知道了") { save(onArchive) }
+                Button("归档") { save(onArchive) }
                     .buttonStyle(.desktopActionPill)
             }
         }
@@ -516,24 +573,18 @@ private struct DesktopNoteDetailSheet: View {
 }
 
 private struct NoteAuthorAvatarView: View {
-    let isMainPersona: Bool
-    let emoji: String?
+    @Environment(DesktopSpecialistBotStore.self) private var bots
+    let entry: DesktopNotesWallEntry
     let size: CGFloat
 
     var body: some View {
-        if isMainPersona {
+        if entry.isMainPersona {
             DesktopAmberEmblem(size: size)
+        } else if let bot = bots.find(id: entry.authorBotId) {
+            DesktopBotAvatar(bot: bot, size: size)
         } else {
-            ZStack {
-                Circle()
-                    .fill(DesktopTheme.honeySoft)
-                    .frame(width: size, height: size)
-                Circle()
-                    .strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.75)
-                    .frame(width: size, height: size)
-                Text(emoji?.isEmpty == false ? emoji! : DesktopSpecialistBotStore.defaultAvatarEmoji)
-                    .font(.system(size: size * 0.54))
-            }
+            DesktopBotAvatar(emoji: entry.authorAvatarEmoji ?? DesktopSpecialistBotStore.defaultAvatarEmoji,
+                             asset: nil, size: size)
         }
     }
 }

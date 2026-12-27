@@ -13,7 +13,12 @@ extension ChatView {
         let isLocalTimelineActive = !context.isCloudHostActive
 
         // L1-1: Approval
-        let pendingCrossDevice = store.allPendingCrossDeviceApprovals.first { !dismissed.contains("approval:\($0.id)") }
+        let tasks = isLocalTimelineActive
+            ? store.tasksForDock(conversationId: viewModel.currentConversationId?.toHexDashString()) : []
+        let deviceTask = tasks.first { $0.id == signalsController.selectedDeviceTaskID } ?? tasks.first
+        let pendingCrossDevice = store.allPendingCrossDeviceApprovals.first { item in
+            !dismissed.contains("approval:\(item.id)") && deviceTask?.matches(item) != true
+        }
         let offscreenAskUserID = (isLocalTimelineActive && signalsController.isViewportScrolledOffBottom)
             ? viewModel.pendingAskUser?.id
             : nil
@@ -68,6 +73,7 @@ extension ChatView {
             : nil
 
         return ChatTopBarDockSignals(
+            deviceTask: deviceTask,
             pendingCrossDeviceApproval: pendingCrossDevice,
             offscreenAskUserID: offscreenAskUserID,
             awaitingUserNotice: awaitingNotice,

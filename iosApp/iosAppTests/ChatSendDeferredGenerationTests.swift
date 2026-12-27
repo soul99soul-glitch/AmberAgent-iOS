@@ -158,6 +158,53 @@ final class ChatSendDeferredGenerationTests: XCTestCase {
         return (viewModel, store, directory)
     }
 
+    func testVoiceModelRoutingIsScopedToCallAndRingIncludingDeferredStarts() async throws {
+        for source in ["call", "ring", "background", "typed", "typedInCall"] {
+            let isTyped = source.hasPrefix("typed")
+            let provider = RecordingTextProvider()
+            provider.holdUntilReleased()
+            let (chat, store, directory) = try await makeReadyViewModel(provider: provider)
+            defer {
+                chat.cancelGeneration()
+                provider.release()
+                withExtendedLifetime(store) {}
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let settings = chat.sharedSettings
+            let original = try XCTUnwrap(chat.currentModel)
+            let voice = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+                name: "Voice", apiKey: "test", baseUrl: "https://example.invalid/v1",
+                modelName: "Voice", modelId: "gpt-5.4"
+            ))
+            let model = try XCTUnwrap(voice.models.first)
+            settings.defaults.set("high", forKey: TaskModelSlot.voice.key)
+            settings.defaults.set(model.id.description(), forKey: TaskModelSlot.voiceModelKey)
+            switch source {
+            case "call":
+                XCTAssertNotNil(chat.sendVoiceCallMessage("hello", voiceCallId: "call"))
+            case "typedInCall":
+                let sent = chat.appendUserMessage(text: "hello", images: [], consumesComposer: false)
+                XCTAssertNotNil(chat.sendVoiceCallMessage("hello", voiceCallId: "call", visibleMessageID: sent.messageId))
+            case "background":
+                let id = try XCTUnwrap(chat.currentConversationId)
+                let sent = await chat.sendRingMessage("hello", to: id)
+                XCTAssertTrue(sent)
+            case "ring":
+                chat.inputText = "hello"
+                XCTAssertTrue(chat.sendMessage(startsGenerationAfterInsertion: true, fromRing: true))
+                chat.startDeferredGenerationNow()
+            default:
+                chat.inputText = "hello"
+                RingReadout.shared.withVoiceReply { XCTAssertTrue(chat.sendMessage()) }
+            }
+            let slot = try XCTUnwrap(chat.currentRun.orderedSlots.last, source)
+            XCTAssertEqual(slot.params.model.id, isTyped ? original.id : model.id, source)
+            XCTAssertEqual(slot.providerSetting.id == voice.id, !isTyped, source)
+            if !isTyped { XCTAssertEqual(slot.params.reasoningLevel, .high, source) }
+            XCTAssertEqual(chat.currentModel?.id, original.id)
+        }
+    }
+
     // MARK: - 1) Composer send: immediate append, deferred single start
 
     func testComposerSendAppendsImmediatelyButDefersGenerationStartUntilEntranceSettles() async throws {

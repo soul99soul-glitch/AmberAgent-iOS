@@ -294,6 +294,25 @@ final class IOSVoiceTTSTests: XCTestCase {
         XCTAssertTrue(finished)
     }
 
+    func testManagedCloudSpeechResumesPrefetchAfterSessionActivation() async throws {
+        let backend = MockStreamingAudioBackend()
+        let player = IOSTTSPlayer(cloudSynthesizer: MockCloudTTSSynthesizer(), playbackBackend: backend)
+        defer { player.stop() }
+        let profile = TtsEngineProfile(id: "cloud", name: "Cloud", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "tts", voiceId: "coral", speed: 1, instructions: "", streaming: true)
+        var finished = false
+        player.speak(text: "完整播报测试。", profile: profile, apiKey: "test-only", baseUrl: profile.baseUrl,
+                     onFinishedAll: { finished = true })
+        XCTAssertTrue(backend.playedPayloads.isEmpty)
+        for _ in 0..<150 where backend.playedPayloads.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(backend.playedPayloads.count, 1)
+        XCTAssertFalse(finished)
+        backend.finishCurrentChunk()
+        XCTAssertTrue(finished)
+        XCTAssertFalse(player.isSpeaking)
+    }
+
     func testCloudTTSPrefetchOrderingAndInterruptFadeOut() async {
         let synthesizer = MockCloudTTSSynthesizer(delayNanoseconds: 5_000_000)
         let backend = MockStreamingAudioBackend()

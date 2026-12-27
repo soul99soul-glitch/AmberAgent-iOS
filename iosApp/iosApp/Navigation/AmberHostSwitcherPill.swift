@@ -450,6 +450,8 @@ struct AmberCloudTaskProgressRowView: View {
     var onSupplement: (() -> Void)? = nil
     var onStop: (() -> Void)? = nil
     var animationTimeOverride: TimeInterval? = nil
+    var waitingAfterAck = false
+    @State private var continuationTitle: String?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -491,7 +493,7 @@ struct AmberCloudTaskProgressRowView: View {
             )
 
             ChatStatusHeadlineSlot(
-                headline: headline,
+                headline: waitingAfterAck ? (continuationTitle ?? headline) : headline,
                 isLive: isLive,
                 foregroundColor: lineColor,
                 shimmerAccentColor: dotColor,
@@ -536,6 +538,15 @@ struct AmberCloudTaskProgressRowView: View {
         .padding(.horizontal, 4)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("chat.cloudMainDialogue.statusLine")
+        .task(id: waitingAfterAck) {
+            guard waitingAfterAck else { return }
+            let start = ProcessInfo.processInfo.systemUptime
+            while !Task.isCancelled {
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                continuationTitle = InlineReplyStatus.writing(elapsed: elapsed, thinking: true)
+                try? await Task.sleep(for: .seconds(IOS_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS))
+            }
+        }
     }
 }
 
@@ -964,7 +975,8 @@ struct AmberInlineCloudMainDialogueView: View {
                         },
                         onStop: item.workItemId.map { workItemId in
                             { Task { _ = await store.stopCloudWorkItem(workItemId: workItemId) } }
-                        }
+                        },
+                        waitingAfterAck: item.workItemId == nil && store.cloudDialogueVisibleEvents.last?.isUpfrontAcknowledgement == true
                     )
                     if item.needsOutcomeUnknownAction, let workItemId = item.workItemId {
                         ViewThatFits(in: .horizontal) {
@@ -1459,7 +1471,8 @@ struct MacGatewayCloudDialogueSheet: View {
                 }
 
                 if store.isAwaitingCloudMainReply && store.liveCloudDialogueProgressItems.isEmpty {
-                    AmberCloudTaskProgressRowView(headline: store.cloudPersonaStatus.phrase ?? macGatewayL("正在思考"), isLive: true)
+                    AmberCloudTaskProgressRowView(headline: store.cloudPersonaStatus.phrase ?? macGatewayL("正在思考"), isLive: true,
+                                                  waitingAfterAck: store.cloudDialogueVisibleEvents.last?.isUpfrontAcknowledgement == true)
                         .padding(.horizontal, 16)
                 }
                 List {

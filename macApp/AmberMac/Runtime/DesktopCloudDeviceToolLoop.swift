@@ -33,6 +33,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     private(set) var lastPollAt: Date?
     private(set) var sseConnected = false
 
+    @ObservationIgnored weak var reportingBridge: DesktopCloudMacBridge?
     let executor: DesktopDeviceToolExecutor
     @ObservationIgnored private var transport: (any DesktopCloudDeviceToolTransport)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
@@ -223,6 +224,10 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         let wasPaused = executor.consentStore.state.mailPausedReason
         let payload: DesktopDeviceCallResultPayload
         let startedAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        let reportsProgress = item.tool == "mac_run_task" || item.tool == "block_run"
+        if reportsProgress {
+            reportingBridge?.start(.call(item.callId), origin: item.originConversationId, workItemId: item.workItemId)
+        }
         if backgroundBusy {
             payload = .init(status: "error", result: .object(["reason": .string("device_busy")]), durationMs: 0)
         } else {
@@ -256,6 +261,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         }
         if item.tool == "mac_run_task", payload.status == "accepted",
            let workItemId = payload.result.objectValue?["workItemId"]?.stringValue, !workItemId.isEmpty {
+            reportingBridge?.bindWorkItem(workItemId, callId: item.callId)
             let acceptance = Task { await submit() }
             pendingMacRunTasks[workItemId] = PendingMacRunTask(
                 callId: item.callId, workItemId: workItemId,
@@ -264,6 +270,10 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
             )
             await acceptance.value
         } else {
+            if reportsProgress {
+                let cancelled = payload.result.objectValue?["code"] == .string("call_cancelled")
+                reportingBridge?.finish(.call(item.callId), phase: cancelled ? "cancelled" : payload.status == "ok" ? "completed" : "failed")
+            }
             await submit()
         }
         if generation == self.generation, wasPaused != executor.consentStore.state.mailPausedReason {
@@ -278,6 +288,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     func completeMacRunTask(
         workItemId: String,
         succeeded: Bool,
+        cancelled: Bool = false,
         summary: String,
         detailText: String? = nil,
         artifacts: [DesktopMacTaskOutputArtifact] = []
@@ -286,6 +297,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
               let transport else {
             return false
         }
+        reportingBridge?.finish(.call(pending.callId), phase: cancelled ? "cancelled" : succeeded ? "completed" : "failed")
         let gen = generation
         let elapsedMs = max(0, Int64(Date().timeIntervalSince1970 * 1_000) - pending.startedAtMs)
         await pending.acceptance.value

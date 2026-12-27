@@ -60,6 +60,7 @@ import Foundation
             plugins: plugins,
             intelligentUIStateStore: IOSIntelligentUIStateStore(fileURL: directory.appendingPathComponent("intelligent-ui-state.json")),
             intelligentUIReceiptsFileURL: directory.appendingPathComponent("intelligent-ui-receipts.json"))
+        provider.controlWorkspace = self
         statusProvider = text
         let scheduler = DesktopScheduler(store: DesktopScheduleStore(directory: directory.appendingPathComponent("schedules", isDirectory: true)),
             runner: { [weak self] task, slot in
@@ -91,12 +92,6 @@ import Foundation
         tasks.onUnattendedApproval = { [weak self] conversationID, approval in
             reporter.approval(conversationID: conversationID, approval)
             self?.handleDialogueApprovalUpdate(conversationID: conversationID, approval: approval)
-            self?.cloudSelf?.macCloudBridge?.handleUnattendedApprovalChange(conversationID: conversationID, approval: approval)
-        }
-        tasks.onUnattendedApprovalDecision = { [weak self] runID, toolCallId, allow, answer in
-            self?.cloudSelf?.macCloudBridge?.handleUnattendedApprovalDecision(
-                runID: runID, toolCallId: toolCallId, allow: allow, answer: answer
-            )
         }
         let dialogueCoordinator = DesktopMacDialogueCoordinator(
             fileURL: directory.appendingPathComponent("mac-dialogue-state.json"),
@@ -128,6 +123,10 @@ import Foundation
             cloudSelf.chatSync.schedule(cloudSelf)
         }
         cloudSelf?.boundPersonalTodoStore = personalTodos
+        cloudSelf?.boundAgentNotes = agentNotes
+        if !isTestHost, let cloudSelf {
+            Task { [weak cloudSelf] in await cloudSelf?.syncNoteArchives() }
+        }
         cloudSelf?.notifications = notifications
         cloudSelf?.localDialogueCoordinator = dialogueCoordinator
         if let cloudStore = cloudSelf {
@@ -194,6 +193,8 @@ import Foundation
                 deviceIdProvider: { [weak cloudStore] in cloudStore?.connection?.deviceId }
             )
             cloudStore.macCloudBridge = bridge
+            tasks.reportingBridge = bridge
+            cloudStore.deviceToolLoop?.reportingBridge = bridge
             cloudStore.deviceToolLoop?.executor.scheduleControlHandler = { [weak bridge] args in
                 guard let bridge else { return (false, ["reason": "bridge_unavailable"]) }
                 return await bridge.executeScheduleControl(args: args)
@@ -241,7 +242,7 @@ import Foundation
             Task { @MainActor [weak self] in
                 _ = await self?.cloudSelf?.deviceToolLoop?.completeMacRunTask(
                     workItemId: workItemId,
-                    succeeded: outcome == "completed",
+                    succeeded: outcome == "completed", cancelled: outcome == "cancelled",
                     summary: text,
                     detailText: text,
                     artifacts: artifacts
@@ -257,6 +258,7 @@ import Foundation
                     try? await Task.sleep(for: .seconds(20 * DesktopThermalPowerPolicy.shared.backgroundMultiplier))
                     guard !Task.isCancelled, let self else { return }
                     self.writeBoardTitles()
+                    await self.cloudSelf?.macCloudBridge?.reconcile()
                     if let cloud = self.cloudSelf, cloud.connection != nil {
                         // §2.2: When SSE is live, skip redundant 20s full polling; keep external-sessions sync light.
                         if cloud.sseState != .connected {

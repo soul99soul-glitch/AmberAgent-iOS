@@ -13,6 +13,10 @@ import app.amber.cloud.orchestration.DialogueReactionResult
 import app.amber.cloud.orchestration.DialogueReplyRefInput
 import app.amber.cloud.proactive.readBoundedBody
 import app.amber.cloud.runtime.CloudAgentKernel
+import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
+import app.amber.cloud.orchestration.DialogueEvent
+import app.amber.cloud.orchestration.DialogueEventStore.NoteView
+import app.amber.cloud.orchestration.isPublicNote
 import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.request.*
@@ -22,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -180,13 +185,56 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                 ).copy(soulRevision = kernel.soulStore.currentRevision())
                 val pageObject = json.encodeToJsonElement(app.amber.cloud.orchestration.DialoguePage.serializer(), page).jsonObject
                 val dismissedIds = kernel.orchestrationStore.dialogue.listDismissedProactiveSignalIds()
+                // Restoring exposes the old event on the notes projection only. It neither advances
+                // the dialogue cursor nor appends a second event or push notification.
+                val notes = if (conversationId == PRIMARY_CONVERSATION_ID.toString() && !call.isLegacyClient()) {
+                    kernel.noteProjection()
+                } else emptyMap()
                 val payload = JsonObject(
-                    pageObject +
+                    pageObject + notes +
                         ("memoryRev" to JsonPrimitive(kernel.memoryStore.currentMemoryRev())) +
                         ("dismissedProactiveSignalIds" to JsonArray(dismissedIds.map(::JsonPrimitive)))
                 )
                 call.respondText(json.encodeToString(JsonObject.serializer(), payload), ContentType.Application.Json)
             }catch(_:IllegalArgumentException){call.error(400,"invalid_cursor")}
+        }
+    }
+}
+
+private fun CloudAgentKernel.noteProjection(): Map<String, JsonElement> {
+    val store = orchestrationStore.dialogue
+    val views = store.noteViews()
+    // Recent edits must not evict the existing restoration window.
+    val recent = (views.keys.take(100) + views.filterValues { it.restored }.keys.take(100)).distinct()
+    if (recent.isEmpty()) return emptyMap()
+    val visible = mutableMapOf<String, JsonObject>()
+    val silent by lazy { publicSilentPool().map { it.signalId }.toSet() }
+    val ids = mutableListOf<JsonPrimitive>()
+    val restored = mutableListOf<JsonElement>()
+    for (id in recent - store.dismissedSignalsIn(recent)) {
+        val view = views.getValue(id)
+        val event = store.findEvent("proactive:$id")
+        if (event == null) {
+            if (id !in silent) continue
+        } else if (!event.isPublicNote() || event.proactive?.signalId != id) continue
+        visible[id] = gatewayJson.encodeToJsonElement(NoteView.serializer(), view).jsonObject
+        if (view.restored && event != null) {
+            val meta = requireNotNull(event.proactive)
+            val safe = DialogueEvent(
+                id = event.id, kind = event.kind, role = event.role, text = view.body ?: event.text,
+                seq = event.seq, topicId = event.topicId, conversationId = event.conversationId,
+                originLedgerId = event.originLedgerId, ledgerId = event.ledgerId,
+                proactive = meta.copy(title = view.title ?: meta.title, checkPrompt = null), createdAtMs = event.createdAtMs,
+            )
+            restored += gatewayJson.encodeToJsonElement(DialogueEvent.serializer(), safe)
+        }
+        if (view.restored) ids += JsonPrimitive(id)
+    }
+    return buildMap {
+        put("noteViews", JsonObject(visible))
+        if (ids.isNotEmpty()) {
+            put("restoredProactiveSignalIds", JsonArray(ids))
+            put("restoredProactiveEvents", JsonArray(restored))
         }
     }
 }

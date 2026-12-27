@@ -132,7 +132,52 @@ public enum AmberControl {
         }
     }
 
+    /// Constructed by the daemon only after authenticating the paired device.
+    public struct ApprovalProof: Codable, Sendable, Equatable {
+        public let platform: DevicePlatform
+        public let nativeApp: Bool
+        public let foreground: Bool
+        public let biometric: Bool
+
+        public init(platform: DevicePlatform, headers: [String: String]) {
+            self.platform = platform
+            nativeApp = headers["x-amber-surface"] == "app"
+            foreground = headers["x-amber-trusted-foreground"] == "true"
+            biometric = headers["x-amber-biometric-verified"] == "true"
+        }
+    }
+
+    public struct ExternalAgent: Codable, Sendable, Equatable {
+        public enum Intent: String, Codable, Sendable { case ask, notify, ack }
+        public var sender: String?
+        public var sender_id: String?
+        public var sender_name: String?
+        public var intent: Intent?
+        public var expect_reply: Bool?
+        public var reply_mode: String?
+        public var trace_id: String?
+        public var hop: Int?
+        public var max_hops: Int?
+
+        public init(sender: String? = nil, sender_id: String? = nil, sender_name: String? = nil,
+                    intent: Intent? = nil, expect_reply: Bool? = nil, reply_mode: String? = nil,
+                    trace_id: String? = nil, hop: Int? = nil, max_hops: Int? = nil) {
+            self.sender = sender
+            self.sender_id = sender_id
+            self.sender_name = sender_name
+            self.intent = intent
+            self.expect_reply = expect_reply
+            self.reply_mode = reply_mode
+            self.trace_id = trace_id
+            self.hop = hop
+            self.max_hops = max_hops
+        }
+    }
+
     public struct Request: Codable, Sendable, Equatable {
+        /// Always replaced by the receiving socket before dispatch.
+        public var localPeerID: String?
+        public var approvalProof: ApprovalProof?
         public var action: Action
         /// `decide`: the gateway session (`amber:<run id>`) and the exact pending call.
         public var sessionKey: String?
@@ -165,7 +210,8 @@ public enum AmberControl {
                     deviceName: String? = nil, deviceId: String? = nil, soulPut: SoulPutRequest? = nil,
                     dialogueVersion: String? = nil, dialogueFeatures: String? = nil, workItemId: String? = nil, requestId: String? = nil,
                     rawBody: String? = nil, after: Int64? = nil, limit: Int? = nil, attachmentFingerprint: String? = nil,
-                    approvalId: String? = nil) {
+                    approvalId: String? = nil, approvalProof: ApprovalProof? = nil) {
+            self.approvalProof = approvalProof
             self.action = action; self.sessionKey = sessionKey; self.toolCallId = toolCallId; self.allow = allow
             self.scheduleId = scheduleId; self.enabled = enabled; self.draft = draft
             self.deviceName = deviceName; self.deviceId = deviceId; self.soulPut = soulPut
@@ -303,6 +349,7 @@ public enum AmberControl {
         /// HTTP status the daemon returns to the phone.
         public var status: Int
         public var error: String?
+        public var code: String?
         public var runtimeStatus: RuntimeStatus?
         public var schedules: [ScheduleSummary]?
         public var schedule: ScheduleSummary?

@@ -175,6 +175,7 @@ struct ComposerInputTextView: UIViewRepresentable {
     }
 
     private let draftChannel: DraftChannel
+    private var attachLongText: (@MainActor (String) -> Bool)?
     @Binding var height: CGFloat
     var isFocused: Binding<Bool>
     var isEnabled: Bool
@@ -209,8 +210,10 @@ struct ComposerInputTextView: UIViewRepresentable {
         isEnabled: Bool,
         sendOnEnter: Bool,
         controller: ComposerInputController,
+        attachLongText: (@MainActor (String) -> Bool)? = nil,
         onSubmit: @escaping () -> Void
     ) {
+        self.attachLongText = attachLongText
         self.draftChannel = .external(token: externalDraftToken, read: readDraft, write: writeDraft)
         self._height = height
         self.isFocused = isFocused
@@ -408,6 +411,11 @@ struct ComposerInputTextView: UIViewRepresentable {
             shouldChangeTextIn range: NSRange,
             replacementText replacement: String
         ) -> Bool {
+            if textView.markedTextRange == nil, parent.isEnabled,
+               replacement.utf8.count > IOSChatRenderPreferences.textThresholds.lowerBound,
+               parent.attachLongText?(replacement) == true {
+                return false
+            }
             guard replacement == "\n", parent.sendOnEnter else { return true }
             if textView.markedTextRange != nil {
                 return true

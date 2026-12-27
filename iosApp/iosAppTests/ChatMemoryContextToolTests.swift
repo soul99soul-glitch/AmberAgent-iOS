@@ -31,7 +31,7 @@ final class ChatMemoryContextToolTests: ChatViewModelContextTestCase {
         let row = try XCTUnwrap(IosMemoryFactory.shared.snapshotRecords().last)
         XCTAssertEqual(row.assistantId, "bot:\(bot.id)")
         for (id, source) in [(globalID, bot.conversationId as String?), (row.id, nil), (row.id, other.conversationId)] {
-            for action in ["read", "edit", "delete"] {
+            for action in ["read", "edit", "delete", "archive", "unarchive", "pin", "unpin"] {
                 let input = #"{"action":"\#(action)","id":\#(id),"content":"禁止越权"}"#
                 XCTAssertEqual(try tool(input, source)["ok"] as? Bool, false)
                 XCTAssertNil(IOSMemoryToolExecutor.approvalPreview(input: input, conversationId: source, bots: bots))
@@ -277,7 +277,14 @@ final class ChatMemoryContextToolTests: ChatViewModelContextTestCase {
         )
         let deletePayload = try jsonObject(deleteOutput)
         XCTAssertEqual(deletePayload["ok"] as? Bool, true)
-        XCTAssertFalse(IosMemoryFactory.shared.getAllRecords().contains { Int($0.id) == id })
+        XCTAssertEqual(deletePayload["effect"] as? String, "archive")
+        XCTAssertEqual(deletePayload["permanent"] as? Bool, false)
+        let archived = try XCTUnwrap(IosMemoryFactory.shared.getAllRecords().first { Int($0.id) == id })
+        XCTAssertTrue(archived.archived)
+        XCTAssertEqual(archived.content, editedText)
+        let visible = ChatMemoryContextBuilder.recordsForPrompt(
+            records: IosMemoryFactory.shared.getAllRecords(), runtime: sharedSettings.agentRuntime)
+        XCTAssertFalse(ChatMemoryContextBuilder.hardEligible(visible).contains { Int($0.id) == id })
     }
 
     func testMemoryToolRejectsDisabledScope() throws {

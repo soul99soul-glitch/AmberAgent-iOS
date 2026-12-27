@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @preconcurrency import Shared
 @testable import iosApp
@@ -1848,9 +1850,11 @@ final class CrossDevicePhase2Tests: XCTestCase {
             var activePrompts = 0
             var maxConcurrentPrompts = 0
             var totalPrompts = 0
+            var reasons: [String] = []
             var onFirstPromptStarted: (() -> Void)?
 
             func verifyForegroundApproval(reason: String) async -> Bool {
+                reasons.append(reason)
                 activePrompts += 1
                 totalPrompts += 1
                 maxConcurrentPrompts = max(maxConcurrentPrompts, activePrompts)
@@ -1907,6 +1911,10 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertNil(resultB.errorMessage)
         XCTAssertEqual(faceID.maxConcurrentPrompts, 1, "Biometric prompts must never overlap concurrently")
         XCTAssertEqual(faceID.totalPrompts, 2)
+        for (reason, item) in zip(faceID.reasons, [itemA, itemB]) {
+            XCTAssertTrue(reason.contains("oppo-1"))
+            XCTAssertTrue(reason.contains(item.detail))
+        }
         XCTAssertEqual(Set(recorder.resolvedIds), ["apr-card-a", "apr-card-b"])
         XCTAssertEqual(recorder.headersById["apr-card-a"]?["X-Amber-Biometric-Verified"], "true")
         XCTAssertEqual(recorder.headersById["apr-card-b"]?["X-Amber-Biometric-Verified"], "true")
@@ -2225,5 +2233,348 @@ final class CrossDevicePhase2Tests: XCTestCase {
         } else {
             XCTFail("Expected pre-decoded proactive whisper action")
         }
+    }
+}
+
+extension CrossDevicePhase2Tests {
+    private func progressStore(
+        _ defaults: UserDefaults, client: MacGatewayClient
+    ) -> MacGatewayStore {
+        let store = makeStore(defaults: defaults)
+        store.configureForTesting(
+            connection: .init(gatewayId: "cloud", name: "Cloud", addrs: ["127.0.0.1"],
+                              port: 443, fingerprint: "fp", deviceId: "phone"),
+            client: client
+        )
+        return store
+    }
+
+    func testDeviceTaskReadoutUsesReadableReplyFields() {
+        let fields = ["detailText", "reply", "answer", "text", "output", "summary", "message"]
+        var result = Dictionary(uniqueKeysWithValues: fields.map { ($0, CrossDeviceJSONValue.string(" \($0) \n")) })
+        for (index, key) in fields.enumerated() {
+            XCTAssertEqual(MacGatewayStore.readableCrossDeviceAnswer(.object(result)), key)
+            result[key] = .string(index.isMultiple(of: 2) ? " \n" : " {\"value\":1} ")
+        }
+        XCTAssertNil(MacGatewayStore.readableCrossDeviceAnswer(.object(result)))
+        XCTAssertNil(MacGatewayStore.readableCrossDeviceAnswer(.string(" [1,2] ")))
+        XCTAssertEqual(MacGatewayStore.readableCrossDeviceAnswer(.string(" 已完成 ")), "已完成")
+    }
+
+    func testDeviceTaskWaitingForInputBeatsPassiveProgress() {
+        var task = IOSCrossDeviceTask(id: "c", conversationId: "conv", targetDeviceId: "mac",
+                                     snapshot: .init(phase: .queued, revision: -1), clockOffsetMs: 0)
+        var signals = ChatTopBarDockSignals(deviceTask: task, offscreenAskUserID: "question",
+            awaitingUserNotice: .init(conversationId: "other", title: "确认", kind: .awaitingUser,
+                                      preview: nil, occurredAt: Date()))
+        XCTAssertEqual(ChatTopBarDockState.resolve(signals: signals).dismissID, "approval:ask_user:question")
+        signals.offscreenAskUserID = nil
+        XCTAssertEqual(ChatTopBarDockState.resolve(signals: signals).dismissID, "approval:notice:other")
+        task.snapshot.phase = .waitingApproval
+        signals.deviceTask = task
+        XCTAssertEqual(ChatTopBarDockState.resolve(signals: signals).dismissID, task.signalID)
+    }
+
+    func testDeviceTaskRefreshExpiresOnlyAbandonedLocalPlaceholders() async throws {
+        let suite = "test.orphan.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = progressStore(defaults, client: makeStubClient { _ in
+            (200, Data(#"{"items":[],"serverTimeMs":10000}"#.utf8))
+        })
+        let old = Date().addingTimeInterval(-3_601)
+        for id in ["orphan", "server"] {
+            XCTAssertTrue(store.applyTaskProgress(.init(callId: id, conversationId: "origin", targetDeviceId: "mac",
+                phase: .queued, revision: id == "orphan" ? -1 : 0), now: old))
+        }
+        store.registerOutgoingTask(callId: "orphan", conversationId: "origin", target: "mac", name: "Mac")
+        store.registerOutgoingTask(callId: "new", conversationId: "origin", target: "mac", name: "Mac")
+        await store.refreshActiveCrossDeviceTasks()
+        XCTAssertNil(store.crossDeviceTasks["orphan"])
+        XCTAssertEqual(store.tasksForDock(conversationId: "origin").map(\.id), ["new", "server"])
+    }
+
+    func testReturnResultOnlyContinuesWhenNoAssistantBodyWasWritten() async throws {
+        let suite = "test.return.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = progressStore(defaults, client: makeStubClient { _ in (200, Data(#"{"deleted":true}"#.utf8)) })
+        var continuations: [String] = []
+        var bodies: [String] = []
+        store.continueDeviceReply = { continuations.append($0.key) }
+        store.activeCrossDeviceAssistantMessageInserter = { _, text, _, _, _, _ in bodies.append(text); return true }
+        store.activeCrossDeviceCardInserter = { _, _ in true }
+        for id in ["written", "empty", "card"] {
+            if id == "card" { store.activeCrossDeviceAssistantMessageInserter = nil }
+            PendingDeviceReply.track(.init(conversationId: "origin", target: "mac"), id: id, defaults: defaults)
+            let item = IOSHandoffItem(id: id, kind: "return_result", roundtripId: id, targetConversationId: "origin",
+                summary: id == "empty" ? " " : "已整理好", sourceDeviceId: "mac", sourceDeviceName: "Mac",
+                sourcePlatform: "macos", targetDeviceId: "phone", createdAtMs: 100, expiresAtMs: 9_999_999_999_000)
+            let persisted = await store.applyReturnResultHandoff(item)
+            XCTAssertTrue(persisted)
+            XCTAssertNil(PendingDeviceReply.load(defaults)[id])
+        }
+        XCTAssertEqual(bodies, ["已整理好", "已从 Mac 带回结果。"])
+        XCTAssertEqual(continuations, ["handoff:return:empty", "handoff:return:card"])
+    }
+
+    func testDeviceTaskProgressApprovalResumeAndTerminalWriteback() async throws {
+        let suite = "test.progress.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = progressStore(defaults, client: makeStubClient { request in
+            switch request.url?.path {
+            case "/v2/devices/mac/calls":
+                let args = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+                XCTAssertEqual(args?["waitSeconds"] as? Int, 0)
+                return (200, Data(#"{"callId":"c","status":"pending","phase":"queued","revision":0,"startedAtMs":1000}"#.utf8))
+            case "/v2/approvals/a/resolve":
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Amber-Biometric-Verified"), "true")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Amber-Trusted-Foreground"), "true")
+                return (200, Data(#"{"resolved":true,"id":"a","status":"approved"}"#.utf8))
+            default: return (404, Data())
+            }
+        })
+        var owners: [String] = []
+        store.activeCrossDeviceCardInserter = { _, owner in owners.append(owner ?? "unknown"); return true }
+        let submitted = await store.invokeRemoteDeviceCall(deviceId: "mac", tool: "mac_run_task", conversationId: "origin")
+        XCTAssertEqual(try submitted.get().progress?.revision, 0)
+        func latest() throws -> IOSCrossDeviceTask { try XCTUnwrap(store.crossDeviceTasks["c"]) }
+        func send(_ seq: Int64, _ payload: String, type: String = "device_call.progress") async {
+            await store.handleCrossDeviceStreamEvent(.init(eventSeq: seq, eventId: "event-\(seq)", type: type,
+                occurredAtMs: 200_000, conversationId: nil, payloadData: Data(payload.utf8)))
+        }
+        func signal() throws -> String? {
+            ChatTopBarDockState.resolve(signals: .init(deviceTask: try latest(),
+                pendingCrossDeviceApproval: store.pendingCrossDeviceApprovals.first)).dismissID
+        }
+        XCTAssertEqual(try latest().elapsedLabel(at: Date()), "等待接手")
+        let id = try signal()
+        XCTAssertEqual(id, "device-task:c")
+        await send(1, #"{"callId":"c","status":"pending","phase":"running","revision":1,"statusLine":"正在整理文件"}"#)
+        XCTAssertEqual(try latest().statusLine, "正在整理文件")
+        await send(2, #"{"callId":"c","status":"pending","phase":"waiting_approval","revision":3,"approvalId":"a","serverTimeMs":193000,"statusLine":"Mac 正等你确认删除重复文件","steps":[{"stepId":"1","title":"检查目录中的文件","status":"done"},{"stepId":"2","title":"删除重复文件","status":"waiting_approval"},{"stepId":"3","title":"汇总整理结果","status":"pending"}]}"#)
+        await send(3, #"{"callId":"c","phase":"running","status":"pending","revision":2}"#)
+        XCTAssertEqual(try latest().snapshot.phase, .waitingApproval)
+        let stopped = ChatTopBarDockState.resolve(signals: .init(deviceTask: try latest(),
+            isTakeoverActiveOutsideLiveControl: true, activeTakeoverID: "takeover"))
+        XCTAssertEqual(stopped.dismissID, "stop:takeover")
+        XCTAssertEqual(try latest().snapshot.steps?.count, 3)
+        XCTAssertEqual(try signal(), id)
+        await send(4, #"{"id":"a","callId":"c","conversationId":"foreign","kind":"tool_approval","toolCallId":"tc","toolName":"shell","detail":"确认删除","highRisk":true,"riskLevel":"L3","requiresLocalApproval":true,"sourceDeviceId":"mac","createdAtMs":100}"#, type: "approval.created")
+        XCTAssertEqual(owners, ["origin"])
+        let task = try latest()
+        let approval = try XCTUnwrap(store.taskApproval(task))
+        var other = approval
+        other.id = "b"
+        var wrongSource = approval
+        wrongSource.sourceDeviceId = "other"
+        store.pendingCrossDeviceApprovals = [other, wrongSource]
+        XCTAssertNil(store.taskApproval(task))
+        store.pendingCrossDeviceApprovals = [other, approval]
+        XCTAssertEqual(store.taskApproval(task), approval)
+        XCTAssertEqual(try signal(), id)
+        let panel = ChatDeviceTaskPanel(store: store, conversationID: "origin",
+                                        controller: ChatTopBarDynamicSignalController(), close: {})
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        window.frame = CGRect(x: 0, y: 0, width: 360, height: 400)
+        window.rootViewController = UIHostingController(rootView: VStack(alignment: .trailing, spacing: 15) {
+            ChatTopBarTrailingDock(state: .deviceTask(task), onTap: {}, onDismiss: { _ in }, onNewConversation: {})
+            panel.frame(width: 316).background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 30))
+        })
+        window.makeKeyAndVisible()
+        try await Task.sleep(for: .milliseconds(250))
+        window.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
+        }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "Task approval"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        let result = await store.resolveCrossDeviceApprovalDetailed(item: approval, decision: "approve", taskID: "c")
+        XCTAssertTrue(result.resolved)
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.id), ["b"])
+        XCTAssertEqual(try latest().statusLine, "已批准，等待 Mac 继续")
+        await send(5, #"{"callId":"c","status":"pending","phase":"running","revision":4}"#)
+        XCTAssertEqual(try latest().statusLine, "Mac 正在继续处理")
+        XCTAssertEqual(try signal(), "approval:b")
+        store.pendingCrossDeviceApprovals = []
+        XCTAssertEqual(try signal(), id)
+        await send(6, #"{"callId":"c","status":"pending","phase":"completed","revision":5,"finishedAtMs":200000}"#)
+        XCTAssertEqual(try latest().statusLine, "正在带回结果")
+        XCTAssertEqual(CrossDevicePendingCall.load(from: defaults, deviceId: "phone")["c"]?.conversationId, "origin")
+        XCTAssertEqual(owners, ["origin"])
+        let completed = #"{"callId":"c","status":"completed","result":{"summary":"已完成"}}"#
+        await send(7, completed, type: "device_call.completed")
+        await send(8, completed, type: "device_call.completed")
+        await send(9, #"{"callId":"c","phase":"running","revision":10}"#)
+        XCTAssertEqual(try latest().snapshot.phase, .completed)
+        XCTAssertTrue(store.tasksForDock(conversationId: "origin").isEmpty)
+        XCTAssertTrue(CrossDevicePendingCall.load(from: defaults, deviceId: "phone").isEmpty)
+        XCTAssertEqual(owners, ["origin", "origin"])
+    }
+
+    func testDeviceTaskClockSkewForegroundAndStoppedTimer() throws {
+        let suite = "test.clock.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = progressStore(defaults, client: makeStubClient { _ in (404, Data()) })
+        let now = Date(timeIntervalSince1970: 1_000)
+        var snapshot = IOSCrossDeviceTaskSnapshot(roundtripId: "rt", conversationId: "local", targetDeviceId: "mac",
+            phase: .running, startedAtMs: 10_000, serverTimeMs: 166_000, revision: 1)
+        XCTAssertTrue(store.applyTaskProgress(snapshot, now: now))
+        let started = try XCTUnwrap(store.crossDeviceTasks["rt"])
+        XCTAssertEqual(started.elapsedLabel(at: now), "▸ 02:36")
+        XCTAssertEqual(started.elapsedLabel(at: now.addingTimeInterval(3_600)), "▸ 1:02:36")
+        snapshot.phase = .waitingApproval
+        snapshot.revision = 2
+        snapshot.serverTimeMs = 202_000
+        snapshot.statusLine = "terminal_job_start --token secret"
+        XCTAssertTrue(store.applyTaskProgress(snapshot, now: now.addingTimeInterval(50)))
+        XCTAssertEqual(store.crossDeviceTasks["rt"]?.elapsedLabel(at: now.addingTimeInterval(50)), "◷ 03:12")
+        XCTAssertEqual(store.crossDeviceTasks["rt"]?.statusLine, "正在等你确认")
+        snapshot.phase = .completed
+        snapshot.revision = 3
+        snapshot.finishedAtMs = 204_000
+        store.applyTaskProgress(snapshot, now: now)
+        XCTAssertEqual(store.crossDeviceTasks["rt"]?.elapsedLabel(at: now.addingTimeInterval(7_000)), "▸ 03:14")
+    }
+
+    func testDeviceTaskReconnectRecoversParallelCallsRoundtripsAndMissedResult() async throws {
+        let suite = "test.reconnect.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = AsyncThrowingStream<String, Error>.makeStream()
+        let second = AsyncThrowingStream<String, Error>.makeStream()
+        let requests = expectation(description: "initial subscription, reconnect and cursor reset")
+        requests.expectedFulfillmentCount = 3
+        let store = progressStore(defaults, client: makeStubClient(handler: { request in
+            switch request.url?.path {
+            case "/v2/cross-device/tasks/active":
+                XCTAssertEqual(request.httpMethod, "GET")
+                requests.fulfill()
+                return (200, Data(#"""
+                {"serverTimeMs":100000,"items":[
+                    {"callId":"c","targetDeviceId":"mac","originDeviceId":"phone","conversationId":"one","status":"pending","phase":"running","revision":4,"startedAtMs":1000},
+                    {"roundtripId":"rt","targetDeviceId":"mac","conversationId":"one","phase":"waiting_approval","approvalId":"a","revision":6},
+                    {"roundtripId":"other","targetDeviceId":"mac","conversationId":"two","phase":"running","revision":2},
+                    {"callId":"miss","targetDeviceId":"mac","conversationId":"two","phase":"completed","status":"completed","finishedAtMs":84000,"revision":7},
+                    {"callId":"alien","targetDeviceId":"mac","originDeviceId":"foreign","conversationId":"two","phase":"running","revision":2}
+                ]}
+                """#.utf8))
+            case "/v2/devices/calls/miss":
+                return (200, Data(#"{"callId":"miss","status":"completed","result":{"summary":"已处理"}}"#.utf8))
+            case "/v2/cross-device/inbox":
+                return (200, Data(#"{"now":100000,"approvals":[],"handoffs":[],"relayItems":[],"callReceipts":[]}"#.utf8))
+            default: return (404, Data())
+            }
+        }, sseHandler: { request in
+            (200, request.value(forHTTPHeaderField: "Last-Event-ID") == "0" ? first.stream : second.stream)
+        }))
+        store.crossDeviceEventStreamReconnectBaseSeconds = [0.05]
+        defer { store.stopForegroundCrossDeviceEventStream(); second.continuation.finish() }
+        CrossDevicePendingCall.save(["miss": .init(conversationId: "two", deviceId: "mac", deviceName: "Mac",
+                                                    tool: "mac_run_task")], to: defaults, deviceId: "phone")
+        var owners: [String] = []
+        store.activeCrossDeviceCardInserter = { _, owner in owners.append(owner ?? "unknown"); return true }
+        store.startForegroundCrossDeviceEventStream()
+        first.continuation.yield(#"data: {"eventSeq":1,"type":"device_call.progress","payload":{"callId":"c","phase":"queued","revision":1}}"#)
+        first.continuation.yield("")
+        first.continuation.finish()
+        second.continuation.yield(#"data: {"eventSeq":9,"type":"stream.reset","payload":{"latestEventSeq":9}}"#)
+        second.continuation.yield("")
+        await fulfillment(of: [requests], timeout: 4)
+        XCTAssertEqual(store.tasksForDock(conversationId: "one").map(\.id), ["rt", "c"])
+        XCTAssertEqual(store.tasksForDock(conversationId: "two").map(\.id), ["other"])
+        XCTAssertEqual(store.crossDeviceTasks["c"]?.snapshot.phase, .running)
+        XCTAssertNil(store.crossDeviceTasks["alien"])
+        XCTAssertEqual(owners, ["two"])
+        store.client = nil
+        XCTAssertTrue(store.crossDeviceTasks.isEmpty)
+    }
+}
+
+extension CrossDevicePhase2Tests {
+    func testDeviceTaskDispatchTargetsCapableMacAndBindsRoundtripApprovals() async throws {
+        let suite = "test.dispatch.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = progressStore(defaults, client: makeStubClient { request in
+            switch request.url?.path {
+            case "/v2/handoff":
+                return (200, Data(#"{"id":"h","roundtripId":"rt","messages":[{"role":"user","text":"整理"}]}"#.utf8))
+            case "/v2/devices/mac/calls":
+                let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+                XCTAssertEqual(body?["tool"] as? String, "mac_run_task")
+                XCTAssertEqual(body?["waitSeconds"] as? Int, 0)
+                return (200, Data(#"{"callId":"c","status":"pending"}"#.utf8))
+            default: return (404, Data())
+            }
+        })
+        var mac = IOSPairedDeviceCapabilitiesSnapshot(deviceId: "unsupported", deviceName: "Mac", platform: "macos",
+            protocol: "device-tool/1", appVersion: "2.9", tools: [], consent: [:], live: true, updatedAtMs: 100)
+        store.pairedDevicesCapabilities = [mac]
+        XCTAssertFalse(store.shouldRouteMacThroughCloud)
+        mac.deviceId = "mac"
+        mac.tools = ["mac_run_task"]
+        store.pairedDevicesCapabilities.append(mac)
+        XCTAssertEqual(store.onlineCloudMacDevice?.deviceId, "mac")
+        for (name, args, owner) in [
+            ("delegate_to", #"{"target":"mac","task":"整理"}"#, "one"),
+            ("send_to_device", #"{"deviceId":"mac","message":"整理"}"#, "two")
+        ] {
+            let grant = CrossDeviceEgressAuthorization(name: name, arguments: args, conversationId: owner,
+                                                       target: "mac", pairingDeviceId: "phone")
+            let result = await IOSRelayToolService.execute(name: name, arguments: args, conversationId: owner,
+                                                            store: store, egressAuthorization: grant)
+            let data = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any]
+            XCTAssertEqual(data?["ok"] as? Bool, true, result)
+        }
+        XCTAssertEqual(store.tasksForDock(conversationId: "one").map(\.id), ["c"])
+        XCTAssertEqual(store.tasksForDock(conversationId: "two").map(\.id), ["rt"])
+        XCTAssertEqual(PendingDeviceReply.load(defaults)["rt"]?.conversationId, "two")
+        var owners: [String] = []
+        store.activeCrossDeviceCardInserter = { _, id in owners.append(id ?? "unknown"); return true }
+        for (index, fields) in [#""roundtripId":"rt""#, #""conversationId":"foreign""#].enumerated() {
+            let json = #"{"id":"a\#(index)",\#(fields),"kind":"tool_approval","toolName":"shell","toolCallId":"tc","detail":"","sourceDeviceId":"mac","highRisk":false,"riskLevel":"L2","requiresLocalApproval":false,"createdAtMs":1}"#
+            await store.handleCrossDeviceStreamEvent(.init(eventSeq: Int64(index + 1), eventId: "event",
+                type: "approval.created", occurredAtMs: 1000, conversationId: nil, payloadData: Data(json.utf8)))
+        }
+        XCTAssertEqual(owners, ["two"])
+        XCTAssertEqual(store.allPendingCrossDeviceApprovals.count, 2)
+    }
+
+    func testDeviceTaskDirectMacL3BiometricAndRecoverable403() async throws {
+        let suite = "test.legacy.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = makeStore(defaults: defaults)
+        let client = makeStubClient { request in
+            switch request.url?.path {
+            case "/v1/amber/board":
+                return (200, Data(#"{"board":[{"id":"run:x","kind":"run","column":"needsYou","title":"删除","detail":"确认","updatedAt":1800000000,"waitingForReply":false,"failed":false,"approval":{"sessionKey":"amber:x","toolCallId":"tc","tool":"shell","highRisk":true,"requiresLocalApproval":true,"riskLevel":"L3"}}]}"#.utf8))
+            case "/v1/amber/decision":
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Amber-Trusted-Foreground"), "true")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Amber-Biometric-Verified"), "true")
+                return (403, Data(#"{"error":"请重新验证身份","code":"biometric_required","requiresLocalApproval":true}"#.utf8))
+            default: return (404, Data())
+            }
+        }
+        store.configureForTesting(role: .mac, connection: .init(gatewayId: "mac", name: "Mac", addrs: ["127.0.0.1"],
+            port: 443, fingerprint: "fp", deviceId: "phone"), client: client)
+        await store.mac.refreshBoard()
+        XCTAssertTrue(store.mac.requiresLocalApprovalOnly(sessionKey: "amber:x", toolCallId: "tc"))
+        let ok = await store.mac.decide(sessionKey: "amber:x", toolCallId: "tc", allow: true, refreshAfterDecision: false)
+        XCTAssertFalse(ok)
+        XCTAssertEqual(store.mac.notice?.text, "请重新验证身份")
+        XCTAssertFalse(store.mac.wasRejectedAsLocalOnly(sessionKey: "amber:x", toolCallId: "tc"))
     }
 }

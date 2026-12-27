@@ -25,6 +25,20 @@ final class DesktopRemoteImageCache {
         cache.countLimit = 128
         return cache
     }()
+    private let sizes: NSCache<NSString, NSValue> = {
+        let cache = NSCache<NSString, NSValue>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
+    func knownSize(_ source: String) -> CGSize? { sizes.object(forKey: source as NSString)?.sizeValue }
+
+    func rememberSize(_ size: CGSize, for source: String) {
+        guard size.width > 0, size.height > 0, source.utf8.count < 4 * 1024 * 1024 else { return }
+        sizes.setObject(NSValue(size: size), forKey: source as NSString, cost: source.utf8.count)
+    }
+
     private var inFlight: [String: (UUID, Task<Decoded?, Never>)] = [:]
     private var rejectedSearchKeys: Set<String> = []
     private var pendingCopy: UUID?
@@ -73,6 +87,7 @@ final class DesktopRemoteImageCache {
 
     func clear() {
         memoryCache.removeAllObjects()
+        sizes.removeAllObjects()
         rejectedSearchKeys.removeAll()
         for (_, task) in inFlight.values { task.cancel() }
         inFlight.removeAll()
@@ -449,7 +464,7 @@ struct DesktopSearchReferenceImagesView: View {
                     }
                 }
                 .frame(maxWidth: maxWidth, alignment: .leading)
-                .animation(reduceMotion ? .easeInOut(duration: 0.15) : .smooth(duration: 0.22), value: isExpanded)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: manualExpanded)
                 .sheet(
                     isPresented: Binding(
                         get: { selectedPreviewIndex != nil && !valid.isEmpty },
@@ -724,7 +739,8 @@ private struct DesktopMessageImageContent: View {
                         .font(.system(size: 12))
                         .foregroundStyle(DesktopTheme.inkSecondary)
                 }
-                .frame(width: min(220, maxWidth), height: min(132, maxHeight))
+                .frame(width: placeholder.width, height: placeholder.height)
+                .clipped()
                 .background(DesktopTheme.card, in: shape)
                 .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
             }
@@ -734,9 +750,17 @@ private struct DesktopMessageImageContent: View {
             loadFailed = false
             let next = await DesktopRemoteImageCache.shared.loadImage(from: source, request: request)
             guard !Task.isCancelled else { return }
+            if let next { DesktopRemoteImageCache.shared.rememberSize(Self.logicalImageSize(next), for: source) }
             loadedImage = next
             loadFailed = next == nil
         }
+    }
+
+    private var placeholder: CGSize {
+        if !loadsOriginal, let size = DesktopRemoteImageCache.shared.knownSize(source) {
+            return DesktopMessageImageView.fittedSize(for: size, maxWidth: maxWidth, maxHeight: maxHeight)
+        }
+        return CGSize(width: min(220, maxWidth), height: min(132, maxHeight))
     }
 
     private static func logicalImageSize(_ image: NSImage) -> CGSize {

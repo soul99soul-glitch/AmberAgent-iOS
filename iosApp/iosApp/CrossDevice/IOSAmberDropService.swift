@@ -291,7 +291,8 @@ enum IOSDialogueAttachmentUploader {
         client: MacGatewayClient,
         targetDeviceId: String? = nil
     ) async throws -> [MacGatewayDialogueAttachmentInput] {
-        guard imageDataURLs.count + mediaItems.count + (selectedFile == nil ? 0 : 1) <= 6 else {
+        let files = selectedFile?.composerFiles ?? []
+        guard imageDataURLs.count + mediaItems.count + files.count <= 6 else {
             throw MacGatewayError.server(macGatewayL("一次最多发送 6 个附件，草稿已保留。"))
         }
         let images = try imageDataURLs.map { url in
@@ -309,12 +310,13 @@ enum IOSDialogueAttachmentUploader {
                 ))
             }
         }
-        let resolvedFile = selectedFile.flatMap { resolveSelectedFilePayload($0) }
-        if selectedFile != nil && resolvedFile == nil {
+        let resolvedFiles = files.compactMap(resolveSelectedFilePayload)
+        if resolvedFiles.count != files.count {
             throw MacGatewayError.server(macGatewayL("无法读取所选文件内容，草稿已保留。"))
         }
         let mediaBytes = mediaItems.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
-        let totalBytes = Int64(images.reduce(resolvedFile?.data.count ?? 0) { $0 + $1.decodedByteCount }) + mediaBytes
+        let fileBytes = resolvedFiles.reduce(0) { $0 + $1.data.count }
+        let totalBytes = Int64(images.reduce(fileBytes) { $0 + $1.decodedByteCount }) + mediaBytes
         guard totalBytes <= Int64(MacGatewayClient.relayMaxDecodedBytes) else {
             throw MacGatewayError.server(ChatViewModel.formatOversizeMessage(
                 bytes: totalBytes,
@@ -322,7 +324,7 @@ enum IOSDialogueAttachmentUploader {
                 isRemote: true
             ))
         }
-        guard !images.isEmpty || !mediaItems.isEmpty || resolvedFile != nil else { return [] }
+        guard !images.isEmpty || !mediaItems.isEmpty || !resolvedFiles.isEmpty else { return [] }
         if targetDeviceId == nil { try await client.requireDialogueAttachments() }
 
         var attachments: [MacGatewayDialogueAttachmentInput] = []
@@ -403,7 +405,7 @@ enum IOSDialogueAttachmentUploader {
             }
         }
 
-        if let file = selectedFile, let resolvedFile {
+        for (file, resolvedFile) in zip(files, resolvedFiles) {
             let b64 = resolvedFile.data.base64EncodedString()
             if targetDeviceId != nil || resolvedFile.data.count > MacGatewayClient.relayInlineAttachmentThresholdBytes {
                 let meta = try await client.createRelayItem(
@@ -667,13 +669,13 @@ enum IOSRelayToolCatalog {
     nonisolated static var delegateToDeclaration: Tool {
         makeTool(
             name: delegateToToolName,
-            description: "云端已配对在线时，多轮检索、长文整理、复杂分析等公开长任务可直接委派给 Amber 云端（target=\"cloud\"），结果自动回到本对话。选择先在本机做时，可用 ifBackgroundExpires 预留公开目标。手机操控、相册、日历、提醒及依赖本机私密资料的任务留在本机。给 Mac 或其他已配对设备发消息或交代任务必须使用 send_to_device。",
+            description: "云端已配对在线时，多轮检索、长文整理、复杂分析等公开长任务可直接委派给 Amber 云端（target=\"cloud\"），结果自动回到本对话。选择先在本机做时，可用 ifBackgroundExpires 预留公开目标。手机操控、相册、日历、提醒及依赖本机私密资料的任务留在本机。明确委派给已配对在线 Mac 执行时使用 target=\"mac\"，普通跨端消息使用 send_to_device。",
             schema: """
             {
               "type": "object",
               "properties": {
-                "target": { "type": "string", "enum": ["cloud"], "description": "目标执行端：仅支持 cloud（Amber 云端）" },
-                "task": { "type": "string", "description": "可交给云端的任务目标，勿复制聊天原话、凭据或私密内容" },
+                "target": { "type": "string", "enum": ["cloud", "mac"], "description": "目标执行端，cloud 为 Amber 云端，mac 为已配对在线 Mac" },
+                "task": { "type": "string", "description": "交给目标端的任务，勿复制聊天原话、凭据或私密内容" },
                 "ifBackgroundExpires": { "type": "boolean", "description": "仅限独立的公开任务。true 时本机继续执行，仅在后台保活失效时自动交棒，默认立即委派。" }
               },
               "required": ["target", "task"],
@@ -1145,6 +1147,10 @@ enum IOSRelayToolService {
                 let serverID = created.roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let resolvedRoundtripId = serverID.isEmpty ? roundtripId : serverID
                 sentID = resolvedRoundtripId
+                if PendingDeviceReply.load(store.defaults)[roundtripId] != nil {
+                    store.registerOutgoingTask(roundtripId: resolvedRoundtripId, conversationId: sourceConversationId,
+                                               target: resolvedDeviceId, name: resolvedDeviceName)
+                }
                 return encodeJSON([
                     "ok": true,
                     "roundtripId": resolvedRoundtripId,
@@ -1265,7 +1271,7 @@ enum IOSRelayToolService {
                         request: CrossDeviceCallRequest(
                             tool: tool,
                             arguments: jsonArgs,
-                            waitSeconds: 20,
+                            waitSeconds: tool == "mac_run_task" ? 0 : 20,
                             conversationId: conversationId
                         )
                     )
@@ -1274,7 +1280,7 @@ enum IOSRelayToolService {
                         deviceId: deviceId,
                         tool: tool,
                         arguments: jsonArgs,
-                        waitSeconds: tool == "screen.record" ? 0 : 20,
+                        waitSeconds: tool == "screen.record" || tool == "mac_run_task" ? 0 : 20,
                         conversationId: conversationId,
                         orchestration: orchestration
                     )
@@ -1290,15 +1296,15 @@ enum IOSRelayToolService {
                             _ = await resolvedInserter(failedCard, conversationId)
                         }
                         return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "unsupported", "message": "当前云端版本暂不支持直接调用其他设备"]])
-                    case .failure:
+                    case .failure(let error):
                         if let orchTaskId, let resolvedInserter,
                            let failedCard = IOSCrossDeviceOrchestrationTracker.shared.finishStep(
                             taskId: orchTaskId, stepId: orchestration?.stepId ?? stepId, response: nil,
-                            errorMessage: "暂时无法调用目标设备，请重试", isFinalStep: isFinalStep, finalSummary: finalSummary
+                            errorMessage: error.localizedDescription, isFinalStep: isFinalStep, finalSummary: finalSummary
                            ) {
                             _ = await resolvedInserter(failedCard, conversationId)
                         }
-                        return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": "暂时无法调用目标设备，请重试"]])
+                        return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "call_failed", "message": error.localizedDescription]])
                     }
                 }
                 if response.status != "pending", let orchTaskId, let resolvedInserter,
@@ -1646,20 +1652,16 @@ enum IOSRelayToolService {
 
             case IOSRelayToolCatalog.delegateToToolName:
                 let rawTarget = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-                if rawTarget == "mac" {
-                    return encodeJSON([
-                        "ok": false,
-                        "error": "invalid_args",
-                        "message": "delegate_to 仅支持 target=\"cloud\"；给 Mac 或其他已配对设备发消息或交代任务请使用 send_to_device。"
-                    ])
+                if rawTarget == "mac", !store.shouldRouteMacThroughCloud {
+                    return encodeJSON(["ok": false, "error": "mac_unavailable",
+                                       "message": store.macTaskUnavailableReason + "，普通跨端消息请使用 send_to_device。"])
                 }
-                guard rawTarget == "cloud",
+                guard rawTarget == "cloud" || (rawTarget == "mac" && args["ifBackgroundExpires"] as? Bool != true),
                       let task = (args["task"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !task.isEmpty else {
-                    return encodeJSON(["ok": false, "error": "invalid_args", "message": "请提供 target=\"cloud\" 和 task"])
+                    return encodeJSON(["ok": false, "error": "invalid_args", "message": "请提供有效的执行端和任务，后台接力仅支持云端"])
                 }
-                // H-01: Require host authorization bound to this conversation and cloud delegation target
-                // BEFORE sending delegation text to Cloud.
+                // Consume the one-use grant for the exact conversation and destination before dispatch.
                 guard egressAuthorization?.consume(name: name, arguments: arguments, conversationId: conversationId,
                     target: store.delegationTarget(rawTarget).id, pairingDeviceId: store.connection?.deviceId) == true else {
                     return encodeJSON([
@@ -1669,7 +1671,7 @@ enum IOSRelayToolService {
                         "message": "需要确认目标端与任务内容后，才能委派到远端执行。"
                     ])
                 }
-                if args["ifBackgroundExpires"] != nil {
+                if rawTarget == "cloud", args["ifBackgroundExpires"] != nil {
                     guard let deferred = try? JSONDecoder().decode(
                         IOSChatCloudContinuation.Option.self, from: Data(arguments.utf8)
                     ) else {
@@ -1689,7 +1691,7 @@ enum IOSRelayToolService {
                         ])
                     }
                 }
-                let targetLabel = "云端"
+                let targetLabel = rawTarget == "mac" ? "Mac" : "云端"
                 let execResult: Result<DelegateExecutionOutcome, Error>
                 if let delegateExecutor {
                     execResult = await delegateExecutor(rawTarget, task, conversationId)
@@ -1713,6 +1715,7 @@ enum IOSRelayToolService {
                         "summary": outcome.summary,
                         "detailText": outcome.detailText,
                         "workItemId": outcome.workItemId ?? "",
+                        "callId": outcome.deviceCallId ?? "",
                         "messageKey": messageKey
                     ])
                 case .failure(let error):
@@ -1885,7 +1888,7 @@ enum IOSRelayToolService {
                     "task": .string(task),
                     "conversationId": .string(conversationId)
                 ],
-                waitSeconds: 20,
+                waitSeconds: 0,
                 conversationId: conversationId
             )
             switch result {
@@ -1898,7 +1901,7 @@ enum IOSRelayToolService {
                 case "pending", "running": .running
                 default: .failed
                 }
-                let detail = ["output", "summary", "text", "message"]
+                let detail = response.error?.message ?? ["output", "summary", "text", "message"]
                         .lazy
                         .compactMap { response.result?.objectValue?[$0]?.stringValue }
                         .first
@@ -1910,7 +1913,7 @@ enum IOSRelayToolService {
                         summary: String(detail.prefix(160)),
                         detailText: outputFields?["detailText"]?.stringValue ?? detail,
                         attachments: CrossDeviceCardAttachment.deviceCallAttachments(from: outputFields) ?? [],
-                        workItemId: response.callId,
+                        workItemId: response.progress?.workItemId,
                         requestId: response.callId,
                         deviceCallId: response.callId.isEmpty ? nil : response.callId
                     )

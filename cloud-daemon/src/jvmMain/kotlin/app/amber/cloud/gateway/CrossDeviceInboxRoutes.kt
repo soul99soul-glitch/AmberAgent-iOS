@@ -77,7 +77,7 @@ internal fun Application.configureCrossDeviceInboxRoutes(
             // The stores are read separately. An event written after its store was read can share nowMs.
             // Replay that boundary millisecond so callers can deduplicate by the stable event IDs.
             val afterMs = (sinceMs - 1).coerceAtLeast(0)
-            val approvals = state.listPendingApprovals(nowMs = nowMs).items
+            val approvals = state.listPendingApprovals(nowMs = nowMs, excludeOwner = device.id).items
             val handoffs = state.handoffStore.listLatestForTarget(device = device, sinceMs = afterMs).items
             val relayItems = state.relayStore.list(device = device, sinceMs = afterMs, targetSelf = true).items
             val callReceipts = state.deviceToolMailbox.listClientCallReceipts(requester = device, sinceMs = afterMs)

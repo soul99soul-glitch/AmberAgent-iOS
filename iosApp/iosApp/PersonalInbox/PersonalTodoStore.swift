@@ -38,6 +38,7 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
     var title: String
     var note: String = ""
     var kind: PersonalTodoKind = .todo
+    var archived: Bool = false
     var completed: Bool = false
     var pinned: Bool = false
     var resultSummary: String = ""
@@ -58,6 +59,7 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         title: String,
         note: String = "",
         kind: PersonalTodoKind = .todo,
+        archived: Bool = false,
         completed: Bool = false,
         pinned: Bool = false,
         resultSummary: String = "",
@@ -73,6 +75,7 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         self.title = title
         self.note = note
         self.kind = kind
+        self.archived = archived
         self.completed = completed
         self.pinned = pinned
         self.resultSummary = resultSummary
@@ -86,7 +89,7 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, note, kind, completed, pinned, resultSummary
+        case id, title, note, kind, archived, completed, pinned, resultSummary
         case createdAtMs, updatedAtMs, completedAtMs, dueAtMs, remindAtMs, conversationId, sourceLabel
     }
 
@@ -96,6 +99,7 @@ struct PersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         title = try container.decode(String.self, forKey: .title)
         note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
         kind = try container.decodeIfPresent(PersonalTodoKind.self, forKey: .kind) ?? .todo
+        archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         completed = try container.decodeIfPresent(Bool.self, forKey: .completed) ?? false
         pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         resultSummary = try container.decodeIfPresent(String.self, forKey: .resultSummary) ?? ""
@@ -205,7 +209,7 @@ final class PersonalTodoStore {
     static func subAgentExternalId(_ taskId: String, createdAtMs: Int64) -> String { "subagent:\(taskId):\(createdAtMs)" }
 
     func list() -> [PersonalTodoItem] {
-        state.items
+        state.items.filter { !$0.archived }
     }
 
     func findById(_ id: String?) -> PersonalTodoItem? {
@@ -321,7 +325,7 @@ final class PersonalTodoStore {
             return nil
         case .todo:
             if let existingIndex = state.items.firstIndex(where: {
-                !$0.isDoneBucket && $0.kind == .todo && TaskCaptureContract.fingerprint($0.title) == fp
+                !$0.archived && !$0.isDoneBucket && $0.kind == .todo && TaskCaptureContract.fingerprint($0.title) == fp
             }) {
                 var next = state
                 var updated = next.items[existingIndex]
@@ -433,6 +437,7 @@ final class PersonalTodoStore {
             title: existing.title,
             note: existing.note,
             kind: resolvedKind,
+            archived: existing.archived,
             completed: completed,
             pinned: existing.pinned,
             resultSummary: resolvedSummary,
@@ -468,7 +473,7 @@ final class PersonalTodoStore {
         completed: Bool = true,
         resultSummary: String? = nil
     ) -> PersonalTodoItem? {
-        let items = state.items
+        let items = list()
         let cleanId = id?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
 
@@ -488,6 +493,33 @@ final class PersonalTodoStore {
 
         guard let target else { return nil }
         return setCompleted(id: target.id, completed: completed, resultSummary: resultSummary)
+    }
+
+    func update(id: String, title: String? = nil, note: String? = nil, pinned: Bool? = nil,
+                archived: Bool? = nil, dueAtMs: Int64?? = nil, remindAtMs: Int64?? = nil) throws -> PersonalTodoItem? {
+        guard let index = state.items.firstIndex(where: { $0.id == id }) else { return nil }
+        let old = state.items[index]
+        var item = old
+        if let title {
+            item.title = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength)
+            guard !item.title.isEmpty else { throw PersonalTodoStoreError.emptyTitle }
+        }
+        if let note { item.note = Self.sanitizeMultiLine(note, maxLength: Self.maxNoteLength) }
+        if let dueAtMs { item.dueAtMs = dueAtMs }
+        if let remindAtMs { item.remindAtMs = remindAtMs }
+        if let pinned { item.pinned = pinned }
+        if let archived {
+            // Explicitly restoring a suggestion accepts it as a regular task.
+            if old.archived && !archived && item.kind == .suggested { item.kind = .todo }
+            item.archived = archived
+        }
+        guard old != item else { return old }
+        item.updatedAtMs = modificationTime(after: old, now: clock())
+        var next = state
+        next.items[index] = item
+        try commit(next)
+        if old.dueAtMs != item.dueAtMs || old.remindAtMs != item.remindAtMs { notifyTimedTodoSavedIfNeeded(item) }
+        return findById(id)
     }
 
     @discardableResult
@@ -576,7 +608,7 @@ final class PersonalTodoStore {
     }
 
     private func notifyTimedTodoSavedIfNeeded(_ item: PersonalTodoItem) {
-        guard !item.isDoneBucket, item.dueAtMs != nil || item.remindAtMs != nil else { return }
+        guard !item.archived, !item.isDoneBucket, item.dueAtMs != nil || item.remindAtMs != nil else { return }
         if self === Self.shared {
             ProactiveInsightSignalBridge.shared.startObserving()
         }
@@ -594,7 +626,7 @@ final class PersonalTodoStore {
                 id: item.id,
                 title: item.title,
                 notes: item.note.isEmpty ? nil : item.note,
-                status: item.isDoneBucket ? "done" : "open",
+                status: item.archived ? "archived" : item.isDoneBucket ? "done" : "open",
                 dueAtMs: item.dueAtMs,
                 remindAtMs: item.remindAtMs,
                 priority: item.pinned ? 1 : nil,
@@ -651,12 +683,17 @@ final class PersonalTodoStore {
             if remoteModified > localModified || (remoteModified == localModified && localDeletedAt == nil) {
                 let cleanTitle = Self.sanitizeSingleLine(remote.title, maxLength: Self.maxTitleLength)
                 guard !cleanTitle.isEmpty else { continue }
-                let isDone = remote.status == "done" || remote.status == "archived"
+                let archived = remote.status == "archived"
+                let isDone = remote.status == "done" || (archived && localItem?.isDoneBucket == true)
                 let updatedItem = PersonalTodoItem(
                     id: cleanId,
                     title: cleanTitle,
                     note: Self.sanitizeMultiLine(remote.notes ?? "", maxLength: Self.maxNoteLength),
-                    kind: localItem.map { !isDone && $0.kind == .done ? .todo : $0.kind } ?? (isDone ? .done : .todo),
+                    kind: localItem.map {
+                        if $0.archived && !archived && $0.kind == .suggested { return .todo }
+                        return !isDone && $0.kind == .done ? .todo : $0.kind
+                    } ?? (isDone ? .done : .todo),
+                    archived: archived,
                     completed: isDone,
                     pinned: (remote.priority ?? 0) > 0,
                     resultSummary: localItem?.resultSummary ?? "",
@@ -664,7 +701,7 @@ final class PersonalTodoStore {
                     updatedAtMs: remote.updatedAtMs,
                     completedAtMs: isDone ? (localItem?.completedAtMs ?? remote.updatedAtMs) : nil,
                     dueAtMs: remote.dueAtMs ?? (remoteModified == localModified ? localItem?.dueAtMs : nil),
-                    remindAtMs: remote.remindAtMs ?? localItem?.remindAtMs,
+                    remindAtMs: remote.remindAtMs ?? (remoteModified == localModified ? localItem?.remindAtMs : nil),
                     conversationId: localItem?.conversationId,
                     sourceLabel: localItem?.sourceLabel
                 )
@@ -744,8 +781,12 @@ final class PersonalTodoStore {
 
     @discardableResult
     func clearCompleted(completedExternalIdsToDismiss: Set<String> = []) -> Int {
+        (try? clearCompletedAndPersist(completedExternalIdsToDismiss: completedExternalIdsToDismiss)) ?? 0
+    }
+
+    func clearCompletedAndPersist(completedExternalIdsToDismiss: Set<String> = []) throws -> Int {
         let current = state
-        let remainingItems = current.items.filter { !$0.isDoneBucket }
+        let remainingItems = current.items.filter { $0.archived || !$0.isDoneBucket }
         let removedPersonalCount = current.items.count - remainingItems.count
         let toDismiss = Set(current.completedExternalIds)
             .union(completedExternalIdsToDismiss)
@@ -758,7 +799,7 @@ final class PersonalTodoStore {
         var next = current
         next.items = remainingItems
         let now = clock()
-        for item in current.items where item.isDoneBucket {
+        for item in current.items where !item.archived && item.isDoneBucket {
             next.deletedTimestamps[item.id] = modificationTime(after: item, now: now)
         }
         if next.deletedTimestamps.count > Self.maxTrackedExternalIds {
@@ -769,7 +810,7 @@ final class PersonalTodoStore {
         next.pinnedExternalIds.removeAll { toDismissSet.contains($0) }
         next.completedExternalIds = []
         next.dismissedExternalIds = Self.capOrderedUnique(current.dismissedExternalIds + Array(toDismissSet).sorted())
-        try? commit(next)
+        try commit(next)
         return removedPersonalCount + newlyDismissed.count
     }
 
@@ -813,7 +854,7 @@ final class PersonalTodoStore {
 
         var activeSuggestions: [PersonalTodoItem] = []
         var removedIds = Set<String>()
-        for item in next.items where item.kind == .suggested && !item.isDoneBucket {
+        for item in next.items where !item.archived && item.kind == .suggested && !item.isDoneBucket {
             let createdRef = item.createdAtMs > 0 ? item.createdAtMs : item.updatedAtMs
             if createdRef > 0 && createdRef < suggestionCutoffMs {
                 removedIds.insert(item.id)

@@ -573,7 +573,6 @@ private struct MessageBubbleStatefulContent: View {
 
     @State private var workspaceSaveAlert: WorkspaceSaveAlert?
     @State private var toolDetailTarget: ToolDetailTarget?
-    @State private var showingStoryline = false
     @State private var taskStepCache = ChatTaskToolStepCache()
     @State private var outerLayoutTracker = MessageBubbleOuterLayoutTracker()
     @State private var resultCardLayoutRevision: UInt64 = 0
@@ -1122,11 +1121,6 @@ private struct MessageBubbleStatefulContent: View {
                 Label("引用回复", systemImage: "arrowshape.turn.up.left")
             }
         }
-        if isUser, onQuoteReply != nil, MacGatewayStore.shared.slot(for: .cloud).connection != nil {
-            Button { showingStoryline = true } label: {
-                Label("跟进公开消息", systemImage: "bookmark")
-            }
-        }
         if !isUser, let onToggleLocalReaction {
             Menu {
                 ForEach(MacGatewayMessageReactionConstants.regularWhitelist, id: \.self) { emoji in
@@ -1250,9 +1244,6 @@ private struct MessageBubbleStatefulContent: View {
                     streamingFrontendArtifacts: streamingFrontendArtifacts
                 )
             }
-        }
-        .sheet(isPresented: $showingStoryline) {
-            CloudStorylineSheet(message: message, gateway: MacGatewayStore.shared.slot(for: .cloud))
         }
         .sheet(item: $toolDetailTarget) { target in
             let currentTool = toolPart(toolCallId: target.toolCallId) ?? target.initialTool

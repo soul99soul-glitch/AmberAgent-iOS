@@ -9,6 +9,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import java.io.Closeable
 import java.io.File
 import java.util.UUID
@@ -29,6 +30,10 @@ data class DeviceApprovalReportRequest(
     val diffPreview: String? = null,
     val question: String? = null,
     val options: List<String>? = null,
+    val callId: String? = null,
+    val roundtripId: String? = null,
+    val originConversationId: String? = null,
+    val runId: String? = null,
 )
 
 @Serializable
@@ -61,6 +66,14 @@ data class StoredDeviceApproval(
     val reason: String?,
     val createdAtMs: Long,
     val resolvedAtMs: Long?,
+    val callId: String? = null,
+    val roundtripId: String? = null,
+    val originDeviceId: String? = null,
+    val originConversationId: String? = null,
+    val runId: String? = null,
+    val actorPlatform: String? = null,
+    val remoteDecision: Boolean = false,
+    val foregroundVerified: Boolean = false,
 ) {
     fun toPendingApprovalItem(): PendingApprovalItem = PendingApprovalItem(
         id = id,
@@ -76,6 +89,11 @@ data class StoredDeviceApproval(
         requiresLocalApproval = requiresLocalApproval,
         sourceDeviceId = ownerDeviceId,
         sourcePlatform = ownerPlatform,
+        callId = callId,
+        roundtripId = roundtripId,
+        originDeviceId = originDeviceId,
+        originConversationId = originConversationId,
+        runId = runId,
         question = question,
         options = options,
         createdAtMs = createdAtMs,
@@ -165,6 +183,21 @@ class MacGatewayMergeStore(
             )
             """.trimIndent(),
         )
+        val columns = connection.prepare("PRAGMA table_info(device_approvals)").use { stmt ->
+            buildSet { while (stmt.step()) add(stmt.getText(1)) }
+        }
+        for (name in listOf("call_id", "roundtrip_id", "origin_device_id", "origin_conversation_id", "run_id", "actor_platform",
+            "remote_decision", "foreground_verified")) {
+            val type = if (name == "remote_decision" || name == "foreground_verified") "INTEGER NOT NULL DEFAULT 0" else "TEXT"
+            if (name !in columns) connection.execSQL("ALTER TABLE device_approvals ADD COLUMN $name $type")
+        }
+        connection.execSQL("""
+            CREATE TABLE IF NOT EXISTS cross_device_tasks (
+                task_id TEXT PRIMARY KEY, origin_id TEXT NOT NULL, task_json TEXT NOT NULL,
+                settled_ms INTEGER, result_json TEXT, return_acked INTEGER NOT NULL DEFAULT 0
+            )
+        """.trimIndent())
+        connection.execSQL("CREATE INDEX IF NOT EXISTS idx_cross_device_settled ON cross_device_tasks(settled_ms)")
         connection.execSQL(
             "CREATE INDEX IF NOT EXISTS idx_device_approvals_status ON device_approvals(status, created_at_ms)",
         )
@@ -207,10 +240,11 @@ class MacGatewayMergeStore(
         )
     }
 
-    fun reportDeviceApproval(
+    internal fun reportDeviceApproval(
         device: PairedDevice,
         request: DeviceApprovalReportRequest,
         nowMs: Long,
+        task: TaskSnapshot? = null,
     ): Result<StoredDeviceApproval> {
         val kind = request.kind.trim().lowercase().ifEmpty { "tool_approval" }
         if (kind != "tool_approval" && kind != "ask_user") {
@@ -240,13 +274,18 @@ class MacGatewayMergeStore(
         val targetSummary = request.targetSummary?.let { CredentialRedactor.redact(it).trim().take(240) }?.takeIf { it.isNotEmpty() }
         val diffPreview = request.diffPreview?.let { CredentialRedactor.redact(it).trim().take(1_000) }?.takeIf { it.isNotEmpty() }
         val options = request.options?.map { CredentialRedactor.redact(it).trim().take(120) }?.filter { it.isNotEmpty() }?.take(8)
-        val conversationId = request.conversationId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
-        val workItemId = request.workItemId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
+        val conversationId = task?.conversationId ?: request.conversationId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
+        val runId = request.runId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 256 && it.none(Char::isISOControl) }
+        if (request.runId != null && runId == null) return Result.failure(IllegalArgumentException("invalid_run_id"))
+        val originConversationId = if (task != null) task.conversationId else request.originConversationId
+            ?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
+        val workItemId = task?.workItemId ?: request.workItemId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 && it.none(Char::isISOControl) }
         val ownerPlatform = device.platform.trim().lowercase().ifEmpty { "macos" }
 
         val stored = synchronized(lock) {
             val existing = getDeviceApprovalLocked(cleanId)
-            if (existing != null && existing.ownerDeviceId != device.id) {
+            if (existing != null && (existing.ownerDeviceId != device.id || existing.toolCallId != toolCallId ||
+                    existing.runId != runId || existing.callId != task?.callId || existing.roundtripId != task?.roundtripId)) {
                 return Result.failure(IllegalStateException("approval_id_conflict"))
             }
             if (existing != null && existing.status != STATUS_PENDING) {
@@ -260,8 +299,9 @@ class MacGatewayMergeStore(
                     id, owner_device_id, owner_platform, kind, conversation_id, work_item_id,
                     tool_call_id, tool_name, detail, risk_level, high_risk, requires_local_approval,
                     target_summary, diff_preview, question, options_json, status,
-                    actor_device_id, answer, reason, created_at_ms, resolved_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL)
+                    actor_device_id, answer, reason, created_at_ms, resolved_at_ms,
+                   call_id, roundtrip_id, origin_device_id, origin_conversation_id, run_id, actor_platform, remote_decision, foreground_verified
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, 0, 0)
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.bindText(1, cleanId)
@@ -282,32 +322,12 @@ class MacGatewayMergeStore(
                 if (optionsJson != null) stmt.bindText(16, optionsJson) else stmt.bindNull(16)
                 stmt.bindText(17, STATUS_PENDING)
                 stmt.bindLong(18, createdAt)
+                listOf(task?.callId, task?.roundtripId, task?.originDeviceId, originConversationId, runId).forEachIndexed { i, value ->
+                    if (value != null) stmt.bindText(19 + i, value) else stmt.bindNull(19 + i)
+                }
                 stmt.step()
             }
-            StoredDeviceApproval(
-                id = cleanId,
-                ownerDeviceId = device.id,
-                ownerPlatform = ownerPlatform,
-                kind = kind,
-                conversationId = conversationId,
-                workItemId = workItemId,
-                toolCallId = toolCallId,
-                toolName = toolName.take(128),
-                detail = effectiveDetail,
-                riskLevel = riskLevel,
-                highRisk = highRisk,
-                requiresLocalApproval = request.requiresLocalApproval,
-                targetSummary = targetSummary,
-                diffPreview = diffPreview,
-                question = question,
-                options = options,
-                status = STATUS_PENDING,
-                actorDeviceId = null,
-                answer = null,
-                reason = null,
-                createdAtMs = createdAt,
-                resolvedAtMs = null,
-            )
+            requireNotNull(getDeviceApprovalLocked(cleanId))
         }
         return Result.success(stored)
     }
@@ -323,7 +343,8 @@ class MacGatewayMergeStore(
             SELECT id, owner_device_id, owner_platform, kind, conversation_id, work_item_id,
                    tool_call_id, tool_name, detail, risk_level, high_risk, requires_local_approval,
                    target_summary, diff_preview, question, options_json, status,
-                   actor_device_id, answer, reason, created_at_ms, resolved_at_ms
+                   actor_device_id, answer, reason, created_at_ms, resolved_at_ms,
+                   call_id, roundtrip_id, origin_device_id, origin_conversation_id, run_id, actor_platform, remote_decision, foreground_verified
             FROM device_approvals
             WHERE status = ?
             ORDER BY created_at_ms DESC
@@ -350,6 +371,9 @@ class MacGatewayMergeStore(
         answer: String?,
         reason: String?,
         nowMs: Long,
+        actorPlatform: String? = null,
+        remoteDecision: Boolean = false,
+        foregroundVerified: Boolean = false,
     ): Pair<StoredDeviceApproval, Boolean>? = synchronized(lock) {
         val existing = getDeviceApprovalLocked(id.trim()) ?: return@synchronized null
         if (existing.status != STATUS_PENDING) {
@@ -360,7 +384,8 @@ class MacGatewayMergeStore(
         connection.prepare(
             """
             UPDATE device_approvals
-            SET status = ?, actor_device_id = ?, answer = ?, reason = ?, resolved_at_ms = ?
+            SET status = ?, actor_device_id = ?, answer = ?, reason = ?, resolved_at_ms = ?,
+                actor_platform = ?, remote_decision = ?, foreground_verified = ?
             WHERE id = ? AND status = ?
             """.trimIndent(),
         ).use { stmt ->
@@ -369,8 +394,11 @@ class MacGatewayMergeStore(
             if (cleanAnswer != null) stmt.bindText(3, cleanAnswer) else stmt.bindNull(3)
             if (cleanReason != null) stmt.bindText(4, cleanReason) else stmt.bindNull(4)
             stmt.bindLong(5, nowMs)
-            stmt.bindText(6, existing.id)
-            stmt.bindText(7, STATUS_PENDING)
+            if (actorPlatform != null) stmt.bindText(6, actorPlatform) else stmt.bindNull(6)
+            stmt.bindLong(7, if (remoteDecision) 1 else 0)
+            stmt.bindLong(8, if (foregroundVerified) 1 else 0)
+            stmt.bindText(9, existing.id)
+            stmt.bindText(10, STATUS_PENDING)
             stmt.step()
         }
         val updated = existing.copy(
@@ -379,8 +407,125 @@ class MacGatewayMergeStore(
             answer = cleanAnswer,
             reason = cleanReason,
             resolvedAtMs = nowMs,
+            actorPlatform = actorPlatform, remoteDecision = remoteDecision, foregroundVerified = foregroundVerified,
         )
         updated to false
+    }
+
+    internal fun writeTask(task: StoredTask, result: JsonElement? = null, expired: Boolean = false): List<StoredDeviceApproval> =
+        synchronized(lock) {
+            val snap = task.snapshot
+            val terminal = snap.finishedAtMs != null
+            if (terminal) connection.execSQL("BEGIN IMMEDIATE")
+            try {
+                connection.prepare("""
+                    INSERT OR REPLACE INTO cross_device_tasks(task_id, origin_id, task_json, settled_ms, result_json)
+                    VALUES (?, ?, ?, ?, ?)
+                """.trimIndent()).use { stmt ->
+                    stmt.bindText(1, snap.taskId)
+                    stmt.bindText(2, snap.originDeviceId)
+                    stmt.bindText(3, json.encodeToString(task))
+                    if (snap.status != "pending") stmt.bindLong(4, snap.serverTimeMs) else stmt.bindNull(4)
+                    if (result != null) stmt.bindText(5, result.toString()) else stmt.bindNull(5)
+                    stmt.step()
+                }
+                if (!terminal) return@synchronized emptyList()
+                val ids = connection.prepare("""
+                    SELECT id FROM device_approvals WHERE status = 'pending' AND owner_device_id = ?
+                    AND (call_id = ? OR roundtrip_id = ?)
+                """.trimIndent()).use { stmt ->
+                    stmt.bindText(1, snap.targetDeviceId)
+                    stmt.bindText(2, snap.taskId)
+                    stmt.bindText(3, snap.taskId)
+                    buildList { while (stmt.step()) add(stmt.getText(0)) }
+                }
+                val closed = ids.mapNotNull { id ->
+                    resolveDeviceApproval(id, if (expired) "expired" else "cancelled", "cloud-daemon",
+                        null, null, snap.serverTimeMs)?.first
+                }
+                connection.execSQL("COMMIT")
+                closed
+            } catch (e: Throwable) {
+                if (terminal) connection.execSQL("ROLLBACK")
+                throw e
+            }
+        }
+
+    internal fun readTask(id: String, now: Long): StoredTask? = synchronized(lock) {
+        connection.prepare("SELECT task_json FROM cross_device_tasks WHERE task_id = ? AND (settled_ms IS NULL OR settled_ms >= ?)").use {
+            it.bindText(1, id)
+            it.bindLong(2, now - TASK_RETENTION_MS)
+            if (it.step()) json.decodeFromString<StoredTask>(it.getText(0)) else null
+        }
+    }
+
+    internal fun readTasks(origin: String? = null, activeOnly: Boolean = false): List<StoredTask> = synchronized(lock) {
+        val filter = if (activeOnly) "settled_ms IS NULL" else "origin_id = ?"
+        connection.prepare("SELECT task_json FROM cross_device_tasks WHERE $filter ORDER BY settled_ms DESC").use { stmt ->
+            if (!activeOnly) stmt.bindText(1, requireNotNull(origin))
+            buildList { while (stmt.step()) add(json.decodeFromString<StoredTask>(stmt.getText(0))) }
+        }
+    }
+
+    internal fun taskResult(id: String): JsonElement? = synchronized(lock) {
+        connection.prepare("SELECT result_json FROM cross_device_tasks WHERE task_id = ?").use {
+            it.bindText(1, id)
+            if (it.step() && !it.isNull(0)) json.parseToJsonElement(it.getText(0)) else null
+        }
+    }
+
+    internal fun attachResult(id: String, result: JsonElement) = synchronized(lock) {
+        connection.prepare("UPDATE cross_device_tasks SET result_json = ? WHERE task_id = ? AND result_json IS NULL").use {
+            it.bindText(1, result.toString())
+            it.bindText(2, id)
+            it.step()
+        }
+    }
+
+    internal fun pendingReturns(now: Long): List<HandoffItem> = synchronized(lock) {
+        connection.prepare("""
+            SELECT result_json FROM cross_device_tasks WHERE settled_ms >= ? AND return_acked = 0
+                AND result_json IS NOT NULL AND json_extract(task_json, '$.snapshot.roundtripId') IS NOT NULL
+            ORDER BY settled_ms DESC LIMIT ?
+        """.trimIndent()).use { stmt ->
+            stmt.bindLong(1, now - TASK_RETENTION_MS)
+            stmt.bindLong(2, HandoffStore.MAX_ITEMS.toLong())
+            buildList { while (stmt.step()) add(json.decodeFromString<HandoffItem>(stmt.getText(0))) }
+        }
+    }
+
+    internal fun acknowledgeReturn(roundtripId: String, handoffId: String) = synchronized(lock) {
+        connection.prepare("""
+            UPDATE cross_device_tasks SET return_acked = 1 WHERE task_id = ? AND json_extract(result_json, '$.id') = ?
+        """.trimIndent()).use {
+            it.bindText(1, roundtripId)
+            it.bindText(2, handoffId)
+            it.step()
+        }
+    }
+
+    internal fun receipts(origin: String, since: Long, now: Long): List<ClientDeviceCallResponse> = synchronized(lock) {
+        connection.prepare("""
+            SELECT result_json FROM cross_device_tasks WHERE origin_id = ? AND settled_ms > ?
+                AND result_json IS NOT NULL AND json_extract(task_json, '$.snapshot.callId') IS NOT NULL
+                AND (settled_ms > ? OR json_extract(task_json, '$.tool') NOT IN (?, ?, ?))
+            ORDER BY settled_ms DESC
+        """.trimIndent()).use { stmt ->
+            stmt.bindText(1, origin)
+            stmt.bindLong(2, since)
+            stmt.bindLong(3, now - DeviceToolMailbox.TERMINAL_RETENTION_MS)
+            stmt.bindText(4, DeviceToolMailbox.SCREEN_SNAPSHOT_TOOL)
+            stmt.bindText(5, DeviceToolMailbox.SCREEN_RECORD_TOOL)
+            stmt.bindText(6, DeviceToolMailbox.LEGACY_SCREEN_SNAPSHOT_TOOL)
+            buildList { while (stmt.step()) add(json.decodeFromString<ClientDeviceCallResponse>(stmt.getText(0))) }
+        }
+    }
+
+    internal fun pruneTasks(now: Long) = synchronized(lock) {
+        connection.prepare("DELETE FROM cross_device_tasks WHERE settled_ms < ?").use {
+            it.bindLong(1, now - TASK_RETENTION_MS)
+            it.step()
+        }
     }
 
     fun saveTasksSnapshot(
@@ -630,7 +775,8 @@ class MacGatewayMergeStore(
             SELECT id, owner_device_id, owner_platform, kind, conversation_id, work_item_id,
                    tool_call_id, tool_name, detail, risk_level, high_risk, requires_local_approval,
                    target_summary, diff_preview, question, options_json, status,
-                   actor_device_id, answer, reason, created_at_ms, resolved_at_ms
+                   actor_device_id, answer, reason, created_at_ms, resolved_at_ms,
+                   call_id, roundtrip_id, origin_device_id, origin_conversation_id, run_id, actor_platform, remote_decision, foreground_verified
             FROM device_approvals
             WHERE id = ?
             """.trimIndent(),
@@ -668,6 +814,14 @@ class MacGatewayMergeStore(
             reason = if (stmt.isNull(19)) null else stmt.getText(19),
             createdAtMs = stmt.getLong(20),
             resolvedAtMs = if (stmt.isNull(21)) null else stmt.getLong(21),
+            callId = if (stmt.isNull(22)) null else stmt.getText(22),
+            roundtripId = if (stmt.isNull(23)) null else stmt.getText(23),
+            originDeviceId = if (stmt.isNull(24)) null else stmt.getText(24),
+            originConversationId = if (stmt.isNull(25)) null else stmt.getText(25),
+            runId = if (stmt.isNull(26)) null else stmt.getText(26),
+            actorPlatform = if (stmt.isNull(27)) null else stmt.getText(27),
+            remoteDecision = stmt.getLong(28) != 0L,
+            foregroundVerified = stmt.getLong(29) != 0L,
         )
     }
 

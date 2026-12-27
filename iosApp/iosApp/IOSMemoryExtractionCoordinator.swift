@@ -141,7 +141,7 @@ final class IOSMemoryExtractionCoordinator {
         guard let runtime = settings?.agentRuntime,
               runtime.memoryWorker.enabled, runtime.memoryWorker.extractionEnabled,
               runtime.enableShortTermMemory || runtime.enableLongTermMemory,
-              writesEnabled(), AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId),
+              writesEnabled(), IOSMemoryToolExecutor.allowedAgentId(for: conversationId) != nil,
               memoryMode(for: conversationId) == .enabled else { return nil }
         return runtime
     }
@@ -356,7 +356,7 @@ final class IOSMemoryExtractionCoordinator {
             do {
                 guard let conversation = try await conversations.loadConversationForOrchestration(conversationId),
                       conversation.memoryMode != .disabled,
-                      AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationKey) else {
+                      let agent = IOSMemoryToolExecutor.allowedAgentId(for: conversationKey) else {
                     removePending(conversationKey, ids: sourceIds)
                     report("会话已关闭记忆提炼，本次跳过。")
                     continue
@@ -386,7 +386,6 @@ final class IOSMemoryExtractionCoordinator {
                 // Snapshot related records before the model call; save() uses the
                 // captured updatedAt as the CAS token so a concurrent edit turns
                 // an update into a plain add instead of clobbering the change.
-                let agent = SpecialistBotStore.shared.memoryAgentId(for: conversationKey)
                 let related = Self.relatedRecords(agent: agent, sources: sources, runtime: snapshot.agentRuntime, now: now())
                 let assistantContext = Self.assistantContext(conversation, ids: Array(sources.keys))
                 let taskEvidence = agent != "global" || !snapshot.agentRuntime.enableLongTermMemory
@@ -409,8 +408,7 @@ final class IOSMemoryExtractionCoordinator {
                 // switches, then take the latest memory snapshot before writing.
                 guard let current = try await conversations.loadConversationForOrchestration(conversationId),
                       current.memoryMode == .enabled,
-                      AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationKey),
-                      SpecialistBotStore.shared.memoryAgentId(for: conversationKey) == agent,
+                      IOSMemoryToolExecutor.allowedAgentId(for: conversationKey) == agent,
                       Self.sourceTexts(current, ids: sourceIds) == sources else {
                     report("来源会话已变化，本次未写入；稍后重新提炼。")
                     return
@@ -426,7 +424,7 @@ final class IOSMemoryExtractionCoordinator {
                 }
                 let result = try save(
                     output, sources: sources, assistantContext: assistantContext,
-                    related: related, conversationId: conversationKey, runtime: runtime
+                    related: related, conversationId: conversationKey, agent: agent, runtime: runtime
                 )
                 if runtime.enableLongTermMemory {
                     let fresh = IOSAgentExperienceStore.evidence(messages: current.currentMessages, sourceIds: Set(sources.keys))
@@ -661,6 +659,7 @@ final class IOSMemoryExtractionCoordinator {
         assistantContext: [String: String],
         related: [MemoryRecord],
         conversationId: String,
+        agent: String,
         runtime: AgentRuntimeSetting
     ) throws -> SaveResult {
         let previous = IosMemoryFactory.shared.snapshotRecords()
@@ -670,7 +669,6 @@ final class IOSMemoryExtractionCoordinator {
         // A verbatim restatement of a live record reinforces it instead of
         // being dropped as a duplicate.
         var liveByContent: [String: MemoryRecord] = [:]
-        let agent = SpecialistBotStore.shared.memoryAgentId(for: conversationId)
         for record in previous where record.syncAgentId == agent && (record.originDeviceId ?? "").isEmpty && !record.archived && record.kind != .topic &&
             (record.expiresAt?.int64Value ?? Int64.max) > nowMs {
             let key = record.content.trimmingCharacters(in: .whitespacesAndNewlines)

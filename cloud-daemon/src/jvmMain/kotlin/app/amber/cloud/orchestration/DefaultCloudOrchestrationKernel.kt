@@ -48,6 +48,8 @@ import kotlin.coroutines.coroutineContext
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
+internal val workerBaseTools = setOf("task_finish", "use_skill")
+
 /**
  * Amber 云端本体 P2.5 编排内核默认实现（门面编排器，将各子域职责委派给独立协作组件）：
  * - [OrchestrationWorkQueueCoordinator]：WorkItem 8 态队列、三层幂等、并发槽位、重定向、重启恢复与异步工具
@@ -543,7 +545,7 @@ class DefaultCloudOrchestrationKernel(
             val agent = registry.get(item.agentId) ?: throw PrincipalPermissionException("Agent 不存在")
             registry.effectiveTools(agent)
         }
-        val allowed = (if (config.workerApprovals) rawAllowed else rawAllowed.filterNot { toolRegistry.isWorkerApprovalTool(it) }.toSet()) + "task_finish"
+        val allowed = (if (config.workerApprovals) rawAllowed else rawAllowed.filterNot { toolRegistry.isWorkerApprovalTool(it) }.toSet()) + workerBaseTools
         if (toolRegistry.permission(toolName) !in allowed) throw PrincipalPermissionException("Agent 未获授该工具，禁止调用")
         val context = TaskCallContext(item.workItemId, item.agentId, item.workerSessionId!!, allowed) { name, input ->
             if (toolRegistry.permission(name) !in allowed) {

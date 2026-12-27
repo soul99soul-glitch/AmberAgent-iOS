@@ -21,6 +21,84 @@ final class DesktopThinkingLevelTests: XCTestCase {
         }
     }
 
+    func testVoiceSelectionAndAuxiliaryThinkingStayLocalToTheirRequests() throws {
+        let suite = "amber.auxiliary.voice.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let chat = DesktopModelConfiguration(modelID: "o3", reasoning: .high, supportsVision: false)
+        let fast = DesktopModelConfiguration(modelID: "fast", reasoning: .low, supportsVision: true,
+                                             supportedReasoningLevels: [.low, .high, .xhigh, .max])
+        let plain = DesktopModelConfiguration(modelID: "plain", supportedReasoningLevels: [])
+        var config = DesktopProviderConfiguration(name: "Local", kind: .openAI, baseURL: "http://localhost:1234/v1",
+            models: [chat, fast, plain], selectedModelID: chat.id)
+        try settings.saveProvider(config, apiKey: "")
+        settings.selectModel(chat.id)
+        XCTAssertEqual(settings.configuration(for: .voice)?.selectedModelID, chat.id)
+        XCTAssertNil(settings.auxiliaryLevel(for: .voice))
+        XCTAssertEqual(settings.configuration(for: .compaction)?.selectedModel?.reasoning, .off)
+        for task in [DesktopAuxiliaryModelTask.title, .suggestions, .recap, .imageGeneration, .vision] {
+            XCTAssertTrue(settings.thinkingLevels(for: task).isEmpty)
+        }
+        settings.setAuxiliaryModel(plain.id, for: .voice)
+        XCTAssertTrue(settings.thinkingLevels(for: .voice).isEmpty)
+        for task in [DesktopAuxiliaryModelTask.voice, .compaction, .vision] {
+            settings.setAuxiliaryModel(fast.id, for: task)
+            XCTAssertEqual(settings.thinkingLevels(for: task), [.low, .high, .xhigh, .max])
+            XCTAssertEqual(settings.configuration(for: task)?.selectedModel?.reasoning, task == .voice ? .high : .low)
+        }
+        settings.setAuxiliaryLevel(.xhigh, for: .voice)
+        settings.setAuxiliaryLevel(.max, for: .vision)
+        settings.setAuxiliaryLevel(nil, for: .compaction)
+        let reopened = DesktopSettings(defaults: defaults, credentials: credentials)
+        let conversation = DesktopConversation()
+        let provider = CapturingProvider()
+        let workspace = DesktopWorkspace(settings: reopened, storage: DesktopMemoryConversationStorage([conversation]),
+                                         provider: provider, initialConversations: [conversation])
+        XCTAssertEqual(try workspace.requestConfiguration(.compaction).0.selectedModel?.reasoning, .high)
+        XCTAssertEqual(try DesktopAuxiliaryRouting.chatConfiguration(settings: reopened, hasImages: true)?.selectedModel?.reasoning, .max)
+        XCTAssertNotNil(workspace.sendVoiceCallMessage("你好", in: conversation.id, voiceCallID: "call"))
+        XCTAssertEqual(provider.configurations.last?.selectedModelID, fast.id)
+        XCTAssertEqual(provider.configurations.last?.selectedModel?.reasoning, .xhigh)
+        XCTAssertEqual(try workspace.requestConfiguration().0.selectedModelID, chat.id)
+        XCTAssertEqual(reopened.selectedModelReasoning, .high)
+        XCTAssertEqual(reopened.configuration(forModelID: fast.id)?.selectedModel?.reasoning, .low)
+        workspace.stop()
+        config.models[1].enabled = false
+        try reopened.saveProvider(config, apiKey: "")
+        XCTAssertEqual(try workspace.requestConfiguration(.voice).0.selectedModelID, chat.id)
+    }
+
+    func testAuxiliaryEffortReachesProviderBody() async throws {
+        let capture = try LoopbackRequestCaptureServer()
+        defer { capture.stop() }
+        let suite = "amber.auxiliary.wire.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let chat = DesktopModelConfiguration(modelID: "chat", supportsVision: false)
+        let fast = DesktopModelConfiguration(modelID: "o3", supportsVision: true)
+        let config = DesktopProviderConfiguration(name: "Local", kind: .openAI, baseURL: capture.baseURL + "/v1",
+            models: [chat, fast], selectedModelID: chat.id)
+        try settings.saveProvider(config, apiKey: "fixture")
+        settings.selectModel(chat.id)
+        let provider = DesktopKMPProvider()
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([]),
+                                         provider: provider, initialConversations: [])
+        for task in [DesktopAuxiliaryModelTask.voice, .compaction, .vision] {
+            settings.setAuxiliaryModel(fast.id, for: task)
+            settings.setAuxiliaryLevel(.high, for: task)
+            let request = try workspace.requestConfiguration(task)
+            let run = try provider.start(configuration: request.0, apiKey: request.1,
+                messages: [.init(role: .user, text: "test")], responseID: UUID())
+            _ = try await collectUntilComplete(run)
+            let body = try XCTUnwrap(capture.recordedBodies.last)
+            XCTAssertEqual(body["model"] as? String, "o3")
+            XCTAssertEqual(body["reasoning_effort"] as? String, "high")
+        }
+    }
+
     func testAutomaticEffortUsesOnlyTheCurrentQuestionAndPreservesFixedLevels() throws {
         let suite = "amber.thinking.turn.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

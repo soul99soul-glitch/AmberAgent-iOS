@@ -11,6 +11,7 @@ struct DesktopPinnedSnippet: Codable, Equatable, Identifiable, Sendable {
     let kind: DesktopPinnedSnippetKind
     let text: String
     var codeLanguage: String?
+    var displayName: String? = nil
     var createdAt = Date()
 }
 
@@ -55,6 +56,19 @@ final class DesktopArtifactShelf {
         values.remove(at: index)
         pinsByConversation[conversationID] = values.isEmpty ? nil : values
         save()
+    }
+
+    func updateSnippet(_ id: UUID, in owner: UUID, name: String?) throws {
+        guard let old = pinsByConversation[owner], let index = old.firstIndex(where: { $0.id == id }) else {
+            throw DesktopRuntimeError.message("未找到固定内容。")
+        }
+        var updated = old
+        if let name { updated[index].displayName = name } else { updated.remove(at: index) }
+        pinsByConversation[owner] = updated.isEmpty ? nil : updated
+        guard save() else {
+            pinsByConversation[owner] = old
+            throw DesktopRuntimeError.message("产物架保存失败，已保留原内容。")
+        }
     }
 
     @discardableResult func removeConversation(_ conversationID: UUID) -> Bool {

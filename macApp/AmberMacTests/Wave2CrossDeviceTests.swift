@@ -41,6 +41,61 @@ final class Wave2CrossDeviceTests: XCTestCase {
         XCTAssertNil(store.findById("ios-todo-2"))
     }
 
+    @MainActor func testClearCompletedOnlyDeletesExplicitCompletedIDs() async throws {
+        let workspace = DesktopWorkspace.uiFixture()
+        let store = workspace.personalTodos
+        try store.mergeSyncedItems([
+            .init(id: "a", title: "完成", status: "done", updatedAtMs: 10),
+            .init(id: "b", title: "归档", status: "archived", updatedAtMs: 11),
+            .init(id: "c", title: "未指定", status: "done", updatedAtMs: 12),
+            .init(id: "d", title: "重开", status: "open", updatedAtMs: 13)
+        ])
+        func clear(_ ids: [String]) async throws -> String? {
+            try await workspace.manageCoreData(domain: "todo", action: "clear_completed", arguments: ["ids": ids])["status"] as? String
+        }
+        let invalid = try await clear([])
+        XCTAssertEqual(invalid, "invalid_request")
+        XCTAssertTrue(store.state.deletedTimestamps.isEmpty)
+        let result = try await clear(["a", "b", "d"])
+        XCTAssertEqual(result, "deleted")
+        XCTAssertEqual(Set(store.state.deletedTimestamps.keys), ["a"])
+        XCTAssertTrue(store.findById("b")?.archived == true)
+        XCTAssertTrue(store.findById("c")?.completed == true)
+        XCTAssertNotNil(store.findById("d"))
+        let retry = try await clear(["a"])
+        XCTAssertEqual(retry, "unchanged")
+    }
+
+    func testArchivedTodoRoundTripAndReopen() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = dir.appendingPathComponent("todo.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DesktopPersonalTodoStore(storageFile: file, clockMs: { 1 })
+        try store.mergeSyncedItems([
+            .init(id: "a", title: "待归档", status: "archived", updatedAtMs: 10),
+            .init(id: "b", title: "已完成", status: "done", updatedAtMs: 20)
+        ])
+        let hidden = try XCTUnwrap(store.findById("a"))
+        XCTAssertTrue(hidden.archived)
+        XCTAssertFalse(hidden.completed)
+        XCTAssertEqual(store.list().map(\.id), ["b"])
+        XCTAssertTrue(store.state.deletedTimestamps.isEmpty)
+        XCTAssertEqual(store.exportSyncItems(deviceId: "mac").first { $0.id == "a" }?.status, "archived")
+        XCTAssertEqual(try store.update(id: "a", archived: true)?.updatedAtMs, 10)
+        _ = try store.update(id: "b", archived: true)
+        XCTAssertEqual(try store.clearCompleted(), 0)
+        XCTAssertEqual(DesktopTaskInboxBuilder.badgeCount(todoState: store.state, agentTasks: [], collaborations: []), 0)
+        XCTAssertTrue(DesktopTaskInboxBuilder.build(todoState: store.state).isEmpty)
+        let restored = DesktopPersonalTodoStore(storageFile: file, clockMs: { 2 })
+        XCTAssertEqual(try restored.update(id: "b", archived: false)?.completed, true)
+        XCTAssertEqual(try restored.update(id: "a", reopen: true)?.updatedAtMs, 11)
+        XCTAssertEqual(restored.exportSyncItems(deviceId: "mac").first { $0.id == "a" }?.status, "open")
+        _ = try restored.delete(id: "a")
+        try restored.mergeSyncedItems([.init(id: "a", title: "旧数据", status: "archived", updatedAtMs: 11)])
+        XCTAssertNil(restored.findById("a"))
+        XCTAssertNotNil(restored.state.deletedTimestamps["a"])
+    }
+
     func testDesktopGatewayControlPendingApprovalsAndResolveRoundTrip() async throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-w2-ctrl-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }

@@ -21,6 +21,28 @@ final class IOSTTSPlayerTests: XCTestCase {
         XCTAssertTrue(player.isSpeaking)
     }
 
+    @MainActor
+    func testRingPressCancelsSpeechWaitingForAudioActivation() async throws {
+        let player = IOSTTSPlayer()
+        let ring = IdeaRingDictation()
+        ring.linkReady = { true }
+        ring.attach(.init(owner: UUID(), read: { .init(conversation: "chat", text: "") }, apply: { _, _ in }))
+        defer { ring.cancel(); player.stop() }
+        player.speak(text: "测试", profile: .systemDefault(), apiKey: nil, baseUrl: "")
+        XCTAssertTrue(player.isSpeaking)
+        XCTAssertEqual(player.levelMeter.outputLevel, 0, "Do not speak before the activation callback")
+        ring.receive(.start)
+        XCTAssertEqual(ring.phase, .listening)
+        XCTAssertFalse(player.isSpeaking)
+        await withCheckedContinuation { continuation in
+            BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({}, { continuation.resume() })
+        }
+        XCTAssertFalse(player.isSpeaking)
+        XCTAssertEqual(player.levelMeter.outputLevel, 0)
+        ring.cancel()
+        XCTAssertFalse(AppAudioFocus.shared.busy)
+    }
+
     func testResolvedAppLanguageCodeUsesSelectedVoiceLanguage() {
         XCTAssertEqual(
             IOSTTSPlayer.resolvedAppLanguageCode(selectedLanguage: .english),

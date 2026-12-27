@@ -246,8 +246,9 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
 
         let addOut = workspace.executeTodoTool(
             name: DesktopPersonalTodoTools.addToolName,
-            argumentsJSON: #"{"title":"准备周五评审材料","note":"汇总性能基线","kind":"todo"}"#,
-            conversationID: convID
+            argumentsJSON: #"{"title":"准备周五评审材料","note":"汇总性能基线","kind":"todo","user_request":"帮我准备周五评审材料"}"#,
+            conversationID: convID,
+            userText: "帮我准备周五评审材料，汇总性能基线"
         )
         let addObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(addOut.utf8)) as? [String: Any])
         XCTAssertEqual(addObj["ok"] as? Bool, true)
@@ -318,6 +319,68 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(workspace.taskInboxProjection().badgeCount, 1)
         XCTAssertEqual(workspace.personalTasksBadgeCount, 1)
         XCTAssertFalse(try workspace.delegateSuggestedTodo(suggestion))
+    }
+
+    func testTodoAddNeedsCurrentAssignmentAndOnlySyncsAdoptedSuggestions() async throws {
+        let (workspace, _, _) = makeWorkspace()
+        let owner = try XCTUnwrap(workspace.selectedID)
+        let request = DesktopMessage(role: .user, text: "帮我核对周报。")
+        let context = workspace.toolRunContext(conversationID: owner, toolsEnabled: true, subagentsEnabled: false,
+            storylineAnchor: request)
+        let execute = try XCTUnwrap(context.executeTodoTool)
+        _ = await execute("todo_add", #"{"title":"创建自选清单"}"#, owner)
+        _ = await execute("todo_add", #"{"title":"猜测的下一步","kind":"todo"}"#, owner)
+        _ = await execute("todo_add", #"{"title":"另一轮交办","kind":"todo","user_request":"请确认库存"}"#, owner)
+        _ = await execute("todo_add", #"{"title":"核对周报","kind":"todo","user_request":"帮我核对周报"}"#, owner)
+        let projection = workspace.taskInboxProjection()
+        XCTAssertEqual(projection.activeItems.map(\.title), ["核对周报"])
+        XCTAssertEqual(projection.suggestedItems.count, 3)
+        XCTAssertEqual(workspace.personalTasksBadgeCount, 1)
+        XCTAssertEqual(workspace.personalTodos.exportSyncItems(deviceId: "mac").map(\.title), ["核对周报"])
+        let suggestion = try XCTUnwrap(projection.suggestedItems.first?.todoItem)
+        XCTAssertTrue(try workspace.delegateSuggestedTodo(suggestion))
+        XCTAssertTrue(workspace.personalTodos.exportSyncItems(deviceId: "mac").contains {
+            $0.id == suggestion.id && $0.status == "open" && $0.deletedAtMs == nil
+        })
+    }
+
+    func testRecapExcludesChatJournalWithoutDismissingHistory() throws {
+        let owner = UUID()
+        func run(_ title: String) -> DesktopAgentTask {
+            DesktopAgentTask(id: UUID(), conversationID: owner, title: title, status: .completed,
+                createdAt: Date(), updatedAt: Date())
+        }
+        let chat = run("好像可以了？")
+        var lookup = run("今天是星期几")
+        lookup.responseID = UUID()
+        lookup.transactions = [.init(id: "call", name: "get_time_info", argsDigest: "", effect: "read", state: "finished")]
+        var legacyLookup = run("只有工具流水")
+        legacyLookup.transactions = lookup.transactions
+        XCTAssertFalse(DesktopActivityModule.includes(legacyLookup))
+        var background = run("后台导出")
+        background.executionSource = .background
+        var routed = run("跨设备执行")
+        routed.route = .call("phone")
+        var scheduled = run("定时检查")
+        scheduled.unattended = true
+        var recipe = run("发布流程")
+        recipe.resultText = "已生成清单"
+        let pinned = run("已置顶")
+        let manual = run("手动完成")
+        let store = DesktopPersonalTodoStore()
+        try store.add(title: "已交付", kind: .done, resultSummary: "用户确认完成")
+        try store.toggleExternalPinned(DesktopPersonalTodoStore.localTaskExternalId(pinned.id))
+        try store.setExternalCompleted(DesktopPersonalTodoStore.localTaskExternalId(manual.id), completed: true)
+        let before = store.state
+        let view = DesktopTaskInboxBuilder.build(todoState: before,
+            agentTasks: [chat, lookup, legacyLookup, background, routed, scheduled, recipe, pinned, manual])
+        XCTAssertEqual(Set(view.recentDoneItems.map(\.title)), ["已交付", "后台导出", "跨设备执行", "定时检查", "发布流程", "已置顶", "手动完成"])
+        XCTAssertEqual(store.state, before)
+        XCTAssertFalse(view.completedExternalIdsInView.contains(DesktopPersonalTodoStore.localTaskExternalId(chat.id)))
+        XCTAssertFalse(view.completedExternalIdsInView.contains(DesktopPersonalTodoStore.localTaskExternalId(lookup.id)))
+        try store.clearCompleted(completedExternalIdsToDismiss: view.completedExternalIdsInView)
+        XCTAssertFalse(store.state.dismissedExternalIds.contains(DesktopPersonalTodoStore.localTaskExternalId(chat.id)))
+        XCTAssertFalse(store.state.dismissedExternalIds.contains(DesktopPersonalTodoStore.localTaskExternalId(lookup.id)))
     }
 
     // MARK: - 3. Agent Notes Store, `leave_note` Tool & Notes Wall Projection
@@ -436,6 +499,63 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(cronNotes.first?.title, "每周技术雷达")
         XCTAssertTrue(cronNotes.first?.body.contains("本周巡检已完成") == true)
         XCTAssertEqual(workspace.notesWallProjection().focusNote?.pixelHelperKey, task.pixelHelperKey)
+    }
+
+    func testNotesArchiveSyncKeepsNewArrivalsAndRetriesOnlyBoundIDs() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("notes.json")
+        let store = DesktopAgentNotesStore(storageFile: file)
+        func card(_ id: String) -> DesktopProactiveCard {
+            .init(signalId: id, eventId: "proactive:" + id, seq: 1, title: "提醒", text: "正文")
+        }
+        let legacy = Set((1...6).map { "old-\($0)" })
+        for id in legacy.union(["unrelated"]) { _ = try store.archiveCloudCard(signalId: id) }
+        try store.migrateDismissals(gateway: "bound", cards: legacy.map(card))
+        XCTAssertEqual(store.state.pendingDismissals?["bound"], legacy)
+        _ = try store.add(title: "旧便签", body: "正文", authorName: "Amber", id: "old")
+        _ = try store.toggleCloudCardPinned(signalId: "visible")
+        let selection = DesktopNotesWallBuilder.build(notesState: store.state, cloudCards: [card("visible")]).entries
+        _ = try store.add(title: "刚到", body: "正文", authorName: "Amber", id: "new")
+        try store.archiveEntries(selection, gateway: "bound", snapshot: ["older-page", "visible"])
+        try store.acknowledgeDismissals(legacy, gateway: "bound")
+        let restored = DesktopAgentNotesStore(storageFile: file)
+        try restored.migrateDismissals(gateway: "another", cards: [card("unrelated")])
+        XCTAssertEqual(restored.state.pendingDismissals, ["bound": ["visible", "older-page"]])
+        XCTAssertTrue(restored.state.pinnedCloudSignalIds.isEmpty)
+        XCTAssertEqual(restored.listActive().map(\.id), ["new"])
+        XCTAssertTrue(restored.state.archivedCloudSignalIds.contains("visible"))
+    }
+
+    func testCloudDismissalRefreshHonorsUnchangedCursor() throws {
+        let id = DesktopCloudDialogueProjection.primaryConversationID
+        let event = DesktopCloudDialogueEvent(
+            id: "proactive:sig", kind: "proactive_message", text: "提醒", seq: 1,
+            conversationId: id, proactive: .init(signalId: "sig")
+        )
+        var projection = DesktopCloudDialogueProjection()
+        projection.apply(.init(items: [event], nextCursor: 1), conversationID: id)
+        XCTAssertEqual(projection.proactiveCards.map(\.signalId), ["sig"])
+        projection.apply(.init(items: [], nextCursor: 1, dismissedProactiveSignalIds: ["sig"]), conversationID: id)
+        projection.apply(.init(items: [event], nextCursor: 1), conversationID: id)
+        let restored = try JSONDecoder().decode(DesktopCloudDialogueProjection.self, from: JSONEncoder().encode(projection))
+        XCTAssertTrue(restored.proactiveCards.isEmpty)
+        XCTAssertTrue(restored.messages.isEmpty)
+        XCTAssertEqual(restored.cursor, 1)
+        let notes = DesktopAgentNotesStore()
+        try notes.archiveEntries([], gateway: "paired", snapshot: ["sig"])
+        try notes.restoreCloudNotes(["sig"], gateway: "paired")
+        XCTAssertTrue(notes.state.archivedCloudSignalIds.contains("sig"))
+        try notes.acknowledgeDismissals(["sig"], gateway: "paired")
+        try notes.restoreCloudNotes(["sig"], gateway: "paired")
+        XCTAssertFalse(notes.state.archivedCloudSignalIds.contains("sig"))
+        XCTAssertTrue(notes.state.readCloudSignalIds.contains("sig"))
+        var refreshed = restored
+        refreshed.apply(.init(items: [], nextCursor: 1, restoredProactiveSignalIds: ["sig"],
+                              restoredProactiveEvents: [event]), conversationID: id)
+        XCTAssertEqual(refreshed.proactiveCards.map(\.signalId), ["sig"])
+        XCTAssertTrue(refreshed.messages.isEmpty)
+        XCTAssertEqual(refreshed.cursor, 1)
     }
 
     func testArchivedNoteAndCloudCardStayArchivedAfterRetentionAndReload() throws {

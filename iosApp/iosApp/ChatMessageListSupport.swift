@@ -46,7 +46,13 @@ struct ChatAssistantStack<Content: View>: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var chatBotAvatarURL: URL? = nil
+}
+
 struct ChatAgentName: View {
+    @Environment(\.chatBotAvatarURL) private var botAvatarURL
+    @Environment(\.chatAgentReactionBotEmoji) private var botEmoji
     var sourceSuffix: String? = nil
     var syncedChat = false
     @Environment(\.chatAgentDisplayNameOverride) private var displayNameOverride
@@ -64,10 +70,15 @@ struct ChatAgentName: View {
 
     var body: some View {
         if agentName {
-            Text(Self.displayLabel(base: displayNameOverride ?? AgentSoulStore.shared.displayName, sourceSuffix: sourceSuffix, syncedChat: syncedChat))
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(AmberTheme.muted)
-                .padding(.leading, 4)
+            HStack(spacing: 5) {
+                if let botEmoji {
+                    SpecialistBotAvatarView(url: botAvatarURL, emoji: botEmoji, diameter: 16)
+                }
+                Text(Self.displayLabel(base: displayNameOverride ?? AgentSoulStore.shared.displayName, sourceSuffix: sourceSuffix, syncedChat: syncedChat))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(AmberTheme.muted)
+            }
+            .padding(.leading, 4)
         }
     }
 }
@@ -124,16 +135,42 @@ struct ChatUserBubble: View {
         )
     }
 
+    @State private var expanded = false
+
+    // Bound preview work even for multi-megabyte documents. Count explicit line
+    // breaks, so changing font size never changes whether a message can expand.
+    static func foldedPreview(_ text: String) -> String? {
+        var lines = 1
+        for (index, character) in text.enumerated() {
+            if character.isNewline { lines += 1 }
+            if index >= 3_000 || lines > 120 {
+                return String(text.prefix(600)) + "…"
+            }
+        }
+        return nil
+    }
+
     var body: some View {
-        Text(text)
-            .font(selectedFont.font(size: scaledBodyPointSize * boundedScale))
+        let preview = Self.foldedPreview(text)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(expanded ? text : (preview ?? text))
+                .font(selectedFont.font(size: scaledBodyPointSize * boundedScale))
+                .lineSpacing(3.2 * boundedScale)
+                .lineLimit(expanded || preview == nil ? nil : 12)
+                .fixedSize(horizontal: false, vertical: true)
+            if preview != nil {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Label(expanded ? "收起" : "展开全文", systemImage: expanded ? "chevron.up" : "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
             .foregroundStyle(AmberTheme.accentInk)
-            .lineSpacing(3.2 * boundedScale)
-            // cell self-sizing 测量会传入受限的垂直 proposal,普通 Text 会按 proposal
-            // 截断——曾表现为用户消息只显示一行。fixedSize 让文本按理想高度完整布局;
-            // 超长消息以 50 行为折叠上限,避免单条消息占掉数十屏。
-            .lineLimit(50)
-            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 15)
             .padding(.vertical, 10.5)
             .background(AmberTheme.accent, in: Self.bubbleShape)

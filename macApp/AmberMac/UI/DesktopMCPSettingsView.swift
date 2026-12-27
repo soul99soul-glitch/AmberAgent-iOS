@@ -3,38 +3,37 @@ import SwiftUI
 
 struct DesktopMCPSettingsView: View {
     @Bindable var manager: DesktopMCPManager
+    @State private var selectedID: UUID?
     @State private var editingServer: DesktopMCPServer?
     @State private var deletingServer: DesktopMCPServer?
     @State private var importing = false
     @State private var error: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("MCP 服务").font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Button("导入 JSON…") { importing = true }
-                Button("添加服务", systemImage: "plus") { editingServer = DesktopMCPServer() }
-            }
-            Text("连接后发现真实工具与参数格式。工具调用会遵循审批规则；只读提示不代表自动授权。")
-                .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).fixedSize(horizontal: false, vertical: true)
-            if let loadError = manager.store.loadError {
-                Label(loadError, systemImage: "exclamationmark.circle")
-                    .font(.system(size: 13)).foregroundStyle(DesktopTheme.accent).fixedSize(horizontal: false, vertical: true)
-            }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(manager.store.servers) { server in serverCard(server) }
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .overlay {
-                if manager.store.servers.isEmpty {
-                    ContentUnavailableView("还没有 MCP 服务", systemImage: "network", description: Text("添加 HTTP、SSE 或本地 stdio 服务，或导入 mcpServers JSON 配置。"))
+        VStack(spacing: 0) {
+            if let server = manager.store.servers.first(where: { $0.id == selectedID }) {
+                DesktopSettingsBackButton("MCP") { selectedID = nil }
+                Form { Section("服务与工具") { serverCard(server) } }
+            } else {
+                Form {
+                    Section("MCP 服务") {
+                        ForEach(manager.store.servers) { server in
+                            let status = manager.statusByServer[server.id] ?? .idle
+                            let summary = server.enabled ? "\(status.title) · \(server.tools.count) 个工具" : "已停用"
+                            DesktopSettingsRow(server.name, icon: "network", value: summary) { selectedID = server.id }
+                        }
+                        Menu("添加服务", systemImage: "plus") {
+                            Button("手动添加…") { editingServer = DesktopMCPServer() }
+                            Button("导入 JSON…") { importing = true }
+                        }.fixedSize()
+                        if let loadError = manager.store.loadError {
+                            Text(loadError).foregroundStyle(DesktopTheme.danger)
+                        }
+                    }
                 }
             }
         }
-        .padding(20)
+        .formStyle(.grouped).scrollContentBackground(.hidden)
         .sheet(item: $editingServer) { server in
             DesktopMCPServerEditor(server: server) { value in
                 try manager.store.upsert(value)
@@ -116,7 +115,7 @@ struct DesktopMCPSettingsView: View {
                 }.disabled(!server.enabled)
             }
         }
-        .padding(16).background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 6)
     }
 
     private func connect(_ id: UUID) {

@@ -656,13 +656,21 @@ object DesktopProviderBridge {
     @Throws(Throwable::class)
     fun messages(json: String): List<UIMessage> {
         val decoded = desktopJson.decodeFromString<List<DesktopMessage>>(json).map { it.toMessage() }
-        if (!json.contains(BLOB_URL_SCHEME)) return decoded
         val dir = blobBaseDirectory ?: return decoded
-        val codec = ConversationBlobCodec(ConversationFile(dir))
-        val fallbackConvId = Uuid.NIL
+        // Foundation may escape the slashes in amber-blob://, including inside canonicalJSON.
+        val codec by lazy(LazyThreadSafetyMode.NONE) { ConversationBlobCodec(ConversationFile(dir)) }
         return decoded.map { message ->
-            codec.resolveNode(fallbackConvId, message.toMessageNode(), failOnUnreadable = false).node.currentMessage
+            if (message.parts.none { it.hasBlobReference() }) message
+            else codec.resolveNode(Uuid.NIL, message.toMessageNode(), failOnUnreadable = false).node.currentMessage
         }
+    }
+
+    private fun UIMessagePart.hasBlobReference(): Boolean = when (this) {
+        is UIMessagePart.Image -> url.startsWith(BLOB_URL_SCHEME)
+        is UIMessagePart.Video -> url.startsWith(BLOB_URL_SCHEME)
+        is UIMessagePart.Audio -> url.startsWith(BLOB_URL_SCHEME)
+        is UIMessagePart.Tool -> output.any { it.hasBlobReference() }
+        else -> false
     }
 
     @Throws(Throwable::class)

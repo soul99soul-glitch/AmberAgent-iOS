@@ -475,6 +475,7 @@ final class MacGatewayStore {
     var lastUnifiedSyncSummary: String? = nil
     /// P0 Cross-Device Unified Contract state (inbox polling, 404 degradation, recent activities, card insertion).
     var cloudFeatureAvailability = CrossDeviceCloudFeatureAvailability()
+    var crossDeviceTasks: [String: IOSCrossDeviceTask] = [:]
     var recentCallReceipts: [CrossDeviceInboxCallReceipt] = []
     @ObservationIgnored var lastCrossDeviceInboxCursorMs: Int64 = 0
     @ObservationIgnored var crossDeviceInboxPollingTask: Task<Void, Never>?
@@ -571,6 +572,7 @@ final class MacGatewayStore {
             lastLivePresenceState = nil
             cloudFeatureAvailability.reset()
             recentCallReceipts = []
+            crossDeviceTasks = [:]
             lastCrossDeviceInboxCursorMs = 0
             crossDeviceInboxPollingTask?.cancel()
             crossDeviceInboxPollingTask = nil
@@ -1209,13 +1211,16 @@ final class MacGatewayStore {
         defer { isBusy = false }
         // Best effort: if the gateway is unreachable the device stays listed there until `devices revoke`.
         // 401 means the gateway already dropped this device, which is the outcome we wanted.
-        var reachedGateway = true
+        let pairing = connection
+        let pairedClient = client
+        var reachedGateway = pairedClient != nil
         do {
-            try await client?.unpair()
+            try await pairedClient?.unpair()
         } catch MacGatewayError.unauthorized {
         } catch {
             reachedGateway = false
         }
+        guard connection == pairing, client === pairedClient else { return }
         forget()
         let endpointName = endpointRole.displayName
         notice = reachedGateway ? nil : Notice(
@@ -1390,8 +1395,7 @@ final class MacGatewayStore {
         }
         // Phase 2 D6: Foreground App with biometric verification may remotely approve Mac L3 (`requiresLocalApproval`).
         // Only block upfront if the server explicitly rejected this callId with HTTP 403 or if triggered from a notification.
-        if allow, wasRejectedAsLocalOnly(sessionKey: sessionKey, toolCallId: toolCallId)
-            || (endpointRole == .mac && requiresLocalApprovalOnly(sessionKey: sessionKey, toolCallId: toolCallId)) {
+        if allow, wasRejectedAsLocalOnly(sessionKey: sessionKey, toolCallId: toolCallId) {
             notice = Notice(text: localized("该操作需在目标设备确认"), isError: true)
             return false
         }
@@ -1454,7 +1458,7 @@ final class MacGatewayStore {
                 trustContext: trustContext
             )
             guard self.client === client else { return false }
-            notice = Notice(text: localized(allow ? "已批准，任务继续运行" : "已拒绝这次调用"), isError: false)
+            notice = Notice(text: localized(allow ? "已批准，等待任务继续" : "已拒绝这次调用"), isError: false)
             if refreshAfterDecision { await refresh() }
             return true
         } catch {
@@ -1463,12 +1467,7 @@ final class MacGatewayStore {
                 localOnlyCallsBySession[sessionKey, default: []].insert(toolCallId)
                 notice = Notice(text: error.localizedDescription, isError: true)
             } else if case MacGatewayError.forbidden = error {
-                if endpointRole == .mac {
-                    localOnlyCallsBySession[sessionKey, default: []].insert(toolCallId)
-                    notice = Notice(text: localized("此高危操作请在 Mac 上批准"), isError: true)
-                } else {
-                    notice = Notice(text: localized("这次批准未通过安全验证，请在 App 内重新核对"), isError: true)
-                }
+                notice = Notice(text: error.localizedDescription, isError: true)
             } else if !forgetIfRevoked(error, for: client) {
                 notice = Notice(text: localized("暂时无法提交确认，请重试"), isError: true)
             }

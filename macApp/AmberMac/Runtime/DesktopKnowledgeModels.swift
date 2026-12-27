@@ -32,6 +32,7 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     var sourceConversationId: String?
     var sourceMessageIds: [String] = []
     var supersedesIds: [Int] = []
+    var tags: [String] = []
     var expiresAt: Int64?
     var confidence: Double = 1
     var pinned = false
@@ -63,7 +64,7 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds, supersedesIds,
+        case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds, supersedesIds, tags,
              expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt, topicTitle, memberIds, lastReinforcedAt,
              originDeviceId, originDeviceName, uid, syncedRev, uploadAttempted, dirty, localOnly, deleted, deletedConfirmedAtMs
     }
@@ -77,6 +78,7 @@ struct DesktopMemoryRecord: Codable, Equatable, Identifiable, Sendable {
         assistantId = try c.decode(String.self, forKey: .assistantId)
         sourceConversationId = try c.decodeIfPresent(String.self, forKey: .sourceConversationId)
         sourceMessageIds = try c.decodeIfPresent([String].self, forKey: .sourceMessageIds) ?? []
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
         supersedesIds = try c.decodeIfPresent([Int].self, forKey: .supersedesIds) ?? []
         expiresAt = try c.decodeIfPresent(Int64.self, forKey: .expiresAt)
         confidence = try c.decodeIfPresent(Double.self, forKey: .confidence) ?? 1

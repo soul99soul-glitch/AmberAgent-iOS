@@ -73,6 +73,7 @@ final class DesktopKnowledgeStore {
     }
 
     @ObservationIgnored var onLocalMemoryMutation: (() -> Void)?
+    @ObservationIgnored weak var memorySyncCoordinator: DesktopCloudMemoryCoordinator?
 
     var allSkills: [DesktopSkill] {
         (builtInSkills + skills).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -105,6 +106,7 @@ final class DesktopKnowledgeStore {
             let skillsURL = directory.appendingPathComponent("skills", isDirectory: true)
             let folders = fm.fileExists(atPath: skillsURL.path) ? try fm.contentsOfDirectory(at: skillsURL, includingPropertiesForKeys: nil) : []
             let loadedSkills = try folders.filter { !$0.lastPathComponent.hasPrefix(".") }.compactMap { folder -> DesktopSkill? in
+                guard folder.lastPathComponent.lowercased() != AmberManual.name else { return nil }
                 let file = folder.appendingPathComponent("SKILL.md")
                 guard fm.fileExists(atPath: file.path) else { return nil }
                 let markdown = try String(contentsOf: file, encoding: .utf8)
@@ -137,6 +139,11 @@ final class DesktopKnowledgeStore {
                     enabled: builtInEnabled
                 )
             ]
+            if let markdown = AmberManual.index, let manual = try? Self.parseSkill(markdown) {
+                let disabled = skillsURL.appendingPathComponent(".disabled-builtin-\(AmberManual.name)")
+                builtInSkills.append(DesktopSkill(name: AmberManual.name, description: manual.description,
+                    allowedTools: [], markdown: markdown, enabled: !fm.fileExists(atPath: disabled.path)))
+            }
             skills = loadedSkills
             memories = loadedMemories
             needsSyncPreparation = true
@@ -158,6 +165,7 @@ final class DesktopKnowledgeStore {
         try ready()
         let markdown = try readUTF8(url, maximumBytes: 1_024 * 1_024)
         let parsed = try Self.parseSkill(markdown)
+        guard parsed.name.lowercased() != AmberManual.name else { throw failure("该名称为内置手册保留，请更换技能名称。") }
         guard !allSkills.contains(where: { $0.name == parsed.name }) else { throw failure("技能 \(parsed.name) 已存在，请在编辑中更新。") }
         let target = try skillDirectory(parsed.name)
         guard !FileManager.default.fileExists(atPath: target.path) else { throw failure("技能目录已存在，请先检查其中的文件：\(parsed.name)。") }
@@ -255,48 +263,65 @@ final class DesktopKnowledgeStore {
 
     @discardableResult
     func saveMemory(_ proposed: DesktopMemoryRecord) throws -> DesktopMemoryRecord {
+        try saveMemoryChanges([proposed])[0]
+    }
+
+    /// All updates are staged on the main actor, then published together after one atomic body write.
+    /// Only single-record creation allocates a fresh ID. A merge never consumes an ID.
+    func saveMemoryChanges(_ records: [DesktopMemoryRecord]) throws -> [DesktopMemoryRecord] {
         try ready()
-        var record = proposed
-        let now = Self.now
-        record.content = record.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let originalTombstoneCount = tombstones.count
+        guard !records.isEmpty, Set(records.map(\.id)).count == records.count,
+              records.count == 1 || records.allSatisfy({ $0.id > 0 }) else { throw failure("记忆编号缺失或重复。") }
         var nextTombstones = tombstones
-        if record.id == 0 {
-            guard highestAllocatedMemoryID < Int(Int32.max) else { throw failure("记忆 id 空间不足。") }
-            record.id = highestAllocatedMemoryID + 1
-            record.createdAt = now
-            if record.agentId == "global" { record.assistantId = record.scope.assistantID }
-            if record.uid.isEmpty { record.uid = UUID().uuidString.lowercased() }
-            record.syncedRev = 0
-            record.uploadAttempted = false
-            record.deleted = false
-            record.deletedConfirmedAtMs = nil
-        } else {
-            guard let previous = memories.first(where: { $0.id == record.id }) else { throw failure("记忆不存在。") }
-            record.assistantId = previous.assistantId == previous.scope.assistantID
-                ? record.scope.assistantID : previous.assistantId
-            // A long-lived edit sheet may predate an acknowledgement or privacy change.
-            record.uid = previous.uid.isEmpty ? UUID().uuidString.lowercased() : previous.uid
-            record.syncedRev = previous.syncedRev
-            record.uploadAttempted = previous.uploadAttempted
-            try withdrawIfPrivate(&record, tombstones: &nextTombstones)
-            record.deleted = false
-            record.deletedConfirmedAtMs = nil
+        let saved = try records.map { proposed in
+            var record = proposed
+            let now = Self.now
+            let existing = memories.first { $0.id == record.id }
+            if existing?.content != record.content {
+                record.content = record.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                record.originDeviceId = nil
+                record.originDeviceName = nil
+            }
+            if record.id == 0 {
+                guard highestAllocatedMemoryID < Int(Int32.max) else { throw failure("记忆 id 空间不足。") }
+                record.id = highestAllocatedMemoryID + 1
+                record.createdAt = now
+                record.updatedAt = now
+                if record.agentId == "global" { record.assistantId = record.scope.assistantID }
+                if record.uid.isEmpty { record.uid = UUID().uuidString.lowercased() }
+                record.syncedRev = 0
+                record.uploadAttempted = false
+                record.deleted = false
+                record.deletedConfirmedAtMs = nil
+            } else {
+                guard let previous = existing else { throw failure("记忆不存在。") }
+                record.assistantId = previous.assistantId == previous.scope.assistantID
+                    ? record.scope.assistantID : previous.assistantId
+                // A long-lived edit sheet may predate an acknowledgement or privacy change.
+                record.uid = previous.uid.isEmpty ? UUID().uuidString.lowercased() : previous.uid
+                record.syncedRev = previous.syncedRev
+                record.uploadAttempted = previous.uploadAttempted
+                if record.content != previous.content || record.scope != previous.scope ||
+                    record.localOnly != previous.localOnly || record.kind != previous.kind {
+                    try withdrawIfPrivate(&record, tombstones: &nextTombstones)
+                }
+                guard previous.updatedAt < Int64.max else { throw failure("记忆版本超出范围。") }
+                record.updatedAt = max(previous.updatedAt + 1, now)
+                record.deleted = false
+                record.deletedConfirmedAtMs = nil
+            }
+            record.dirty = Self.isSyncEligible(record)
+            try validateMemory(record)
+            return record
         }
-        record.originDeviceId = nil
-        record.originDeviceName = nil
-        record.updatedAt = now
-        record.dirty = Self.isSyncEligible(record)
-        try validateMemory(record)
-        var next = memories.filter { $0.id != record.id }
-        next.append(record)
+        let updatedIDs = Set(saved.map(\.id))
+        let next = memories.filter { !updatedIDs.contains($0.id) } + saved
+        let notify = saved.contains(where: \.dirty) || nextTombstones.count != tombstones.count
         try persistMemories(next, tombstones: nextTombstones)
         memories = next
         tombstones = nextTombstones
-        if record.dirty || nextTombstones.count != originalTombstoneCount {
-            onLocalMemoryMutation?()
-        }
-        return record
+        if notify { onLocalMemoryMutation?() }
+        return saved
     }
 
     func deleteMemory(id: Int) throws {
@@ -870,7 +895,7 @@ final class DesktopKnowledgeStore {
     }
 
     private func enabledSkillsCatalog() -> String {
-        let enabled = skills.filter(\.enabled)
+        let enabled = allSkills.filter(\.enabled)
         guard !enabled.isEmpty else { return "" }
         return "Enabled local skills (call use_skill for their instructions; allowed-tools never grants permission):\n" + enabled.map { "- \($0.name): \($0.description)" }.joined(separator: "\n")
     }

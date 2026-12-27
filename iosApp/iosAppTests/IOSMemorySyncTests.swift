@@ -128,6 +128,25 @@ final class IOSMemorySyncTests: XCTestCase {
         XCTAssertEqual(payload.attachmentPlaceholders, ["[图片 · 仅存于 iPhone]"])
     }
 
+    func testSyncedKeepaliveSkipsOnlyAssistantWaitingText() throws {
+        let wait = ChatAsyncTaskSlot.keepaliveDefaultText
+        func incoming(_ role: String, attachments: [String] = []) throws -> UIMessage? {
+            let row = IOSChatSyncMessage(clientMessageId: "old", conversationKey: "primary", botId: nil,
+                role: role, text: wait, attachmentPlaceholders: attachments, createdAtMs: 1000, originDeviceId: "peer")
+            return try IOSChatSync.incoming(row, deviceId: "local")
+        }
+        XCTAssertNil(try incoming("assistant"))
+        XCTAssertEqual(try incoming("user")?.toText(), wait)
+        XCTAssertEqual(try incoming("assistant", attachments: ["[图片]"])?.toText(), "[图片]")
+        let message = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Text(text: wait, metadata: nil),
+            UIMessagePart.Image(url: "data:image/png;base64,AA==", metadata: nil)
+        ])
+        let payload = try XCTUnwrap(IOSChatSync.upload(message, botId: nil, terminal: true))
+        XCTAssertTrue(payload.text.isEmpty)
+        XCTAssertEqual(payload.attachmentPlaceholders.count, 1)
+    }
+
     func testChatBackfillAndReplayedPageAreTextOnlyAndIdempotent() async throws {
         actor Requests {
             var uploads: [Data] = []

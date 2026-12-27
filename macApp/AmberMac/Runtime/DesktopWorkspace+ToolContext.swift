@@ -7,6 +7,7 @@ extension DesktopWorkspace {
         conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool, disableTools: Bool = false,
         genUIPolicy: DesktopGenUIRunPolicy = .disabled, relayHop: Int = 0, taskTitle: String? = nil,
         replyTools: DesktopReplyTools? = nil, roundtripId: String? = nil,
+        storylineAnchor: DesktopMessage? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
         consumeEmittedImmediateAck: (@MainActor @Sendable () -> String?)? = nil
@@ -119,7 +120,12 @@ extension DesktopWorkspace {
                 guard let self else {
                     return #"{"ok":false,"error":"workspace_released"}"#
                 }
-                return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: ownerConvID)
+                // Bind evidence to the triggering user turn, even if a second
+                // message arrives before the tool call.
+                let direct = ownerConvID == conversationID && roundtripId == nil && relayHop == 0
+                    && storylineAnchor?.role == .user && storylineAnchor?.remoteSourceLabel == nil
+                return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: ownerConvID,
+                    userText: direct ? storylineAnchor?.text : nil)
             },
             executeNoteTool: { [weak self] argsJSON, ownerConvID in
                 guard let self else {
@@ -130,6 +136,8 @@ extension DesktopWorkspace {
             executeVoiceCall: executeVoiceCall,
             executeRelayTool: executeRelayTool,
             executeHealthTool: executeHealthTool,
+            storylineTool: toolsEnabled && !disableTools && !isSpecialistBotSession && relayHop == 0 && roundtripId == nil
+                ? DesktopStorylineTool(store: cloudSelf, owner: conversationID, anchor: storylineAnchor) : nil,
             consumeEmittedImmediateAck: consumeEmittedImmediateAck,
             resolveEgressTarget: resolveEgressTarget,
             currentPairedDeviceIDs: { [weak self] in

@@ -490,6 +490,17 @@ import XCTest
         XCTAssertEqual(recorded.first { $0.id == second }?.outputs.first?.steps.count, 1)
     }
 
+    func testInvalidImageURLIsRedactedAndDoesNotTriggerAnAutomaticRetry() {
+        let failure = DesktopProviderFailure.invalidImageURL
+        XCTAssertEqual(DesktopProviderFailure.classify("OpenAI Responses stream failed: Invalid 'input[2].content[0].image_url'. private detail"), failure)
+        XCTAssertEqual(DesktopProviderFailure.classify("HTTP 400 invalid_image_url"), failure)
+        XCTAssertEqual(DesktopProviderFailure.classify(failure.message), failure)
+        XCTAssertNil(DesktopProviderFailure.classify("HTTP 401 invalid_image_url"))
+        let generation = DesktopGeneration()
+        generation.failWithProviderFailure(failure)
+        XCTAssertNil(generation.retryableProviderFailure)
+    }
+
     func testModerationClassificationPrefersTransport() {
         for code in [400, 401, 403, 500, 503] {
             XCTAssertNil(DesktopProviderFailure.classify(#"OpenAI request failed: \#(code) {"error":"new_sensitive 1027"}"#))

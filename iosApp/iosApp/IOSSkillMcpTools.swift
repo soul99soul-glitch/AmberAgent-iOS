@@ -169,7 +169,7 @@ struct IOSSkillMcpToolService {
     // MARK: - Skills
 
     private func skillsListJSON() throws -> String {
-        let installedDirs = skillStore.listSkillDirNames()
+        let installedDirs = skillStore.catalogNames()
         let enabled = sharedSettings.currentAssistantEnabledSkillNames
         var available: [[String: Any]] = []
         var disabled: [[String: Any]] = []
@@ -210,6 +210,11 @@ struct IOSSkillMcpToolService {
         let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !name.isEmpty else {
             throw IOSSkillToolError.missingArgument("name")
+        }
+        if IOSSkillFileStore.normalizedSkillName(name) == AmberManual.name {
+            guard args["path"] == nil || args["path"] is String else { throw IOSSkillToolError.invalidArguments }
+            let path = args["path"] as? String ?? "SKILL.md"
+            return try AmberManual.read(path)
         }
         let dirName = resolveInstalledDirName(name)
         let enabled = sharedSettings.currentAssistantEnabledSkillNames
@@ -431,6 +436,9 @@ struct IOSSkillMcpToolService {
         let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !name.isEmpty else {
             throw IOSSkillToolError.missingArgument("name")
+        }
+        guard IOSSkillFileStore.normalizedSkillName(name) != AmberManual.name else {
+            throw IOSSkillFileStoreError.builtinSkillProtected(name)
         }
         let dirName = resolveInstalledDirName(name)
         guard skillStore.listSkillDirNames().contains(dirName) else {

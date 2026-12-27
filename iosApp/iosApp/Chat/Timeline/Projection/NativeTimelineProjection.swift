@@ -781,8 +781,7 @@ struct NativeTimelineEntry: Identifiable, Equatable {
         renderState?.hasEverStreamed ?? hasEverStreamed
     }
 
-    /// 该条目是否已经渲染了非空正文。用于判定锚点下方的单行动态进度是否该退场：
-    /// 正文一旦上屏，进度行就不能再垫在气泡下面（否则流式结束时整块下坠）。
+    /// 正文非空时，实时流式模式让位给正文。分段模式下仍可能有未提交的后续气泡。
     var hasVisibleBodyText: Bool {
         if let contentHasVisibleBodyText { return contentHasVisibleBodyText }
         guard role != MessageRole.user, let message else { return false }

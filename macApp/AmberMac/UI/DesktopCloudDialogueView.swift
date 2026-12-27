@@ -9,7 +9,9 @@ struct DesktopCloudDialogueView: View {
     let onSelectBot: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showingBots = false
     @State private var selectedID = DesktopCloudDialogueProjection.primaryConversationID
+    @State private var scrollBox = DesktopTranscriptScrollBox()
     @State private var highlighted: DesktopMessageOriginRef?
     @State private var expanded: DesktopMessageOriginRef?
     @State private var watchAnchor: DesktopCloudMailWatchAnchor?
@@ -47,12 +49,27 @@ struct DesktopCloudDialogueView: View {
                 .disabled(session.discovering)
                 Spacer()
                 if !specialistBots.isEmpty {
-                    Menu("专职 Bot") {
-                        ForEach(specialistBots) { bot in
-                            Button("\(bot.avatarEmoji) \(bot.name)") { onSelectBot(bot.id) }
+                    Button("专职 Bot") { showingBots = true }
+                        .popover(isPresented: $showingBots) {
+                            ScrollView {
+                                LazyVStack(spacing: 4) {
+                                    ForEach(specialistBots) { bot in
+                                        Button {
+                                            showingBots = false
+                                            onSelectBot(bot.id)
+                                        } label: {
+                                            HStack {
+                                                DesktopBotAvatar(bot: bot, size: 24)
+                                                Text(bot.name).lineLimit(1)
+                                                Spacer()
+                                            }
+                                            .padding(5).contentShape(Rectangle())
+                                        }.buttonStyle(.plain)
+                                    }
+                                }.padding(8)
+                            }
+                            .frame(width: 220, height: min(320, CGFloat(specialistBots.count) * 38 + 16))
                         }
-                    }
-                    .fixedSize()
                 }
                 Button("完成") { dismiss() }
             }
@@ -97,6 +114,7 @@ struct DesktopCloudDialogueView: View {
                                             Button {
                                                 guard !ref.unavailable, !ref.preview.isEmpty else { return }
                                                 if session.projection.messages.contains(where: { $0.origin == ref.originRef }) {
+                                                    scrollBox.pause()
                                                     highlighted = ref.originRef
                                                     withAnimation(reduceMotion ? nil : .easeOut) { proxy.scrollTo(Optional(ref.originRef), anchor: .center) }
                                                 } else { expanded = expanded == event.origin ? nil : event.origin }
@@ -170,6 +188,7 @@ struct DesktopCloudDialogueView: View {
                                         }
                                     }
                                 }
+                                .modifier(DesktopBubbleEntrance(event.origin.flatMap { session.bubbleArrivals[.cloud($0)] }))
                                 .contextMenu { messageActions(event) }
                                 .id(event.origin)
                             }
@@ -177,7 +196,10 @@ struct DesktopCloudDialogueView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .transaction(value: session.projection.messages.count) { $0.animation = nil }
                     }
-                    .defaultScrollAnchor(.bottom)
+                    .modifier(DesktopTranscriptScrollPositionModifier(
+                        box: scrollBox, enabled: workspace.settings.automaticallyFollowGeneration
+                    ))
+                    .id(selectedID)
                 }
                 if let reply = session.reply {
                     HStack {
@@ -193,15 +215,19 @@ struct DesktopCloudDialogueView: View {
             HStack {
                 TextField("发到云端会话", text: $session.draft, axis: .vertical)
                     .lineLimit(1...5)
+                    .animation(reduceMotion || !session.draft.isEmpty ? nil : .easeOut(duration: 0.18), value: session.draft.isEmpty)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { Task { await session.send() } }
+                    .chatSendShortcut(workspace.settings.sendShortcut) { Task { await session.send() } }
+                    .help("\(workspace.settings.sendShortcut.sendLabel) 发送 · \(workspace.settings.sendShortcut.newlineLabel) 换行")
                 Button("发送") { Task { await session.send() } }
+                    .help("发送到云端 \(workspace.settings.sendShortcut.sendLabel)")
                     .disabled(session.submitting || session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }.disabled(!session.verified || session.conversationID != selectedID)
         }
         .padding(20).frame(minWidth: 540, minHeight: 460)
         .sheet(item: $watchAnchor) { DesktopCloudMailWatchSheet(store: store, anchor: $0) }
         .task(id: selectedID) {
+            scrollBox = DesktopTranscriptScrollBox()
             session.select(selectedID)
             await session.refresh()
             while !Task.isCancelled {
@@ -212,6 +238,7 @@ struct DesktopCloudDialogueView: View {
                 }
             }
         }
+        .onDisappear { session.bubbleArrivals.clear() }
         .task(id: highlighted) {
             guard highlighted != nil else { return }
             do { try await Task.sleep(for: .seconds(1.6)) } catch { return }

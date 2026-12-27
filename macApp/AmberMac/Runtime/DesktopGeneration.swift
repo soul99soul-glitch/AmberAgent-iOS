@@ -44,7 +44,7 @@ final class DesktopGeneration: @unchecked Sendable {
     var retryableProviderFailure: DesktopProviderFailure? { lock.withLock { retryableFailure } }
 
     func failWithProviderFailure(_ failure: DesktopProviderFailure, allowRetry: Bool = true) {
-        publish(.failed(failure.message), retryableFailure: allowRetry ? failure : nil)
+        publish(.failed(failure.message), retryableFailure: allowRetry && failure != .invalidImageURL ? failure : nil)
     }
 
     private var unknownToolOutcome = false
@@ -184,6 +184,7 @@ struct DesktopRunContext: Sendable {
     var engineEnabled: Bool { toolsEnabled || subagentsEnabled || executeVoiceCall != nil }
     /// nil = the global auto-approve switches; scheduled/unattended runs pass their own.
     let approvalPolicy: DesktopApprovalPolicy?
+    let deviceCallId: String?
     let isDeviceToolTask: Bool
     /// 长程任务的轮数上限（设置里的「工具轮数」）；nil 用默认值。
     let toolRounds: Int?
@@ -203,6 +204,7 @@ struct DesktopRunContext: Sendable {
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+    let storylineTool: DesktopStorylineTool?
     let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
     let consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)?
     let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
@@ -214,7 +216,7 @@ struct DesktopRunContext: Sendable {
     let roundtripId: String?
 
     init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
-        isDeviceToolTask: Bool = false,
+        isDeviceToolTask: Bool = false, deviceCallId: String? = nil,
         genUIPolicy: DesktopGenUIRunPolicy = .disabled,
         toolRounds: Int? = nil, runMinutes: Int? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0, taskTitle: String? = nil,
@@ -229,6 +231,7 @@ struct DesktopRunContext: Sendable {
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
+        storylineTool: DesktopStorylineTool? = nil,
         consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
@@ -237,6 +240,7 @@ struct DesktopRunContext: Sendable {
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.isDeviceToolTask = isDeviceToolTask
+        self.deviceCallId = deviceCallId
         self.genUIPolicy = genUIPolicy
         self.toolRounds = toolRounds; self.runMinutes = runMinutes
         self.isSpecialistBot = isSpecialistBot; self.relayHop = relayHop
@@ -247,6 +251,7 @@ struct DesktopRunContext: Sendable {
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall; self.executeRelayTool = executeRelayTool
+        self.storylineTool = storylineTool
         self.executeHealthTool = executeHealthTool
         self.consumeEmittedImmediateAck = consumeEmittedImmediateAck
         self.resolveEgressTarget = resolveEgressTarget

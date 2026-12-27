@@ -4,6 +4,45 @@ import XCTest
 @testable import AmberMac
 
 final class DesktopConversationPresentationTests: XCTestCase {
+    func testTimelineMetadataTracksCanonicalReplacementAndDecode() throws {
+        var message = DesktopMessage.remoteAssistantReply(resultID: "task", sourceLabel: "Mac", text: "Done")
+        XCTAssertEqual(message.remoteSourceLabel, "Mac")
+        let card = CrossDeviceCard(kind: .result, cardId: "result", sourceDeviceId: "a",
+            sourceDeviceName: "Phone", title: "Result", status: .done, createdAt: 1, payload: .init())
+        message.applyCrossDeviceCard(card)
+        let decoded = try DesktopJSON.decode(DesktopMessage.self, from: DesktopJSON.encode(message))
+        XCTAssertEqual(decoded.crossDeviceCard, card)
+        XCTAssertEqual(decoded.remoteSourceLabel, "Mac")
+        message.canonicalJSON = nil
+        XCTAssertNil(message.crossDeviceCard)
+        XCTAssertNil(message.remoteSourceLabel)
+        XCTAssertEqual(decoded.crossDeviceCard, card)
+    }
+
+    @MainActor func testReceiptRefreshClearsRemovedEventsAndSupportsBothRepresentations() throws {
+        let workspace = DesktopWorkspace.uiFixture()
+        let assistant = DesktopMessage(role: .assistant, text: "Card")
+        let event = GenUINativeEventReceipt(eventId: "event", surfaceId: "card", revision: 1,
+            sourceMessageId: assistant.id.uuidString, action: "submit", values: [:], derived: [:])
+        let raw = try XCTUnwrap(event.toJSONString())
+        var user = try DesktopGenUIWave2Runtime.userMessageWithGenUiEvent(id: UUID(), text: "OK", eventJSON: raw)
+        user.parts = []
+        let conversation = DesktopConversation(messages: [assistant, user])
+        let source = GenUINativeSource(conversationID: conversation.id.uuidString, branchNodeID: "main",
+            messageID: assistant.id.uuidString, surfaceID: "card", revision: 1)
+        workspace.conversations = [conversation]
+        workspace.refreshIntelligentUIReceipts(for: conversation.id)
+        XCTAssertTrue(workspace.genUINativeHost.isSubmitted(source: source))
+        workspace.conversations[0].messages = [assistant]
+        workspace.refreshIntelligentUIReceipts(for: conversation.id)
+        XCTAssertFalse(workspace.genUINativeHost.isSubmitted(source: source))
+        user.canonicalJSON = nil
+        user.parts = [.text("OK", genUiEventJSON: raw)]
+        workspace.conversations[0].messages.append(user)
+        workspace.refreshIntelligentUIReceipts(for: conversation.id)
+        XCTAssertTrue(workspace.genUINativeHost.isSubmitted(source: source))
+    }
+
     func testSummaryRemovesMarkdownSyntaxButPreservesCodeAndTableContent() {
         let text = """
         ## **结果**

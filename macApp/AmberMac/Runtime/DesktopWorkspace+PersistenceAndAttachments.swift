@@ -47,7 +47,8 @@ extension DesktopWorkspace {
         }
     }
 
-    func delete(_ id: UUID, onStorageFailure: (@MainActor () throws -> Void)? = nil) {
+    func delete(_ id: UUID, onStorageSuccess: (@MainActor () -> Void)? = nil,
+                onStorageFailure: (@MainActor () throws -> Void)? = nil) {
         guard allowConversationWrite() else { return }
         guard !mutatingBranchConversationIDs.contains(id) else {
             recordError("正在保存消息更改，请稍候再删除会话。", owner: id); return
@@ -88,7 +89,7 @@ extension DesktopWorkspace {
             draft = ""
             pendingAttachments = []
             errorMessage = nil
-            if let next = summaries.first?.id { select(next) }
+            if let next = visibleFallbackConversationID { select(next) }
         }
         drainReadyBotDispatches(preferredOwner: id)
         enqueue {
@@ -96,6 +97,8 @@ extension DesktopWorkspace {
                 var cleanupFailed = false
                 do { try await self.storage.delete(id) }
                 catch DesktopConversationDeletionError.interactionCleanupFailed { cleanupFailed = true }
+                onStorageSuccess?()
+                if self.archivedConversationIDs.contains(id) { self.archivedConversationIDs.remove(id) }
                 self.unsavedConversationIDs.remove(id)
                 self.unsavedMetadataIDs.remove(id)
                 self.durableConversationIDs.remove(id)
@@ -494,4 +497,224 @@ extension DesktopWorkspace {
         }
     }
 
+}
+
+// MARK: - Agent lifecycle actions on existing workspace records
+
+@MainActor extension DesktopWorkspace {
+    var archivedConversationIDs: Set<UUID> {
+        get { Set((settings.defaults.stringArray(forKey: "desktop.conversations.archived") ?? []).compactMap(UUID.init(uuidString:))) }
+        set { settings.defaults.set(newValue.map(\.uuidString).sorted(), forKey: "desktop.conversations.archived") }
+    }
+
+    var visibleFallbackConversationID: UUID? {
+        let hidden = externalConversationIDs.union(archivedConversationIDs)
+        let main = summaries.first { !hidden.contains($0.id) && specialistBots.find(conversationID: $0.id) == nil }
+        return main?.id ?? summaries.first {
+            !hidden.contains($0.id) && specialistBots.find(conversationID: $0.id)?.archived != true
+        }?.id
+    }
+
+    func manageExtendedData(domain: String, action: String, arguments: [String: Any]) async throws -> [String: Any] {
+        let id = (arguments["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let values = arguments["values"] as? [String: Any] ?? [:]
+        let unsupported: [String: Any] = ["ok": false, "status": "unsupported", "domain": domain, "action": action]
+        let missing: [String: Any] = ["ok": false, "status": "not_found"]
+        let invalid: [String: Any] = ["ok": false, "status": "invalid_arguments"]
+        let success: [String: Any] = ["ok": true, "id": id]
+        let limit = min(100, max(1, arguments["limit"] as? Int ?? 50))
+        let state = arguments["state"] as? String ?? "active"
+        guard ["active", "archived", "all"].contains(state),
+              arguments["values"] == nil || arguments["values"] is [String: Any] else { return invalid }
+        if !["list", "read"].contains(action), isStorageReadOnlyLegacyFallback {
+            throw DesktopRuntimeError.message(Self.readOnlyMessage)
+        }
+        let owner = (arguments["_owner"] as? String).flatMap(UUID.init(uuidString:))
+        let title = ((values["title"] ?? values["name"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        func text(_ value: String) -> String {
+            if value.contains("PRIVATE KEY-----") { return DesktopHistoryRedaction.mask }
+            return DesktopPluginHistory.redact(DesktopMacDialogueCoordinator.redact(value))
+        }
+        func export(_ contents: String, fallback: String) async throws -> [String: Any] {
+            guard let owner, !specialistBotConversationIDs.contains(owner), !externalConversationIDs.contains(owner)
+                else { return invalid }
+            let path = values["path"] as? String ?? fallback
+            let file = try await files.write(conversationID: owner, path: path, data: Data(text(contents).utf8), overwrite: false)
+            if owner == selectedID { _ = reloadFiles() }
+            return ["ok": true, "id": id, "path": file.id, "bytes": file.byteCount]
+        }
+        switch domain {
+        case "conversation":
+            let excluded = specialistBotConversationIDs.union(externalConversationIDs)
+            let archived = archivedConversationIDs
+            func summary(_ item: DesktopConversationSummary) -> [String: Any] {
+                ["id": item.id.uuidString, "title": text(item.title), "pinned": item.isPinned,
+                 "archived": archived.contains(item.id), "count": item.messageCount]
+            }
+            if action == "list" {
+                let matches = summaries.filter { !excluded.contains($0.id) && (state == "all" || archived.contains($0.id) == (state == "archived")) }
+                return ["ok": true, "items": matches.prefix(limit).map(summary), "total": matches.count]
+            }
+            guard let target = UUID(uuidString: id), !excluded.contains(target),
+                  let current = summaries.first(where: { $0.id == target }) else { return missing }
+            if action == "read" { return ["ok": true, "item": summary(current)] }
+            if action == "export" {
+                let snapshot: DesktopConversation
+                if conversations.contains(where: { $0.id == target }) {
+                    snapshot = try await completeConversationSnapshot(for: target)
+                } else if let stored = try await storage.load(target) { snapshot = stored }
+                else { return missing }
+                return try await export(DesktopConversationExport.markdown(snapshot), fallback: "conversation-\(id).md")
+            }
+            guard !isLoading, !isManagingBackup, !isStorageReadOnlyLegacyFallback, !mutatingBranchConversationIDs.contains(target)
+                else { return ["ok": false, "status": "busy"] }
+            switch action {
+            case "archive", "unarchive":
+                let archive = action == "archive"
+                if archive { archivedConversationIDs.insert(target) } else { archivedConversationIDs.remove(target) }
+                refreshSidebar()
+                return ["ok": archivedConversationIDs.contains(target) == archive, "id": id, "archived": archivedConversationIDs.contains(target)]
+            case "rename":
+                guard let title, (1...200).contains(title.count) else { return invalid }
+                rename(target, title: title)
+            case "pin", "unpin":
+                if current.isPinned != (action == "pin") { togglePin(target) }
+            case "delete":
+                guard target != owner, !generatingConversationIDs.contains(target), !hasBackgroundWriter(target) else {
+                    return ["ok": false, "status": "busy"]
+                }
+                delete(target)
+            default: return unsupported
+            }
+            await persistence?.value
+            let saved = try await storage.listSummaries().first { $0.id == target }
+            if action == "delete" { return saved == nil && !summaries.contains(where: { $0.id == target }) ? success : ["ok": false, "status": "failed"] }
+            guard let saved, !unsavedMetadataIDs.contains(target),
+                  action == "rename" ? saved.title == title : saved.isPinned == (action == "pin") else {
+                return ["ok": false, "status": "failed"]
+            }
+            return ["ok": true, "item": summary(saved)]
+        case "inbox":
+            guard let macDialogue else { return unsupported }
+            let letters = macDialogue.inboxLetters(archived: state == "archived" || action == "unarchive",
+                                                   includeAll: state == "all" || action != "list")
+            func envelope(_ letter: DesktopExternalLetter) -> [String: Any] {
+                ["id": letter.id, "sender": text(letter.sender), "role": "external_agent",
+                 "read": letter.isRead, "pending": letter.pending, "resolved": letter.resolved, "archived": letter.archived]
+            }
+            if action == "list" { return ["ok": true, "items": letters.prefix(limit).map(envelope), "total": letters.count] }
+            guard let letter = letters.first(where: { $0.id == id }) else { return missing }
+            if action == "read" {
+                var item = envelope(letter)
+                item["text"] = text(letter.text)
+                item["reply"] = letter.reply.map(text)
+                return ["ok": true, "item": item]
+            }
+            guard ["mark_read", "resolve", "archive", "unarchive"].contains(action) else { return unsupported }
+            try macDialogue.updateInboxLetter(id: id, action: action)
+            return success
+        case "artifact":
+            guard let owner, !specialistBotConversationIDs.contains(owner), !externalConversationIDs.contains(owner) else { return invalid }
+            let pins = artifactShelf.pins(for: owner)
+            func metadata(_ pin: DesktopPinnedSnippet) -> [String: Any] {
+                ["id": pin.id.uuidString, "kind": pin.kind.rawValue, "name": text(pin.displayName ?? pin.codeLanguage ?? pin.kind.rawValue)]
+            }
+            if action == "list" { return ["ok": true, "items": pins.prefix(limit).map(metadata), "total": pins.count] }
+            guard let target = UUID(uuidString: id), let pin = pins.first(where: { $0.id == target }) else { return missing }
+            switch action {
+            case "read": return ["ok": true, "item": metadata(pin), "text": text(pin.text)]
+            case "export": return try await export(pin.text, fallback: "artifact-\(id).txt")
+            case "rename":
+                guard let title, (1...120).contains(title.count) else { return invalid }
+                try artifactShelf.updateSnippet(target, in: owner, name: title)
+            case "delete": try artifactShelf.updateSnippet(target, in: owner, name: nil)
+            default: return unsupported
+            }
+            return success
+        case "recipe":
+            let store = recipes.store
+            if action == "list" {
+                let items: [[String: Any]] = store.recipes.map { ["id": $0.id, "enabled": $0.enabled, "version": text($0.manifest.version)] }
+                return ["ok": true, "items": Array(items.prefix(limit)), "total": items.count]
+            }
+            guard let current = store.recipes.first(where: { $0.id == id }) else { return missing }
+            switch action {
+            case "read": return ["ok": true, "id": id, "version": text(current.manifest.version), "enabled": current.enabled]
+            case "update":
+                guard let json = values["json"] as? String, !json.isEmpty else { return invalid }
+                try store.saveRecipe(name: id, json: json)
+            case "enable", "disable": try store.setEnabled(id, enabled: action == "enable")
+            case "rollback": try store.rollbackRecipe(name: id)
+            case "delete":
+                try store.deleteRecipe(name: id)
+                return ["ok": !store.recipes.contains { $0.id == id }, "id": id, "status": "deleted"]
+            default: return unsupported
+            }
+            guard let saved = store.recipes.first(where: { $0.id == id }) else { return missing }
+            return ["ok": true, "id": id, "enabled": saved.enabled, "version": text(saved.manifest.version)]
+        case "schedule":
+            guard let scheduler else { return unsupported }
+            await scheduler.waitUntilLoaded()
+            if action == "list" {
+                let items: [[String: Any]] = scheduler.tasks.map { ["id": $0.id.uuidString, "enabled": $0.enabled, "name": text($0.name)] }
+                return ["ok": true, "items": Array(items.prefix(limit)), "total": items.count]
+            }
+            guard let target = UUID(uuidString: id), let task = scheduler.tasks.first(where: { $0.id == target }) else { return missing }
+            switch action {
+            case "read":
+                return ["ok": true, "id": id, "name": text(task.name), "enabled": task.enabled,
+                        "rule": DesktopScheduleText.rule(task), "prompt": text(task.prompt)]
+            case "update", "enable", "disable":
+                var update: [String: Any] = action == "update" ? values : ["enabled": action == "enable"]
+                let fields = ["name", "prompt", "rule", "hour", "minute", "weekdays", "interval_minutes", "at", "use_tools", "enabled"]
+                guard !update.isEmpty, Set(update.keys).isSubset(of: fields),
+                      ["enabled", "use_tools"].allSatisfy({ update[$0] == nil || update[$0] is Bool }) else { return invalid }
+                update["id"] = id
+                _ = try await DesktopScheduleTools.perform("schedule_update", arguments: update, scheduler: scheduler)
+                guard let saved = scheduler.tasks.first(where: { $0.id == target }) else { return missing }
+                return ["ok": true, "id": id, "name": text(saved.name), "enabled": saved.enabled, "rule": DesktopScheduleText.rule(saved)]
+            case "run_now":
+                guard !task.approval.autoApproveHighRisk, !task.approval.autoApproveOrdinary else {
+                    return ["ok": false, "status": "requires_user_action"]
+                }
+                if let error = scheduler.runNow(target) { throw DesktopRuntimeError.message(error) }
+                return ["ok": true, "id": id, "status": "started"]
+            case "delete":
+                await scheduler.delete(target)
+                return scheduler.tasks.contains(where: { $0.id == target }) ? ["ok": false, "status": "failed"] : success
+            default: return unsupported
+            }
+        case "storyline":
+            guard let cloudSelf, cloudSelf.connection != nil, let client = cloudSelf.activeCloudClient else { return unsupported }
+            if ["update", "unmute", "resume"].contains(action) {
+                // Muting erases the search text. A resume must supply fresh public keywords.
+                let original = conversations.first { $0.id == owner }?.messages.last { $0.role == .user }?.text
+                    .filter { !$0.isWhitespace } ?? ""
+                guard !id.isEmpty, let patch = values as? [String: String], !patch.isEmpty,
+                      action == "update" || patch.count == 2,
+                      patch.allSatisfy({ key, value in
+                          ["questionSummary", "searchQuery"].contains(key) &&
+                              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                              value.count <= 240 && text(value) == value &&
+                              IOSCredentialRedactor.redactCredentials(value) == value &&
+                              (original.isEmpty || !value.filter { !$0.isWhitespace }.contains(original))
+                      }), arguments["revision"] == nil || arguments["revision"] is Int64 else { return invalid }
+                let result = try await client.editStoryline(id: id, action: action, values: patch,
+                                                            revision: arguments["revision"] as? Int64)
+                guard client === cloudSelf.activeCloudClient else { throw CancellationError() }
+                let refreshed: Bool
+                do { try await cloudSelf.refreshStorylines(); refreshed = true }
+                catch { refreshed = false }
+                return ["ok": true, "id": result.id, "status": result.status, "revision": result.revision,
+                        "refreshed": refreshed]
+            }
+            guard ["list", "read"].contains(action) else { return unsupported }
+            try await cloudSelf.refreshStorylines()
+            let lines = cloudSelf.storylines.filter { action == "list" || $0.id == id }
+            if lines.isEmpty && action == "read" { return missing }
+            let items: [[String: Any]] = lines.map { ["id": $0.id, "state": text($0.currentState), "canManage": $0.canManage == true] }
+            return ["ok": true, "items": Array(items.prefix(limit)), "total": items.count]
+        default: return unsupported
+        }
+    }
 }

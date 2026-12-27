@@ -32,9 +32,10 @@ struct DesktopGatewaySettingsView: View {
             if windowVisible != visible { windowVisible = visible }
         } }
         .onChange(of: windowVisible, initial: true) { _, visible in
+            guard !embeddedInAdvanced else { return }
             if visible { gateway.startPolling() } else { gateway.stopPolling() }
         }
-        .onDisappear { gateway.stopPolling() }
+        .onDisappear { if !embeddedInAdvanced { gateway.stopPolling() } }
         .sheet(item: Binding(get: { gateway.pairing.map { PairingSheetID(url: $0.url) } }, set: { if $0 == nil { gateway.cancelPairing() } })) { _ in
             DesktopGatewayPairingSheet(gateway: gateway)
         }

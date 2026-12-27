@@ -75,13 +75,14 @@ final class IOSSessionReadToolTests: XCTestCase {
         IOSConversationStore(baseDirectory: directory)
     }
 
-    private func makeRuntime(store: IOSConversationStore) -> ChatToolRuntime {
+    private func makeRuntime(store: IOSConversationStore, workspace: IOSWorkspaceStore = .shared) -> ChatToolRuntime {
         ChatToolRuntime(
             settingsStore: SettingsStore(),
             sharedSettings: IOSSharedSettingsStore(userDefaults: isolatedDefaults()),
             localToolExecutor: nil,
             searchTransport: SessionReadCountingSearchTransport(),
             mcpManager: IOSMcpManager(serverProvider: { [] }),
+            workspaceStore: workspace,
             conversationStoreProvider: { store }
         )
     }
@@ -221,6 +222,99 @@ final class IOSSessionReadToolTests: XCTestCase {
             UIMessage.companion.assistant(prompt: "《沙丘》和《银翼杀手》值得一看。"),
         ], to: movieId)
         return (wineId, movieId)
+    }
+
+    private func dataRequest(owner: KotlinUuid) -> ChatPendingToolApproval {
+        let call = makeToolCall(name: "data_manage", input: "{}")
+        return ChatPendingToolApproval(toolCall: call, providerSetting: makeProviderSetting(), params: makeParams(),
+                                       runId: "data-test", startedAt: 1, inputDigest: "", conversationId: owner,
+                                       baseMessages: [makeAssistantMessage(parts: [call])])
+    }
+
+    func testDataManageConversationLifecycle() async throws {
+        let base = makeTempDirectory("ManageConversation")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = makeStore(directory: base)
+        let (first, second) = try await seedTwoConversations(in: store)
+        _ = await store.save(messages: [
+            UIMessage.companion.user(prompt: "周末电影清单 api_key=Opaque"),
+            UIMessage.companion.assistant(prompt: "Bearer Hidden123")
+        ], to: second)
+        await store.selectConversation(id: first)
+        let workspace = IOSWorkspaceStore(baseDirectory: base.appendingPathComponent("files"))
+        let runtime = makeRuntime(store: store, workspace: workspace)
+        let request = dataRequest(owner: first)
+        @MainActor func call(_ action: String, _ values: [String: Any] = [:]) async throws -> [String: Any] {
+            try await runtime.manageData(action, ["domain": "conversation", "id": second.toHexDashString(),
+                                                  "values": values], request)
+        }
+        let invalid = try await runtime.manageData("delete", ["domain": "conversation", "id": "invalid"], request)
+        XCTAssertEqual(invalid["status"] as? String, "not_found")
+        let renamed = try await call("rename", ["title": "电影"])
+        XCTAssertEqual((renamed["item"] as? [String: Any])?["title"] as? String, "电影")
+        for action in ["pin", "pin", "unpin"] {
+            let result = try await call(action)
+            XCTAssertEqual((result["item"] as? [String: Any])?["pinned"] as? Bool, action == "pin")
+        }
+        let archive = try await call("archive")
+        XCTAssertEqual(archive["status"] as? String, "unsupported")
+        let capability = try XCTUnwrap(IOSCapabilityRegistry.capability(forToolName: "workspace_file_write"))
+        var disabled = request
+        disabled.executionPolicy = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [capability.id: IOSAgentPermissionPolicy.disabled.rawValue],
+            globalAutoApproveEnabled: true, highRiskAutoApproveEnabled: true,
+            execJavaScriptEnabled: false, webSearchEnabled: false)
+        let denied = try await runtime.manageConversation("export", ["id": second.toHexDashString()], disabled)
+        XCTAssertEqual(denied["status"] as? String, "denied")
+        XCTAssertTrue(workspace.files.isEmpty)
+        let exported = try await call("export", ["format": "markdown"])
+        let file = try XCTUnwrap(workspace.fileRecord(idOrPath: exported["file_id"] as? String ?? ""))
+        let url = workspace.fileURL(for: file)
+        let markdown = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(markdown.contains("周末电影清单"))
+        XCTAssertFalse(markdown.contains("Opaque"))
+        XCTAssertFalse(markdown.contains("Hidden123"))
+        XCTAssertFalse(markdown.contains("红酒品鉴笔记"))
+        XCTAssertFalse(exported.keys.contains("content"))
+        let refused = try await runtime.manageConversation("delete", ["id": first.toHexDashString()], request)
+        XCTAssertEqual(refused["status"] as? String, "busy")
+        let removed = try await call("delete")
+        XCTAssertEqual(removed["deleted"] as? String, second.toHexDashString())
+        let exists = try await store.conversationExistsOrThrow(id: second)
+        XCTAssertFalse(exists)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(store.currentConversationID, first)
+    }
+
+    func testDataManageIntentInboxDoesNotDispatch() async throws {
+        let base = makeTempDirectory("ManageIntent")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let inboxURL = base.appendingPathComponent("inbox.json")
+        let todos = PersonalTodoStore(storageFileURL: nil)
+        let inbox = AmberIntentInboxStore(userDefaults: nil, fileURL: inboxURL, todoStore: todos)
+        let id = KotlinUuid.companion.random()
+        let candidate = AmberIntentCandidate(title: "记录一笔支出", sourceQuote: "上周的记账需求",
+            conversationId: id.toHexDashString(), suggestedKind: .actionTodo, suggestedPrompt: "pending", riskLevel: .requiresApproval)
+        XCTAssertTrue(inbox.addCandidate(candidate))
+        let runtime = makeRuntime(store: makeStore(directory: base))
+        let args: [String: Any] = ["source": "intent", "id": candidate.id]
+        let request = dataRequest(owner: id)
+        let other = try await runtime.manageInbox("read", args, dataRequest(owner: KotlinUuid.companion.random()), inbox: inbox)
+        XCTAssertEqual(other["status"] as? String, "not_found")
+        let read = try await runtime.manageInbox("read", args, request, inbox: inbox)
+        XCTAssertEqual((read["item"] as? [String: Any])?["quote"] as? String, candidate.sourceQuote)
+        for action in ["resolve", "mark_read", "accept"] {
+            let result = try await runtime.manageInbox(action, args, request, inbox: inbox)
+            XCTAssertEqual(result["status"] as? String, "unsupported")
+        }
+        XCTAssertEqual(inbox.pendingCandidates.map(\.id), [candidate.id])
+        let result = try await runtime.manageInbox("archive", args, request, inbox: inbox)
+        XCTAssertEqual(result["effect"] as? String, "dismiss")
+        let reloaded = AmberIntentInboxStore(userDefaults: nil, fileURL: inboxURL, todoStore: todos)
+        XCTAssertEqual(reloaded.candidates.first?.status, .dismissed)
+        let active = try await runtime.manageInbox("list", [:], request, inbox: reloaded)
+        XCTAssertEqual(active["count"] as? Int, 0)
+        XCTAssertTrue(todos.state.items.isEmpty)
     }
 
     // MARK: - session_search

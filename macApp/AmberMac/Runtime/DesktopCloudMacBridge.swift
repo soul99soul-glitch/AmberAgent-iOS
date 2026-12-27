@@ -5,6 +5,8 @@ import Foundation
 
 /// Transport seam for Phase 2 §3.2 Mac -> Cloud reporting endpoints so unit tests can mock cloud replies.
 protocol DesktopCloudMacReportingTransport: Sendable {
+    func reportProgress(_ progress: DesktopTaskProgress, route: DesktopTaskRoute) async throws
+    func fetchDecision(id: String) async throws -> DesktopSSEApprovalResolvedPayload
     func reportDeviceApproval(_ request: DesktopMacApprovalReportRequest) async throws -> DesktopMacApprovalReportResponse
     func resolveApproval(id: String, request: DesktopApprovalResolveRequest, trustedForeground: Bool, biometricVerified: Bool) async throws -> DesktopApprovalResolveResponse
     func putDeviceTasksSnapshot(_ request: DesktopMacTasksSnapshotRequest) async throws -> DesktopMacTasksSnapshotResponse
@@ -37,7 +39,24 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
     private var availabilityUpdater: (@MainActor ((inout DesktopCloudPhase2FeatureAvailability) -> Void) -> Void)?
     private var deviceIdProvider: (@MainActor () -> String?)?
 
-    private var approvalReports: [String: Task<Void, Never>] = [:]
+    private struct Report {
+        let request: DesktopMacApprovalReportRequest
+        let deviceId: String?
+        var uploaded = false
+        var resolution: DesktopApprovalResolveRequest?
+    }
+
+    private struct ProgressState {
+        var snapshot: DesktopTaskProgress
+        let origin: String?
+        let deviceId: String?
+        var sending: Task<Void, Never>?
+    }
+
+    private var progress: [DesktopTaskRoute: ProgressState] = [:]
+    private var approvalReports: [String: Report] = [:]
+    private var sendingApprovals: Set<String> = []
+    private var reconciling = false
     private var localHookServer: UnixSocketServer?
     private let hookQueue = DispatchQueue(label: "app.amber.macos.cloudHooks")
     private var localRegistry = Registry()
@@ -100,73 +119,178 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         "mac_\(runID.uuidString.lowercased())_\(toolCallId)"
     }
 
-    func handleUnattendedApprovalChange(conversationID: UUID, approval: DesktopToolApproval?) {
-        guard let tasks else { return }
-        if let approval {
-            guard let run = tasks.records.first(where: { $0.conversationID == conversationID && $0.status == .waiting && $0.approval?.id == approval.id }) else {
-                return
-            }
-            let approvalId = Self.canonicalApprovalId(runID: run.id, toolCallId: approval.id)
-            let question = approval.question
-            let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
-            let req = DesktopMacApprovalReportRequest(
-                id: approvalId,
-                kind: question == nil ? "tool_approval" : "ask_user",
-                conversationId: conversationID.uuidString.lowercased(),
-                workItemId: run.id.uuidString.lowercased(),
-                toolCallId: approval.id,
-                toolName: approval.name,
-                detail: question?.question ?? DesktopGatewayReporter.excerpt(approval.arguments) ?? meta.targetSummary ?? approval.name,
-                riskLevel: meta.riskLevel.rawValue,
-                highRisk: meta.riskLevel == .l3 || meta.requiresLocalApproval,
-                requiresLocalApproval: meta.requiresLocalApproval,
-                targetSummary: meta.targetSummary,
-                diffPreview: meta.diffPreview,
-                question: question?.question,
-                options: question?.options
-            )
-            approvalReports[approvalId] = Task { @MainActor [weak self] in
-                await self?.uploadApproval(req)
+    func start(_ route: DesktopTaskRoute, origin: String?, workItemId: String? = nil) {
+        guard progress[route] == nil else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let snapshot = DesktopTaskProgress(phase: "running", workItemId: workItemId, startedAtMs: now, updatedAtMs: now)
+        progress[route] = ProgressState(snapshot: snapshot, origin: origin, deviceId: deviceIdProvider?())
+        sendProgress(route, snapshot)
+    }
+
+    func bindWorkItem(_ id: String, callId: String) {
+        let route = DesktopTaskRoute.call(callId)
+        guard var snapshot = progress[route]?.snapshot, snapshot.workItemId == nil else { return }
+        snapshot.workItemId = id
+        sendProgress(route, snapshot)
+    }
+
+    func reportExecution(_ run: DesktopAgentTask) {
+        guard let route = run.route, var snapshot = progress[route]?.snapshot, snapshot.finishedAtMs == nil else { return }
+        snapshot.steps = Array(DesktopTaskStep.project(run).suffix(64))
+        snapshot.approvalId = run.approval.map { Self.canonicalApprovalId(runID: run.id, toolCallId: $0.id) }
+        snapshot.phase = snapshot.approvalId == nil ? "running" : "waiting_approval"
+        if snapshot != progress[route]?.snapshot { sendProgress(route, snapshot) }
+    }
+
+    func finish(_ route: DesktopTaskRoute, phase: String) {
+        guard var snapshot = progress[route]?.snapshot, snapshot.finishedAtMs == nil else { return }
+        snapshot.phase = phase
+        snapshot.approvalId = nil
+        snapshot.finishedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        for i in snapshot.steps.indices where ["pending", "running", "waiting_approval"].contains(snapshot.steps[i].status) {
+            if phase == "completed", snapshot.steps[i].status == "running" {
+                snapshot.steps[i].status = "done"
+            } else {
+                snapshot.steps[i].status = phase == "failed" ? "failed" : "skipped"
             }
         }
+        sendProgress(route, snapshot)
+    }
+
+    private func sendProgress(_ route: DesktopTaskRoute, _ value: DesktopTaskProgress) {
+        guard let state = progress[route], state.deviceId == deviceIdProvider?() else { return }
+        var next = value
+        next.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        next.revision += 1
+        progress[route]?.snapshot = next
+        // Order requests per task, never across independent runs. The executor does not wait on HTTP.
+        progress[route]?.sending = Task { @MainActor [weak self, previous = state.sending, device = state.deviceId] in
+            await previous?.value
+            guard let self, device == self.deviceIdProvider?(), let transport = self.transportProvider?() else { return }
+            do {
+                try await transport.reportProgress(next, route: route)
+            } catch {
+                // The next snapshot or heartbeat supersedes a missed phase.
+                if next.finishedAtMs == nil { return }
+            }
+            if next.finishedAtMs != nil { self.progress[route] = nil }
+        }
+    }
+
+    func handleUnattendedApprovalChange(conversationID: UUID, approval: DesktopToolApproval?) {
+        if let approval, let run = tasks?.records.first(where: {
+            $0.conversationID == conversationID && $0.status == .waiting && $0.approval == approval
+        }) { reportApproval(run) }
+        scheduleTasksSnapshotPush()
+    }
+
+    func reportApproval(_ run: DesktopAgentTask) {
+        guard let approval = run.approval, run.status == .waiting else { return }
+        let id = Self.canonicalApprovalId(runID: run.id, toolCallId: approval.id)
+        guard approvalReports[id] == nil else { return }
+        let context = run.route.flatMap { progress[$0] }
+        if run.route != nil && (context == nil || context?.deviceId != deviceIdProvider?()) { return }
+        let question = approval.question
+        let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+        var request = DesktopMacApprovalReportRequest(
+            id: id, runId: run.id.uuidString.lowercased(), originConversationId: context?.origin,
+            kind: question == nil ? "tool_approval" : "ask_user",
+            conversationId: context?.origin ?? (run.route == nil ? run.conversationID.uuidString.lowercased() : nil),
+            workItemId: context?.snapshot.workItemId, toolCallId: approval.id, toolName: approval.name,
+            detail: question?.question ?? DesktopGatewayReporter.excerpt(approval.arguments) ?? meta.targetSummary ?? approval.name,
+            riskLevel: meta.riskLevel.rawValue, highRisk: meta.riskLevel == .l3 || meta.requiresLocalApproval,
+            requiresLocalApproval: meta.requiresLocalApproval, targetSummary: meta.targetSummary,
+            diffPreview: meta.diffPreview, question: question?.question, options: question?.options)
+        switch run.route {
+        case .call(let call): request.callId = call
+        case .roundtrip(let rt): request.roundtripId = rt
+        case nil: break
+        }
+        approvalReports[id] = Report(request: request, deviceId: deviceIdProvider?())
+        Task { [weak self] in await self?.flushApproval(id) }
         scheduleTasksSnapshotPush()
     }
 
     func handleUnattendedApprovalDecision(runID: UUID, toolCallId: String, allow: Bool, answer: String?) {
         let id = Self.canonicalApprovalId(runID: runID, toolCallId: toolCallId)
-        guard let report = approvalReports.removeValue(forKey: id) else { return }
-        let decision = allow ? (answer == nil ? "approve" : "answer") : "deny"
-        Task { @MainActor [weak self] in
-            await report.value
-            await self?.notifyCloudApprovalResolvedLocally(id: id, decision: decision, answer: allow ? answer : nil)
-        }
+        guard approvalReports[id] != nil else { return }
+        approvalReports[id]?.resolution = .init(decision: allow ? (answer == nil ? "approve" : "answer") : "deny",
+            answer: allow ? answer : nil, actorDeviceId: deviceIdProvider?(), actorPlatform: "macos")
+        Task { [weak self] in await self?.flushApproval(id) }
+        scheduleTasksSnapshotPush()
     }
 
-    func uploadApproval(_ request: DesktopMacApprovalReportRequest) async {
-        guard let transport = transportProvider?(),
-              availabilityProvider?().macApprovalsSupported ?? true else { return }
+    @discardableResult
+    func uploadApproval(_ request: DesktopMacApprovalReportRequest) async -> Bool {
+        guard let transport = transportProvider?(), availabilityProvider?().macApprovalsSupported ?? true else { return false }
         do {
-            _ = try await transport.reportDeviceApproval(request)
+            let response = try await transport.reportDeviceApproval(request)
+            return response.id == request.id
+        } catch DesktopCloudError.taskNotFound {
+            approvalReports[request.id] = nil
         } catch DesktopCloudError.notFound {
             availabilityUpdater? { $0.macApprovalsSupported = false }
-        } catch {
-            // Best-effort; inbox/reconnect will reconcile.
+        } catch {}
+        return false
+    }
+
+    private func flushApproval(_ id: String) async {
+        guard let report = approvalReports[id], report.deviceId == deviceIdProvider?(),
+              sendingApprovals.insert(id).inserted else { return }
+        defer { sendingApprovals.remove(id) }
+        if !report.uploaded {
+            guard await uploadApproval(report.request) else { return }
+            approvalReports[id]?.uploaded = true
+        }
+        guard let decision = approvalReports[id]?.resolution, report.deviceId == deviceIdProvider?(),
+              let transport = transportProvider?() else { return }
+        do {
+            let result = try await transport.resolveApproval(id: id, request: decision, trustedForeground: false, biometricVerified: false)
+            if result.resolved && result.id == id {
+                approvalReports[id] = nil
+                // Cloud ignores running snapshots while its copy of the approval is still pending.
+                let route = report.request.callId.map(DesktopTaskRoute.call) ?? report.request.roundtripId.map(DesktopTaskRoute.roundtrip)
+                if let route, let current = progress[route]?.snapshot, current.phase == "running" { sendProgress(route, current) }
+            }
+        } catch DesktopCloudError.conflict { approvalReports[id] = nil }
+        catch { /* keep the local decision for the next reconcile */ }
+    }
+
+    func waitingRun(for id: String) -> DesktopAgentTask? {
+        tasks?.records.first { run in
+            guard run.status == .waiting, let call = run.approval else { return false }
+            return Self.canonicalApprovalId(runID: run.id, toolCallId: call.id) == id
         }
     }
 
-    private func notifyCloudApprovalResolvedLocally(id: String, decision: String, answer: String?) async {
-        guard let transport = transportProvider?(),
-              availabilityProvider?().macApprovalsSupported ?? true else { return }
-        let req = DesktopApprovalResolveRequest(
-            decision: decision,
-            answer: answer,
-            actorDeviceId: deviceIdProvider?(),
-            actorPlatform: "macos"
-        )
-        do {
-            _ = try await transport.resolveApproval(id: id, request: req, trustedForeground: false, biometricVerified: false)
-        } catch {
-            // Ignore already-resolved or transient errors.
+    func decideLocally(id: String, toolID: String, allow: Bool, answer: String?) async -> Bool {
+        guard let run = waitingRun(for: id) else { return false }
+        return await tasks?.decide(runID: run.id, toolID: toolID, allow: allow, answer: answer)?.value == true
+    }
+
+    func reconcile() async {
+        guard !reconciling, let transport = transportProvider?() else { return }
+        reconciling = true
+        defer { reconciling = false }
+        let device = deviceIdProvider?()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        for (route, state) in progress {
+            if state.deviceId != device { progress[route] = nil }
+            else if state.snapshot.finishedAtMs == nil && now - state.snapshot.updatedAtMs >= 60_000 {
+                sendProgress(route, state.snapshot)
+            }
+        }
+        for (id, report) in approvalReports {
+            guard device == deviceIdProvider?() else { return }
+            guard device == report.deviceId, report.resolution != nil || waitingRun(for: id) != nil else {
+                approvalReports[id] = nil
+                continue
+            }
+            await flushApproval(id)
+            guard approvalReports[id]?.uploaded == true, waitingRun(for: id) != nil,
+                  let decision = try? await transport.fetchDecision(id: id),
+                  decision.id == id, device == deviceIdProvider?(), decision.status != "pending" else { continue }
+            _ = await consumeResolution(decision, fromPoll: true)
         }
     }
 
@@ -175,27 +299,34 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
     /// high-risk (L3) events missing source proof only refresh UI state and NEVER resume waiting L3 runs.
     @discardableResult
     func applyCloudApprovalResolution(_ payload: DesktopSSEApprovalResolvedPayload) async -> Bool {
-        guard !payload.isStatusOnlySync else {
-            scheduleTasksSnapshotPush()
-            return false
-        }
-        guard let tasks else { return false }
-        let run = tasks.records.first { rec in
-            guard rec.status == .waiting, let approval = rec.approval else { return false }
-            return Self.canonicalApprovalId(runID: rec.id, toolCallId: approval.id) == payload.id
-        }
-        guard let run, let approval = run.approval else { return false }
+        await consumeResolution(payload) == .applied
+    }
+
+    func consumeResolution(_ payload: DesktopSSEApprovalResolvedPayload, fromPoll: Bool = false) async -> DesktopApprovalDecisionResult {
         let normalizedStatus = payload.status.lowercased()
+        // Cloud closes expired or cancelled requests without a remote actor. Only a polled
+        // terminal denial can release the waiter. Status sync SSE never resumes execution.
+        let closedByCloud = fromPoll && (normalizedStatus == "expired" || normalizedStatus == "cancelled")
+        guard !payload.isStatusOnlySync || closedByCloud else {
+            scheduleTasksSnapshotPush()
+            return .stale
+        }
+        guard let tasks else { return .stale }
+        guard let run = waitingRun(for: payload.id), let approval = run.approval,
+              payload.toolCallId == nil || payload.toolCallId == approval.id else { return .stale }
+        if let report = approvalReports[payload.id], report.deviceId != deviceIdProvider?() { return .stale }
         let allow: Bool
         switch normalizedStatus {
         case "approved", "answered": allow = true
-        case "denied", "expired": allow = false
-        default: return false
+        case "denied", "expired", "rejected", "cancelled": allow = false
+        default: return .stale
         }
         let rawActor = payload.actorDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let actorId = (rawActor?.isEmpty == false) ? rawActor : nil
         let rawSelf = deviceIdProvider?()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let selfId = (rawSelf?.isEmpty == false) ? rawSelf : nil
+        if let owner = payload.ownerDeviceId, owner != selfId { return .stale }
+        if let id = payload.runId, UUID(uuidString: id) != run.id { return .stale }
         let isSelfEcho: Bool = {
             guard let actorId, let selfId else { return false }
             return actorId.caseInsensitiveCompare(selfId) == .orderedSame
@@ -206,22 +337,22 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
             if isSelfEcho {
                 // Mac's own decision echo must never resume a locally waiting approval.
                 scheduleTasksSnapshotPush()
-                return false
+                return .stale
             }
             if let actorId, let selfId, actorId.caseInsensitiveCompare(selfId) != .orderedSame {
                 verifiedIndependentRemote = true
             } else {
                 verifiedIndependentRemote = false
             }
-            if isHighRiskL3 && !verifiedIndependentRemote {
+            if isHighRiskL3 && (!verifiedIndependentRemote || payload.trustedForeground == false || payload.biometricVerified == false) {
                 // Legacy high-risk event without verifiable independent remote actor proof: status refresh only.
                 scheduleTasksSnapshotPush()
-                return false
+                return .stale
             }
         } else {
             if isSelfEcho {
                 scheduleTasksSnapshotPush()
-                return false
+                return .stale
             }
             verifiedIndependentRemote = false
         }
@@ -235,7 +366,7 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         )
         if outcome == .applied { approvalReports.removeValue(forKey: payload.id) }
         scheduleTasksSnapshotPush()
-        return outcome == .applied
+        return outcome
     }
 
     // MARK: - 2. Tasks & Board Snapshot Reporting (`PUT /v2/devices/self/tasks-snapshot`)

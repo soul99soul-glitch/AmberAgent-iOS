@@ -28,6 +28,13 @@ struct DesktopVoiceSettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                Toggle("自动播报", isOn: $settings.automaticSpeech)
+                if settings.automaticSpeech {
+                    Toggle("外放隐私模式", isOn: $settings.speakerPrivacy)
+                        .help("开启后，仅在耳机模式下自动播放新语音条。文字回复仅在耳机模式下朗读。")
+                }
+            }
             voiceCallSection
             readingVoiceSection
             callPreferencesSection
@@ -79,7 +86,7 @@ struct DesktopVoiceSettingsView: View {
                 Text("标准语音").tag(DesktopVoiceCallEngineMode.cascaded)
             }
 
-            Text(isCodexSelected ? "真人感实时对话" : "使用当前对话模型与朗读声音")
+            Text(isCodexSelected ? "真人感实时对话" : "使用「服务商与模型」里的语音对话模型和下方朗读声音")
                 .font(.system(size: 12))
                 .foregroundStyle(DesktopTheme.inkTertiary)
 
@@ -256,17 +263,18 @@ struct DesktopVoiceSettingsView: View {
                             .buttonStyle(.borderless)
                         }
 
-                        Button("编辑") {
-                            editingProfile = profile
-                        }
-                        .buttonStyle(.borderless)
-
-                        Button("删除", role: .destructive) {
-                            if !settings.deleteTtsProfile(id: profile.id) {
-                                deletionError = "暂时无法删除该声音，请稍后重试。"
+                        Menu {
+                            Button("编辑…") { editingProfile = profile }
+                            Button("删除", role: .destructive) {
+                                if !settings.deleteTtsProfile(id: profile.id) {
+                                    deletionError = "暂时无法删除该声音，请稍后重试。"
+                                }
                             }
+                        } label: {
+                            Image(systemName: "ellipsis").frame(width: 24, height: 24)
                         }
-                        .buttonStyle(.borderless)
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .accessibilityLabel("\(profile.name)的操作")
                     }
                     .padding(.vertical, 2)
                 }

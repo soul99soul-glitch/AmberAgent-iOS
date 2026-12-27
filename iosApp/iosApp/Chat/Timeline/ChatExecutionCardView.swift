@@ -334,10 +334,6 @@ struct ChatBotRelayCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded = false
 
-    private var botAvatarEmoji: String? {
-        SpecialistBotStore.shared.findById(card.senderId)?.avatarEmoji
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .center, spacing: 7) {
@@ -345,9 +341,9 @@ struct ChatBotRelayCardView: View {
                     Circle()
                         .fill(AmberTheme.accentTint)
                         .frame(width: 24, height: 24)
-                    if let emoji = botAvatarEmoji, !emoji.isEmpty {
-                        Text(verbatim: emoji)
-                            .font(.system(size: 12.5))
+                    if let bot = SpecialistBotStore.shared.findById(card.senderId) {
+                        SpecialistBotAvatarView(url: SpecialistBotStore.shared.avatarURL(bot.avatarFileName),
+                                                emoji: bot.avatarEmoji, diameter: 24)
                     } else {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 11, weight: .semibold))

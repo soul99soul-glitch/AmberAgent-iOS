@@ -191,6 +191,7 @@ struct ChatTopBarOffscreenArtifact: Equatable, Sendable {
 }
 
 struct ChatTopBarDockSignals: Equatable {
+    var deviceTask: IOSCrossDeviceTask? = nil
     // L1: Approval
     var pendingCrossDeviceApproval: IOSPendingApprovalItem? = nil
     var offscreenAskUserID: String? = nil
@@ -224,6 +225,7 @@ final class ChatTopBarDynamicSignalController {
     private(set) var activeDewdrop: ChatTopBarDewdropKind? = nil
     private(set) var activeDewdropExpiresAt: Date? = nil
     private(set) var activeAfterglow: ChatTopBarAfterglowCandidate? = nil
+    var selectedDeviceTaskID: String?
     var dismissedIDs: Set<String> = []
     var retriedFailureIDs: Set<String> = []
     var latestTurnArtifact: ChatTopBarOffscreenArtifact? = nil

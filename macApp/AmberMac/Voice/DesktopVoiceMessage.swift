@@ -12,7 +12,16 @@ extension DesktopCloudClient {
 struct MacGatewayStore: Sendable {
     @TaskLocal static var shared = MacGatewayStore()
     weak var session: DesktopCloudDialogueSession?
+    @MainActor var connection: (gatewayId: String, deviceId: String)? { session?.voiceIdentity }
     @MainActor var client: DesktopCloudClient? { session?.voiceClient }
+}
+
+extension DesktopSettings {
+    func playNewVoice(_ clip: VoiceClip, route: VoiceAudioRoute) {
+        guard automaticSpeech, !speakerPrivacy || route.isHeadworn,
+              !DesktopAudioPlayerController.busy, DesktopSpeechPlayer.activePlayer?.isSpeaking != true else { return }
+        _ = DesktopAudioPlayerController.playVoice(clip)
+    }
 }
 
 // A reply binding belongs to one foreground run. No conversation-wide pending state.
@@ -20,13 +29,18 @@ struct MacGatewayStore: Sendable {
 final class DesktopReplyTools {
     private let settings: DesktopSettings
     private let targets: [DesktopReplyTo]
+    private let recentVoice: VoiceClip?
+    private(set) var replayedVoice = false
     private var pending: DesktopReplyTo?
-    private var acceptsQuote = true
+    private var acceptsReplies = true
     nonisolated let indexText: String
     nonisolated static let declarations = [
         DesktopToolDeclaration(name: VoiceMessageTool.name,
             description: "需要亲口表达时发送一条不超过 60 秒的语音。自然口语，不念代码或 Markdown。成功后可直接结束，不重复原文。",
             parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#, needsApproval: false),
+        DesktopToolDeclaration(name: "media_playback",
+            description: "用户要求重播时，播放本对话最近一条助手语音。无需 URL，不要重新发送语音。",
+            parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["play"]},"media_type":{"type":"string","enum":["voice"]}},"required":["action","media_type"],"additionalProperties":false}"#, needsApproval: false),
         DesktopToolDeclaration(name: "quote_reply",
             description: "需要明确回应前文时，用本轮引用索引中的短号关联一条原消息，再自然回复。每轮至多一次。",
             parametersJSON: #"{"type":"object","properties":{"message_id":{"type":"string"}},"required":["message_id"]}"#, needsApproval: false)
@@ -34,6 +48,7 @@ final class DesktopReplyTools {
 
     init(settings: DesktopSettings, owner: UUID, history: [DesktopMessage]) {
         self.settings = settings
+        recentVoice = history.reversed().lazy.compactMap(\.replyVoice).first
         // Quotable identities must be the actual scroll targets. A tool turn
         // can comprise several stored messages but only one visible row.
         let recent = history.suffix(40).map { $0.voiceHistoryMessage }
@@ -51,8 +66,15 @@ final class DesktopReplyTools {
         indexText = targets.enumerated().map { "\($0.offset + 1) \($0.element.role) \($0.element.preview)" }.joined(separator: "\n")
     }
 
+    func replayVoice() -> Bool {
+        guard acceptsReplies, !Task.isCancelled, let recentVoice,
+              DesktopAudioPlayerController.playVoice(recentVoice) else { return false }
+        replayedVoice = true
+        return true
+    }
+
     func quote(_ key: String) -> Bool {
-        guard acceptsQuote, !Task.isCancelled, let number = Int(key), number > 0, number <= targets.count else { return false }
+        guard acceptsReplies, !Task.isCancelled, let number = Int(key), number > 0, number <= targets.count else { return false }
         let target = targets[number - 1]
         guard pending == nil || pending == target else { return false }
         pending = target
@@ -60,7 +82,7 @@ final class DesktopReplyTools {
     }
 
     func discard() {
-        acceptsQuote = false
+        acceptsReplies = false
         pending = nil
     }
 
@@ -95,6 +117,13 @@ final class DesktopReplyTools {
 }
 
 extension DesktopMessage {
+    var replyVoice: VoiceClip? {
+        guard role == .assistant, state == .complete, !isHiddenFromTimeline,
+              !audios.isEmpty || parts.contains(where: { $0.kind == .audio }) ||
+              canonicalJSON?.contains("voice_message") == true else { return nil }
+        return orderedContentParts.reversed().lazy.compactMap { $0.audio?.voice }.first
+    }
+
     // Keep the persisted audio untouched. Model history, compaction and text-only
     // sync see the transcript, never a local file URL or binary data.
     var voiceHistoryMessage: DesktopMessage {

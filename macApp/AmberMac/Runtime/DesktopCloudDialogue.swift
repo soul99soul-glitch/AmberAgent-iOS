@@ -103,10 +103,25 @@ private extension KeyedDecodingContainer {
     }
 }
 
+struct DesktopCloudNoteView: Codable, Equatable, Sendable {
+    var title: String?
+    var body: String?
+    var read: Bool?
+    var pinned: Bool?
+}
+
 struct DesktopCloudDialoguePage: Codable, Sendable {
+    var noteViews: [String: DesktopCloudNoteView]? = nil
     let items: [DesktopCloudDialogueEvent]
     let nextCursor: Int64
     var soulRevision: Int64? = nil
+    var dismissedProactiveSignalIds: [String]? = nil
+    var restoredProactiveSignalIds: [String]? = nil
+    var restoredProactiveEvents: [DesktopCloudDialogueEvent]? = nil
+
+    var restoredIDs: Set<String> {
+        Set(restoredProactiveSignalIds ?? []).subtracting(dismissedProactiveSignalIds ?? [])
+    }
 }
 
 struct DesktopCloudDialogueProjection: Codable, Sendable {
@@ -118,6 +133,9 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
     /// Older cached projections discarded server creation times. Re-read that scope once.
     var timestampVersion: Int? = 1
     private var silentOrigins: Set<DesktopMessageOriginRef>?
+    private(set) var dismissedProactiveSignalIds: Set<String>?
+    private(set) var noteViews: [String: DesktopCloudNoteView]?
+    private(set) var restoredNotes: [DesktopCloudDialogueEvent]?
 
     // Keep only identifiers, so a later reply cannot reintroduce an old digest via its preview.
     mutating func removeSilentNotes() {
@@ -138,10 +156,11 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
 
     var proactiveCards: [DesktopProactiveCard] {
         var seen = Set<String>()
-        return messages.reversed().compactMap { event in
+        return (messages + (restoredNotes ?? [])).reversed().compactMap { event in
             guard let card = DesktopProactiveCard.fromDialogueEvent(event),
+                  dismissedProactiveSignalIds?.contains(card.signalId) != true,
                   seen.insert(card.signalId).inserted else { return nil }
-            return card
+            return card.applying(noteViews?[card.signalId])
         }
     }
 
@@ -150,6 +169,22 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
         conversationID: String,
         nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
     ) {
+        if conversationID == Self.primaryConversationID, let views = page.noteViews {
+            noteViews = views
+        }
+        if conversationID == Self.primaryConversationID, page.restoredProactiveSignalIds != nil {
+            // Restoration is a wall projection only. Never replay an old chat, sound or push.
+            let restored = page.restoredIDs
+            dismissedProactiveSignalIds?.subtract(restored)
+            restoredNotes = page.restoredProactiveEvents?.filter { event in
+                event.kind == "proactive_message" && event.privateAudienceOnly != true &&
+                    (event.conversationId ?? Self.primaryConversationID) == conversationID &&
+                    event.proactive.map { restored.contains($0.signalId) } == true
+            }
+        }
+        if let ids = page.dismissedProactiveSignalIds, !ids.isEmpty {
+            dismissedProactiveSignalIds = (dismissedProactiveSignalIds ?? []).union(ids)
+        }
         for var event in page.items {
             // Native events recorded before conversation scoping belong to the primary chat.
             event.conversationId = event.conversationId ?? Self.primaryConversationID
@@ -168,6 +203,12 @@ struct DesktopCloudDialogueProjection: Codable, Sendable {
             }
         }
         removeSilentNotes()
+        if let dismissed = dismissedProactiveSignalIds {
+            messages.removeAll { event in
+                guard event.kind == "proactive_message", let id = event.proactive?.signalId else { return false }
+                return dismissed.contains(id)
+            }
+        }
         if messages.count > 200 { messages.removeFirst(messages.count - 200) }
         cursor = max(cursor, page.nextCursor)
     }
@@ -202,6 +243,23 @@ extension DesktopCloudClient {
         return (try decode(data), features)
     }
 
+    func noteArchiveSnapshot() async throws -> Set<String> {
+        struct Snapshot: Decodable { let throughSeq: Int64; let signalIds: [String] }
+        let snapshot: Snapshot = try decode(await send("GET", "/v2/proactive/notes/snapshot"))
+        guard snapshot.throughSeq >= 0, snapshot.signalIds.allSatisfy({
+            $0.wholeMatch(of: #/[A-Za-z0-9_-]{1,48}/#) != nil
+        }) else { throw DesktopCloudError.invalidResponse }
+        return Set(snapshot.signalIds)
+    }
+
+    func dismissProactiveNote(signalID: String) async throws {
+        struct Receipt: Decodable { let ok: Bool; let action: String }
+        guard signalID.wholeMatch(of: #/[A-Za-z0-9_-]{1,48}/#) != nil else { throw DesktopCloudError.invalidResponse }
+        let path = "/v2/proactive/signals/\(signalID)/feedback?conversationId=\(DesktopCloudDialogueProjection.primaryConversationID)"
+        let receipt: Receipt = try decode(await send("POST", path, body: ["action": "archive"]))
+        guard receipt.ok, receipt.action == "archive" else { throw DesktopCloudError.invalidResponse }
+    }
+
     func submitDialogue(_ request: DesktopCloudDialogueSubmission) async throws -> DesktopCloudDialogueReceipt {
         let hasAttachments = request.attachments?.isEmpty == false
         if hasAttachments {
@@ -227,6 +285,7 @@ extension DesktopCloudClient {
     let client: DesktopCloudClient
     let cacheDirectory: URL
     private(set) var conversationID = ""
+    let bubbleArrivals = DesktopBubbleArrivals()
     private(set) var projection = DesktopCloudDialogueProjection()
     private(set) var verified = false
     private(set) var refreshing = false
@@ -239,9 +298,11 @@ extension DesktopCloudClient {
     private var retry: DesktopCloudDialogueSubmission?
     private var selectionVersion = 0
     private var active = true
+    let voiceIdentity: (gatewayId: String, deviceId: String)
     var voiceClient: DesktopCloudClient? { active ? client : nil }
     weak var voiceSettings: DesktopSettings?
     private(set) var voiceClips: [String: VoiceClip] = [:]
+    @ObservationIgnored private(set) var liveVoiceIDs = Set<String>()
     @ObservationIgnored private var requestedVoice = Set<String>()
     private(set) var failedVoice = Set<String>()
 
@@ -260,8 +321,12 @@ extension DesktopCloudClient {
                                                attachment: attachment?.isEmpty == false ? attachment : nil)
         }
         guard active else { return }
+        let live = liveVoiceIDs.remove(event.id) != nil
         guard let clip else { failedVoice.insert(event.id); return }
         voiceClips[event.id] = clip
+        if live, voiceSettings?.automaticSpeech == true {
+            voiceSettings?.playNewVoice(clip, route: DesktopVoiceAudioPipeline.detectCoreAudioOutputRoute())
+        }
     }
 
     func proactiveVoiceEvent(_ id: String) -> DesktopCloudDialogueEvent? {
@@ -269,6 +334,7 @@ extension DesktopCloudClient {
     }
     var onRevoked: (() -> Void)?
     var onProactiveMessage: (() -> Void)?
+    var onNotesRestored: ((Set<String>) -> Void)?
     var awaitInitialSoul: (@MainActor () async -> Void)?
     var onSoulRevision: (@MainActor (Int64) async -> Void)?
     var onApprovalEvent: (@MainActor (String, Bool) -> Void)?
@@ -294,6 +360,10 @@ extension DesktopCloudClient {
     private static let cacheWriter = DispatchQueue(label: "amber.cloud-dialogue.cache", qos: .utility)
     @ObservationIgnored private var pendingCacheWrites: [String: (UUID, DesktopCloudDialogueProjection, DispatchWorkItem)] = [:]
 
+    var dismissedSignalIds: Set<String> { primaryNotesProjection.dismissedProactiveSignalIds ?? [] }
+
+    var noteViews: [String: DesktopCloudNoteView] { primaryNotesProjection.noteViews ?? [:] }
+
     /// Projected cloud proactive cards from the live or cached primary dialogue stream, for the Notes wall.
     var proactiveCards: [DesktopProactiveCard] {
         primaryNotesProjection.proactiveCards
@@ -301,6 +371,7 @@ extension DesktopCloudClient {
 
     init(client: DesktopCloudClient, connection: DesktopCloudConnection) {
         self.client = client
+        voiceIdentity = (connection.gatewayId, connection.deviceId)
         let binding = [connection.gatewayId, connection.fingerprint, connection.deviceId].joined(separator: "\u{0}")
         cacheDirectory = URL.cachesDirectory.appendingPathComponent("Amber/cloud-dialogue")
             .appendingPathComponent(Self.digest(binding), isDirectory: true)
@@ -313,7 +384,9 @@ extension DesktopCloudClient {
 
     func invalidate() {
         active = false
+        bubbleArrivals.clear()
         voiceClips.removeAll()
+        liveVoiceIDs.removeAll()
         requestedVoice.removeAll()
         failedVoice.removeAll()
         gapTargets.removeAll()
@@ -332,6 +405,7 @@ extension DesktopCloudClient {
 
     func select(_ id: String) {
         guard active, conversationID != id else { return }
+        bubbleArrivals.clear()
         selectionVersion += 1
         conversationID = id
         verified = false
@@ -362,14 +436,13 @@ extension DesktopCloudClient {
         }
     }
 
-    private func persist(_ new: DesktopCloudDialogueProjection, id: String) {
+    private func persist(_ new: DesktopCloudDialogueProjection, id: String, liveEventID: String? = nil) {
         // Fetch live arrivals once. Historical pages materialize lazily on
         // display so opening a connection never synthesizes a whole backlog.
         let previous = conversationID == id ? projection.cursor : primaryNotesProjection.cursor
-        if previous > 0 {
-            for event in new.messages where event.seq > previous && event.voice != nil {
-                Task { [weak self] in await self?.prepareVoice(event) }
-            }
+        for event in new.messages where event.seq > previous && event.voice != nil {
+            guard previous > 0 || event.id == liveEventID || liveVoiceIDs.contains(event.id) else { continue }
+            Task { [weak self] in await self?.prepareVoice(event) }
         }
         if conversationID == id { projection = new }
         if id == DesktopCloudDialogueProjection.primaryConversationID {
@@ -441,6 +514,7 @@ extension DesktopCloudClient {
         guard active, !refreshing, !id.isEmpty else { return }
         refreshing = true
         defer { if selectionVersion == version { refreshing = false } }
+        var liveRefresh = verified
         do {
             while !Task.isCancelled {
                 let previous = projection.cursor
@@ -450,6 +524,8 @@ extension DesktopCloudClient {
                 var next = projection
                 // Replay the authorized scope when a change of server features changes page visibility.
                 if previous > 0, next.features != features {
+                    liveRefresh = false
+                    bubbleArrivals.clear()
                     next = .init()
                     next.features = features
                     persist(next, id: id)
@@ -457,7 +533,16 @@ extension DesktopCloudClient {
                 }
                 next.features = features
                 next.apply(page, conversationID: id)
-                if next.cursor != previous || next.features != projection.features { persist(next, id: id) }
+                if id == DesktopCloudDialogueProjection.primaryConversationID, !page.restoredIDs.isEmpty {
+                    onNotesRestored?(page.restoredIDs)
+                }
+                if next.cursor != previous || next.features != projection.features || next.messages.count != projection.messages.count
+                    || next.noteViews != projection.noteViews || next.restoredNotes != projection.restoredNotes || next.dismissedProactiveSignalIds != projection.dismissedProactiveSignalIds {
+                    for event in next.messages where event.seq > previous && (event.seq == target || (liveRefresh && target == nil)) {
+                        if let origin = event.origin { bubbleArrivals.insert(.cloud(origin)) }
+                    }
+                    persist(next, id: id)
+                }
                 for event in page.items where event.seq > previous {
                     if let approvalId = event.approvalId {
                         onApprovalEvent?(approvalId, event.id.hasPrefix("approval-resolved:"))
@@ -500,10 +585,16 @@ extension DesktopCloudClient {
                 }
                 next.features = features
                 next.apply(page, conversationID: id)
+                if id == DesktopCloudDialogueProjection.primaryConversationID, !page.restoredIDs.isEmpty {
+                    onNotesRestored?(page.restoredIDs)
+                }
                 if !shouldContinue(page, id: id, after: previous, target: target) { break }
             }
             if !Task.isCancelled,
-               next.cursor != primaryNotesProjection.cursor || next.features != primaryNotesProjection.features {
+               next.cursor != primaryNotesProjection.cursor || next.features != primaryNotesProjection.features
+                || next.messages.count != primaryNotesProjection.messages.count
+                || next.noteViews != primaryNotesProjection.noteViews || next.restoredNotes != primaryNotesProjection.restoredNotes
+                || next.dismissedProactiveSignalIds != primaryNotesProjection.dismissedProactiveSignalIds {
                 persist(next, id: id)
             }
         } catch {
@@ -519,6 +610,11 @@ extension DesktopCloudClient {
         if selected || targetConvId == DesktopCloudDialogueProjection.primaryConversationID {
             let cursor = selected ? projection.cursor : primaryNotesProjection.cursor
             guard event.seq > cursor else { return }
+            // A concurrent refresh may deliver this live voice in its first page.
+            if event.voice != nil, !event.isLegacySilentNote, voiceSettings?.automaticSpeech == true,
+               !requestedVoice.contains(event.id) {
+                liveVoiceIDs.insert(event.id)
+            }
             if event.seq - cursor > 1 || (selected ? refreshing : refreshingPrimaryNotes) {
                 if !selected, let approvalID = event.approvalId {
                     // Notes-only pagination must not replay historical approval side effects.
@@ -535,10 +631,6 @@ extension DesktopCloudClient {
                 return
             }
         }
-        if event.voice != nil, targetConvId == conversationID || targetConvId == DesktopCloudDialogueProjection.primaryConversationID,
-           ["assistant_reply", "task_result", "proactive_message"].contains(event.kind) {
-            Task { [weak self] in await self?.prepareVoice(event) }
-        }
         let page = DesktopCloudDialoguePage(items: [event], nextCursor: max(event.seq, 0), soulRevision: nil)
         if targetConvId == conversationID {
             var next = projection
@@ -546,13 +638,16 @@ extension DesktopCloudClient {
             let beforeCount = next.messages.count
             next.apply(page, conversationID: targetConvId)
             if next.cursor != beforeCursor || next.messages.count != beforeCount {
-                persist(next, id: targetConvId)
+                if let origin = next.messages.last(where: { $0.id == event.id })?.origin {
+                    bubbleArrivals.insert(.cloud(origin))
+                }
+                persist(next, id: targetConvId, liveEventID: event.id)
             }
             verified = true
         } else if targetConvId == DesktopCloudDialogueProjection.primaryConversationID {
             var next = primaryNotesProjection
             next.apply(page, conversationID: targetConvId)
-            persist(next, id: targetConvId)
+            persist(next, id: targetConvId, liveEventID: event.id)
         }
         if let approvalId = event.approvalId {
             onApprovalEvent?(approvalId, event.id.hasPrefix("approval-resolved:"))

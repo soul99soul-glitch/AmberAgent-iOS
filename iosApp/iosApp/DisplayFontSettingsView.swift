@@ -5,6 +5,8 @@ struct DisplayFontSettingsView: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    @AppStorage(IOSDisplayPreferenceKeys.pasteLongTextAsFile) private var pasteLongTextAsFile = false
+    @AppStorage(IOSDisplayPreferenceKeys.pasteLongTextThreshold) private var pasteLongTextThreshold = IOSChatRenderPreferences.defaultTextThreshold
     @AppStorage(IOSDisplayPreferenceKeys.fontScale) private var fontScale = 1.0
     @AppStorage(IOSDisplayPreferenceKeys.chatFont) private var chatFont = IOSChatFont.default.rawValue
     @AppStorage(IOSDisplayPreferenceKeys.agentName) private var agentName = true
@@ -191,6 +193,29 @@ struct DisplayFontSettingsView: View {
                     DisplayValueRow(title: "回复呈现方式", value: selectedReplyDeliveryMode.title)
                 }
 
+                DisplayDivider()
+
+                DisplayToggleRow(title: "长文本转为附件", isOn: pasteLongTextAsFile) { pasteLongTextAsFile.toggle() }
+                if pasteLongTextAsFile {
+                    VStack(spacing: 6) {
+                        HStack {
+                            Text("字数阈值")
+                            Spacer()
+                            Text("\(pasteLongTextThreshold) 字").monospacedDigit().foregroundStyle(AmberTheme.muted)
+                        }
+                        .font(.subheadline)
+                        Slider(value: Binding(get: { Double(pasteLongTextThreshold) },
+                                              set: { pasteLongTextThreshold = Int($0.rounded()) }),
+                               in: Double(IOSChatRenderPreferences.textThresholds.lowerBound)...Double(IOSChatRenderPreferences.textThresholds.upperBound),
+                               step: Double(IOSChatRenderPreferences.textThresholdStep))
+                            .tint(AmberTheme.accent)
+                            .accessibilityLabel("字数阈值")
+                            .accessibilityValue("\(pasteLongTextThreshold) 字")
+                    }
+                    .foregroundStyle(AmberTheme.foreground)
+                    .padding(.horizontal, 15)
+                    .padding(.bottom, 10)
+                }
                 DisplayDivider()
 
                 DisplayToggleRow(title: "显示 Agent 名字", isOn: agentName) { agentName.toggle() }

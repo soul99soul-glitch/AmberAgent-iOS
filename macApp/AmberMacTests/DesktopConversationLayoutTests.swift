@@ -6,6 +6,112 @@ import XCTest
 /// Window-level layout checks: they need the SwiftUI view tree and AppKit hosting, so they run in the
 /// Xcode test target instead of the platform-independent runtime harness.
 final class DesktopConversationLayoutTests: XCTestCase {
+    @MainActor func testGlideDoesNotSnapItsLastLineOrInheritQueuedSnap() async throws {
+        let follower = DesktopScrollFollower()
+        var writes = [CGFloat]()
+        func update(_ target: CGFloat) {
+            follower.update(target: target, actual: writes.last ?? 0, following: true,
+                            reduceMotion: false, refreshRate: 60) { writes.append($0) }
+        }
+        update(20)
+        update(100)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertLessThan(writes.last ?? 0, 44)
+        let start = ContinuousClock.now
+        for index in 1...50 {
+            follower.tick(now: start + .seconds(Double(index) / 60))
+            update(100)
+            if (writes.last ?? 0) >= 99 { break }
+        }
+        follower.stop()
+        XCTAssertGreaterThanOrEqual(writes.last ?? 0, 99)
+        XCTAssertTrue(writes.contains { (70...95).contains($0) })
+        for (a, b) in zip(writes, writes.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(b, a)
+            XCTAssertLessThan(b - a, 28)
+        }
+    }
+
+    @MainActor func testDragAndMomentumCancelWritesAndRespectShortHistoryDrag() async {
+        let box = DesktopTranscriptScrollBox()
+        var writes = 0
+        box.geometry = .init(offset: 80, bottom: 100)
+        box.follower.update(target: 100, actual: 80, following: true, reduceMotion: false, refreshRate: 120) { _ in writes += 1 }
+        for phase in [ScrollPhase.tracking, .interacting, .decelerating, .idle] {
+            box.phaseChanged(phase, enabled: true)
+            XCTAssertFalse(box.followsBottom)
+        }
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        XCTAssertEqual(writes, 0)
+        box.geometry = .init(offset: 42, bottom: 100)
+        XCTAssertTrue(box.showsReturnButton(previous: true))
+        XCTAssertFalse(box.showsReturnButton(previous: false))
+        box.phaseChanged(.interacting, enabled: true)
+        box.geometry = .init(offset: 100, bottom: 100)
+        box.phaseChanged(.idle, enabled: true)
+        XCTAssertTrue(box.followsBottom)
+    }
+
+    @MainActor func testSendAndFinalBubbleAppearOnceInHostedTranscript() async throws {
+        let workspace = DesktopWorkspace.uiFixture()
+        let owner = try XCTUnwrap(workspace.selectedID)
+        let original = try XCTUnwrap(workspace.selectedConversation?.messages.first)
+        XCTAssertNil(workspace.bubbleArrivals[.local(owner, original.id)])
+        workspace.draft = "帮我写两句话。\n第一句短一些，\n第二句也短一些。"
+        let host = NSHostingView(rootView: VStack(spacing: 0) {
+            DesktopSelectedTranscript(workspace: workspace, focusRequest: nil, findRequest: 0)
+            DesktopComposer(workspace: workspace)
+        }.background(DesktopTheme.paper))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 780, height: 620),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(200))
+        workspace.send()
+        XCTAssertTrue(workspace.draft.isEmpty)
+        let messages = try XCTUnwrap(workspace.selectedConversation?.messages)
+        let user = try XCTUnwrap(messages.dropLast().last)
+        let reply = try XCTUnwrap(messages.last)
+        let sent = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, user.id)])
+        let answer = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, reply.id)])
+        XCTAssertTrue(sent.localSend)
+        try await Task.sleep(for: .milliseconds(340))
+        XCTAssertFalse(sent.claim(.row))
+        let first = "先写第一句。<amber-split/>"
+        workspace.apply([.snapshot(text: first + "下一句", reasoning: "")], for: owner)
+        try await Task.sleep(for: .milliseconds(340))
+        XCTAssertFalse(answer.claim(.text(0, 0)))
+        XCTAssertTrue(answer.pending(.text(0, 1)))
+        workspace.apply([.snapshot(text: first + "下一句也写好了。", reasoning: ""), .complete], for: owner)
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertFalse(answer.claim(.text(0, 1)))
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let image = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let attachment = XCTAttachment(data: image, uniformTypeIdentifier: "public.png")
+        attachment.name = "DesktopTranscript"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        workspace.selectedID = nil
+        workspace.selectedID = owner
+        XCTAssertNil(workspace.bubbleArrivals[.local(owner, reply.id)])
+    }
+
+    @MainActor func testTerminalInsertionDoesNotRearmOnReplayOrAfterExpiry() throws {
+        let arrivals = DesktopBubbleArrivals()
+        let slot = DesktopBubbleArrivals.Slot.local(UUID(), UUID())
+        arrivals.insert(slot)
+        let ticket = try XCTUnwrap(arrivals[slot])
+        XCTAssertTrue(ticket.claim(.text(0, 0)))
+        arrivals.insert(slot)
+        XCTAssertFalse(try XCTUnwrap(arrivals[slot]).claim(.text(0, 0)))
+        XCTAssertTrue(ticket.claim(.text(0, 1)))
+        XCTAssertFalse(ticket.pending(.text(1, 0), now: .now + .seconds(2)))
+    }
+
     @MainActor func testTranscriptContentWidthClampsRailAndInspectorAndPreservesOffWindowRowHeights() {
         // The fixed rail and optional 324pt inspector leave room for the 680pt transcript at the default window size.
         let detailWidth = 1180 - DesktopWorkspaceView.railWidth
@@ -44,6 +150,76 @@ final class DesktopConversationLayoutTests: XCTestCase {
         XCTAssertFalse(liveRows.contains(3))
         XCTAssertTrue(liveRows.contains(8))
         XCTAssertTrue(liveRows.contains(9))
+    }
+
+    @MainActor func testShortUserBubbleKeepsControlsCloseAndOnlyAssistantOffersReactions() {
+        let visible = NSHostingView(rootView: DesktopUserBubbleRow {
+            Color.clear.frame(width: 50, height: 24)
+        } bubble: { Color.clear.frame(width: 80, height: 38) })
+        let hidden = NSHostingView(rootView: DesktopUserBubbleRow {
+            EmptyView()
+        } bubble: { Color.clear.frame(width: 80, height: 38) })
+        XCTAssertEqual(visible.fittingSize.width, 50 + 8 + 80, accuracy: 1)
+        XCTAssertEqual(hidden.fittingSize, visible.fittingSize)
+        let workspace = DesktopWorkspace.uiFixture()
+        func menu(_ message: DesktopMessage) -> DesktopMessageActionItems {
+            DesktopMessageActionItems(message: message, speech: workspace.speech, mutationsDisabled: false,
+                isPinned: false, onTogglePin: {}, onReply: {}, onToggleReaction: { _ in }, onExport: {},
+                onShare: {}, onEdit: {}, onRegenerate: {}, onDelete: {}, onSpeechError: { _ in })
+        }
+        let own = menu(DesktopMessage(role: .user, text: "可以了？"))
+        XCTAssertNil(own.onToggleReaction)
+        XCTAssertNotNil(own.onReply)
+        XCTAssertNotNil(menu(DesktopMessage(role: .assistant, text: "可以了。")).onToggleReaction)
+    }
+
+    @MainActor func testSettingsPagesFitResizableWindow() throws {
+        let workspace = DesktopWorkspace.uiFixture()
+        let suite = "mac.settings.test.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tokens = DesktopCloudSelfTests.MemoryTokens()
+        let connection = DesktopCloudConnection(gatewayId: "test", name: "Amber Cloud", addrs: ["127.0.0.1"],
+            port: 47821, fingerprint: "test", deviceId: "local")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        tokens.store(key: "cloudSelf.deviceToken", value: "test")
+        let cloud = DesktopCloudSelfStore(settings: workspace.settings,
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: tokens)
+        cloud.client = nil
+        cloud.deviceListState = .loaded
+        cloud.pairedDevicesCapabilities = ["iPhone", "Mac mini", "Android", "MacBook Pro"].enumerated().map { index, name in
+            .init(deviceId: index == 3 ? "local" : String(index), deviceName: name,
+                  platform: ["ios", "macos", "android", "macos"][index], protocol: "device-tool/1",
+                  appVersion: "", tools: [], consent: [:], live: index == 1, pushReachable: index == 0, updatedAtMs: 0)
+        }
+        workspace.cloudSelf = cloud
+        let pages = [1, 7, 0, 2, 5, 6, 3]
+        XCTAssertEqual(pages.map { DesktopSettingsView.pageTitle($0) },
+            ["通用", "语音与朗读", "服务商与模型", "MCP", "插件", "连接与权限", "同步与备份"])
+        for page in pages {
+            let root = DesktopSettingsView(settings: workspace.settings, catalog: DesktopKMPModelCatalog(),
+                oauth: DesktopMacCodexAuthorizer(), onOpenBackup: {}, mcp: workspace.mcp, syncWorkspace: workspace,
+                speech: workspace.speech, cloudSelf: cloud, initialTab: page)
+            let controller = NSHostingController(rootView: root)
+            controller.sceneBridgingOptions = [.toolbars, .title]
+            let window = NSWindow(contentViewController: controller)
+            window.setContentSize(NSSize(width: 860, height: 640))
+            window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+            window.orderFront(nil)
+            defer { window.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            let host = controller.view
+            host.layoutSubtreeIfNeeded()
+            XCTAssertLessThanOrEqual(host.bounds.width, 861, "page \(page)")
+            XCTAssertGreaterThan(host.bounds.height, 500)
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            let artifact = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
+            artifact.name = "Settings-\(page)"
+            artifact.lifetime = .keepAlways
+            add(artifact)
+        }
     }
 
     @MainActor func testRightInspectorToolbarToggleRemainsStationaryAcrossExpandAndCollapse() throws {
@@ -121,6 +297,17 @@ final class DesktopConversationLayoutTests: XCTestCase {
         // The inspector starts docked. The two toolbar actions stay in place while the panel animates.
         let initial = try findInspectorItem()
         let initialActions = try findToolbarActions()
+        if let frame = window.contentView?.superview {
+            let area = NSRect(x: 0, y: frame.bounds.height - 66, width: frame.bounds.width, height: 66)
+            if let rep = frame.bitmapImageRepForCachingDisplay(in: area) {
+                frame.cacheDisplay(in: area, to: rep)
+                let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
+                attachment.name = "Toolbar"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        }
         XCTAssertEqual(initial.view.toolTip, "隐藏右侧面板")
         XCTAssertEqual(initialActions.frameInWindow.width, 67, accuracy: 1)
         let anchorPoint = NSPoint(x: initial.frameInWindow.midX, y: initial.frameInWindow.midY)

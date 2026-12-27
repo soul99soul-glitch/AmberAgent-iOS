@@ -144,6 +144,7 @@ enum CrossDeviceSSEBackoff {
 private struct CrossDeviceApprovalResolvedPayload: Decodable, Sendable {
     var id: String
     var status: String
+    var originConversationId: String? = nil
     var actorDeviceId: String? = nil
     var conversationId: String? = nil
     var toolCallId: String? = nil
@@ -208,6 +209,8 @@ extension MacGatewayStore {
             let generation = crossDeviceEventStreamGeneration
             Task { @MainActor [weak self] in
                 guard let self, self.client === client, self.crossDeviceEventStreamGeneration == generation else { return }
+                await self.refreshActiveCrossDeviceTasks()
+                guard self.client === client, self.crossDeviceEventStreamGeneration == generation else { return }
                 await self.refreshRemoteSessionCheckpoints()
                 guard self.client === client, self.crossDeviceEventStreamGeneration == generation else { return }
                 await self.refreshRelayInbox()
@@ -251,7 +254,9 @@ extension MacGatewayStore {
 
     /// One-shot fallback catch-up (used on foreground resume, push wake, and `stream.reset`).
     func triggerCrossDeviceFallbackSync(includeCloudDialogue: Bool = true, force: Bool = false) async {
-        guard endpointRole == .cloud, client != nil else { return }
+        guard endpointRole == .cloud, let client else { return }
+        await refreshActiveCrossDeviceTasks()
+        guard self.client === client, !Task.isCancelled else { return }
         if cloudFeatureAvailability.crossDeviceInboxSupported {
             let needsInboxPoll = force
                 || !CrossDeviceRefreshSingleFlight.shared.hasRecentCompletion(.approvals, for: self)
@@ -308,6 +313,9 @@ extension MacGatewayStore {
                     // A fresh stream begins at the server's current sequence. Catch up after subscribing.
                     needsCatchUp = false
                     await triggerCrossDeviceFallbackSync()
+                } else {
+                    await refreshActiveCrossDeviceTasks()
+                    await refreshPendingCrossDeviceApprovals(force: true)
                 }
                 guard !Task.isCancelled, crossDeviceEventStreamGeneration == generation else { return }
 
@@ -509,12 +517,14 @@ extension MacGatewayStore {
                 isRetained: { ($0.expiresAtMs ?? .max) > now },
                 orderBy: { $0.createdAtMs > $1.createdAtMs }
             )
-            if !item.isAskUser, let inserter = activeCrossDeviceCardInserter {
+            if !item.isAskUser, let inserter = activeCrossDeviceCardInserter,
+               let owner = await inlineApprovalOwner(item), self.client === streamClient, !Task.isCancelled,
+               pendingCrossDeviceApprovals.contains(item) {
                 let cardId = "approval:\(item.id)"
                 var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
                 if history[cardId] == nil {
                     let card = makeApprovalCard(for: item, cardId: cardId)
-                    if await inserter(card, item.conversationId), self.client === streamClient, !Task.isCancelled {
+                    if await inserter(card, owner), self.client === streamClient, !Task.isCancelled {
                         history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: envelope.occurredAtMs)
                         history[cardId] = item.expiresAtMs ?? (envelope.occurredAtMs + 900_000)
                         CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
@@ -525,13 +535,16 @@ extension MacGatewayStore {
         case "approval.resolved", "approval.status_synced":
             guard let resolved = try? decoder.decode(CrossDeviceApprovalResolvedPayload.self, from: envelope.payloadData) else { return }
             approvalRefreshGeneration += 1
+            let pending = pendingCrossDeviceApprovals.first { $0.id == resolved.id }
+            let owner = pending.flatMap { approvalOwner($0) }
+            if let pending { recordTaskDecision(resolved.status, item: pending) }
             pendingCrossDeviceApprovals.removeAll { $0.id == resolved.id }
             let mappedStatus: CrossDeviceCard.Status = switch resolved.status.lowercased() {
             case "approved", "answered": .done
             case "expired": .expired
             default: .failed
             }
-            await activeCrossDeviceCardStatusUpdater?("approval:\(resolved.id)", mappedStatus, resolved.conversationId ?? envelope.conversationId)
+            await activeCrossDeviceCardStatusUpdater?("approval:\(resolved.id)", mappedStatus, owner ?? resolved.originConversationId ?? resolved.conversationId ?? envelope.conversationId)
 
         case "handoff.created":
             // Cloud SSE can carry only an ID. The handoff DTO supplies defaults for missing fields.
@@ -608,8 +621,16 @@ extension MacGatewayStore {
                 await self?.deviceToolLoop.handleStreamedCall(callItem)
             }
 
+        case "device_call.progress":
+            guard var snapshot = try? decoder.decode(IOSCrossDeviceTaskSnapshot.self, from: envelope.payloadData) else { return }
+            snapshot.conversationId = snapshot.conversationId ?? envelope.conversationId
+            applyTaskProgress(snapshot)
+
         case "device_call.completed":
             guard let completed = try? decoder.decode(CrossDeviceDeviceCallCompletedPayload.self, from: envelope.payloadData) else { return }
+            if let snapshot = try? decoder.decode(IOSCrossDeviceTaskSnapshot.self, from: envelope.payloadData) {
+                applyTaskProgress(snapshot)
+            }
             let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[completed.callId]
             if let tool = completed.tool ?? owner?.tool {
                 CrossDeviceScreenRelay.recordCallResult(completed.result, tool: tool, defaults: defaults, deviceId: connection.deviceId)
@@ -814,6 +835,11 @@ extension MacGatewayStore {
         let returnKey = "handoff:return:\(item.resolvedRoundtripKey)"
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         let history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
+        if let task = crossDeviceTasks[item.resolvedRoundtripKey] {
+            guard item.targetDeviceId == connection.deviceId, task.targetDeviceId == item.sourceDeviceId,
+                  task.conversationId.lowercased() == item.targetConversationId?.lowercased() else { return false }
+            finishOutgoingTask(id: task.id, status: "completed", at: item.createdAtMs)
+        }
         if history[returnKey] != nil {
             return await applyReturnResultHandoff(item)
         }
@@ -983,7 +1009,10 @@ extension MacGatewayStore {
         let expected = PendingDeviceReply.claim(id: item.resolvedRoundtripKey, conversationId: targetConvId,
                                                 source: item.sourceDeviceId, defaults: defaults)
         let reply = CrossDeviceReply(key: returnKey, conversationId: targetConvId, source: sourceName, body: finalText)
-        if !VoiceCallSession.appSession.receiveDeviceReply(reply), expected { continueDeviceReply?(reply) }
+        let wroteAnswer = assistantInserter != nil && !finalText.isEmpty
+        if !VoiceCallSession.appSession.receiveDeviceReply(reply), expected, !wroteAnswer {
+            continueDeviceReply?(reply)
+        }
         guard !Task.isCancelled, client === targetClient else { return false }
         _ = try? await targetClient.deleteHandoff(id: item.id)
         if client === targetClient { incomingHandoffs.removeAll { $0.id == item.id } }

@@ -230,14 +230,15 @@ extension ChatViewModel {
         let prompt = OcrPromptKt.resolveVisionRecognitionPrompt(prompt: snapshot.ocrPrompt)
         let assistant = snapshot.getCurrentAssistant()
         let params = Self.makeAuxiliaryTextGenerationParams(
-            model: visionModel,
+            model: visionModel.resolvingTaskAbilities,
             assistantHeaders: ChatProviderConfiguration.requestHeaders(
                 for: providerSetting,
                 assistant: assistant.customHeaders,
                 model: visionModel.customHeaders,
                 conversationId: conversationId?.toHexDashString()
             ),
-            assistantBodies: assistant.customBodies
+            assistantBodies: assistant.customBodies,
+            reasoningLevel: TaskModelSlot.vision.level(settings: snapshot, model: visionModel, provider: providerSetting, defaults: sharedSettings.defaults)
         )
         for url in missingURLs {
             if results[url] != nil { continue }
@@ -379,6 +380,24 @@ extension ChatViewModel {
     }
 #endif
 
+    /// Keep the full UTF-8 text in the existing file payload. The local prompt and
+    /// cloud uploader both consume it without a temporary file or a preview cap.
+    func composerPayload(_ text: String) -> (text: String, file: SelectedDocumentReadResult?) {
+        let defaults = sharedSettings.defaults
+        guard defaults.bool(forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile),
+              text.count > IOSChatRenderPreferences.textThreshold(in: defaults) else {
+            return (text, pendingSelectedFilePreview)
+        }
+        return ("", pendingSelectedFilePreview?.addingText(text) ?? .textAttachment(text))
+    }
+
+    func attachLongTextIfNeeded(_ text: String) -> Bool {
+        guard let file = composerPayload(text).file, file != pendingSelectedFilePreview else { return false }
+        pendingSelectedFilePreview = file
+        selectedFileContextError = nil
+        return true
+    }
+
     func attachSelectedFilePreviewToNextMessage(
         expectedConversationId: String? = nil,
         expectedFileScopeDigest: String? = nil
@@ -425,7 +444,8 @@ extension ChatViewModel {
               }) else { return }
         switch output {
         case .selectedFilePreview(let result):
-            pendingSelectedFilePreview = result
+            let draftText = pendingSelectedFilePreview.flatMap { $0.isComposerText ? $0.preview : $0.additionalText }
+            pendingSelectedFilePreview = draftText.map { result.addingText($0) } ?? result
             selectedFileContextError = nil
             await liveActivityController.end(
                 runId: activityRunId,
@@ -494,6 +514,13 @@ extension ChatViewModel {
                 dismissalDelay: 6
             )
         }
+    }
+
+    func removeComposerFile(at index: Int) {
+        guard var files = pendingSelectedFilePreview?.composerFiles, files.indices.contains(index) else { return }
+        files.remove(at: index)
+        if let remaining = files.first { pendingSelectedFilePreview = remaining }
+        else { clearPendingSelectedFilePreview() }
     }
 
     func clearPendingSelectedFilePreview() {
@@ -644,6 +671,12 @@ extension ChatViewModel {
         attachmentValidationState(isRemoteTarget: false)
     }
 
+    private func attachmentModel(in snapshot: Settings) -> Model? {
+        let bot = SpecialistBotStore.shared.findByConversationId(currentConversationId?.toHexDashString())
+        return bot?.modelID.flatMap { VoiceChatTarget.resolve(in: snapshot, selectedID: $0)?.model }
+            ?? snapshot.getCurrentChatModel()
+    }
+
     func attachmentValidationState(isRemoteTarget: Bool) -> ImageAttachmentState {
         let imagesCount = pendingImages.count
         let mediaItems = pendingMedia
@@ -672,7 +705,7 @@ extension ChatViewModel {
         }
 
         let snapshot = sharedSettings.snapshot
-        guard let model = snapshot.getCurrentChatModel() else {
+        guard let model = attachmentModel(in: snapshot) else {
             return .blocked(IOSAppLocalization.string("请先选择模型", defaultValue: "请先选择模型"))
         }
         let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
@@ -704,7 +737,7 @@ extension ChatViewModel {
             ))
         }
         let snapshot = sharedSettings.snapshot
-        guard let model = snapshot.getCurrentChatModel() else {
+        guard let model = attachmentModel(in: snapshot) else {
             return .blocked(IOSAppLocalization.string("请先选择模型", defaultValue: "请先选择模型"))
         }
         if Self.modelSupportsImageInput(model) { return .ready }
@@ -741,7 +774,7 @@ extension ChatViewModel {
         guard !videos.isEmpty || !audios.isEmpty else { return true }
         let snapshot = sharedSettings.snapshot
         let reason: String?
-        if let model = snapshot.getCurrentChatModel() {
+        if let model = attachmentModel(in: snapshot) {
             let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
             reason = Self.validateVideoAudioCapabilities(
                 hasVideo: !videos.isEmpty,

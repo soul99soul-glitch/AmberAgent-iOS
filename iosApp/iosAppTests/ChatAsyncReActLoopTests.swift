@@ -1440,24 +1440,36 @@ final class ChatAsyncReActLoopTests: XCTestCase {
             2
         )
 
+        // Keep local history intact without publishing even one of the seven silence windows.
+        for window in 3...7 {
+            let start = t0 + Double(window) * 100
+            slot.recordMeaningfulUserVisibleProgress(at: start)
+            XCTAssertNotNil(viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: start + 61))
+        }
+        XCTAssertEqual(slot.keepaliveMessages.count, 7)
+        for terminal in [false, true] {
+            XCTAssertTrue(slot.keepaliveMessages.compactMap { IOSChatSync.upload($0, botId: nil, terminal: terminal) }.isEmpty)
+        }
+
         // 5. 审批等待、工具失败或终态时：立即抑制保活，不覆盖错误或完成态
-        slot.recordMeaningfulUserVisibleProgress(at: t0 + 210.0)
+        let afterWindows = t0 + 770.0
+        slot.recordMeaningfulUserVisibleProgress(at: afterWindows)
         slot.activityStage = .waitingForConfirmation
         XCTAssertNil(
-            viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: t0 + 280.0),
+            viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: afterWindows + 70.0),
             "等待用户确认/审批期间不得发送通用保活说明"
         )
         slot.activityStage = .runningTool
         slot.explicitFailureOrStallReason = "tool_failed"
         XCTAssertNil(
-            viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: t0 + 280.0),
+            viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: afterWindows + 70.0),
             "已发生明确失败或阻断时应展示阻断，不得发通用保活掩盖"
         )
         slot.explicitFailureOrStallReason = nil
         slot.isTerminal = true
         slot.activityStage = .completed
         XCTAssertNil(
-            viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: t0 + 360.0),
+            viewModel.evaluateTaskKeepaliveIfNeeded(for: slot, in: state, now: afterWindows + 150.0),
             "任务完成后不得再触发任何保活说明"
         )
     }

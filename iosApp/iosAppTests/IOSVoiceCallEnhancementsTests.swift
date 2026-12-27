@@ -482,6 +482,19 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
 
     func testCascadedCompanionModeRequiresExplicitToolCallPulsesAfterSilenceAndStopsOnExpiry() async throws {
         let settings = makeVoiceAuxSettings()
+        let voice = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Pulse", apiKey: "test", baseUrl: "https://example.invalid/v1",
+            modelName: "Pulse", modelId: "gpt-5.4"
+        ))
+        let defaults = settings.defaults
+        let savedID = defaults.string(forKey: TaskModelSlot.voiceModelKey)
+        let savedLevel = defaults.string(forKey: TaskModelSlot.voice.key)
+        defer {
+            defaults.set(savedID, forKey: TaskModelSlot.voiceModelKey)
+            defaults.set(savedLevel, forKey: TaskModelSlot.voice.key)
+        }
+        defaults.set(try XCTUnwrap(voice.models.first).id.description(), forKey: TaskModelSlot.voiceModelKey)
+        defaults.set("high", forKey: TaskModelSlot.voice.key)
         var voicePrefs = settings.voiceSettings
         voicePrefs.callEngineMode = .cascaded
         settings.voiceSettings = voicePrefs
@@ -581,6 +594,8 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
                 && ttsRecorder.spokenTexts.contains { $0.contains("冬夜散步") }
                 && session.phase == .listening
         }
+        XCTAssertEqual(auxProvider.lastModel, "gpt-5.4")
+        XCTAssertEqual(auxProvider.lastLevel, .high)
         XCTAssertTrue(auxProvider.prompts[0].contains("喜欢冬夜散步和听爵士乐"))
         XCTAssertTrue(auxProvider.prompts[0].contains("陪伴还剩约"))
         XCTAssertFalse(ttsRecorder.spokenTexts.joined().contains("<think>"))
@@ -2878,6 +2893,10 @@ private final class ScriptedCompanionAuxProvider: IOSAgentTextProvider, @uncheck
     private var queued: [String]
     private var recordedPrompts: [String] = []
     private var recordedMaxTokens: [Int32?] = []
+    private var recordedModel: String?
+    private var recordedLevel: ReasoningLevel?
+    var lastModel: String? { lock.withLock { recordedModel } }
+    var lastLevel: ReasoningLevel? { lock.withLock { recordedLevel } }
 
     init(responses: [String]) {
         self.queued = responses
@@ -2899,6 +2918,8 @@ private final class ScriptedCompanionAuxProvider: IOSAgentTextProvider, @uncheck
         let reply: String = lock.withLock {
             recordedPrompts.append(messages.map { $0.toText() }.joined(separator: "\n"))
             recordedMaxTokens.append(params.maxTokens?.int32Value)
+            recordedModel = params.model.modelId
+            recordedLevel = params.reasoningLevel
             return queued.isEmpty ? "" : queued.removeFirst()
         }
         return IOSChatForegroundFixtures.chunk(with: IOSChatForegroundFixtures.assistantText(reply))

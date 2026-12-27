@@ -108,8 +108,9 @@ internal fun Application.configureMacGatewayMergeRoutes(
                 return@post call.respondError(400, "invalid_approval_payload")
             }
 
-            val nowMs = (state.clockEpochSeconds() * 1_000.0).toLong()
-            val result = state.macMergeStore.reportDeviceApproval(device, req, nowMs)
+            val result = state.withPairedDevice(device) {
+                state.crossDeviceTasks.reportApproval(device, req)
+            } ?: return@post call.respondError(401, "unauthorized")
             result.fold(
                 onSuccess = { stored ->
                     val pendingItem = stored.toPendingApprovalItem()
@@ -146,7 +147,11 @@ internal fun Application.configureMacGatewayMergeRoutes(
                     )
                 },
                 onFailure = { err ->
-                    val statusCode = if (err is IllegalStateException && err.message == "approval_id_conflict") 409 else 400
+                    val statusCode = when (err.message) {
+                        "approval_id_conflict" -> 409
+                        "task_not_found" -> 404
+                        else -> 400
+                    }
                     call.respondError(statusCode, err.message ?: "invalid_approval_payload")
                 },
             )

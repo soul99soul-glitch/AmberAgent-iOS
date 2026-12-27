@@ -8,6 +8,7 @@ import app.amber.ai.ui.UIMessagePart
 import app.amber.cloud.agents.AgentMemoryPolicy
 import app.amber.cloud.agents.MAIN_AGENT_ID
 import app.amber.cloud.runtime.CloudModelClient
+import app.amber.cloud.runtime.CloudManual
 import app.amber.cloud.runtime.CloudToolRegistry
 import app.amber.cloud.runtime.ExecutionScope
 import app.amber.cloud.security.CredentialRedactor
@@ -84,6 +85,10 @@ class ModelRouterBrain(
     private val mailQuoteSource: (String?, String?) -> Pair<String, String>? = { _, _ -> null },
     private val rendererVersionProvider: () -> PromptRendererVersion = { SoulPromptV2Catalog.DEFAULT_PROMPT_RENDERER_VERSION },
     private val replyTargets: (DialogueInput) -> List<DialogueReplyTo> = { emptyList() },
+    private val controlToolsAllowed: Set<String> = ToolRiskPolicy.controlTools,
+    private val memoryEnabled: suspend (String) -> Boolean = { true },
+    private val autoApproveControls: Boolean = false,
+    private val trustedDevice: (String) -> Boolean = { false },
 ) : RouterBrain {
     private val chatReply = Tool(
         name = "chat_reply",
@@ -149,7 +154,17 @@ class ModelRouterBrain(
                 it.kind == "message" && it.workItemId == null && it.parentRunId == null &&
                 (it.executorKind == null || it.executorKind == "cloud") && messages.lastOrNull()?.role == MessageRole.USER
         }
+        val allowMemory = directPrivateOwnerTurn && memoryEnabled(logicalConversation)
+        // Native sender IDs are resolved by the gateway. Recheck after the model returns.
+        val deviceIds = input.events.filter { it.channelId == "app" && it.kind == "user_message" }
+            .map { it.senderId }.toSet() + listOfNotNull(input.nativeOwnerInput?.deviceId)
+        fun trustedSurface() = deviceIds.all(trustedDevice)
+        val trustedAtStart = trustedSurface()
         fun availableInTurn(name: String): Boolean {
+            if (!trustedAtStart && (name in ToolRiskPolicy.controlTools || registry.get(name)?.ownerOnly == true)) return false
+            if (name == "data_manage" && (chat == null || logicalConversation != PRIMARY_CONVERSATION_ID.toString())) return false
+            if (name in ToolRiskPolicy.controlTools) return directPrivateOwnerTurn && name in controlToolsAllowed &&
+                !turnPrivacyState.usedPrivateDeviceData && (name != "memory_tool" || allowMemory)
             if (name == "device_tool_invoke") return directPrivateOwnerTurn
             if (name == "schedule_self_wakeup") {
                 return chat != null && logicalConversation == PRIMARY_CONVERSATION_ID.toString() && !turnPrivacyState.usedPrivateDeviceData
@@ -305,9 +320,11 @@ class ModelRouterBrain(
                                 isHubIsolated = hubIsolated,
                                 turnPrivacyState = turnPrivacyState,
                                 nativeInputId = chat?.id,
+                                trustedApprovalSurface = trustedAtStart && trustedSurface(),
                             )
                         ) {
-                            registry.executeGate(call.toolName, args, ExecutionScope.MAIN_AGENT, principal = ownerPrincipal).toString()
+                            registry.executeGate(call.toolName, args, ExecutionScope.MAIN_AGENT, principal = ownerPrincipal,
+                                autoApproveWrites = autoApproveControls && call.toolName in ToolRiskPolicy.controlTools).toString()
                         }
                     }.getOrElse { if (it is CancellationException) throw it else "{\"ok\":false}" }
                 } else if (call.toolName == "device_tool_invoke") {
@@ -373,8 +390,10 @@ class ModelRouterBrain(
         private val globalContextTools = setOf("agent_soul_get", "agent_soul_update", "recall_object")
 
         const val DEFAULT_ROUTER_SYSTEM_PROMPT = """你是云端主对话协调层，负责对话交流、派单与汇报。按本轮提供的角色与用户自然交流：
+- ${CloudManual.hint}
 - 主人要求到点提醒、查看或取消提醒时，直接使用 proactive_wakeup_create、proactive_wakeup_list 或 proactive_wakeup_cancel；
 - 在主聊中，若日后想再关心这件事，可用 schedule_self_wakeup 给自己留一条简短 note，选 delayMinutes 或 triggerAtIso，可附 asVoice、topicKey。到时再决定要不要说，不向主人许诺或汇报便签；
+- 主人要求管理记忆、设置或数据时，按可见能力使用 memory_tool、app_config、data_manage。归档保留原文，删除不能替代归档。只按回执报告成功。
 - 其他需要实际执行的工作一律用 dispatch_work 派给后台 Worker，不要自己伪造执行结果；
 - 保持当前形象人设口吻，按问题需要完整作答；
 - 公开事件的持续跟进须等后台确认登记后才能说已安排。主人没有委托时，不要在答复结尾主动许诺跟进；
@@ -423,7 +442,7 @@ class ModelWorkerTurnRunner(
             scope = ExecutionScope.SUBAGENT,
             principal = principal,
             includeWorkerApprovalTools = kernel.config.workerApprovals,
-        ).filter { allowedTools == null || it.name in allowedTools || it.name == "task_finish" } +
+        ).filter { allowedTools == null || it.name in allowedTools || it.name in workerBaseTools } +
             listOfNotNull(ASK_USER_TOOL.takeIf { askSource != null })
         val client = profile?.modelPreference?.let { modelClients[it] ?: error("Agent 模型配置已移除") } ?: modelClient
         val memories = profile?.takeIf { it.id != MAIN_AGENT_ID }?.let {
@@ -434,6 +453,7 @@ class ModelWorkerTurnRunner(
             append("任务文件以相对路径访问。脚本执行受OS隔离且不能联网，用HTTP/搜索工具联网。工具失败必须检查并修正或报告阻塞。写代码文本不等于执行。最终必须调用 task_finish，明确completed/blocked/failed并列出实际产物；没有工具调用的回答不会自动成功。\n")
             append("耗时脚本用process_run后台启动（默认background=true），立刻继续处理补充；完成/失败/停止会作为任务事件送达。等待期间可不调用工具，系统会在新事件到达时继续；不要循环长时间process_wait。重启中断事件不表示旧命令已成功，先检查输出再决定下一步。\n")
             append("阶段交流只报告已核实的新发现、阶段变化、阻塞或需要用户决定的事项；不要逐工具播报或重复‘继续查、还在看’。无进展的保活由系统按最近已展示的实质进展判定，不自行定时发正文。\n")
+            if (staticTools.any { it.name == "use_skill" }) appendLine(CloudManual.hint)
             append(profile?.instructions.orEmpty())
             append('\n').append((item.targetNode as? ExecutionTargetNode.CloudSubagent)?.rolePrompt.orEmpty())
             if (memories.isNotEmpty()) append("\n<agent_memory>\n").append(memories.joinToString("\n") { it.content }).append("\n</agent_memory>")

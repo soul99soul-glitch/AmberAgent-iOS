@@ -39,7 +39,7 @@ final class DesktopRecipeRuns {
                 if let index = self.operations.firstIndex(where: { $0.id == id }) { self.operations[index].isRunning = false }
             }
             do {
-                _ = try await self.tasks.begin(id: id, conversationID: conversationID, title: "Recipe · \(name)", cancel: { [weak self] in self?.cancel(id) })
+                _ = try await self.tasks.begin(id: id, conversationID: conversationID, title: "Recipe · \(name)", source: .recipe, cancel: { [weak self] in self?.cancel(id) })
                 try Task.checkCancellation()
                 guard let selected, selected.enabled, self.store.recipes.contains(selected) else {
                     throw DesktopBlockFailure("Recipe 已变更或停用，请重新确认。")

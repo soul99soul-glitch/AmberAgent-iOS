@@ -4,6 +4,62 @@ import JavaScriptCore
 import Observation
 import os
 
+// MARK: - app_config • extensions
+
+@MainActor extension DesktopWorkspace {
+    func bindExtensionConfig(_ fields: inout DesktopConfigFields, id: String?) {
+        guard let id else { return }
+        if id == DesktopCorePlugin.collaborations.rawValue {
+            // The core switch gates the council and delegation. The user separately opts into subagents.
+            fields.bind("subagentsEnabled", agentTasks, \.subagentsEnabled)
+            return
+        }
+        let store = plugins
+        guard DesktopCorePlugin(rawValue: id) == nil,
+              let plugin = store.plugins.first(where: { $0.id == id }) else { return }
+        let schema = Dictionary(grouping: plugin.manifest.settingsSchema, by: \.key)
+        for (key, entries) in schema where !key.isEmpty && entries.count == 1 {
+            let field = entries[0]
+            let name = "settings." + key // keep a manifest's own “enabled” distinct from the host's switch
+            let current = store.settingValue(pluginID: id, key: key)
+            if field.kind == .secret || Self.isPrivatePluginSetting(key: key, value: current) {
+                var slot: [String: Any] = ["configured": !current.isEmpty, "writable": false]
+                if field.kind == .secret {
+                    slot["credentialRef"] = store.secretKeyUUID(pluginID: id, key: key).uuidString
+                }
+                fields.values[name] = slot
+                continue
+            }
+            let save: @MainActor (String) throws -> Void = { value in
+                try store.saveSettings(pluginID: id, values: [key: value])
+            }
+            switch field.kind {
+            case .secret: break
+            case .boolean:
+                fields.bind(name, current.lowercased() == "true") { try save(String($0)) }
+            case .integer:
+                let number = Int(current)
+                fields.bind(name, number ?? 0) { try save(String($0)) }
+                // Keep an unset optional integer distinct from zero in the before receipt.
+                if number == nil { fields.values[name] = current }
+            case .string:
+                fields.bind(name, current, valid: { !Self.isPrivatePluginSetting(key: key, value: $0) }, write: save)
+            }
+        }
+    }
+
+    private static func isPrivatePluginSetting(key: String, value: String) -> Bool {
+        // Some installed manifests use plain strings for credentials, notably Feishu's bot_webhook_url.
+        let normalized = key.lowercased().filter { $0.isLetter || $0.isNumber }
+        if ["secret", "token", "apikey", "password", "passphrase", "privatekey", "webhook",
+            "authorization", "credential", "cookie", "密码", "密钥", "令牌"].contains(where: { normalized.contains($0) }) {
+            return true
+        }
+        if value.contains("PRIVATE KEY-----") || DesktopPluginHistory.redact(value) != value { return true }
+        guard let url = URLComponents(string: value), url.host != nil else { return false }
+        return url.user != nil || url.query != nil || url.path.contains("/hook/")
+    }
+}
 
 // MARK: - Installed Plugin & Precomputed UI Projection Models
 

@@ -86,6 +86,28 @@ import XCTest
         XCTAssertEqual(context.runMinutes, 480)
     }
 
+    func testInspectorTodoStartsInOwnerAndPreservesDraft() async throws {
+        let suite = "todo.inspector.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.modelID = "test-model"
+        try settings.saveProvider(config, apiKey: "test-key")
+        let owner = DesktopConversation(title: "选题")
+        let provider = ContextRecordingProvider()
+        let todos = DesktopPersonalTodoStore()
+        let item = try todos.add(title: "准备媒体选题", conversationId: owner.id.uuidString)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: provider, initialConversations: [owner], agentTasks: DesktopAgentTasks(defaults: defaults), personalTodos: todos)
+        workspace.draft = "另一条未发送的消息"
+        await workspace.startInspectorTodo(item)
+        XCTAssertEqual(provider.contexts.first?.conversationID, owner.id)
+        XCTAssertEqual(workspace.draft, "另一条未发送的消息")
+        XCTAssertTrue(workspace.conversations.first?.messages.contains { $0.role == .user && $0.text.contains(item.title) } == true)
+        workspace.stopAll()
+    }
+
     private final class ContextRecordingProvider: DesktopTextProvider {
         var contexts: [DesktopRunContext] = []
         func start(configuration: DesktopProviderConfiguration, apiKey: String,

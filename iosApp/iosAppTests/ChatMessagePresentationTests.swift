@@ -1983,3 +1983,84 @@ final class ChatMessagePresentationTests: ChatMessageProjectionTestCase {
         }
     }
 }
+
+extension ChatMessagePresentationTests {
+    func testLongUserBubbleRendersBeyondFiftyLinesAndFoldsOnlyOversizeText() throws {
+        func body(_ count: Int) -> String {
+            (1...count).map { "第 \($0) 行" }.joined(separator: "\n")
+        }
+        func height(_ text: String) -> CGFloat {
+            let host = UIHostingController(rootView: ChatUserBubble(text: text))
+            return host.sizeThatFits(in: CGSize(width: 310, height: 10_000)).height
+        }
+        XCTAssertGreaterThan(height(body(90)), height(body(50)) * 1.5)
+        XCTAssertNil(ChatUserBubble.foldedPreview(body(120)))
+        XCTAssertNotNil(ChatUserBubble.foldedPreview(body(121)))
+        XCTAssertNil(ChatUserBubble.foldedPreview(String(repeating: "甲", count: 3000)))
+        XCTAssertNotNil(ChatUserBubble.foldedPreview(String(repeating: "甲", count: 3001)))
+        XCTAssertLessThan(height(body(121)), height(body(50)))
+        let image = try XCTUnwrap(ImageRenderer(content: VStack(alignment: .trailing) {
+            ChatUserBubble(text: "常规消息")
+            ChatUserBubble(text: body(121))
+        }.padding().frame(width: 360)).uiImage)
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "long-user-bubbles"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let suite = "file-slider.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile)
+        defaults.set(2_500, forKey: IOSDisplayPreferenceKeys.pasteLongTextThreshold)
+        let settings = DisplayFontSettingsView(sharedSettings: IOSSharedSettingsStore(userDefaults: defaults))
+            .defaultAppStorage(defaults)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 1300)
+        window.rootViewController = UIHostingController(rootView: settings)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let screen = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
+        }
+        let slider = XCTAttachment(image: screen)
+        slider.name = "long-text-file-settings"
+        slider.lifetime = .keepAlways
+        add(slider)
+    }
+
+    func testLongPastePreservesDraftAndUsesTextAttachment() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "longpaste.\(UUID())"))
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: IOSSharedSettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        vm.inputText = "请整理"
+        let controller = ComposerInputController()
+        let composer = ComposerInputTextView(externalDraftToken: .init(runStateID: ObjectIdentifier(vm.currentRun.state), revision: 0),
+            readDraft: { vm.inputText }, writeDraft: { vm.inputText = $0 }, height: .constant(40),
+            isFocused: .constant(false), isEnabled: true, sendOnEnter: true, controller: controller,
+            attachLongText: { vm.attachLongTextIfNeeded($0) }, onSubmit: { XCTFail("不应发送") })
+        let coordinator = composer.makeCoordinator()
+        let view = UITextView()
+        view.text = vm.inputText
+        let exact = String(repeating: "👩🏻‍💻", count: 100)
+        func insert(_ value: String) -> Bool {
+            coordinator.textView(view, shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: value)
+        }
+        XCTAssertTrue(insert(exact + "a"))
+        defaults.set(true, forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile)
+        defaults.set(100, forKey: IOSDisplayPreferenceKeys.pasteLongTextThreshold)
+        XCTAssertTrue(insert(exact))
+        XCTAssertFalse(insert(exact + "尾"))
+        XCTAssertEqual(vm.inputText, "请整理")
+        let file = try XCTUnwrap(vm.pendingSelectedFilePreview)
+        XCTAssertEqual(file.preview, exact + "尾")
+        XCTAssertTrue(file.fileName.hasSuffix(".txt"))
+        XCTAssertEqual(file.resolvedMimeType, "text/plain")
+        XCTAssertTrue(vm.sendMessage())
+        XCTAssertTrue(vm.messages.last?.toText().contains(exact + "尾") == true)
+        XCTAssertTrue(vm.messages.last?.toText().hasPrefix("请整理") == true)
+        XCTAssertNil(vm.pendingSelectedFilePreview)
+    }
+}

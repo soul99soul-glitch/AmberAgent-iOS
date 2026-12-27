@@ -886,6 +886,29 @@ final class IOSSkillMcpToolsTests: XCTestCase {
         XCTAssertTrue(result.contains(#""ok":true"#), result)
     }
 
+    func testManualAlwaysReadsBundleOverOldCopy() async throws {
+        let root = tempRoot()
+        let store = IOSSkillFileStore(baseDirectory: root)
+        let stale = store.skillsDirectory.appendingPathComponent("amber-manual")
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try "stale".write(to: stale.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        let settings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
+        let service = makeSkillService(skillStore: store, settings: settings, workspace: IOSWorkspaceStore(baseDirectory: root))
+        XCTAssertTrue(settings.isSkillEnabled("amber-manual"))
+        XCTAssertThrowsError(try store.deleteSkill(dirName: "amber-manual"))
+        let list = await service.execute(toolName: "skills_list", arguments: "{}")
+        XCTAssertEqual(list.components(separatedBy: #""name":"amber-manual""#).count, 2)
+        let index = await service.execute(toolName: "use_skill", arguments: #"{"name":"amber-manual"}"#)
+        XCTAssertTrue(index.contains("references/09-troubleshooting.md"))
+        let chapter = await service.execute(toolName: "use_skill",
+            arguments: #"{"name":"amber-manual","path":"references/01-voice-and-tts.md"}"#)
+        XCTAssertTrue(chapter.contains("语音"))
+        for path in ["../SKILL.md", "/SKILL.md", "references/../SKILL.md", "references/%2e%2e.md", "mcp.json"] {
+            let result = await service.execute(toolName: "use_skill", arguments: #"{"name":"amber-manual","path":"\#(path)"}"#)
+            XCTAssertTrue(result.contains(#""ok":false"#), path)
+        }
+    }
+
     private func makeSkillService(
         skillStore: IOSSkillFileStore,
         settings: IOSSharedSettingsStore,

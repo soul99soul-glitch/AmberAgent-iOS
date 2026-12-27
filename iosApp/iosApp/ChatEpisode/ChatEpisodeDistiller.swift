@@ -181,7 +181,7 @@ final class ChatEpisodeDistiller {
         let sourceMessageIds = userMessages.suffix(4).map { $0.id.toHexDashString() }
 
         let previousRecords = memoryPersistence.records
-        let agent = SpecialistBotStore.shared.memoryAgentId(for: conversationId)
+        guard let agent = IOSMemoryToolExecutor.allowedAgentId(for: conversationId) else { return outcome }
         var liveRecords = IosMemoryFactory.shared.snapshotRecords().filter {
             $0.syncAgentId == agent && ($0.originDeviceId ?? "").isEmpty && !$0.archived && $0.kind != .topic
         }

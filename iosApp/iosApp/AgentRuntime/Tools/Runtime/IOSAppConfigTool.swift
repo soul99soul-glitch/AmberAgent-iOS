@@ -5,6 +5,8 @@ extension ChatToolRuntime {
     private var preferences: [String: (String, Any)] {
         typealias D = IOSDisplayPreferenceKeys
         return [
+            "pasteLongTextAsFile": (D.pasteLongTextAsFile, false),
+            "pasteLongTextThreshold": (D.pasteLongTextThreshold, IOSChatRenderPreferences.defaultTextThreshold),
             "fontScale": (D.fontScale, 1.0), "chatFont": (D.chatFont, IOSChatFont.default.rawValue),
             "agentName": (D.agentName, true), "autoExpandThinking": (D.autoExpandThinking, true),
             "followGeneration": (D.followGeneration, true), "activityIslandEdgeGlow": (D.activityIslandEdgeGlow, false),
@@ -22,47 +24,146 @@ extension ChatToolRuntime {
             "providers": ["name","base_url","enabled","api_key","chat_completions_path","use_response_api","slot","model_id"],
             "ssh_hosts": ["name","host","port","username","auth_method","password","private_key","passphrase","key_id","jump_profile_id","kind","type","require_user_presence","defaultProfileId"],
             "cloud": ["provider","model_id","base_url","api_key","backgroundLookup","searchSources","credentials"],
-            "settings": preferences.keys.sorted() + IOSCapabilityGate.allCases.map(\.rawValue) +
+            "display": ["pasteLongTextAsFile", "pasteLongTextThreshold"],
+            "settings": preferences.keys.sorted() +
                 ["execJavaScriptEnabled","chatMaxToolResumeCount","terminalDefaultRuntime","terminalExperimentalRuntimesEnabled","phoneControl","phoneApplications","phoneConnectionMode","councilSeats",
                  "watchReplyLength","watchQuickAction","watchSelectedIDs","miniAppHostContext","miniAppHostWrite",
                  "enableWebSearch","searchResultSize","dynamicSubAgents"],
-            "voice_tts": ["activeTtsProfileId","systemSpeechSpeed","callEngineMode","codexRealtimeVoice","geminiLiveVoice","geminiLiveModel","callInterruptMode","asrMode","cloudAsrBaseUrl","cloudAsrModel","cloudAsrLinkedProviderId","showLiveTranscriptInCall","customVocabulary","cloudAsrApiKey","geminiLive","profile","api_key"],
+            "models": ["slot","model_id","reasoning"],
+            "memory": ["core","shortTerm","longTerm","extraction","runOnlyOnCharging","runOnlyOnIdle","dreamMaintenance","dreamModel",
+                       "maxItems","maxPromptChars","maxDailyRuns","dreamMaxDailyRuns"],
+            "execution": ["chatMaxToolResumeCount","liveActivity","execJavaScriptEnabled","subAgentTimeoutMinutes","subAgentMaxConcurrentRuns"],
+            "extensions": IOSEditableTool.extensionFields,
+            "search": ["enableWebSearch","searchResultSize","duckDuckGo","bing","jina","googleWebViewFallback"],
+            "sync": ["chat","memory","fullMemory","clipboard","deviceStatus","miniApps","blocks","screenSnapshot","workspaceArtifacts"],
+            "proactive": ["heartbeatIntervalMinutes","heartbeatMaxDigsPerDay","heartbeatMaxTokensPerDay",
+                          "heartbeatMaxDeliveriesPerDay","pulseEnabled","quietHoursEnabled","dailyMaxPushes",
+                          "dailyMaxNotifications","commitmentExtractionEnabled","autoReactionsEnabled"],
+            "voice_tts": ["autoReadout","speakerPrivacy","activeTtsProfileId","systemSpeechSpeed","callEngineMode","codexRealtimeVoice","geminiLiveVoice","geminiLiveModel","callInterruptMode","asrMode","cloudAsrBaseUrl","cloudAsrModel","cloudAsrLinkedProviderId","showLiveTranscriptInCall","customVocabulary","cloudAsrApiKey","geminiLive","profile","api_key"],
             "jev": ["apiStyle","providerModel","pinnedModelVersion","modes","api_key"],
-            "persona_bots": ["name","instructions","tagline","avatarEmoji","userAddressing","avatarPresetId"],
+            "persona_bots": ["name","instructions","tagline","avatarEmoji","avatarPath","userAddressing","avatarPresetId"],
             "permissions": ["mode","autoApprovalGate","policies"],
             "rules_automation": ["kind","title","instruction","scope","prompt","fire_at","event","requires_foreground","interval_minutes","watch_condition","stop_when_triggered"]
         ]
     }
 
-    func appConfig(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval) async throws -> Fields {
+    func appConfig(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval,
+                   gateway: MacGatewayStore = .shared, reviewedCloud: IOSCloudConfigSnapshot? = nil) async throws -> Fields {
         if action == "list_domains" { return ["ok": true, "domains": editableDomains] }
+        if args["domain"] as? String == "extensions" { return try await extensionConfig(action, args, pending) }
         guard let domain = args["domain"] as? String, let fields = editableDomains[domain],
-              ["get","set","upsert","delete"].contains(action) else { throw InvalidEdit("未知设置域或操作") }
+              ["get","set","upsert","delete"].contains(action) else { return ["ok": false, "status": "unsupported"] }
         let id = args["id"] as? String
         let values = args["values"] as? Fields ?? [:]
         let deleting = action == "delete"
-        if domain == "cloud" { await MacGatewayStore.shared.slot(for: .cloud).refreshCloudConfig() }
-        let before = try readConfig(domain, id: id, raw: action == "get" && args["include_secrets"] as? Bool == true)
+        let unsupported = Set(values.keys).subtracting(fields)
+        guard unsupported.isEmpty else { return ["ok": false, "status": "unsupported", "fields": unsupported.sorted()] }
+        guard action == "get" || deleting || !values.isEmpty else { throw InvalidEdit("请按 fields 提供 values") }
+        if ["memory", "sync", "execution"].contains(domain) {
+            // JSON booleans and 0/1 both bridge through NSNumber. Never treat numeric inputs as consent.
+            let counts: Set<String> = ["maxItems","maxPromptChars","maxDailyRuns","dreamMaxDailyRuns",
+                                       "chatMaxToolResumeCount","subAgentTimeoutMinutes","subAgentMaxConcurrentRuns"]
+            for (key, value) in values {
+                guard let number = value as? NSNumber,
+                      counts.contains(key) != (CFGetTypeID(number) == CFBooleanGetTypeID())
+                else { throw InvalidEdit("设置值类型无效 \(key)") }
+            }
+        }
+        guard !deleting || ["providers","ssh_hosts","voice_tts","persona_bots","rules_automation","cloud"].contains(domain),
+              !deleting || domain == "cloud" || id?.isEmpty == false else { throw InvalidEdit("请指定可删除项的 id") }
+        let cloud = gateway.slot(for: .cloud)
+        if domain == "proactive", cloud.client == nil {
+            return ["ok": false, "status": "requires_user_action", "error": "请先连接云端"]
+        }
+        if domain == "cloud" {
+            let current = try await cloud.refreshForTool()
+            if let reviewedCloud, !current.hasSameVersion(as: reviewedCloud) {
+                throw InvalidEdit("云端或配置版本已变更，请重新确认")
+            }
+        }
+        let before = try await readConfig(domain, id: id, cloud: cloud)
         if action == "get" {
             let tips = [
-                "ssh_hosts": "id 选主机或密钥，kind=key 新建或导入密钥。指定 id 和 include_secrets 读取可导出的凭据。",
-                "providers": "指定 id 读取密钥或修改服务商。用 slot 和 model_id 切换模型。",
+                "ssh_hosts": "id 选主机或密钥，kind=key 新建或导入密钥。凭据仅显示配置状态。",
+                "models": "slot 和 model_id 使用 slots 中的角色和模型 UUID，voice 传空字符串跟随对话。reasoning 为 chat、voice、compression、vision 到思考等级的映射。",
+                "providers": "指定 id 修改服务商。用 slot 和 model_id 切换模型。",
                 "cloud": "云端仅报告密钥状态。credentials 按键名写入，空串清除。delete 清除主模型密钥。",
+                "display": "长文本转为附件默认关闭。阈值 100–10000 字，步长 100，默认 1000。超过才转为 .txt。",
                 "settings": "watchQuickAction 使用 id、title、prompt 或 id、delete=true。replyDeliveryMode 选 live 或 segmented。",
-                "voice_tts": "profile 用 name、provider、model、baseUrl、voiceId。指定 id 修改，api_key 放在 profile 外。",
-                "persona_bots": "id=main 指主化身，无 id 新建专职助手。",
+                "memory": "maxItems 为 1–40，maxPromptChars 为 256–12000。maxDailyRuns 和 dreamMaxDailyRuns 分别为每日自动提炼和整理次数上限。",
+                "sync": "clipboard 允许已配对设备在前台按需读写剪贴板。局域网加速由系统自动选择。",
+                "execution": "chatMaxToolResumeCount 是每轮工具循环上限，可选 \(SettingsStore.chatMaxToolResumeCountOptions)。子代理支持 1–60 分钟、1–10 路并发。",
+                "voice_tts": "callInterruptMode 可用 auto、headphones_only、push_to_talk。customVocabulary 为 Gemini 转写词表。profile 用 name、provider、model、baseUrl、voiceId，api_key 放在 profile 外。",
+                "persona_bots": "id=main 指主化身，无 id 新建专职助手。专职助手 avatarPath 填 /workspace 图片路径，更换时填写新路径，空字符串恢复默认。",
                 "rules_automation": "规则用 instruction；新计划用 kind=task、prompt 和 ISO8601 fire_at 或 event。delete 归档规则或取消计划。",
                 "jev": "modes 按场景填写 off、shadow 或 active。"
             ]
             return ["ok": true, "fields": fields, "values": before, "hint": tips[domain] ?? ""]
         }
         guard (action != "set" || id != nil || !["providers","ssh_hosts","persona_bots"].contains(domain) || values["slot"] != nil || values["defaultProfileId"] != nil) else { throw InvalidEdit("修改已有项需要 id，新建请用 upsert") }
-        guard deleting || !values.isEmpty, Set(values.keys).isSubset(of: fields) else { throw InvalidEdit("请按 fields 提供 values") }
-        guard !deleting || ["providers","ssh_hosts","voice_tts","persona_bots","rules_automation","cloud"].contains(domain),
-              !deleting || domain == "cloud" || id?.isEmpty == false else { throw InvalidEdit("请指定可删除项的 id") }
         var result: Fields = [:]
         switch domain {
-        case "settings": try await writeSettings(values)
+        case "proactive":
+            guard let client = cloud.client else { throw InvalidEdit("请先连接云端") }
+            let patch = try JSONDecoder().decode(CloudProactiveRestraintPatch.self, from: JSONSerialization.data(withJSONObject: values))
+            guard !values.values.contains(where: { $0 is NSNull }) else { throw InvalidEdit("巡检设置不能为空") }
+            if let minutes = patch.heartbeatIntervalMinutes, minutes != 0 && !(15...1440).contains(minutes) {
+                throw InvalidEdit("心跳间隔为 0 或 15–1440 分钟")
+            }
+            _ = try await client.updateProactiveRestraint(patch)
+            guard cloud.client === client else { throw InvalidEdit("云端已切换，请重新核对设置") }
+        case "settings", "search", "display": try await writeSettings(values)
+        case "models":
+            if let levels = values["reasoning"] as? [String: String] {
+                guard values.count == 1, !levels.isEmpty else { throw InvalidEdit("请单独设置 reasoning") }
+                for (key, raw) in levels {
+                    if key == "chat" {
+                        guard let level = ComposerReasoningOption(rawValue: raw),
+                              sharedSettings.currentAssistantReasoningLevels().contains(level.reasoningLevel)
+                        else { throw InvalidEdit("当前对话模型不支持该等级") }
+                    } else {
+                        guard let slot = TaskModelSlot(rawValue: key),
+                              raw == TaskModelSlot.follow || slot.options(in: sharedSettings.snapshot, defaults: sharedSettings.defaults)
+                                .contains(where: { $0.rawValue == raw })
+                        else { throw InvalidEdit("辅助模型不支持该思考等级") }
+                    }
+                }
+                for (key, raw) in levels {
+                    if let slot = TaskModelSlot(rawValue: key) { sharedSettings.defaults.set(raw, forKey: slot.key) }
+                    else if let level = ComposerReasoningOption(rawValue: raw) {
+                        sharedSettings.updateCurrentAssistantReasoningLevel(level.reasoningLevel)
+                    }
+                }
+            } else {
+                guard values.count == 2, values["slot"] is String, values["model_id"] is String else {
+                    throw InvalidEdit("需要 slot 和 model_id")
+                }
+                result = try configResult(await providerConfigToolService.execute(
+                    toolName: "settings_set_model_slot", argumentsJSON: IOSWorkspaceStore.json(values)))
+            }
+        case "memory": try writeMemory(values)
+        case "execution": try writeExecution(values)
+        case "sync":
+            guard let flags = values as? [String: Bool] else { throw InvalidEdit("需要布尔值") }
+            if cloud.connection == nil, !Set(flags.keys).isDisjoint(with: ["chat","memory","fullMemory"]) {
+                return ["ok": false, "status": "requires_user_action", "error": "请先配对云端"]
+            }
+            for (key, enabled) in flags {
+                switch key {
+                case "chat": cloud.setChatSync(enabled)
+                case "memory": cloud.setCloudMemorySyncEnabled(enabled)
+                case "fullMemory": cloud.setFullMemorySync(enabled)
+                case "clipboard": cloud.deviceToolConsent.clipboard = enabled
+                case "deviceStatus":
+                    cloud.deviceToolConsent.deviceStatus = enabled
+                    cloud.setShareLiveDevicePresence(enabled)
+                case "miniApps": cloud.deviceToolConsent.miniApps = enabled
+                case "blocks": cloud.deviceToolConsent.blocks = enabled
+                case "screenSnapshot": cloud.deviceToolConsent.screenSnapshot = enabled
+                case "workspaceArtifacts": cloud.setShareWorkspaceArtifacts(enabled)
+                default: throw InvalidEdit("未知同步字段")
+                }
+            }
         case "permissions": try writePermissions(values)
         case "jev": try writeJev(values)
         case "voice_tts": try writeVoice(values, id: id, deleting: deleting)
@@ -70,6 +171,13 @@ extension ChatToolRuntime {
             if deleting, let id {
                 guard sharedSettings.removeProvider(providerId: id) else { throw InvalidEdit("无法删除服务商") }
             } else {
+                if values["slot"] != nil || values["model_id"] != nil {
+                    guard values.count == 2, values["slot"] is String, values["model_id"] is String else {
+                        throw InvalidEdit("请单独指定 slot 和 model_id")
+                    }
+                } else if id == nil, values["enabled"] != nil || values["use_response_api"] != nil {
+                    throw InvalidEdit("请创建后按 id 更新 enabled 或 use_response_api")
+                }
                 var input = values
                 input["provider_id"] = id
                 let tool = values["slot"] != nil ? "settings_set_model_slot" : id == nil ? "provider_config_create" : "provider_config_apply"
@@ -90,18 +198,24 @@ extension ChatToolRuntime {
                 ? IOSSSHKeyToolExecutor.execute(toolName: deleting ? "ssh_key_delete" : values["private_key"] == nil ? "ssh_key_generate" : "ssh_key_import", argumentsJSON: json, settingsStore: settingsStore)
                 : IOSSSHProfileToolExecutor.execute(toolName: deleting ? "ssh_profile_delete" : id == nil ? "ssh_profile_create" : "ssh_profile_update", argumentsJSON: json, settingsStore: settingsStore)
             result = try configResult(response)
-        case "persona_bots": try writePersona(values, id: id, deleting: deleting)
-        case "cloud": try await writeCloud(values, deleting: deleting)
+        case "persona_bots":
+            try await Self.writePersona(values, id: id, deleting: deleting, bots: .shared,
+                                        workspace: workspaceStore, soul: agentSoulStore ?? .shared,
+                                        canReadWorkspace: isToolCapabilityEnabledNow("workspace_file_read", policy: pending.executionPolicy))
+        case "cloud": try await writeCloud(values, deleting: deleting, cloud: cloud, before: before)
         default: try await writeRule(values, id: id, deleting: deleting, pending: pending)
         }
-        let after = try readConfig(domain, id: id, raw: false)
+        let after = try await readConfig(domain, id: id, cloud: cloud)
         let changed = Set(before.keys).union(after.keys).filter { key in
             guard let old = before[key] as? NSObject else { return true }
             return !old.isEqual(after[key])
         }
         func summary(_ snapshot: Fields) -> Fields {
+            if let slot = values["slot"] as? String, let slots = snapshot["slots"] as? Fields {
+                return ["slot": slot, "model": slots[slot.lowercased()] ?? NSNull()]
+            }
             var out: Fields = [:]
-            for key in changed {
+            for key in changed.union(values.keys.filter { snapshot[$0] != nil }) {
                 let value = snapshot[key] ?? NSNull()
                 if let rows = value as? [Fields] {
                     out[key] = rows.count == 1 && id != nil ? rows[0] as Any : rows.map { $0["id"] ?? $0["name"] ?? "" }
@@ -109,7 +223,33 @@ extension ChatToolRuntime {
             }
             return out
         }
-        return ["ok": true, "domain": domain, "changed": values.keys.sorted(), "before": summary(before), "after": summary(after), "result": result]
+        if let slot = values["slot"] as? String, let requested = values["model_id"] as? String {
+            let slots = after["slots"] as? [String: Fields]
+            let actual = slots?[slot.lowercased()]?["model_id"] as? String
+            guard actual?.caseInsensitiveCompare(requested) == .orderedSame else {
+                return ["ok": false, "error": "模型槽回读不一致", "before": summary(before), "after": summary(after)]
+            }
+        }
+        if ["memory", "search", "sync", "proactive", "execution", "display"].contains(domain) ||
+            domain == "voice_tts" && Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy","callInterruptMode","showLiveTranscriptInCall","customVocabulary"]) ||
+            domain == "settings" && Set(values.keys).isSubset(of: preferences.keys) {
+            let mismatch = values.keys.filter { !(values[$0] as? NSObject ?? NSNull()).isEqual(after[$0]) }
+            if !mismatch.isEmpty { return ["ok": false, "error": "设置回读不一致", "fields": mismatch.sorted(), "after": summary(after)] }
+        }
+        if domain == "settings" {
+            for key in ["terminalDefaultRuntime", "terminalExperimentalRuntimesEnabled", "chatMaxToolResumeCount"] {
+                if let requested = values[key] as? NSObject, !requested.isEqual(after[key]) {
+                    throw InvalidEdit("设置回读不一致 \(key)")
+                }
+            }
+        }
+        let effective: String
+        if domain == "voice_tts" && !Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy"]) ||
+            values["slot"] as? String == "voice" { effective = "next_call" }
+        else if ["models", "providers", "memory", "search", "persona_bots", "jev", "cloud", "execution"].contains(domain) { effective = "next_turn" }
+        else { effective = "immediate" }
+        return ["ok": true, "domain": domain, "changed": changed.sorted(), "effective": effective,
+                "before": summary(before), "after": summary(after), "result": result]
     }
 
     private func configResult(_ response: String) throws -> Fields {
@@ -122,12 +262,55 @@ extension ChatToolRuntime {
         try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? Fields ?? [:]
     }
 
-    private func readConfig(_ domain: String, id: String?, raw: Bool) throws -> Fields {
+    private func credential(_ ref: String, _ configured: Bool, writable: Bool = true) -> Fields {
+        ["configured": configured, "writable": writable, "credentialRef": ref, "lastUpdatedAt": NSNull()]
+    }
+
+    private func readConfig(_ domain: String, id: String?, cloud: MacGatewayStore) async throws -> Fields {
         let defaults = sharedSettings.defaults
         switch domain {
+        case "models":
+            var levels = ["chat": ComposerReasoningOption(reasoningLevel: sharedSettings.currentAssistantReasoningLevel()).rawValue]
+            for slot in TaskModelSlot.allCases { levels[slot.rawValue] = defaults.string(forKey: slot.key) ?? slot.initial }
+            return ["slots": IOSProviderConfigToolService.slotMap(snapshot: sharedSettings.snapshot, defaults: defaults),
+                    "reasoning": levels]
+        case "memory":
+            let runtime = sharedSettings.agentRuntime
+            let worker = runtime.memoryWorker
+            return ["core": runtime.enableCoreMemory, "shortTerm": runtime.enableShortTermMemory,
+                    "longTerm": runtime.enableLongTermMemory, "extraction": worker.enabled && worker.extractionEnabled,
+                    "runOnlyOnCharging": worker.runOnlyOnCharging, "dreamMaintenance": worker.dreamMaintenanceEnabled,
+                    "dreamModel": worker.dreamModelEnabled, "runOnlyOnIdle": worker.runOnlyOnIdle,
+                    "maxItems": Int(runtime.memoryRecall.maxItems), "maxPromptChars": Int(runtime.memoryRecall.maxPromptChars),
+                    "maxDailyRuns": Int(worker.maxDailyRuns), "dreamMaxDailyRuns": Int(worker.dreamMaxDailyRuns)]
+        case "execution":
+            return ["chatMaxToolResumeCount": settingsStore.chatMaxToolResumeCount,
+                    "liveActivity": defaults.object(forKey: IOSExecutionPreferenceKeys.liveActivity) as? Bool ?? true,
+                    "execJavaScriptEnabled": settingsStore.execJavaScriptEnabled,
+                    "subAgentTimeoutMinutes": sharedSettings.subAgentTimeoutMinutes,
+                    "subAgentMaxConcurrentRuns": sharedSettings.subAgentMaxConcurrentRuns]
+        case "sync":
+            let consent = cloud.deviceToolConsent
+            return ["paired": cloud.connection != nil, "chat": cloud.cloudChatSyncEnabled,
+                    "memory": cloud.isCloudMemorySyncEnabled, "fullMemory": cloud.cloudFullMemorySyncEnabled,
+                    "clipboard": consent.clipboard, "deviceStatus": consent.deviceStatus || cloud.shareLiveDevicePresenceEnabled,
+                    "miniApps": consent.miniApps, "blocks": consent.blocks, "screenSnapshot": consent.screenSnapshot,
+                    "workspaceArtifacts": cloud.shareWorkspaceArtifactsEnabled]
+        case "proactive":
+            guard let client = cloud.client else { throw InvalidEdit("请先连接云端") }
+            let snapshot = try await client.fetchProactiveSummary().restraint
+            guard cloud.client === client else { throw InvalidEdit("云端已切换") }
+            return try object(snapshot).filter { editableDomains[domain]?.contains($0.key) == true }
+        case "search":
+            return ["enableWebSearch": sharedSettings.enableWebSearch, "searchResultSize": sharedSettings.searchResultSize,
+                    "duckDuckGo": sharedSettings.searchBuiltinDuckDuckGoEnabled, "bing": sharedSettings.searchBuiltinBingEnabled,
+                    "jina": sharedSettings.searchBuiltinJinaEnabled, "googleWebViewFallback": sharedSettings.searchGoogleWebViewFallbackEnabled]
+        case "display":
+            return ["pasteLongTextAsFile": defaults.bool(forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile),
+                    "pasteLongTextThreshold": IOSChatRenderPreferences.textThreshold(in: defaults)]
         case "settings":
             var result = preferences.mapValues { defaults.object(forKey: $0.0) ?? $0.1 }
-            for gate in IOSCapabilityGate.allCases { result[gate.rawValue] = sharedSettings.isCapabilityGateEnabled(gate) }
+            result["autoExpandThinking"] = IOSChatRenderPreferences.effectiveAutoExpandThinking(defaults: defaults)
             let watch = IOSWatchCompanionService.shared
             let actions = sharedSettings.savedQuickActions()
             result["watchReplyLength"] = watch.replyLength.rawValue
@@ -162,77 +345,76 @@ extension ChatToolRuntime {
             var result: Fields = ["apiStyle": jev.apiStyle.rawValue, "providerModel": jev.providerModel,
                 "pinnedModelVersion": jev.pinnedModelVersion ?? "", "keyConfigured": sharedSettings.hasJevApiKey(),
                 "modes": Dictionary(uniqueKeysWithValues: IOSJevUseCase.allCases.map { ($0.rawValue, jev.mode(for: $0).rawValue) })]
-            if raw { result["api_key"] = sharedSettings.loadJevApiKey() }
+            result["credential"] = credential("jev", sharedSettings.hasJevApiKey())
             return result
         case "providers":
             let rows: [Fields] = sharedSettings.snapshot.providers.compactMap { provider in
                 let key = ProviderRegistryStore.id(of: provider)
                 guard id == nil || id == key else { return nil }
                 var row: Fields = ["id": key,"name": provider.name,"enabled": provider.enabled,
-                    "base_url": IOSEditableTool.address(ProviderRegistryStore.baseURL(of: provider), raw: raw),
+                    "base_url": IOSEditableTool.address(ProviderRegistryStore.baseURL(of: provider)),
                     "keyConfigured": ChatProviderConfiguration.hasUsableCredential(provider)]
+                row["credential"] = credential("provider:" + key, ChatProviderConfiguration.hasUsableCredential(provider))
                 if id != nil {
                     row["models"] = provider.models.map { ["id":$0.id.toHexDashString(), "model":$0.modelId, "name":$0.displayName] }
                     if let openAI = provider as? ProviderSetting.OpenAI {
-                        row["chat_completions_path"] = IOSEditableTool.address(openAI.chatCompletionsPath, raw: raw)
+                        row["chat_completions_path"] = IOSEditableTool.address(openAI.chatCompletionsPath)
                         row["use_response_api"] = openAI.useResponseApi
                     }
-                    if raw { row["api_key"] = IOSProviderConfigToolService.apiKey(of: provider) }
                 }
                 return row
             }
-            return ["providers": rows, "slots": IOSProviderConfigToolService.slotMap(snapshot: sharedSettings.snapshot)]
+            return ["providers": rows, "slots": IOSProviderConfigToolService.slotMap(snapshot: sharedSettings.snapshot, defaults: defaults)]
         case "ssh_hosts":
-            var result: Fields = ["defaultProfileId":settingsStore.sshDefaultProfileId ?? "", "hosts": try settingsStore.sshProfiles.filter { id == nil || id == $0.id }.map(object),
-                                  "keys": try settingsStore.sshKeys.filter { id == nil || id == $0.id }.map(object)]
-            if raw, let id {
-                if let profile = settingsStore.sshProfiles.first(where: { $0.id == id }) {
-                    switch try settingsStore.credentialForSSHProfile(profile) {
-                    case .password(let text): result["password"] = text
-                    case .privateKey(let text): result["private_key"] = text
-                    case .secureEnclaveKey: result["extractable"] = false
-                    case nil: break
-                    }
-                } else if let key = settingsStore.sshKeys.first(where: { $0.id == id }) {
-                    result["private_key"] = try settingsStore.keyStore.loadSigningKey(metadata: key).extractablePrivateKey
-                    result["extractable"] = result["private_key"] != nil
-                }
+            let hosts = try settingsStore.sshProfiles.filter { id == nil || id == $0.id }.map { profile in
+                var row = try object(profile)
+                row["credential"] = credential("ssh:" + profile.id, settingsStore.hasCredentialForSSHProfile(profile))
+                return row
             }
-            return result
+            let keys = try settingsStore.sshKeys.filter { id == nil || id == $0.id }.map { key in
+                var row = try object(key)
+                row["credential"] = credential("ssh-key:" + key.id, true, writable: false)
+                return row
+            }
+            return ["defaultProfileId": settingsStore.sshDefaultProfileId ?? "", "hosts": hosts, "keys": keys]
         case "voice_tts":
             let voice = sharedSettings.voiceSettings
             var result = try object(voice)
+            let mode = RingSpeechPolicy.Mode(rawValue: defaults.string(forKey: RingSpeechPolicy.modeKey) ?? "") ?? .full
+            result["autoReadout"] = mode != .off
+            result["speakerPrivacy"] = mode == .off ? defaults.bool(forKey: "ideaRing.readout.previousPrivacy") : mode == .privacy
             result["cloudAsrApiKeyRef"] = nil
-            result["cloudAsrBaseUrl"] = IOSEditableTool.address(voice.cloudAsrBaseUrl, raw: raw)
+            result["cloudAsrCredential"] = credential("asr", sharedSettings.resolvedCloudAsrConfiguration().apiKey?.isEmpty == false)
+            result["cloudAsrBaseUrl"] = IOSEditableTool.address(voice.cloudAsrBaseUrl)
             result["profiles"] = try voice.profiles.filter { id == nil || id == $0.id }.map { profile in
                 var row = try object(profile)
                 row["apiKeyRef"] = nil
-                row["baseUrl"] = IOSEditableTool.address(profile.baseUrl, raw: raw)
-                if raw, id != nil { row["api_key"] = sharedSettings.resolvedTtsApiKey(for: profile) }
+                row["credential"] = credential("tts:" + profile.id, sharedSettings.hasStoredTtsApiKey(for: profile))
+                row["baseUrl"] = IOSEditableTool.address(profile.baseUrl)
                 return row
             }
             if let gemini = sharedSettings.resolvedGeminiLiveConfiguration() {
-                var live = ["base_url": IOSEditableTool.address(gemini.baseUrl, raw: raw)]
-                if raw, id == nil { live["api_key"] = gemini.apiKey }
+                let live: Fields = ["base_url": IOSEditableTool.address(gemini.baseUrl), "credential": credential("geminiLive", !gemini.apiKey.isEmpty)]
                 result["geminiLive"] = live
             }
-            if raw, id == nil { result["cloudAsrApiKey"] = sharedSettings.resolvedCloudAsrConfiguration().apiKey }
             return result
         case "cloud":
-            guard let config = MacGatewayStore.shared.slot(for: .cloud).cloudConfig else { throw InvalidEdit("云端配置不可用") }
-            var result: Fields = ["revision": config.revision, "searchSources":config.searchSources,
-                    "credentials": ["modelApiKey","exaApiKey","braveApiKey","proactiveL2ApiKey"].filter { config.keyConfigured(forCredentialKey: $0) }, "provider": config.model?.provider ?? "", "model_id": config.model?.modelId ?? "",
-                    "base_url": IOSEditableTool.address(config.model?.baseUrl ?? "", raw: raw), "keyConfigured": config.model?.keyConfigured ?? false]
+            let config = try cloud.configurationForTool()
+            let refs = ["modelApiKey","exaApiKey","braveApiKey","proactiveL2ApiKey"]
+            var result: Fields = ["gatewayId": config.gatewayId, "revision": config.revision, "searchSources":config.searchSources,
+                    "credentialStatus": refs.map { credential("cloud:" + $0, config.keyConfigured(forCredentialKey: $0)) },
+                    "credentials": refs.filter { config.keyConfigured(forCredentialKey: $0) }, "provider": config.model?.provider ?? "", "model_id": config.model?.modelId ?? "",
+                    "base_url": IOSEditableTool.address(config.model?.baseUrl ?? ""), "keyConfigured": config.model?.keyConfigured ?? false]
             if let lookup = config.backgroundLookup {
                 result["backgroundLookup"] = ["mode":lookup.effectiveStatus.rawValue,"provider":lookup.provider,
-                    "model_id":lookup.modelId,"base_url":IOSEditableTool.address(lookup.baseUrl, raw:raw),"keyConfigured":lookup.apiKeyConfigured] as Fields
+                    "model_id":lookup.modelId,"base_url":IOSEditableTool.address(lookup.baseUrl),"keyConfigured":lookup.apiKeyConfigured] as Fields
             }
             return result
         case "persona_bots":
             let soul = agentSoulStore ?? AgentSoulStore.shared
             var rows: [Fields] = [["id":"main","name":soul.displayName,"tagline":soul.tagline,"instructions":soul.soulPrompt,
                                     "userAddressing":soul.userAddressing,"avatarPresetId":soul.avatarPresetId]]
-            rows += SpecialistBotStore.shared.list().map { ["id":$0.id,"name":$0.name,"instructions":$0.instructions,"avatarEmoji":$0.avatarEmoji,"tagline":$0.tagline] }
+            rows += SpecialistBotStore.shared.list().map { ["id":$0.id,"name":$0.name,"instructions":$0.instructions,"avatarEmoji":$0.avatarEmoji,"tagline":$0.tagline,"hasCustomAvatar":$0.avatarFileName != nil] }
             return ["bots": rows.filter { id == nil || $0["id"] as? String == id }]
         default:
             return ["rules": try IOSProceduralRuleStore.shared.rules.filter { id == nil || id == $0.id }.map(object),
@@ -244,23 +426,111 @@ extension ChatToolRuntime {
         }
     }
 
+    private func writeExecution(_ values: Fields) throws {
+        for (key, value) in values {
+            let valid: Bool
+            switch key {
+            case "chatMaxToolResumeCount": valid = SettingsStore.chatMaxToolResumeCountOptions.contains(value as? Int ?? 0)
+            case "subAgentTimeoutMinutes": valid = (1...60).contains(value as? Int ?? 0)
+            case "subAgentMaxConcurrentRuns": valid = (1...10).contains(value as? Int ?? 0)
+            default: valid = value is Bool
+            }
+            guard valid else { throw InvalidEdit("执行设置值无效 \(key)") }
+        }
+        if values["subAgentTimeoutMinutes"] != nil || values["subAgentMaxConcurrentRuns"] != nil {
+            let updated = IosSettingsMutations.shared.setSubAgentExecutionLimits(
+                settings: sharedSettings.snapshot,
+                maxConcurrentRuns: Int32(values["subAgentMaxConcurrentRuns"] as? Int ?? sharedSettings.subAgentMaxConcurrentRuns),
+                timeoutMinutes: Int32(values["subAgentTimeoutMinutes"] as? Int ?? sharedSettings.subAgentTimeoutMinutes))
+            guard sharedSettings.restoreSnapshot(updated) else { throw InvalidEdit("子代理执行设置未保存") }
+        }
+        if let enabled = values["liveActivity"] as? Bool { sharedSettings.defaults.set(enabled, forKey: IOSExecutionPreferenceKeys.liveActivity) }
+        if let count = values["chatMaxToolResumeCount"] as? Int { settingsStore.chatMaxToolResumeCount = count }
+        if let enabled = values["execJavaScriptEnabled"] as? Bool { settingsStore.execJavaScriptEnabled = enabled }
+    }
+
+    private func writeMemory(_ values: Fields) throws {
+        // The settings bridge has no budget mutator. Patch the current snapshot once, including
+        // both legacy extraction switches, so a failed validation cannot leave a partial edit.
+        let json = IosSettingsJsonBridge.shared.encode(settings: sharedSettings.snapshot)
+        guard var snapshot = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? Fields else {
+            throw InvalidEdit("无法读取记忆设置")
+        }
+        var runtime = snapshot["agentRuntime"] as? Fields ?? [:]
+        var recall = runtime["memoryRecall"] as? Fields ?? [:]
+        var worker = runtime["memoryWorker"] as? Fields ?? [:]
+        for (key, value) in values {
+            let invalid = InvalidEdit("记忆设置值无效 \(key)")
+            switch key {
+            case "maxItems", "maxPromptChars":
+                let range = key == "maxItems" ? 1...40 : 256...12_000
+                guard let n = value as? Int, range.contains(n) else { throw invalid }
+                recall[key] = n
+            case "maxDailyRuns", "dreamMaxDailyRuns":
+                guard let n = value as? Int, n >= 0, Int32(exactly: n) != nil else { throw invalid }
+                worker[key] = n
+            default:
+                guard let enabled = value as? Bool else { throw invalid }
+                switch key {
+                case "core": runtime["enableCoreMemory"] = enabled
+                case "shortTerm": runtime["enableShortTermMemory"] = enabled
+                case "longTerm": runtime["enableLongTermMemory"] = enabled
+                case "extraction":
+                    worker["enabled"] = enabled
+                    worker["extractionEnabled"] = enabled
+                case "runOnlyOnIdle", "runOnlyOnCharging": worker[key] = enabled
+                case "dreamMaintenance": worker["dreamMaintenanceEnabled"] = enabled
+                case "dreamModel": worker["dreamModelEnabled"] = enabled
+                default: throw invalid
+                }
+            }
+        }
+        runtime["memoryRecall"] = recall
+        runtime["memoryWorker"] = worker
+        snapshot["agentRuntime"] = runtime
+        let data = try JSONSerialization.data(withJSONObject: snapshot)
+        let settings = try IosSettingsJsonBridge.shared.decode(json: String(decoding: data, as: UTF8.self))
+        guard sharedSettings.restoreSnapshot(settings) else { throw InvalidEdit("记忆设置未保存") }
+    }
+
     private func writeSettings(_ values: Fields) async throws {
+        let mode = values["replyDeliveryMode"] as? String ??
+            sharedSettings.defaults.string(forKey: IOSDisplayPreferenceKeys.replyDeliveryMode)
+        if mode == IOSChatReplyDeliveryMode.segmentedBlocks.rawValue, values["autoExpandThinking"] as? Bool == true {
+            throw InvalidEdit("分段呈现不支持自动展开思考")
+        }
         var changes: [() -> Void] = []
         let options = ["appearance": IOSAppearanceMode.allCases.map(\.rawValue), "language": IOSAppLanguage.allCases.map(\.rawValue),
                        "chatFont": IOSChatFont.allCases.map(\.rawValue), "replyDeliveryMode": IOSChatReplyDeliveryMode.allCases.map(\.rawValue)]
         for (key, value) in values {
             let invalid = InvalidEdit("设置值无效 \(key)")
             if let (storageKey, fallback) = preferences[key] {
-                if let list = options[key] {
+                if key == "pasteLongTextThreshold" {
+                    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                          let count = value as? Int, IOSChatRenderPreferences.validTextThreshold(count) else { throw invalid }
+                } else if key == "pasteLongTextAsFile" {
+                    guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { throw invalid }
+                } else if let list = options[key] {
                     guard let choice = value as? String, list.contains(choice) else { throw invalid }
                 } else if fallback is Double {
-                    guard let scale = value as? Double, scale > 0 else { throw invalid }
+                    guard let scale = value as? Double, (0.88...1.25).contains(scale) else { throw invalid }
                 } else if !(value is Bool) { throw invalid }
                 changes.append { self.sharedSettings.defaults.set(value, forKey: storageKey) }
-            } else if let gate = IOSCapabilityGate(rawValue: key), let enabled = value as? Bool {
-                changes.append { self.sharedSettings.setCapabilityGate(gate, enabled: enabled) }
+                if key == "replyDeliveryMode", mode == IOSChatReplyDeliveryMode.segmentedBlocks.rawValue {
+                    changes.append { self.sharedSettings.defaults.set(false, forKey: IOSDisplayPreferenceKeys.autoExpandThinking) }
+                }
             } else {
                 switch key {
+                case "duckDuckGo", "bing", "jina", "googleWebViewFallback":
+                    guard let enabled = value as? Bool else { throw invalid }
+                    changes.append {
+                        switch key {
+                        case "duckDuckGo": self.sharedSettings.setSearchBuiltinDuckDuckGoEnabled(enabled)
+                        case "bing": self.sharedSettings.setSearchBuiltinBingEnabled(enabled)
+                        case "jina": self.sharedSettings.setSearchBuiltinJinaEnabled(enabled)
+                        default: self.sharedSettings.setSearchGoogleWebViewFallbackEnabled(enabled)
+                        }
+                    }
                 case "phoneApplications":
                     guard let ids = value as? [String] else { throw invalid }
                     changes.append { self.phoneControl.selectedBundleIDs = Set(ids) }
@@ -289,6 +559,9 @@ extension ChatToolRuntime {
                 case "miniAppHostContext", "miniAppHostWrite", "enableWebSearch", "dynamicSubAgents",
                      "phoneControl", "execJavaScriptEnabled", "terminalExperimentalRuntimesEnabled":
                     guard let enabled = value as? Bool else { throw invalid }
+                    if key == "terminalExperimentalRuntimesEnabled", enabled, !IOSTerminalBuildPolicy.experimentalRuntimesLinked {
+                        throw InvalidEdit("此版本未包含实验终端")
+                    }
                     changes.append {
                         if key == "miniAppHostContext" { self.sharedSettings.setMiniAppHostContextEnabled(enabled) }
                         else if key == "miniAppHostWrite" { self.sharedSettings.setMiniAppHostWriteEnabled(enabled) }
@@ -299,10 +572,10 @@ extension ChatToolRuntime {
                         else { self.settingsStore.terminalExperimentalRuntimesEnabled = enabled }
                     }
                 case "chatMaxToolResumeCount":
-                    guard let count = value as? Int, count > 0 else { throw invalid }
+                    guard let count = value as? Int, SettingsStore.chatMaxToolResumeCountOptions.contains(count) else { throw invalid }
                     changes.append { self.settingsStore.chatMaxToolResumeCount = count }
                 case "terminalDefaultRuntime":
-                    guard let runtime = IOSTerminalRuntimeKind(rawValue: value as? String ?? "") else { throw invalid }
+                    guard let runtime = IOSTerminalRuntimeKind(rawValue: value as? String ?? ""), IOSTerminalBuildPolicy.selectableRuntimes.contains(runtime) else { throw invalid }
                     changes.append { self.settingsStore.terminalDefaultRuntime = runtime }
                 case "councilSeats":
                     guard let seats = value as? [[String:String]], seats.allSatisfy({ UUID(uuidString: $0["modelId"] ?? "") != nil }) else { throw invalid }
@@ -317,11 +590,6 @@ extension ChatToolRuntime {
             }
         }
         for change in changes { change() }
-        if values["mcp"] != nil {
-            changedMcpServers.formUnion(mcpManager.servers.map(\.name))
-            await mcpManager.syncAll()
-            changedMcpServers.formUnion(mcpManager.servers.map(\.name))
-        }
     }
 
     private func writePermissions(_ values: Fields) throws {
@@ -378,7 +646,19 @@ extension ChatToolRuntime {
             return
         }
         let voice = sharedSettings.voiceSettings
-        if let live = values["geminiLive"] as? Fields {
+        if values["autoReadout"] != nil || values["speakerPrivacy"] != nil {
+            guard Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy"]), let flags = values as? [String: Bool] else {
+                throw InvalidEdit("请单独提供播报和隐私开关")
+            }
+            let defaults = sharedSettings.defaults
+            let previous = RingSpeechPolicy.Mode(rawValue: defaults.string(forKey: RingSpeechPolicy.modeKey) ?? "") ?? .full
+            let key = "ideaRing.readout.previousPrivacy"
+            let privacy = flags["speakerPrivacy"] ?? (previous == .off ? defaults.bool(forKey: key) : previous == .privacy)
+            let mode = RingSpeechPolicy.Mode(enabled: flags["autoReadout"] ?? (previous != .off), privacy: privacy)
+            defaults.set(privacy, forKey: key)
+            defaults.set(mode.rawValue, forKey: RingSpeechPolicy.modeKey)
+            if mode != previous { RingReadout.shared.newPress() }
+        } else if let live = values["geminiLive"] as? Fields {
             guard values.count == 1 else { throw InvalidEdit("请单独设置 geminiLive") }
             try sharedSettings.saveGeminiLiveConfiguration(apiKey: live["api_key"] as? String ?? "",
                 baseUrl: live["base_url"] as? String ?? sharedSettings.resolvedGeminiLiveConfiguration()?.baseUrl ?? "")
@@ -393,39 +673,86 @@ extension ChatToolRuntime {
             row["speed"] = row["speed"] ?? 1.0
             row["streaming"] = row["streaming"] ?? true
             let profile = try JSONDecoder().decode(TtsEngineProfile.self, from: JSONSerialization.data(withJSONObject: row))
-            guard sharedSettings.upsertTtsProfile(profile, apiKey: values["api_key"] as? String) != nil else { throw InvalidEdit("语音配置保存失败") }
+            let key = (values["api_key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // The credential lookup also falls back to the profile ID, even with a nil ref.
+            if let old, old.provider != profile.provider || old.baseUrl != profile.baseUrl ||
+                (old.linkedChatProviderId != nil && profile.linkedChatProviderId == nil) {
+                let ref = old.apiKeyRef ?? IOSCredentialSideTable.ttsApiKey(profileId: old.id)
+                if old.apiKeyRef != nil || sharedSettings.loadVoiceCredential(key: ref) != nil {
+                    guard profile.linkedChatProviderId == nil, key?.isEmpty == false else {
+                        throw InvalidEdit("更换语音服务商或地址时请提供新密钥，或新建关联配置")
+                    }
+                }
+            }
+            guard let saved = sharedSettings.upsertTtsProfile(profile, apiKey: key),
+                  sharedSettings.voiceSettings.profiles.contains(saved) else { throw InvalidEdit("语音配置保存失败") }
         } else {
             guard values["api_key"] == nil else { throw InvalidEdit("请指定 profile") }
+            if let vocabulary = values["customVocabulary"] {
+                guard let words = vocabulary as? [String], GeminiTranscribeCustomVocabularyBuilder.sanitize(words) == words
+                else { throw InvalidEdit("词表需使用有效且不重复的 Gemini 转写词条") }
+            }
+            if let raw = values["activeTtsProfileId"] {
+                guard let id = raw as? String, id == TtsEngineProfile.systemProfileId || voice.profiles.contains(where: { $0.id == id })
+                else { throw InvalidEdit("找不到语音配置") }
+            }
+            if let raw = values["systemSpeechSpeed"] {
+                guard let speed = raw as? NSNumber, CFGetTypeID(speed) != CFBooleanGetTypeID(),
+                      (0.5...2.0).contains(speed.doubleValue) else { throw InvalidEdit("系统语速需在 0.5 到 2.0 之间") }
+            }
+            if let id = values["cloudAsrLinkedProviderId"] as? String, !id.isEmpty {
+                guard sharedSettings.availableOpenAICompatibleChatProviders().contains(where: {
+                    $0.id.caseInsensitiveCompare(id) == .orderedSame && $0.hasApiKey &&
+                    CloudTTSClient.httpEndpoint(baseUrl: $0.baseUrl, appending: "/audio/transcriptions") != nil
+                }) else { throw InvalidEdit("请选择有效的 OpenAI 兼容服务商") }
+            }
             var row = try object(voice)
             row.merge(values) { _, new in new }
-            sharedSettings.voiceSettings = try JSONDecoder().decode(IOSVoiceSettings.self, from: JSONSerialization.data(withJSONObject: row))
-            if let key = values["cloudAsrApiKey"] as? String { sharedSettings.setCloudAsrApiKey(key) }
+            var updated = try JSONDecoder().decode(IOSVoiceSettings.self, from: JSONSerialization.data(withJSONObject: row))
+            if let raw = values["cloudAsrApiKey"] {
+                guard let key = raw as? String, sharedSettings.setCloudAsrApiKey(key) else { throw InvalidEdit("语音识别密钥保存失败") }
+                updated.cloudAsrApiKeyRef = sharedSettings.voiceSettings.cloudAsrApiKeyRef
+            }
+            let target = updated.activeTtsProfileId
+            updated.activeTtsProfileId = voice.activeTtsProfileId
+            if updated != sharedSettings.voiceSettings { sharedSettings.voiceSettings = updated }
+            if target != voice.activeTtsProfileId { sharedSettings.selectActiveTtsProfile(id: target) }
+            updated.activeTtsProfileId = target
+            guard sharedSettings.voiceSettings == updated else { throw InvalidEdit("语音设置回读不一致") }
         }
     }
 
-    private func writePersona(_ v: Fields, id: String?, deleting: Bool) throws {
-        let bots = SpecialistBotStore.shared
+    static func writePersona(_ v: Fields, id: String?, deleting: Bool, bots: SpecialistBotStore,
+                             workspace: IOSWorkspaceStore, soul: AgentSoulStore, canReadWorkspace: Bool = true) async throws {
         let name = v["name"] as? String
         let instructions = v["instructions"] as? String
         let tagline = v["tagline"] as? String
         let emoji = v["avatarEmoji"] as? String
         if id == "main" {
-            let soul = agentSoulStore ?? AgentSoulStore.shared
+            guard v["avatarPath"] == nil else { throw InvalidEdit("avatarPath 仅用于专职助手") }
             let ok = deleting ? soul.resetToDefault() : soul.update(displayName: name ?? soul.displayName, tagline: tagline ?? soul.tagline,
                 soulPrompt: instructions ?? soul.soulPrompt, userAddressing: v["userAddressing"] as? String ?? soul.userAddressing,
                 avatarPresetId: v["avatarPresetId"] as? String ?? soul.avatarPresetId)
             guard ok else { throw InvalidEdit("主化身保存失败") }
-        } else if let id {
-            let bot = try deleting ? bots.delete(id: id) : bots.update(id: id, name: name, avatarEmoji: emoji, tagline: tagline, instructions: instructions)
+            return
+        }
+        if !deleting, let path = v["avatarPath"] as? String,
+           !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !canReadWorkspace {
+            throw InvalidEdit("工作区读取能力已停用")
+        }
+        let avatar = try await SpecialistBotAvatarChange.workspaceImage(deleting ? nil : v["avatarPath"], workspace: workspace)
+        if let id {
+            let bot = deleting ? try bots.delete(id: id) : try await bots.update(id: id, name: name, avatarEmoji: emoji, tagline: tagline, instructions: instructions, avatar: avatar)
             guard bot != nil else { throw InvalidEdit("找不到专职助手") }
         } else {
-            _ = try bots.create(name: name ?? "", instructions: instructions ?? "", avatarEmoji: emoji ?? SpecialistBotStore.defaultAvatarEmoji, tagline: tagline ?? "")
+            _ = try await bots.create(name: name ?? "", instructions: instructions ?? "", avatarEmoji: emoji ?? SpecialistBotStore.defaultAvatarEmoji, tagline: tagline ?? "", avatar: avatar)
         }
     }
 
-    private func writeCloud(_ v: Fields, deleting: Bool) async throws {
-        let cloud = MacGatewayStore.shared.slot(for: .cloud)
-        guard !cloud.cloudImporting, let config = cloud.cloudConfig else { throw InvalidEdit("云端配置不可用") }
+    private func writeCloud(_ v: Fields, deleting: Bool, cloud: MacGatewayStore, before: Fields) async throws {
+        let config = try cloud.configurationForTool()
+        guard !cloud.cloudImporting, let client = cloud.client, config.gatewayId == before["gatewayId"] as? String,
+              config.revision == before["revision"] as? Int else { throw InvalidEdit("云端配置已变更或正在更新") }
         var bundle = IOSCloudConfigBundle(model: nil, search: [], freeSources: [])
         if deleting { bundle.extraCredentials["modelApiKey"] = .delete }
         else if !Set(v.keys).isDisjoint(with: ["provider","model_id","base_url","api_key"]) {
@@ -454,6 +781,7 @@ extension ChatToolRuntime {
             bundle.extraCredentials[key] = secret.isEmpty ? .delete : .replace(secret)
         }
         if let error = await cloud.applyCloudBundle(bundle, expectedRevision: config.revision) { throw InvalidEdit(error) }
+        guard cloud.client === client else { throw InvalidEdit("云端已切换，请核对原设备上的保存结果") }
     }
 
     private func writeRule(_ v: Fields, id: String?, deleting: Bool, pending: ChatPendingToolApproval) async throws {

@@ -26,16 +26,19 @@ import Foundation
     }
 
     func refreshPairedDevicesCapabilities() async {
-        guard let client else { return }
+        guard let client, !fetchingRoster else { return }
+        fetchingRoster = true
+        defer { if self.client === client { fetchingRoster = false } }
+        let previous = deviceListState
+        if previous != .loaded { deviceListState = .loading }
         do {
-            let list = try await client.fetchDeviceCapabilities()
+            let list = try await client.fetchDeviceCapabilities(fullRoster: true)
             guard self.client === client else { return }
-            if pairedDevicesCapabilities != list {
-                pairedDevicesCapabilities = list
-            }
+            if pairedDevicesCapabilities != list { pairedDevicesCapabilities = list }
+            deviceListState = .loaded
         } catch {
-            guard self.client === client else { return }
-            _ = forgetIfRevoked(error)
+            guard self.client === client, !forgetIfRevoked(error) else { return }
+            deviceListState = Task.isCancelled ? previous : .failed
         }
     }
 
@@ -113,7 +116,7 @@ import Foundation
             switch cloudError {
             case .unauthorized:
                 return "当前设备登录状态已失效，请重新配对后再试"
-            case .notFound:
+            case .notFound, .taskNotFound:
                 return "未找到该设备或当前云端暂不支持重命名"
             case .unreachable:
                 return "暂时无法连接 Amber 云端，请检查网络后重试"
@@ -229,7 +232,7 @@ import Foundation
                 guard let client else {
                     return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前尚未连接 Amber 云端，无法获取设备列表。"])
                 }
-                let snapshots = try await client.fetchDeviceCapabilities()
+                let snapshots = try await client.fetchDeviceCapabilities(fullRoster: true)
                 guard self.client === client else {
                     return encodeResult(["ok": false, "error": "connection_changed", "message": "云端连接已变更，请重新获取设备列表。"])
                 }

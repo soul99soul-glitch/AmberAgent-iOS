@@ -11,7 +11,7 @@ final class ChatToolRuntime {
     let searchTransport: any IOSSearchHTTPTransport
     let mcpManager: IOSMcpManager
     private let skillFileStore: IOSSkillFileStore
-    private let workspaceStore: IOSWorkspaceStore
+    let workspaceStore: IOSWorkspaceStore
     /// §15 Phase 0: approval-denial ledger events (§11.1 evidence source).
     /// Optional — nil keeps every existing construction site (tests included)
     /// on the pre-contract behavior; the chat coordinator wires its real

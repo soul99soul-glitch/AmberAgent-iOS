@@ -558,6 +558,7 @@ private struct FocusPostcardNoteCard: View {
                     HStack(alignment: .center, spacing: 10) {
                         NoteAuthorAvatarView(
                             isMainPersona: entry.isMainPersona,
+                            botId: entry.authorBotId,
                             emoji: entry.authorAvatarEmoji,
                             size: 34
                         )
@@ -699,6 +700,7 @@ private struct StickyGridNoteCard: View {
                 HStack(alignment: .center, spacing: 6) {
                     NoteAuthorAvatarView(
                         isMainPersona: entry.isMainPersona,
+                        botId: entry.authorBotId,
                         emoji: entry.authorAvatarEmoji,
                         size: 22
                     )
@@ -778,6 +780,7 @@ private struct PersonalNoteDetailSheet: View {
             HStack(alignment: .center, spacing: 10) {
                 NoteAuthorAvatarView(
                     isMainPersona: entry.isMainPersona,
+                    botId: entry.authorBotId,
                     emoji: entry.authorAvatarEmoji,
                     size: 38
                 )
@@ -897,6 +900,7 @@ private struct PersonalNoteDetailSheet: View {
 
 private struct NoteAuthorAvatarView: View {
     let isMainPersona: Bool
+    let botId: String?
     let emoji: String?
     let size: CGFloat
 
@@ -910,8 +914,9 @@ private struct NoteAuthorAvatarView: View {
                 Circle()
                     .fill(AmberTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.13))
                     .frame(width: size, height: size)
-                Text(emoji?.nilIfBlank ?? SpecialistBotStore.defaultAvatarEmoji)
-                    .font(.system(size: size * 0.52))
+                let store = SpecialistBotStore.shared
+                SpecialistBotAvatarView(url: store.avatarURL(store.findById(botId)?.avatarFileName),
+                                        emoji: emoji ?? SpecialistBotStore.defaultAvatarEmoji, diameter: size)
             }
         }
     }

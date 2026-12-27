@@ -97,6 +97,7 @@ final class IOSChatSync {
             let start = parts.lastIndex(where: { $0 is UIMessagePart.Tool }).map { $0 + 1 } ?? 0
             text = parts[start...].compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
             text = stripAssistantBubbleSplitMarkers(text: text).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text == ChatAsyncTaskSlot.keepaliveDefaultText { text = "" }
         } else {
             text = ChatRuntimeContextBuilder.realUserText(of: message)
         }
@@ -138,8 +139,12 @@ final class IOSChatSync {
         let label = (item.originDeviceName ?? "").filter { !$0.isNewline && !"[]<>".contains($0) }
             .trimmingCharacters(in: .whitespaces)
         let source = label.isEmpty ? "设备" : String(label.prefix(48))
-        let text = ([item.text] + item.attachmentPlaceholders + [item.toolSummary ?? ""])
+        // Older clients published local waiting records as completed assistant messages.
+        let isKeepalive = item.role == "assistant" &&
+            item.text.trimmingCharacters(in: .whitespacesAndNewlines) == ChatAsyncTaskSlot.keepaliveDefaultText
+        let text = ([isKeepalive ? "" : item.text] + item.attachmentPlaceholders + [item.toolSummary ?? ""])
             .filter { !$0.isEmpty }.joined(separator: "\n")
+        guard !text.isEmpty else { return nil }
         let id = stableID(key)
         let attributed = ChatCrossDeviceAttributionMetadata.makeMessage(dedupeKey: key, text: text, sourceLabel: source, id: id)
         // Bound untrusted epoch values before passing calendar components to Kotlin/Native.

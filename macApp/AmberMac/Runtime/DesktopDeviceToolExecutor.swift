@@ -32,6 +32,8 @@ struct DesktopDeviceCallItem: Sendable, Equatable {
     let deadlineAt: Int64
     // Populated by the authenticated mailbox, never from the caller's arguments.
     var requesterDeviceId: String? = nil
+    var originConversationId: String? = nil
+    var workItemId: String? = nil
 }
 
 /// Minimal Sendable JSON value wrapper so P3 args/results cross actor boundaries cleanly in Swift 6.

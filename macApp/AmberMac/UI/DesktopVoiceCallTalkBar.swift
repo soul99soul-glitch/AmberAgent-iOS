@@ -5,6 +5,7 @@ import SwiftUI
 struct DesktopVoiceCallTalkBar: View {
     let session: DesktopVoiceCallSession
     let ttsLevelMeter: VoiceAudioLevelMeter
+    let shortcut: DesktopSendShortcut
     var pendingDocument: DesktopImportedDocument? = nil
     var isPickingDocument: Bool = false
     var onPickFile: (() -> Void)? = nil
@@ -139,12 +140,14 @@ struct DesktopVoiceCallTalkBar: View {
                     .accessibilityLabel("添加附件")
                 }
 
-                TextField("通话中发消息", text: $draft)
+                TextField("通话中发消息", text: $draft, axis: .vertical)
+                    .lineLimit(1...4)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13.5))
                     .focused($inputFocused)
                     .onAppear { inputFocused = typing }
-                    .onSubmit { submitCallInput() }
+                    .chatSendShortcut(shortcut, submit: submitCallInput)
+                    .help("\(shortcut.sendLabel) 发送 · \(shortcut.newlineLabel) 换行")
                     .accessibilityIdentifier("desktop-voice-call-text-input")
 
                 Button {
@@ -168,7 +171,7 @@ struct DesktopVoiceCallTalkBar: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSubmitCallInput)
-                .help("发送给语音助手")
+                .help("发送给语音助手 \(shortcut.sendLabel)")
                 .accessibilityLabel("发送给语音助手")
             }
         }

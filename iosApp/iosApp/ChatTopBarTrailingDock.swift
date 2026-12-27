@@ -2,6 +2,7 @@ import SwiftUI
 
 enum ChatTopBarDockState: Equatable {
     case hidden
+    case deviceTask(IOSCrossDeviceTask)
     case approval(id: String, label: String, isCrossDevice: Bool, notice: ConversationActivityNotice?)
     case emergencyStop(id: String, label: String)
     case retry(id: String, reason: String)
@@ -15,6 +16,8 @@ enum ChatTopBarDockState: Equatable {
         switch self {
         case .hidden:
             return nil
+        case .deviceTask(let task):
+            return task.signalID
         case .approval(let id, _, _, _):
             return id
         case .emergencyStop(let id, _):
@@ -39,7 +42,7 @@ enum ChatTopBarDockState: Equatable {
         return false
     }
 
-    /// 8-state pure boolean priority state machine (zero LLM judgment, at most 1 active button).
+    /// A waiting task owns its approval. Passive progress yields to user decisions and emergency stop.
     /// Priority: L1 (`approval` > `emergencyStop` > `retry`) > L2 (`continuity` > `dewdrop` > `whisper` > `afterglow`) > L3 (`offscreenArtifact`).
     /// Idle returns `.hidden` (0px completely empty).
     static func resolve(
@@ -47,6 +50,14 @@ enum ChatTopBarDockState: Equatable {
         dismissedIDs: Set<String> = [],
         suppressAfterglow: Bool = false
     ) -> Self {
+        func emergencyStopState() -> Self? {
+            guard signals.isTakeoverActiveOutsideLiveControl else { return nil }
+            let label = signals.activeTakeoverLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedLabel = (label?.isEmpty == false) ? label! : "急停当前接管任务"
+            let id = "stop:\(signals.activeTakeoverID ?? resolvedLabel)"
+            return dismissedIDs.contains(id) ? nil : .emergencyStop(id: id, label: resolvedLabel)
+        }
+        if let task = signals.deviceTask, task.waiting { return emergencyStopState() ?? .deviceTask(task) }
         // L1-1: Approval (cross-device pending approval, offscreen local ask_user, or awaitingUser notice)
         if let approval = signals.pendingCrossDeviceApproval {
             let id = "approval:\(approval.id)"
@@ -80,14 +91,8 @@ enum ChatTopBarDockState: Equatable {
         }
 
         // L1-2: Emergency Stop (local or remote device takeover running outside live control screen)
-        if signals.isTakeoverActiveOutsideLiveControl {
-            let label = signals.activeTakeoverLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedLabel = (label?.isEmpty == false) ? label! : "急停当前接管任务"
-            let id = "stop:\(signals.activeTakeoverID ?? resolvedLabel)"
-            if !dismissedIDs.contains(id) {
-                return .emergencyStop(id: id, label: resolvedLabel)
-            }
-        }
+        if let stop = emergencyStopState() { return stop }
+        if let task = signals.deviceTask { return .deviceTask(task) }
 
         // L1-3: Recoverable Retry (auth / 429 / network failure on current turn, not yet retried)
         if let failureID = signals.recoverableFailureID,
@@ -294,7 +299,7 @@ struct ChatTopBarTrailingDock: View {
             withAnimation(.easeOut(duration: 0.16)) {
                 microScale = 0.88
             }
-        case .hidden, .approval, .emergencyStop, .retry, .crossDeviceContinuity, .offscreenArtifact:
+        case .hidden, .deviceTask, .approval, .emergencyStop, .retry, .crossDeviceContinuity, .offscreenArtifact:
             return
         }
         try? await Task.sleep(for: .milliseconds(160))
@@ -333,7 +338,27 @@ struct ChatTopBarTrailingDock: View {
 
     @ViewBuilder
     private var dockButton: some View {
-        if case let .approval(_, _, _, .some(notice)) = state {
+        if case let .deviceTask(task) = state {
+            Button(action: onTap) {
+                AmberLiveElapsedLabel(
+                    textStyle: .footnote, weight: .semibold, monospacedDigits: true,
+                    color: task.waiting ? MacDelegationSemanticInk.warning : AmberTheme.foreground,
+                    isLive: task.snapshot.startedAtMs != nil && task.snapshot.phase != .queued && !task.snapshot.phase.isTerminal,
+                    formatText: { task.elapsedLabel(at: $0) },
+                    formatAccessibilityLabel: { task.statusLine + " " + task.elapsedLabel(at: $0) }
+                )
+                .fixedSize()
+                .padding(.horizontal, 11)
+                .frame(height: ChatTopBarLayout.toolbarButtonDiameter)
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(AmberPressFeedbackStyle(pressedScale: reduceMotion ? 1 : 0.94, haptic: .lightImpact))
+            .contextMenu { fallbackContextMenuItems }
+            .accessibilityHint("轻点查看任务步骤与审批")
+            .accessibilityIdentifier("topbar-device-task")
+        } else if case let .approval(_, _, _, .some(notice)) = state {
             dockButtonContent
                 .simultaneousGesture(dismissGesture)
                 .accessibilityAction(named: Text("收起按钮")) {
@@ -448,7 +473,7 @@ struct ChatTopBarTrailingDock: View {
 
     private var symbolName: String {
         switch state {
-        case .hidden:
+        case .hidden, .deviceTask:
             return ""
         case .approval:
             return "checkmark.shield"
@@ -477,14 +502,14 @@ struct ChatTopBarTrailingDock: View {
             return AmberTheme.accentRed
         case .retry:
             return AmberTheme.accentAmber
-        case .hidden, .crossDeviceContinuity, .dewdrop, .afterglow, .offscreenArtifact:
+        case .hidden, .deviceTask, .crossDeviceContinuity, .dewdrop, .afterglow, .offscreenArtifact:
             return AmberTheme.foreground
         }
     }
 
     private var accessibilityLabel: String {
         switch state {
-        case .hidden:
+        case .hidden, .deviceTask:
             return ""
         case .approval(_, let label, _, _):
             return label
@@ -509,7 +534,7 @@ struct ChatTopBarTrailingDock: View {
 
     private var accessibilityHint: String {
         switch state {
-        case .hidden:
+        case .hidden, .deviceTask:
             return ""
         case .approval:
             return "轻点就地打开审批卡，上滑可收起，长按可打开产物架或开启新话题"
@@ -575,5 +600,113 @@ private struct DewdropCountdownArc: View {
                     remainingFraction = 0
                 }
             }
+    }
+}
+
+struct ChatDeviceTaskPanel: View {
+    let store: MacGatewayStore
+    let conversationID: String?
+    let controller: ChatTopBarDynamicSignalController
+    let close: () -> Void
+
+    var body: some View {
+        let tasks = store.tasksForDock(conversationId: conversationID)
+        if let task = tasks.first(where: { $0.id == controller.selectedDeviceTaskID }) ?? tasks.first {
+            let approval = store.taskApproval(task)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text(verbatim: task.statusLine)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AmberTheme.foreground)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if tasks.count > 1, let index = tasks.firstIndex(where: { $0.id == task.id }) {
+                        Button {
+                            controller.selectedDeviceTaskID = tasks[(index + 1) % tasks.count].id
+                        } label: {
+                            Text(verbatim: "\(index + 1)/\(tasks.count) ›")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundStyle(tasks.contains(where: { $0.waiting && $0.id != task.id })
+                                    ? MacDelegationSemanticInk.warning : AmberTheme.accent)
+                                .fixedSize()
+                                .frame(minWidth: 36, minHeight: 30)
+                        }
+                        .accessibilityLabel("切换到下一个任务")
+                    }
+                    Button(action: close) {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AmberTheme.muted)
+                            .frame(width: 28, height: 30)
+                    }
+                    .accessibilityLabel("收起任务")
+                }
+                .buttonStyle(.plain)
+                let steps = task.snapshot.steps ?? []
+                if approval != nil || !steps.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if let approval {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(verbatim: "本机 → \(store.approvalTarget(for: approval)) · \(approval.riskLevel)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(approval.isHighRiskOrL3 ? MacDelegationSemanticInk.danger : AmberTheme.muted)
+                                    Text(verbatim: approval.toolName.nilIfBlank ?? approval.displayToolName)
+                                        .font(.footnote.weight(.semibold))
+                                    Text(verbatim: approval.approvalActionSummary)
+                                        .font(.footnote)
+                                }
+                                .foregroundStyle(AmberTheme.foreground)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            ForEach(Array(steps.enumerated()), id: \.element.id) { index, step in
+                                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                    Text(verbatim: "\(index + 1).")
+                                        .monospacedDigit()
+                                        .foregroundStyle(AmberTheme.muted)
+                                    Text(verbatim: step.title)
+                                        .foregroundStyle(AmberTheme.foreground)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    IOSCrossDeviceCardView.orchestrationStepIcon(for: step.status)
+                                        .accessibilityLabel(step.statusDisplayText)
+                                }
+                                .font(.footnote)
+                                .accessibilityElement(children: .combine)
+                            }
+                        }
+                    }
+                    .id(approval?.sourceKey ?? task.id)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(maxHeight: 240)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                if let approval {
+                    HStack(spacing: 10) {
+                        Button("拒绝", role: .destructive) { decide("deny", approval, task) }
+                            .buttonStyle(.bordered)
+                        Button("验证并批准") { decide("approve", approval, task) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AmberTheme.accent)
+                    }
+                    .disabled(store.busyCrossDeviceApprovalIds.contains(approval.id))
+                    if let error = store.crossDeviceApprovalError(for: approval) {
+                        Text(verbatim: IOSCrossDeviceTask.displayText(error) ?? "审批未完成，请重试")
+                            .font(.caption)
+                            .foregroundStyle(MacDelegationSemanticInk.danger)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 16)
+            .accessibilityIdentifier("topbar-device-task-panel")
+        }
+    }
+
+    private func decide(_ decision: String, _ item: IOSPendingApprovalItem, _ task: IOSCrossDeviceTask) {
+        Task {
+            await store.resolveCrossDeviceApprovalDetailed(item: item, decision: decision,
+                targetConversationId: task.conversationId, taskID: task.id)
+        }
     }
 }

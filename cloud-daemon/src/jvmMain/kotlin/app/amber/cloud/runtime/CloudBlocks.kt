@@ -62,7 +62,9 @@ internal class CloudBlocks(private val root: File) {
         require(blockName.matches(name)) { "invalid_name" }
         val file = File(folder(agent, kind), "$name/$kind.json")
         if (!file.isFile) return null
-        return Json.parseToJsonElement(file.readText()).jsonObject
+        return Json.parseToJsonElement(file.readText()).jsonObject.takeUnless {
+            kind == "recipe" && it["enabled"] == JsonPrimitive(false)
+        }
     }
 
     @Synchronized
@@ -75,12 +77,15 @@ internal class CloudBlocks(private val root: File) {
             put("${kind}s", JsonArray(names.map(::JsonPrimitive)))
             if (kind == "script") put("runtimes", buildJsonArray { if (shell) add("shell") })
             put("tool_ids", buildJsonArray {
-                if (kind == "recipe" || shell) names.forEach { add("${kind}__$it") }
+                if (kind == "recipe" || shell) names.forEach {
+                    if (kind != "recipe" || read(agent, kind, it) != null) add("${kind}__$it")
+                }
             })
         }
         val name = args.string("name")
         if (!blockName.matches(name)) return blockError("invalid_name", false)
         val file = File(folder(agent, kind), "$name/$kind.json")
+        val backup = File(file.parentFile, "recipe.previous.json")
         val previous = if (file.exists()) file.readText() else null
         val hash = previous?.let(OrchestrationHash::sha256Hex)
         if (previous == null && action != "write") return blockError("not_found", false)
@@ -90,10 +95,28 @@ internal class CloudBlocks(private val root: File) {
             put("ok", true); put(kind, Json.parseToJsonElement(previous!!)); put("hash", hash)
         }
         if (action == "delete") {
+            if (kind == "recipe") Files.deleteIfExists(backup.toPath())
             Files.delete(file.toPath())
             return buildJsonObject { put("ok", true) }
         }
-        val doc = args[kind] as? JsonObject ?: return blockError("invalid_$kind", false)
+        val prior = previous?.let { Json.parseToJsonElement(it).jsonObject }
+        val input = when (action) {
+            "enable", "disable" -> requireNotNull(prior)
+            "rollback" -> {
+                if (!backup.isFile) return blockError("no_previous_version", false)
+                Json.parseToJsonElement(backup.readText()).jsonObject
+            }
+            else -> args[kind] as? JsonObject ?: return blockError("invalid_$kind", false)
+        }
+        // A content update or rollback cannot implicitly re-enable a stopped recipe.
+        val doc = when {
+            kind != "recipe" -> input
+            action == "enable" -> JsonObject(input - "enabled")
+            action == "disable" || prior?.get("enabled") == JsonPrimitive(false) ->
+                JsonObject(input + ("enabled" to JsonPrimitive(false)))
+            action == "rollback" -> JsonObject(input - "enabled")
+            else -> input
+        }
         val text = doc.toString()
         if (text.toByteArray().size > 96_000 || ("name" in doc && doc.string("name") != name))
             return blockError("invalid_$kind", false)
@@ -102,16 +125,25 @@ internal class CloudBlocks(private val root: File) {
         else require(doc.string("schema") == "amber.script.v1" && doc.string("runtime") == "shell" &&
             (doc["source"] as? JsonPrimitive)?.isString == true && doc.string("source").isNotBlank()) { "invalid_script" }
         file.parentFile.mkdirs()
-        val tmp = Files.createTempFile(file.parentFile.toPath(), kind, ".tmp")
+        if (text != previous) {
+            if (kind == "recipe" && action in setOf("write", "rollback") && previous != null)
+                atomicWrite(backup, previous)
+            atomicWrite(file, text)
+        }
+        return buildJsonObject { put("ok", true); put("hash", OrchestrationHash.sha256Hex(text)) }
+    }
+
+    private fun atomicWrite(file: File, text: String) {
+        val tmp = Files.createTempFile(file.parentFile.toPath(), file.name, ".tmp")
         try {
             Files.writeString(tmp, text)
             Files.move(tmp, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally { Files.deleteIfExists(tmp) }
-        return buildJsonObject { put("ok", true); put("hash", OrchestrationHash.sha256Hex(text)) }
     }
 }
 
 private fun validateRecipe(doc: JsonObject) {
+    require("enabled" !in doc || doc["enabled"] == JsonPrimitive(false) || doc["enabled"] == JsonPrimitive(true))
     require(doc.string("schema") == "amber.recipe.v2") { "invalid_schema" }
     val steps = doc.getValue("steps").jsonArray
     require(steps.size in 1..24) { "invalid_step_count" }

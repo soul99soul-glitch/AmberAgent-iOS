@@ -74,6 +74,7 @@ internal object CloudBuiltinTools {
         proactiveClockMs: () -> Long = { System.currentTimeMillis() },
         dialogue: DialogueEventStore? = null,
     ) {
+        toolRegistry.register(CloudManual.tool)
         suspend fun history(args: JsonObject, search: Boolean): JsonObject {
             val target = args["conversation_id"]?.jsonPrimitive?.contentOrNull?.let(Uuid::parse) ?: PRIMARY_CONVERSATION_ID
             val nodes = conversationStorage.loadConversation(target)?.messageNodes.orEmpty()
@@ -138,13 +139,16 @@ internal object CloudBuiltinTools {
             app.amber.cloud.tasks.schema("""{"message_id":{"type":"string"},"tool_call_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"conversation_id":{"type":"string"}}""", "message_id"),
         ) { args -> history(args, false) })
 
+        toolRegistry.register(CloudMemoryTool.definition(memoryStore))
+
         fun writeMemory(args: JsonObject, agentId: String): JsonObject {
             val content = args["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val record = memoryStore.upsertMemory(content = content, agentId = agentId)
             return buildJsonObject {
-                put("ok", true)
+                put("ok", !record.archived)
+                if (record.archived) put("error", "archived_requires_explicit_restore")
                 put("id", record.id)
-                put("content", record.content)
+                put("content", CloudMemoryTool.displayText(record.content))
             }
         }
         toolRegistry.register(

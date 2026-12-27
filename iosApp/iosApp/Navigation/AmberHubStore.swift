@@ -423,7 +423,12 @@ final class AmberHubStore {
     /// Keep hidden lines out of Hub membership. A later policy change on the
     /// original conversation must also apply to an already running line.
     func bindWakeMemoryOwner(_ ownerId: String, for lineId: String) {
-        wakeMemoryOwners[lineId.lowercased()] = ownerId
+        guard lineId.caseInsensitiveCompare(ownerId) != .orderedSame else { return }
+        wakeMemoryOwners[lineId.lowercased()] = wakeMemoryOwner(for: ownerId)
+    }
+
+    func wakeMemoryOwner(for conversationId: String) -> String {
+        wakeMemoryOwners[conversationId.lowercased()] ?? conversationId
     }
 
     /// Resolve by the run's conversation binding; the visible Hub may have changed.
@@ -431,7 +436,7 @@ final class AmberHubStore {
         guard let conversationId else { return true }
         let trimmed = conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        let ownerId = wakeMemoryOwners[trimmed.lowercased()] ?? trimmed
+        let ownerId = wakeMemoryOwner(for: trimmed)
         return !hubs.contains { hub in
             hub.memoryPolicy == .hubIsolated && hub.conversationIds.contains {
                 $0.caseInsensitiveCompare(ownerId) == .orderedSame
@@ -440,7 +445,7 @@ final class AmberHubStore {
     }
 
     func inheritConversationBinding(from parentId: String, to childId: String) {
-        let ownerId = wakeMemoryOwners[parentId.lowercased()] ?? parentId
+        let ownerId = wakeMemoryOwner(for: parentId)
         let hubIds = hubs.filter { hub in
             hub.conversationIds.contains { $0.caseInsensitiveCompare(ownerId) == .orderedSame }
         }.map(\.id)
@@ -867,7 +872,7 @@ enum AmberUnifiedTaskBuilder {
         hasDecisionCheckpoint: () -> Bool
     ) -> AmberUnifiedTaskPhase {
         switch task.status {
-        case .scheduled:
+        case .scheduled, .paused:
             return .scheduled
         case .running:
             return hasDecisionCheckpoint() ? .needsAttention : .running
@@ -1723,7 +1728,7 @@ enum AmberUnifiedTaskBuilder {
             var quickActions: [AmberTaskQuickDecision] = []
 
             switch task.status {
-            case .scheduled:
+            case .scheduled, .paused:
                 statusText = task.status.title
             case .running:
                 if hasDecisionCheckpoint {

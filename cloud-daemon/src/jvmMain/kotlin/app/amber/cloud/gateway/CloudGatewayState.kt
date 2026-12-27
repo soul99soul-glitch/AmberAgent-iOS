@@ -335,6 +335,7 @@ class CloudGatewayState(
     internal var dialogueEventById: ((String) -> DialogueEvent?)? = null
     val orchestrationTracker = WorkItemOrchestrationTracker(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
 
+    internal val crossDeviceTasks = CrossDeviceTasks(this)
     val identity: GatewayIdentity
 
     private val sessions = LinkedHashMap<String, SessionDto>()
@@ -369,6 +370,7 @@ class CloudGatewayState(
         loadSchedulesFromDisk()
         deviceContextStore.purgeExpired()
         healthSyncStore.purgeExpired()
+        deviceToolMailbox.tasks = crossDeviceTasks
         deviceToolMailbox.onCallQueued = { deviceId, item, conversationId ->
             eventBus.publish(
                 type = CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED,
@@ -397,6 +399,7 @@ class CloudGatewayState(
         deviceToolMailbox.onWakeStandbyDevice = { deviceId, tool ->
             sendDeviceCallWakeupPush(deviceId = deviceId, tool = tool)
         }
+        crossDeviceTasks.restore()
     }
 
     fun hasActiveForegroundSse(deviceId: String): Boolean = eventBus.hasActiveForegroundSse(deviceId)
@@ -431,7 +434,8 @@ class CloudGatewayState(
             }
             CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED -> {
                 val item = deviceToolMailbox.getClientCall(device, text("callId") ?: return null) ?: return null
-                compactJson.encodeToJsonElement(ClientDeviceCallResponse.serializer(), item)
+                crossDeviceTasks.payload(device, item.callId, call = true)
+                    ?: compactJson.encodeToJsonElement(ClientDeviceCallResponse.serializer(), item)
             }
             CrossDeviceEventBus.EVENT_DIALOGUE_EVENT -> {
                 val id = text("dialogueEventId") ?: text("id") ?: return null
@@ -443,6 +447,9 @@ class CloudGatewayState(
                 expiresAt > (clockEpochSeconds() * 1_000.0).toLong()
             } ?: return null
             CrossDeviceEventBus.EVENT_APPROVAL_CREATED -> {
+                if (text("sourceDeviceId") == device.id) return null
+                if (text("sessionId")?.startsWith("device:") == true &&
+                    macMergeStore.getDeviceApproval(text("id") ?: return null)?.status != "pending") return null
                 if (text("id")?.startsWith(DeviceToolMailbox.SCREEN_RECORD_APPROVAL_PREFIX) == true &&
                     deviceToolMailbox.pendingScreenRecordingApprovals().none { it.id == text("id") }
                 ) return null
@@ -499,6 +506,15 @@ class CloudGatewayState(
         )
     }
 
+    internal fun publishOrchestrationCard(normalized: CrossDeviceOrchestrationCard, conversationId: String?, recipient: String) {
+        eventBus.publish(
+            type = CrossDeviceEventBus.EVENT_ORCHESTRATION_STEP_UPDATED,
+            payload = compactJson.encodeToJsonElement(CrossDeviceOrchestrationCard.serializer(), normalized),
+            targetDeviceId = recipient,
+            conversationId = conversationId,
+        )
+    }
+
     suspend fun publishOrchestrationStepUpdated(
         card: CrossDeviceOrchestrationCard,
         conversationId: String? = null,
@@ -510,12 +526,7 @@ class CloudGatewayState(
             kind = CrossDeviceOrchestrationCard.KIND_ORCHESTRATION,
             status = cleanCardStatus,
         )
-        eventBus.publish(
-            type = CrossDeviceEventBus.EVENT_ORCHESTRATION_STEP_UPDATED,
-            payload = compactJson.encodeToJsonElement(CrossDeviceOrchestrationCard.serializer(), normalized),
-            targetDeviceId = recipient,
-            conversationId = conversationId,
-        )
+        publishOrchestrationCard(normalized, conversationId, recipient)
         val hasWaitingApproval = normalized.payload.steps.any { it.status == "waiting_approval" }
         val isTerminal = normalized.status in setOf("done", "failed", "expired")
         if (hasWaitingApproval || isTerminal) {
@@ -709,6 +720,17 @@ class CloudGatewayState(
         data class Authenticated(val device: PairedDevice) : AuthResult
         data object Unauthorized : AuthResult
         data class CorruptedStore(val error: String) : AuthResult
+    }
+
+    @Synchronized
+    internal fun revokeApprovalSurface(deviceId: String): PairedDevice? {
+        val devices = loadDevicesStrict()
+        val target = devices.firstOrNull { it.id == deviceId } ?: return null
+        if (!target.trustedApprovalSurface) return target
+        val revoked = target.copy(trustedApprovalSurface = false)
+        saveDevicesStrict(devices.map { if (it.id == deviceId) revoked else it })
+        recordAudit("device-approval-revoked", mapOf("device" to deviceId))
+        return revoked
     }
 
     @Synchronized
@@ -1685,6 +1707,7 @@ class CloudGatewayState(
         ownerDeviceId: String? = null,
         toolName: String? = null,
         actorPlatform: String? = null,
+        approval: StoredDeviceApproval? = null,
     ) {
         eventBus.publish(
             type = CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED,
@@ -1695,6 +1718,14 @@ class CloudGatewayState(
                 ownerDeviceId?.let { put("ownerDeviceId", it) }
                 put("statusOnly", false)
                 put("origin", "remote_decision")
+                approval?.let {
+                    it.runId?.let { run -> put("runId", run) }
+                    it.callId?.let { call -> put("callId", call) }
+                    it.roundtripId?.let { trip -> put("roundtripId", trip) }
+                    it.actorPlatform?.let { platform -> put("actorPlatform", platform) }
+                    put("trustedForeground", it.foregroundVerified)
+                    put("biometricVerified", it.foregroundVerified)
+                }
                 conversationId?.let { put("conversationId", it) }
                 toolCallId?.let { put("toolCallId", it) }
             },
@@ -2151,7 +2182,11 @@ class CloudGatewayState(
     }
 
     @Synchronized
-    fun listPendingApprovals(nowMs: Long = (clockEpochSeconds() * 1_000.0).toLong()): PendingApprovalsResponse {
+    fun listPendingApprovals(
+        nowMs: Long = (clockEpochSeconds() * 1_000.0).toLong(),
+        excludeOwner: String? = null,
+    ): PendingApprovalsResponse {
+        deviceToolMailbox.expireStaleCalls()
         pruneExpiredAskUsersLocked(nowMs)
         val items = mutableListOf<PendingApprovalItem>()
         for (session in sessions.values) {
@@ -2166,7 +2201,7 @@ class CloudGatewayState(
         val pairedIds = runCatching { loadDevicesStrict().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
         val existingIds = items.mapTo(HashSet()) { it.id }
         for (devApproval in macMergeStore.listPendingDeviceApprovals(pairedIds)) {
-            if (existingIds.add(devApproval.id)) {
+            if (devApproval.sourceDeviceId != excludeOwner && existingIds.add(devApproval.id)) {
                 items += devApproval
             }
         }
@@ -2308,6 +2343,7 @@ class CloudGatewayState(
             )
         }
 
+        deviceToolMailbox.expireStaleCalls()
         val deviceApproval = macMergeStore.getDeviceApproval(cleanId)
         if (deviceApproval != null) {
             if (deviceApproval.status != MacGatewayMergeStore.STATUS_PENDING) {
@@ -2368,6 +2404,9 @@ class CloudGatewayState(
                 answer = answer,
                 reason = reason,
                 nowMs = nowMs,
+                actorPlatform = actorPlatform,
+                remoteDecision = !isOwnerDeviceActor,
+                foregroundVerified = trustedForegroundSource,
             ) ?: return UnifiedResolveResult(id = cleanId, httpStatus = 404, error = "approval_not_found")
             if (resolvedPair.second) {
                 return UnifiedResolveResult(id = cleanId, status = "already_resolved", httpStatus = 200)
@@ -2407,6 +2446,7 @@ class CloudGatewayState(
                     ownerDeviceId = deviceApproval.ownerDeviceId,
                     toolName = deviceApproval.toolName,
                     actorPlatform = actorPlatform,
+                    approval = resolvedPair.first,
                 )
             }
             return UnifiedResolveResult(
@@ -2686,6 +2726,21 @@ class CloudGatewayState(
         persistSchedules(mapOf(schedule.id to schedule))
         recordAudit("amber-schedule-create", mapOf("device" to deviceId, "name" to schedule.name))
         return 200 to schedule
+    }
+
+    @Synchronized
+    internal fun editOwnedSchedule(actorId: String, id: String, name: String?, prompt: String?, delete: Boolean = false) {
+        val old = schedules[id]
+        require(old != null && old.ownerDeviceId == actorId && !old.running)
+        if (delete) {
+            atomicWrite(schedulesFile, json.encodeToString(schedules.values.filterNot { it.id == id }))
+            schedules.remove(id)
+        } else {
+            require(name == null || NativeTaskRequest.validTitle(name))
+            require(prompt == null || NativeTaskRequest.validText(prompt))
+            persistSchedules(mapOf(id to old.copy(name = name ?: old.name, prompt = prompt ?: old.prompt)))
+        }
+        recordAudit(if (delete) "amber-schedule-delete" else "amber-schedule-edit", mapOf("device" to actorId, "schedule" to id))
     }
 
     @Synchronized

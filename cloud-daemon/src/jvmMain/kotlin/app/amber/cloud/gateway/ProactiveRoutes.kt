@@ -29,6 +29,7 @@ import app.amber.cloud.proactive.RestraintVerdict
 import app.amber.cloud.proactive.SilentDiscoveryNote
 import app.amber.cloud.proactive.readBoundedBody
 import app.amber.cloud.runtime.CloudAgentKernel
+import app.amber.cloud.runtime.CloudDataManageTool
 import app.amber.cloud.security.CredentialRedactor
 import app.amber.core.model.ConversationMemoryMode
 import io.ktor.http.ContentType
@@ -50,6 +51,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -164,11 +166,16 @@ internal fun Application.configureProactiveRoutes(
     suspend fun ApplicationCall.authenticateOwnerDevice(requireManagement: Boolean = false): PairedDevice? =
         authenticateGatewayDevice(state, requireManagement = requireManagement, corruptedMessage = "device_registry_unavailable", redactError = true)
 
+    fun visibleSilentPool(activeLoops: List<OpenLoopRecord>) = kernel.publicSilentPool(activeLoops)
+
     fun publicNotes(activeLoops: List<OpenLoopRecord>): List<SilentDiscoveryNote> {
-        val topics = activeLoops.filter { it.isPublicMainLoop() }.map { it.details.topicKey }.toSet()
-        return kernel.proactiveEngine.restraintGate.listSilentDiscoveries(100)
-            .filter { !it.isPrivate && (!it.topicKey.startsWith("openloop:") || it.topicKey in topics) }
-            .take(20)
+        val pool = visibleSilentPool(activeLoops)
+        val dismissed = kernel.orchestrationStore.dialogue.dismissedSignalsIn(pool.map { it.signalId })
+        val views = kernel.orchestrationStore.dialogue.noteViews()
+        return pool.filterNot { it.signalId in dismissed }.take(20).map { note ->
+            val view = views[note.signalId] ?: return@map note
+            note.copy(title = view.title ?: note.title, summary = view.body ?: note.summary)
+        }
     }
 
     suspend fun ApplicationCall.stopStoryline(mute: Boolean) {
@@ -318,6 +325,24 @@ internal fun Application.configureProactiveRoutes(
             call.respondJson(200, json.encodeToString(ProactiveSummaryResponseDto.serializer(), dto))
         }
 
+        // Confirm a finite set before the user chooses Clear. The existing per-ID feedback
+        // route then checks ownership again and acknowledges each archived note independently.
+        get("/v2/proactive/notes/snapshot") {
+            val device = call.authenticateOwnerDevice() ?: return@get
+            val now = kernel.clockMs()
+            val active = kernel.orchestrationStore.openLoops.listLoops(OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES)
+                .filter { it.expiresAtMs > now }
+            val dialogue = kernel.orchestrationStore.dialogue
+            val silent = visibleSilentPool(active).map { it.signalId }
+            val (through, delivered) = dialogue.noteSnapshot(device.id)
+            val ids = (delivered + (silent - dialogue.dismissedSignalsIn(silent))).distinct()
+                .filter { PROACTIVE_SIGNAL_ID_REGEX.matches(it) }
+            call.respondGatewayJson(JsonObject.serializer(), buildJsonObject {
+                put("throughSeq", through)
+                put("signalIds", JsonArray(ids.map { JsonPrimitive(it) }))
+            })
+        }
+
         get("/v2/proactive/storylines") {
             val device = call.authenticateOwnerDevice() ?: return@get
             val nowMs = kernel.clockMs()
@@ -349,6 +374,30 @@ internal fun Application.configureProactiveRoutes(
             call.respondGatewayJson(JsonObject.serializer(), buildJsonObject {
                 put("storyline", json.encodeToJsonElement(StorylineDto.serializer(), checkNotNull(loop.storyline(device.id))))
             })
+        }
+
+        patch("/v2/proactive/storylines/{id}") {
+            val device = call.authenticateOwnerDevice(requireManagement = true) ?: return@patch
+            val id = call.parameters["id"].orEmpty()
+            val raw = call.readBoundedGatewayUtf8(4096, "invalid_storyline", "storyline_too_large") ?: return@patch
+            val result = try {
+                val body = json.parseToJsonElement(raw) as? JsonObject ?: return@patch call.respondError(400, "invalid_storyline")
+                CloudDataManageTool.editStoryline(kernel, device, id, body)
+            } catch (_: IllegalArgumentException) {
+                return@patch call.respondError(400, "invalid_storyline")
+            }
+            if (result["ok"] != JsonPrimitive(true)) {
+                val error = result["error"]?.jsonPrimitive?.content ?: "invalid_storyline"
+                val status = when (error) {
+                    "not_found" -> 404
+                    "memory_disabled" -> 403
+                    "storyline_unavailable" -> 409
+                    else -> 400
+                }
+                return@patch call.respondError(status, error)
+            }
+            state.recordAudit("proactive-storyline-edit", mapOf("device" to device.id, "loopId" to id))
+            call.respondGatewayJson(JsonObject.serializer(), result)
         }
 
         delete("/v2/proactive/storylines/{id}") { call.stopStoryline(mute = false) }
@@ -552,15 +601,36 @@ internal fun Application.configureProactiveRoutes(
                 return@post
             }
             val event = kernel.orchestrationStore.dialogue.findEvent("proactive:$signalId")
-            if (!call.canReadSignal(event, device.id)) return@post call.respondError(404, "signal_not_found")
+            if (event != null && !call.canReadSignal(event, device.id)) return@post call.respondError(404, "signal_not_found")
             val body = call.parseJsonBody() ?: return@post call.respondError(400, "invalid_json")
             val rawAction = (body["action"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            // An archive removes one note. Unlike explicit negative feedback it never mutes the topic.
+            if (rawAction == "archive" || event == null) {
+                val now = kernel.clockMs()
+                if (event == null) {
+                    if (rawAction !in setOf("archive", ProactiveFeedbackAction.DISMISS.wire) ||
+                        kernel.publicSilentPool().none { it.signalId == signalId }) {
+                        return@post call.respondError(404, "signal_not_found")
+                    }
+                }
+                val dialogue = kernel.orchestrationStore.dialogue
+                val applied = dialogue.dismissedSignalsIn(listOf(signalId)).isEmpty()
+                if (applied) {
+                    dialogue.recordProactiveDismissal(signalId, ProactiveFeedbackAction.DISMISS.wire, now)
+                    state.publishSyncHint("proactive", now)
+                }
+                return@post call.respondGatewayJson(JsonObject.serializer(), buildJsonObject {
+                    put("ok", true)
+                    put("action", rawAction)
+                    put("applied", applied)
+                })
+            }
             val action = ProactiveFeedbackAction.entries.firstOrNull { it.wire == rawAction }
             if (action == null) {
                 call.respondError(400, "invalid_action")
                 return@post
             }
-            val topic = event?.proactive?.topicKey
+            val topic = event.proactive?.topicKey
             if (action == ProactiveFeedbackAction.MUTE_TOPIC && topic?.startsWith("openloop:") == true) {
                 val loops = kernel.orchestrationStore.openLoops.listLoops(OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES)
                 if (loops.any { it.details.topicKey == topic && it.details.story != null && it.ownerId != device.id }) {
@@ -589,6 +659,9 @@ internal fun Application.configureProactiveRoutes(
                     call.respondError(404, "signal_not_found")
                 }
                 is CloudAgentKernel.ProactiveFeedbackResult.Applied -> {
+                    if (result.applied && action in setOf(ProactiveFeedbackAction.DISMISS, ProactiveFeedbackAction.MUTE_TOPIC)) {
+                        state.publishSyncHint("proactive", kernel.clockMs())
+                    }
                     state.recordAudit(
                         "proactive-signal-feedback",
                         mapOf(
@@ -863,4 +936,13 @@ internal fun Application.configureProactiveRoutes(
             }
         }
     }
+}
+
+internal fun CloudAgentKernel.publicSilentPool(
+    activeLoops: List<OpenLoopRecord> = orchestrationStore.openLoops
+        .listLoops(OpenLoopStore.ACTIVE_OR_OBSERVING_STATUSES).filter { it.expiresAtMs > clockMs() },
+): List<SilentDiscoveryNote> {
+    val topics = activeLoops.filter { it.isPublicMainLoop() }.map { it.details.topicKey }.toSet()
+    return proactiveEngine.restraintGate.listSilentDiscoveries(100)
+        .filter { !it.isPrivate && (!it.topicKey.startsWith("openloop:") || it.topicKey in topics) }
 }

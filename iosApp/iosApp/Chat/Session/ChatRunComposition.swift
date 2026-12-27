@@ -738,6 +738,12 @@ extension ChatViewModel {
         selectedFilePreview: SelectedDocumentReadResult?
     ) -> String {
         guard let selectedFilePreview else { return userText }
+        if let extra = selectedFilePreview.additionalText {
+            var original = selectedFilePreview
+            original.additionalText = nil
+            return promptText(userText: promptText(userText: userText, selectedFilePreview: original),
+                              selectedFilePreview: .textAttachment(extra))
+        }
         let status = selectedFilePreview.statusSummary
         let originalPathLine = selectedFilePreview.originalFilePath.map { "\n原始文件路径：\($0)" } ?? ""
         return """

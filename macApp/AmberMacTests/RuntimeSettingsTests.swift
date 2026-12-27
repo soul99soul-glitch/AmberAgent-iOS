@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import AmberMac
 
@@ -137,13 +139,107 @@ import XCTest
 }
 
 @MainActor final class DesktopSendShortcutTests: XCTestCase {
-    func testSendShortcutDefaultsToCommandReturnAndPersists() {
-        let defaults = UserDefaults(suiteName: "amber.send.\(UUID().uuidString)")!
+    func testSendShortcutDefaultsToReturnAndPersists() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "amber.send.\(UUID().uuidString)"))
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
-        XCTAssertEqual(settings.sendShortcut, .commandReturn)
-        settings.sendShortcut = .returnKey
-        XCTAssertEqual(DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()).sendShortcut, .returnKey)
+        XCTAssertEqual(settings.sendShortcut, .returnKey)
+        XCTAssertEqual(settings.sendShortcut.choices, [.returnKey, .commandReturn])
+        for shortcut in [DesktopSendShortcut.commandReturn, .returnKey, .shiftReturn] {
+            settings.sendShortcut = shortcut
+            let restored = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+            XCTAssertEqual(restored.sendShortcut, shortcut)
+            XCTAssertTrue(restored.sendShortcut.choices.contains(shortcut))
+        }
         XCTAssertEqual(DesktopSendShortcut.returnKey.newlineLabel, "⇧Return")
+        XCTAssertEqual(DesktopSendShortcut.commandReturn.newlineLabel, "Return")
         XCTAssertEqual(DesktopSendShortcut.shiftReturn.newlineLabel, "Return")
+    }
+
+    func testReturnAndNewlineRespectShortcutAndSelection() {
+        for shortcut in DesktopSendShortcut.allCases {
+            for flags: EventModifiers in [[], .shift, .option, .command] {
+                let editor = NSTextView(frame: .zero)
+                editor.string = "甲乙丙"
+                editor.setSelectedRange(NSRange(location: 1, length: 1))
+                var sent = 0
+                let result = shortcut.handleReturn(in: editor, modifiers: flags) { sent += 1 }
+                let sends = flags == .command || (shortcut == .returnKey && flags.isEmpty)
+                    || (shortcut == .shiftReturn && flags == .shift)
+                XCTAssertEqual(result, .handled)
+                XCTAssertEqual(sent, sends ? 1 : 0)
+                XCTAssertEqual(editor.string, sends ? "甲乙丙" : "甲\n丙")
+            }
+        }
+    }
+
+    func testMarkedTextLeavesReturnToInputMethod() {
+        let editor = NSTextView(frame: .zero)
+        editor.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(editor.hasMarkedText())
+        for shortcut in DesktopSendShortcut.allCases {
+            for flags: EventModifiers in [[], .command, .shift, .option] {
+                let result = shortcut.handleReturn(in: editor, modifiers: flags) { XCTFail("选词时不应发送") }
+                XCTAssertEqual(result, .ignored)
+                XCTAssertTrue(editor.hasMarkedText())
+                XCTAssertEqual(editor.string, "zhong")
+            }
+        }
+    }
+
+    func testComposerReceivesReturnAndKeypadEnter() async throws {
+        let workspace = DesktopWorkspace.uiFixture()
+        let host = NSHostingView(rootView: DesktopComposer(workspace: workspace).frame(width: 710, height: 200))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 710, height: 200),
+            styleMask: .titled, backing: .buffered, defer: false)
+        window.contentView = host
+        window.center()
+        window.alphaValue = 0.01
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(350))
+        func input(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            for child in view.subviews {
+                if let field = input(in: child) { return field }
+            }
+            return nil
+        }
+        window.makeKeyAndOrderFront(nil)
+        let field = try XCTUnwrap(input(in: host))
+        field.selectText(nil)
+        try await Task.sleep(for: .milliseconds(180))
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        func press(_ flags: NSEvent.ModifierFlags, keypad: Bool = false) async throws {
+            editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+            let key = keypad ? "\u{3}" : "\r"
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: keypad ? 76 : 36))
+            NSApp.postEvent(event, atStart: true)
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        func type(_ text: String) async throws {
+            editor.insertText(text, replacementRange: editor.selectedRange())
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(workspace.draft, text)
+        }
+        try await type("聊天")
+        try await press(.shift)
+        XCTAssertEqual(workspace.draft, "聊天\n")
+        try await press(.option)
+        XCTAssertEqual(workspace.draft, "聊天\n\n")
+        try await press([])
+        XCTAssertTrue(workspace.draft.isEmpty)
+        workspace.settings.sendShortcut = .commandReturn
+        try await type("文字")
+        try await press([])
+        XCTAssertEqual(workspace.draft, "文字\n")
+        try await press(.command)
+        XCTAssertTrue(workspace.draft.isEmpty)
+        workspace.settings.sendShortcut = .returnKey
+        try await type("数字")
+        try await press(.numericPad, keypad: true)
+        XCTAssertTrue(workspace.draft.isEmpty)
     }
 }

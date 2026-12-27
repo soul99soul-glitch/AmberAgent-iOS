@@ -3,6 +3,12 @@ import Foundation
 import Observation
 @preconcurrency import GatewayCore
 
+extension DesktopConversation {
+    func assistantsForSpeech(assistantID: UUID?, owned: Set<UUID>) -> [DesktopMessage] {
+        messages.filter { $0.role == .assistant && ($0.id == assistantID || owned.contains($0.id)) }
+    }
+}
+
 extension DesktopWorkspace {
     // MARK: - Task-Level Active Generation & Supplement Targeting
 
@@ -135,6 +141,23 @@ extension DesktopWorkspace {
         send(widgetAction: prompt)
     }
 
+    func startInspectorTodo(_ item: DesktopPersonalTodoItem) async {
+        guard personalTodos.findById(item.id) == item, !item.isDoneBucket else { return }
+        if let owner = item.conversationId.flatMap(UUID.init(uuidString:)),
+           conversations.contains(where: { $0.id == owner }) || summaries.contains(where: { $0.id == owner }) {
+            select(owner)
+        } else if let owner = resolvedMainConversationID { select(owner) }
+        if let target = selectedID {
+            await loadConversation(target)?.value
+            guard selectedID == target, personalTodos.findById(item.id) == item,
+                  conversations.contains(where: { $0.id == target }) else { return }
+        }
+        cloudDialoguePresented = false
+        let prompt = "请帮我处理这项待办：" + item.title + (item.note.isEmpty ? "" : "\n补充背景：" + item.note)
+        // Use the existing independent submission path so a draft or selected supplement stays untouched.
+        send(widgetAction: prompt)
+    }
+
     private func send(widgetAction: String?) {
         guard allowConversationWrite() else { return }
         if let selectedID, hasBackgroundWriter(selectedID) {
@@ -205,6 +228,7 @@ extension DesktopWorkspace {
             if message.effectiveCreatedAt == nil {
                 message.createdAt = Date()
             }
+            announceInsertion(message, in: id, localSend: composerSend)
             conversations[index].messages.append(message)
             if let continuation {
                 intelligentUIHost.recordReceipt(continuation, userMessageID: message.id)
@@ -389,6 +413,7 @@ extension DesktopWorkspace {
                     for queueIndex in instructionQueue.indices where ids.contains(instructionQueue[queueIndex].id) {
                         instructionQueue[queueIndex].status = .delivering
                     }
+                    for message in messages { announceInsertion(message, in: owner, localSend: true) }
                     conversations[index].messages.append(contentsOf: messages)
                     startGeneration(
                         conversationID: owner,
@@ -425,6 +450,7 @@ extension DesktopWorkspace {
             for queueIndex in instructionQueue.indices where ids.contains(instructionQueue[queueIndex].id) {
                 instructionQueue[queueIndex].status = .delivering
             }
+            for message in messages { announceInsertion(message, in: owner, localSend: true) }
             conversations[index].messages.append(contentsOf: messages)
             startGeneration(
                 conversationID: owner,
@@ -455,6 +481,7 @@ extension DesktopWorkspace {
                 let request = try requestConfiguration(conversationID: owner, submission: item.attachments, chatText: item.text)
                 let userMessage = try queuedMessage(item)
                 instructionQueue[queueIndex].status = .delivering
+                announceInsertion(userMessage, in: owner, localSend: true)
                 conversations[convIndex].messages.append(userMessage)
                 if conversations[convIndex].messages.count == 1 {
                     conversations[convIndex].title = String((item.targetTitle ?? item.text).prefix(60))
@@ -538,6 +565,7 @@ extension DesktopWorkspace {
             var reply = DesktopMessage(role: .assistant, text: "", state: .streaming, createdAt: Date())
             if let voiceCallID { reply.markCascadedSpokenReply(callID: voiceCallID) }
             replyID = reply.id
+            announceInsertion(reply, in: conversationID)
             if let generativeUiRepairNoticeID,
                let noticeIndex = messages.firstIndex(where: { $0.id == generativeUiRepairNoticeID }) {
                 conversations[index].messages.insert(reply, at: noticeIndex + 1)
@@ -698,6 +726,7 @@ extension DesktopWorkspace {
                     relayHop: relayHop,
                     taskTitle: resolvedUserMessage?.text.isEmpty == false ? resolvedUserMessage?.text : resolvedTitle,
                     replyTools: replyTools, roundtripId: roundtripId,
+                    storylineAnchor: isPluginWake || autoGreetContinuityId != nil ? nil : resolvedUserMessage,
                     persistTurns: { [weak self] turns in
                         guard let self else { return false }
                         return await self.persistAgentTurns(turns, owner: conversationID, token: token)
@@ -863,6 +892,7 @@ extension DesktopWorkspace {
               var active = activeTasks[resolvedToken],
               active.conversationID == conversationID,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        bubbleArrivals[.local(conversationID, active.initialAssistantID)]?.updated = .now
         var terminal: DesktopMessageState?
         var failureMessage: String?
         for event in events {
@@ -1080,6 +1110,12 @@ extension DesktopWorkspace {
             let finalAssistant = conversations[index].messages.last {
                 $0.role == .assistant && ($0.id == active.assistantID || ownedSet.contains($0.id))
             }
+            if settings.automaticSpeech, selectedID == conversationID, resolvedTerminal == .complete,
+               !active.isPluginWake, active.autoGreetContinuityId == nil, active.roundtripId == nil,
+               active.voiceCallID == nil, active.onVoiceReplyFinished == nil, active.replyTools?.replayedVoice != true {
+                let replies = conversations[index].assistantsForSpeech(assistantID: active.assistantID, owned: ownedSet)
+                speech.announce(replies, route: DesktopVoiceAudioPipeline.detectCoreAudioOutputRoute())
+            }
             active.onVoiceReplyFinished?(finalAssistant)
             let notify = !active.isPluginWake && !active.usesTools && (terminal == .complete || terminal == .failed)
             clearTask(token: completedToken, conversationID: conversationID)
@@ -1207,9 +1243,8 @@ extension DesktopWorkspace {
 
     private func updateToolHeadline(_ active: inout ActiveGeneration, from reply: DesktopMessage?) {
         let headline = reply.flatMap { message -> String? in
-            guard !message.tools.isEmpty else { return nil }
-            return DesktopTurnToolProgress(tools: message.tools, isStreaming: message.state == .streaming,
-                hasReplyText: !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)?.headline
+            guard let tool = message.tools.last(where: { $0.status == .running || $0.status == .pending }) ?? message.tools.last else { return nil }
+            return DesktopHumanStatusPhrase.livePhrase(for: tool, hidesDetails: true)
         }
         guard headline != active.toolHeadline else { return }
         active.toolHeadline = headline
@@ -1250,6 +1285,15 @@ extension DesktopWorkspace {
         }
 
         var incoming = turns
+        if selectedID == active.conversationID {
+            for turn in turns {
+                if !ownedSet.contains(turn.id) {
+                    announceInsertion(turn, in: active.conversationID, localSend: turn.role == .user)
+                } else if turn.role == .assistant {
+                    bubbleArrivals[.local(active.conversationID, turn.rowIdentity)]?.updated = .now
+                }
+            }
+        }
         if let callID = active.voiceCallID {
             for index in incoming.indices {
                 incoming[index].markCascadedSpokenReply(callID: callID)
@@ -1465,7 +1509,9 @@ extension DesktopWorkspace {
             return nil
         }
         do {
-            let request = try requestConfiguration(conversationID: id)
+            // Realtime delegates work to the main agent. Only cascaded dialogue uses the voice slot.
+            let request = try requestConfiguration(delegationItemId == nil ? .voice : nil,
+                                                   conversationID: id, submission: [], chatText: text)
 
             let triggerID: UUID
             if let visibleMessageID,
@@ -1729,7 +1775,9 @@ extension DesktopWorkspace {
             updated.applyCrossDeviceCard(card)
             conversations[index].messages[existingIndex] = updated
         } else {
-            conversations[index].messages.append(DesktopMessage.crossDeviceCardMessage(card: card))
+            let inserted = DesktopMessage.crossDeviceCardMessage(card: card)
+            announceInsertion(inserted, in: conversations[index].id)
+            conversations[index].messages.append(inserted)
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
@@ -1803,7 +1851,9 @@ extension DesktopWorkspace {
             updated.applyCrossDeviceScreenVideoCard(card, video: video)
             conversations[index].messages[existingIndex] = updated
         } else {
-            conversations[index].messages.append(DesktopMessage.crossDeviceScreenVideoMessage(card: card, video: video))
+            let inserted = DesktopMessage.crossDeviceScreenVideoMessage(card: card, video: video)
+            announceInsertion(inserted, in: conversations[index].id)
+            conversations[index].messages.append(inserted)
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
@@ -1846,7 +1896,9 @@ extension DesktopWorkspace {
             updated.applyOrchestrationCard(card)
             conversations[index].messages[existingIndex] = updated
         } else {
-            conversations[index].messages.append(DesktopMessage.orchestrationCardMessage(card: card))
+            let inserted = DesktopMessage.orchestrationCardMessage(card: card)
+            announceInsertion(inserted, in: conversations[index].id)
+            conversations[index].messages.append(inserted)
         }
         conversations[index].updatedAt = Date()
         persist(conversations[index])
@@ -2370,6 +2422,7 @@ extension DesktopWorkspace {
             markerMessageID = updated.id
         } else {
             let markerMessage = DesktopMessage.crossDeviceCardMessage(card: markerCard)
+            announceInsertion(markerMessage, in: conversations[currentIndex].id)
             conversations[currentIndex].messages.append(markerMessage)
             markerMessageID = markerMessage.id
         }
@@ -2496,6 +2549,7 @@ extension DesktopWorkspace {
             markerMessageID = updated.id
         } else {
             let markerMessage = DesktopMessage.crossDeviceCardMessage(card: markerCard)
+            announceInsertion(markerMessage, in: conversations[currentIndex].id)
             conversations[currentIndex].messages.append(markerMessage)
             markerMessageID = markerMessage.id
         }
@@ -2600,6 +2654,7 @@ extension DesktopWorkspace {
             text: text,
             images: images
         )
+        announceInsertion(message, in: targetID)
         conversations[index].messages.append(message)
         conversations[index].updatedAt = Date()
         persist(conversations[index])
@@ -2942,7 +2997,9 @@ extension DesktopWorkspace {
                         pendingTask: handoff.pendingTask
                     )
                 )
-                conversations[currentIndex].messages.append(DesktopMessage.crossDeviceCardMessage(card: markerCard))
+                let inserted = DesktopMessage.crossDeviceCardMessage(card: markerCard)
+                announceInsertion(inserted, in: conversations[currentIndex].id)
+                conversations[currentIndex].messages.append(inserted)
             }
             let record = DesktopContinuityContextRecord(
                 continuityId: continuityId,
@@ -2979,6 +3036,7 @@ extension DesktopWorkspace {
             eventId: incomingUserMessage.id.uuidString.lowercased()
         )
         if existingMessage == nil {
+            announceInsertion(incomingUserMessage, in: conversations[currentIndex].id)
             conversations[currentIndex].messages.append(incomingUserMessage)
         }
         if conversations[currentIndex].messages.count == 1 {
@@ -3100,6 +3158,7 @@ extension DesktopWorkspace {
                 return false
             }
             let request = try requestConfiguration(conversationID: convID)
+            cloudSelf?.macCloudBridge?.start(.roundtrip(roundtripId), origin: record.sourceConversationId)
             inFlightRoundtripReplyIds.insert(roundtripId)
             _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: nowMs) {
                 $0.state = .replying
@@ -3219,13 +3278,16 @@ extension DesktopWorkspace {
             isFailureNotice = true
         }
 
+        let phase = terminal == .cancelled ? "cancelled" : isFailureNotice ? "failed" : "completed"
         _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: nowMs) {
             $0.state = .pendingReturn
             $0.replyText = finalBody
             $0.replyAttachmentPaths = attachmentPaths
             $0.isFailureNotice = isFailureNotice
+            $0.terminalPhase = phase
         }
 
+        cloudSelf?.macCloudBridge?.finish(.roundtrip(roundtripId), phase: phase)
         await deliverPendingRoundtripReturn(roundtripId: roundtripId)
     }
 
@@ -3318,7 +3380,7 @@ extension DesktopWorkspace {
                 }
             }
 
-            let returnReq = DesktopPhase2HandoffCreateRequest(
+            var returnReq = DesktopPhase2HandoffCreateRequest(
                 kind: .returnResult,
                 roundtripId: record.roundtripId,
                 autoReturn: false,
@@ -3334,6 +3396,7 @@ extension DesktopWorkspace {
                 continuity: nil
             )
 
+            returnReq.phase = record.terminalPhase ?? (record.isFailureNotice ? "failed" : "completed")
             _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: attemptNowMs) {
                 $0.returnAttempts += 1
             }

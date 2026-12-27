@@ -479,6 +479,29 @@ final class IOSWorkspaceStore: Equatable {
         return record
     }
 
+    func renameArtifact(id: String, title: String) throws -> IOSWorkspaceArtifactRecord {
+        try requireWritableState()
+        guard let index = artifacts.firstIndex(where: { $0.id == id }) else { throw IOSWorkspaceStoreError.missingArtifact }
+        guard let title = title.workspaceNilIfBlank else { throw IOSWorkspaceStoreError.invalidPath("产物名称不能为空") }
+        if artifacts[index].title == title { return artifacts[index] }
+        var next = artifacts
+        next[index].title = title
+        next[index].updatedAtMillis = Self.millis(Date())
+        try persist(artifacts: next)
+        publish()
+        return next[index]
+    }
+
+    func exportArtifact(id: String) async throws -> String {
+        try requireWritableState()
+        guard let record = artifacts.first(where: { $0.id == id }) else { throw IOSWorkspaceStoreError.missingArtifact }
+        let title = IOSCredentialRedactor.redactCredentials(record.title)
+        let path = "artifact-\(UUID().uuidString)-\(Self.safeFileName(title).prefix(42)).md"
+        return await executeTool(toolName: "workspace_file_write", input: Self.json([
+            "content": IOSCredentialRedactor.redactCredentials(try artifactContent(id: id)), "path": path, "overwrite": false
+        ]))
+    }
+
     func artifactContent(id: String) throws -> String {
         guard let record = artifacts.first(where: { $0.id == id }) else {
             throw IOSWorkspaceStoreError.missingArtifact
@@ -569,11 +592,15 @@ final class IOSWorkspaceStore: Equatable {
     }
 
     /// Importers must check every directory component, including after an approval pause.
-    func packageFileData(for record: IOSWorkspaceFileRecord) throws -> Data {
+    func packageFileURL(for record: IOSWorkspaceFileRecord) throws -> URL {
         let path = try amberShellRelativePath(record.workspacePath, allowingRoot: false)
         let url = try amberShellURL(for: path, finalMayBeMissing: false)
         try amberShellRequireRegularFile(at: url)
-        return try Data(contentsOf: url, options: [.mappedIfSafe])
+        return url
+    }
+
+    func packageFileData(for record: IOSWorkspaceFileRecord) throws -> Data {
+        try Data(contentsOf: packageFileURL(for: record), options: [.mappedIfSafe])
     }
 
     func amberShellRootEntries() throws -> [String] {
@@ -1520,10 +1547,10 @@ final class IOSWorkspaceStore: Equatable {
         return Self.json([
             "ok": true,
             "id": record.id,
-            "title": record.title,
+            "title": IOSCredentialRedactor.redactCredentials(record.title),
             "type": record.type.rawValue,
-            "source_kind": record.sourceKind,
-            "content": content,
+            "source_kind": IOSCredentialRedactor.redactCredentials(record.sourceKind),
+            "content": IOSCredentialRedactor.redactCredentials(content),
             "content_bytes": record.contentBytes
         ])
     }
@@ -1755,6 +1782,47 @@ final class IOSWorkspaceStore: Equatable {
             return #"{"ok":false,"error":"Unable to encode Workspace JSON."}"#
         }
         return text
+    }
+}
+
+extension ChatToolRuntime {
+    func manageArtifact(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval) async throws -> Fields {
+        let values = args["values"] as? Fields ?? [:]
+        let writing = ["rename", "export", "delete"].contains(action)
+        guard writing || ["list", "read"].contains(action),
+              values.isEmpty || (action == "rename" && Set(values.keys) == ["name"])
+        else { return ["ok": false, "status": "unsupported"] }
+        let required = writing ? ["workspace_artifact_read", "workspace_file_write"] : ["workspace_artifact_read"]
+        for name in required {
+            guard isToolCapabilityEnabledNow(name, policy: pending.executionPolicy)
+            else { return ["ok": false, "status": "denied"] }
+        }
+        await workspaceStore.hydrateAsyncIfNeeded()
+        try Task.checkCancellation()
+        guard workspaceStore.loadState != .unreadable else { throw InvalidEdit("工作区索引不可读") }
+        if action == "list" {
+            let items: [Fields] = workspaceStore.recentArtifacts.map {
+                ["id": $0.id, "title": $0.title, "type": $0.type.rawValue,
+                 "content_bytes": $0.contentBytes, "updatedAt": $0.updatedAtMillis]
+            }
+            return ["ok": true, "items": items, "count": items.count]
+        }
+        guard let id = (args["id"] as? String)?.workspaceNilIfBlank,
+              workspaceStore.artifacts.contains(where: { $0.id == id }) else { return ["ok": false, "status": "not_found"] }
+        if action == "rename" {
+            guard let name = values["name"] as? String else { throw InvalidEdit("缺少产物名称 name") }
+            let saved = try workspaceStore.renameArtifact(id: id, title: name)
+            return ["ok": true, "id": saved.id, "title": saved.title]
+        }
+        let output: String
+        if action == "export" {
+            output = try await workspaceStore.exportArtifact(id: id)
+        } else {
+            output = await workspaceStore.executeTool(toolName: "workspace_artifact_" + action,
+                                                      input: IOSWorkspaceStore.json(["artifact_id": id]))
+        }
+        guard let result = ChatToolCallParsing.jsonObject(output) else { throw InvalidEdit("工作区回执无效") }
+        return result
     }
 }
 

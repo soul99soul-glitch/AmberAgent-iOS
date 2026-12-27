@@ -36,7 +36,7 @@ struct DesktopMessageActionItems: View {
         self.isPinned = isPinned
         self.onTogglePin = onTogglePin
         self.onReply = onReply
-        self.onToggleReaction = onToggleReaction
+        self.onToggleReaction = message.role == .assistant ? onToggleReaction : nil
         self.onExport = onExport
         self.onShare = onShare
         self.onEdit = onEdit
@@ -50,7 +50,7 @@ struct DesktopMessageActionItems: View {
             if let onReply, message.role == .user || message.role == .assistant {
                 Button("引用回复", systemImage: "arrowshape.turn.up.left", action: onReply)
             }
-            if let onToggleReaction, message.role == .user || message.role == .assistant {
+            if let onToggleReaction {
                 let currentEmoji = message.reactions[DesktopMessageReactionConstants.actorUser]?.emoji
                 Menu("表情回应", systemImage: "face.smiling") {
                     ForEach(DesktopMessageReactionConstants.regularWhitelist, id: \.self) { emoji in

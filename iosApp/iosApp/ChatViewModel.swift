@@ -70,6 +70,7 @@ final class ChatViewModel {
     struct DeferredGenerationStart {
         let token: UUID
         let personaMessage: String
+        let voiceInput: Bool
         let run: ChatConversationRun
         let inputDigest: String
         let conversationId: KotlinUuid?

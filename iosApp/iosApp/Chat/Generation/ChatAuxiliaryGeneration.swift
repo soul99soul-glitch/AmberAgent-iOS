@@ -5,6 +5,88 @@ import OSLog
 import SwiftUI
 @preconcurrency import Shared
 
+extension Model {
+    // Older saved models may rely on registry capabilities, just like the chat composer.
+    var resolvingTaskAbilities: Model {
+        guard abilities.isEmpty,
+              let inferred = ModelRegistry.shared.MODEL_ABILITIES.getData(modelId: modelId) as? [ModelAbility],
+              !inferred.isEmpty else { return self }
+        return Model(modelId: modelId, displayName: displayName, id: id, type: type,
+                     customHeaders: customHeaders, customBodies: customBodies,
+                     inputModalities: inputModalities, outputModalities: outputModalities,
+                     abilities: inferred, tools: tools, contextWindowTokens: contextWindowTokens,
+                     maxOutputTokens: maxOutputTokens, metadataLabel: metadataLabel,
+                     supportedReasoningLevels: supportedReasoningLevels, providerOverwrite: providerOverwrite)
+    }
+}
+
+enum TaskModelSlot: String, CaseIterable {
+    case voice, compression, vision
+
+    static let voiceModelKey = "app.amber.ios.voiceChatModelID"
+    static let follow = "follow"
+    var key: String { "app.amber.ios.reasoning." + rawValue }
+    var initial: String { self == .voice ? Self.follow : ComposerReasoningOption.off.rawValue }
+
+    static func options(_ model: Model, _ provider: ProviderSetting) -> [ComposerReasoningOption] {
+        let resolved = model.resolvingTaskAbilities
+        guard resolved.abilities.contains(.reasoning) else { return [] }
+        return resolved.reasoningOptions(provider: provider).map { ComposerReasoningOption(reasoningLevel: $0.level) }
+    }
+
+    // Keep the stored preference across model switches. Display and send only a supported level.
+    func choice(_ saved: String, options: [ComposerReasoningOption]) -> String {
+        if saved == Self.follow || options.contains(where: { $0.rawValue == saved }) { return saved }
+        if self == .voice { return Self.follow }
+        return Self.minimum(options).rawValue
+    }
+
+    private static func minimum(_ options: [ComposerReasoningOption]) -> ComposerReasoningOption {
+        [.off, .low, .medium, .high, .xhigh, .max, .auto].first(where: options.contains) ?? .off
+    }
+
+    @MainActor
+    func options(in settings: Settings, defaults: UserDefaults) -> [ComposerReasoningOption] {
+        if self == .voice {
+            guard let target = VoiceChatTarget.current(in: settings, defaults: defaults) else { return [] }
+            return Self.options(target.model, target.provider)
+        }
+        let id = self == .vision ? settings.ocrModelId : settings.compressModelId
+        return ModelDefaultsView.levels(for: id, in: settings)
+    }
+
+    func level(settings: Settings, model: Model, provider: ProviderSetting, defaults: UserDefaults = .standard) -> ReasoningLevel {
+        let options = Self.options(model, provider)
+        guard !options.isEmpty else { return .off }
+        let raw = choice(defaults.string(forKey: key) ?? initial, options: options)
+        if let explicit = ComposerReasoningOption(rawValue: raw) { return explicit.reasoningLevel }
+        let chat = IosSettingsMutations.shared.currentAssistantReasoningLevel(settings: settings)
+        return options.contains(where: { $0.reasoningLevel == chat }) ? chat : Self.minimum(options).reasoningLevel
+    }
+}
+
+@MainActor
+struct VoiceChatTarget {
+    let model: Model
+    let provider: ProviderSetting
+
+    static func resolve(in settings: Settings, selectedID: String) -> VoiceChatTarget? {
+        func target(_ model: Model?) -> VoiceChatTarget? {
+            guard let model, model.type == .chat,
+                  let provider = ChatProviderConfiguration.provider(for: model, providers: settings.providers),
+                  ChatProviderConfiguration.issue(for: model, provider: provider) == nil else { return nil }
+            return VoiceChatTarget(model: model.resolvingTaskAbilities, provider: provider)
+        }
+        if !selectedID.isEmpty, let id = IOSOrchestrationLaunchPolicy.parseKotlinUuid(selectedID),
+           let selected = target(settings.findModelById(uuid: id)) { return selected }
+        return target(settings.getCurrentChatModel())
+    }
+
+    static func current(in settings: Settings, defaults: UserDefaults = .standard) -> VoiceChatTarget? {
+        resolve(in: settings, selectedID: defaults.string(forKey: TaskModelSlot.voiceModelKey) ?? "")
+    }
+}
+
 /// Suggestions have a single cancellable request for the visible composer.
 @MainActor
 final class ChatSuggestionRequestOwner {
@@ -172,7 +254,8 @@ extension ChatViewModel {
     }
 
     /// 用辅助模型跑一次单轮文本生成(OpenAIKmpProviderAdapter 内部按服务商类型分发 OpenAI/Claude)。
-    func runAuxModel(model: Model, prompt: String, conversationId: KotlinUuid?, maxTokens: KotlinInt? = nil, temperature: KotlinFloat? = nil) async -> String? {
+    func runAuxModel(model: Model, prompt: String, conversationId: KotlinUuid?, maxTokens: KotlinInt? = nil, temperature: KotlinFloat? = nil,
+                     reasoningLevel: ReasoningLevel = .off) async -> String? {
         let snapshot = sharedSettings.snapshot
         guard let provider = ChatProviderConfiguration.provider(
             for: model,
@@ -187,7 +270,7 @@ extension ChatViewModel {
                 model: model.customHeaders,
                 conversationId: conversationId?.toHexDashString()
             ),
-            assistantBodies: assistant.customBodies, maxTokens: maxTokens, temperature: temperature
+            assistantBodies: assistant.customBodies, maxTokens: maxTokens, temperature: temperature, reasoningLevel: reasoningLevel
         )
         do {
             let chunk = try await auxiliaryTextProvider.generateText(
@@ -433,6 +516,7 @@ extension ChatViewModel {
         }
         guard slot.emittedImmediateAckText == nil else { return }
         slot.emittedImmediateAckText = ackText
+        slot.personaStatus.clearPhraseOnly()
         let messageId = slot.emittedImmediateAckMessageId ?? KotlinUuid.companion.random()
         slot.emittedImmediateAckMessageId = messageId
         let ackMessage = UIMessage(
@@ -475,7 +559,7 @@ extension ChatViewModel {
         model: Model,
         assistantHeaders: [CustomHeader],
         assistantBodies: [CustomBody],
-        maxTokens: KotlinInt? = nil, temperature: KotlinFloat? = nil
+        maxTokens: KotlinInt? = nil, temperature: KotlinFloat? = nil, reasoningLevel: ReasoningLevel = .off
     ) -> TextGenerationParams {
         TextGenerationParams(
             model: model,
@@ -483,7 +567,7 @@ extension ChatViewModel {
             topP: nil,
             maxTokens: maxTokens,
             tools: [],
-            reasoningLevel: ReasoningLevel.off,
+            reasoningLevel: reasoningLevel,
             customHeaders: assistantHeaders,
             customBody: assistantBodies + model.customBodies
         )

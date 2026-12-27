@@ -308,10 +308,15 @@ private extension DesktopCloudClient {
                     return row.createdAtMs >= cutoff && (row.seq ?? 0) > initialLatest - 200
                 }
                 for (key, group) in Dictionary(grouping: items, by: \.conversationKey) {
-                    let additions = try group.compactMap { try $0.incoming(local: connection.deviceId) }
+                    var liveIDs = Set<UUID>()
+                    let additions = try group.compactMap { row -> DesktopMessage? in
+                        let incoming = try row.incoming(local: connection.deviceId)
+                        if let incoming, (row.seq ?? 0) > (initialLatest ?? cursor) { liveIDs.insert(incoming.id) }
+                        return incoming
+                    }
                     guard !additions.isEmpty else { continue }
                     try check()
-                    guard try await workspace.mergeChat(additions, key: key, check: check) else { return }
+                    guard try await workspace.mergeChat(additions, key: key, liveIDs: liveIDs, check: check) else { return }
                 }
                 try check()
                 cursor = page.nextSeq
@@ -376,7 +381,7 @@ extension DesktopWorkspace {
         return result + incoming[i...]
     }
 
-    func mergeChat(_ messages: [DesktopMessage], key: String, check: () throws -> Void) async throws -> Bool {
+    func mergeChat(_ messages: [DesktopMessage], key: String, liveIDs: Set<UUID> = [], check: () throws -> Void) async throws -> Bool {
         let owner: UUID
         if key == "primary" {
             if let main = syncPrimaryID { owner = main }
@@ -416,6 +421,14 @@ extension DesktopWorkspace {
               let index = conversations.firstIndex(where: { $0.id == owner }), conversations[index] == initial else { return false }
         let merged = Self.mergedChat(full.messages, additions: additions)
         guard merged.count != full.messages.count else { return true }
+        // Sorted historical inserts and an expanded cold prefix are not arrivals.
+        if owner == selectedID, !liveIDs.isEmpty {
+            let last = full.messages.last?.id
+            for message in merged.reversed() {
+                if message.id == last { break }
+                if liveIDs.contains(message.id) { announceInsertion(message, in: owner) }
+            }
+        }
         full.messages = merged
         full.updatedAt = max(full.updatedAt, additions.compactMap(\.effectiveCreatedAt).max() ?? full.updatedAt)
         if expand {

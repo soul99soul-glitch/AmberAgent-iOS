@@ -18,6 +18,48 @@ enum DesktopDialogueContract {
     ]
 }
 
+/// Self-reported labels are for display only. They never confer permissions.
+typealias DesktopExternalAgent = AmberControl.ExternalAgent
+
+extension AmberControl.ExternalAgent {
+    var requestsAnswer: Bool { (intent ?? .ask) == .ask && expect_reply != false }
+    var atLimit: Bool { (hop ?? 0) >= min(max_hops ?? 1, 2) }
+    var answer: Self {
+        Self(sender: "Amber", sender_id: "amber", sender_name: "Amber", intent: .ack,
+             expect_reply: false, reply_mode: "inline_only", trace_id: trace_id,
+             hop: (hop ?? 0) + 1, max_hops: min(max_hops ?? 1, 2))
+    }
+
+    @MainActor func validated(peer: String?) throws -> Self {
+        let name = (sender_name ?? sender ?? "外部 CLI").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...64).contains(name.count), name.rangeOfCharacter(from: .controlCharacters) == nil,
+              [sender_id, trace_id].compactMap({ $0 }).allSatisfy({ $0.wholeMatch(of: #/[a-zA-Z0-9_.:-]{1,128}/#) != nil }),
+              reply_mode == nil || reply_mode == "inline_only",
+              (0...65535).contains(hop ?? 0), (1...65535).contains(max_hops ?? 1) else {
+            throw DesktopDialogueError.invalidRequest
+        }
+        var value = self
+        value.sender = DesktopMacDialogueCoordinator.redact(name)
+        value.sender_name = value.sender
+        value.sender_id = (peer ?? "local") + ":" + Secrets.sha256(sender_id ?? "cli")
+        value.reply_mode = "inline_only"
+        return value
+    }
+}
+
+struct DesktopExternalLetter: Identifiable, Equatable {
+    let id: String
+    let sender: String
+    let senderID: String
+    let text: String
+    let reply: String?
+    let pending: Bool
+    let date: Date?
+    let isRead: Bool
+    var resolved = false
+    var archived = false
+}
+
 struct DesktopDialogueSubmitRequest: Codable, Equatable, Sendable {
     var requestId: String
     var text: String?
@@ -29,6 +71,7 @@ struct DesktopDialogueSubmitRequest: Codable, Equatable, Sendable {
     var observedSeq: Int64?
     var ledgerId: String?
     var attachments: [DesktopDialogueAttachmentInput]?
+    var external_agent: DesktopExternalAgent?
 }
 
 enum DesktopDialogueReceiptState: String, Codable, Equatable, Sendable {
@@ -119,6 +162,7 @@ struct DesktopDialogueEvent: Codable, Equatable, Sendable {
     var ledgerId: String?
     var outcomeUnknown: Bool
     var schemaVersion: Int
+    var external_agent: DesktopExternalAgent?
     var riskLevel: String?
     var targetDevice: String?
     var targetSummary: String?
@@ -243,6 +287,13 @@ struct DesktopDialogueInputRecord: Codable, Equatable, Sendable {
     var ledgerId: String?
     var fingerprint: String
     var disposition: DesktopDialogueReceiptState
+    var external: DesktopExternalAgent?
+    var receivedAt: Date?
+    var held: Bool?
+    var releasedFrom: String?
+    var inboxRead: Bool?
+    var inboxArchived: Bool?
+    var inboxResolved: Bool?
     var closedOnArrival: Bool
     var attachments: [DesktopDialogueAttachmentMeta]? = nil
 }
@@ -250,6 +301,7 @@ struct DesktopDialogueInputRecord: Codable, Equatable, Sendable {
 struct DesktopDialogueWorkItem: Codable, Equatable, Sendable {
     static let deviceToolOrigin = "cloud"
 
+    var isExternal: Bool { deviceId == "amber-cli" }
     var isDeviceToolTask: Bool { deviceId == Self.deviceToolOrigin }
 
     var workItemId: String
@@ -316,6 +368,7 @@ enum DesktopDialogueError: Error, Equatable, Sendable {
 @MainActor
 final class DesktopMacDialogueCoordinator {
     private struct PersistedState: Codable {
+        var lastReadExternalID: String?
         var nextSeq: Int64 = 1
         var inputs: [DesktopDialogueInputRecord] = []
         var workItems: [String: DesktopDialogueWorkItem] = [:]
@@ -327,6 +380,7 @@ final class DesktopMacDialogueCoordinator {
     var soulRevisionProvider: @MainActor () -> Int64
 
     /// Local execution hooks (wired by `DesktopWorkspace.attachMacDialogue`).
+    var onExternalChange: (@MainActor () -> Void)?
     var assistantPreview: (@MainActor (String) -> String?)?
     var onStartWorkItem: (@MainActor (DesktopDialogueWorkItem) -> Void)?
     var onFollowupAccepted: (@MainActor (String) -> Void)?
@@ -343,14 +397,17 @@ final class DesktopMacDialogueCoordinator {
     private var lateStopCauseIds: Set<String> = []
     // Interrupted runs are settled on restart. Keep their unconsumed payloads out of the durable event ledger.
     private var pendingAttachments: [String: (inputs: [DesktopDialogueAttachmentInput], byteSize: Int64)] = [:]
+    private let arrivalTime: () -> Date
     private var pendingProgress: [String: String] = [:]
     private var progressFlushes: [String: Task<Void, Never>] = [:]
 
     init(
         fileURL: URL? = nil,
         executorId: String = "mac-local",
+        arrivalTime: @escaping () -> Date = Date.init,
         soulRevisionProvider: @escaping @MainActor () -> Int64 = { 0 }
     ) {
+        self.arrivalTime = arrivalTime
         self.fileURL = fileURL
         self.executorId = executorId.isEmpty ? "mac-local" : executorId
         self.soulRevisionProvider = soulRevisionProvider
@@ -382,14 +439,23 @@ final class DesktopMacDialogueCoordinator {
     }
 
     private func handleControl(_ request: AmberControl.Request, legacyClient: Bool, supportsAttachments: Bool) -> AmberControl.Response {
+        if request.gatewayId != nil && request.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines) == "amber-cli" {
+            return .failure(400, "invalid_request")
+        }
         if let gatewayId = request.gatewayId { executorId = gatewayId }
         let deviceId = request.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         do {
             try ensureStorageAvailable()
+            if let id = request.workItemId, deviceId == "amber-cli",
+               let item = state.workItems[id], let index = inputIndexById[item.sourceInputId],
+               let sender = state.inputs[index].external?.sender_id,
+               !sender.hasPrefix((request.localPeerID ?? "local") + ":") {
+                throw DesktopDialogueError.taskNotFound
+            }
             switch request.action {
             case .dialogueMessage, .dialogueMessageWithAttachments:
                 guard !deviceId.isEmpty else { return .failure(400, DesktopDialogueError.invalidRequest.code) }
-                let body = try decodeSubmitRequest(request.rawBody)
+                let body = try decodeSubmitRequest(request.rawBody, cli: deviceId == "amber-cli")
                 guard supportsAttachments || body.attachments?.isEmpty != false else { return .failure(400, "attachments_not_supported") }
                 let result = try submit(
                     deviceId: deviceId,
@@ -403,6 +469,7 @@ final class DesktopMacDialogueCoordinator {
                     observedSeq: body.observedSeq,
                     ledgerId: body.ledgerId,
                     attachments: body.attachments,
+                    externalAgent: body.external_agent, peer: request.localPeerID,
                     attachmentFingerprint: request.attachmentFingerprint,
                     legacyClient: legacyClient
                 )
@@ -410,7 +477,7 @@ final class DesktopMacDialogueCoordinator {
 
             case .dialogueFollowup, .dialogueFollowupWithAttachments:
                 guard !deviceId.isEmpty else { return .failure(400, DesktopDialogueError.invalidRequest.code) }
-                let body = try decodeSubmitRequest(request.rawBody)
+                let body = try decodeSubmitRequest(request.rawBody, cli: deviceId == "amber-cli")
                 guard supportsAttachments || body.attachments?.isEmpty != false else { return .failure(400, "attachments_not_supported") }
                 let result = try submit(
                     deviceId: deviceId,
@@ -424,6 +491,7 @@ final class DesktopMacDialogueCoordinator {
                     observedSeq: body.observedSeq,
                     ledgerId: body.ledgerId,
                     attachments: body.attachments,
+                    externalAgent: body.external_agent, peer: request.localPeerID,
                     attachmentFingerprint: request.attachmentFingerprint,
                     legacyClient: legacyClient
                 )
@@ -461,8 +529,9 @@ final class DesktopMacDialogueCoordinator {
                 let limit = request.limit ?? DesktopDialogueContract.maxLimit
                 // Only the local CLI requests a scoped page. Phone timelines remain global and durable.
                 let scope = request.gatewayId == nil && request.deviceId == "amber-cli" ? request.workItemId : nil
+                if let scope, state.workItems[scope]?.isExternal != true { throw DesktopDialogueError.taskNotFound }
                 var eventsPage = try page(after: after, limit: limit, legacyClient: legacyClient,
-                                          supportsAttachments: supportsAttachments, workItemId: scope)
+                                          supportsAttachments: supportsAttachments, workItemId: scope, hideExternal: scope == nil)
                 if let scope, request.dialogueFeatures == "cli-preview", let text = assistantPreview?(scope) {
                     eventsPage.preview = Self.redact(text)
                 }
@@ -492,6 +561,8 @@ final class DesktopMacDialogueCoordinator {
         observedSeq: Int64? = nil,
         ledgerId: String? = nil,
         attachments: [DesktopDialogueAttachmentInput]? = nil,
+        externalAgent: DesktopExternalAgent? = nil, peer: String? = nil,
+        releasedFrom: String? = nil,
         attachmentFingerprint: String? = nil,
         legacyClient: Bool = false
     ) throws -> (status: Int, receipt: DesktopDialogueReceipt) {
@@ -526,13 +597,22 @@ final class DesktopMacDialogueCoordinator {
             }
         }
 
+        let cli = deviceId == "amber-cli" && kind != "stop"
+        guard !cli || !hasAttachments, cli || externalAgent == nil else { throw DesktopDialogueError.invalidRequest }
+        var external = cli ? try (externalAgent ?? DesktopExternalAgent()).validated(peer: peer) : nil
         let fingerprintText: String
         if hasAttachments {
             let encoder = GatewayJSON.encoder()
             let digest = try attachmentFingerprint ?? Secrets.sha256(String(decoding: encoder.encode(attachmentInputs), as: UTF8.self))
             fingerprintText = "\(text)\u{0000}att:\(digest)"
         } else {
-            fingerprintText = text
+            if let externalAgent {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                fingerprintText = text + "\u{0}external:" + (try encoder.encode(externalAgent)).base64EncodedString()
+            } else {
+                fingerprintText = text
+            }
         }
         let fp = Self.fingerprint(kind: kind, text: fingerprintText, target: workItemId, conversationId: conversationId, epoch: epoch)
         let dedupeKey = Self.dedupeKey(deviceId: deviceId, requestId: requestId)
@@ -543,6 +623,10 @@ final class DesktopMacDialogueCoordinator {
             let owner = conversationId ?? workItemId.flatMap { state.workItems[$0]?.conversationId }
             // Legacy fingerprints delimit fields with NUL. Verify the field boundary for text containing it.
             let containsDelimiter = text.utf8.contains(0) || existing.text.utf8.contains(0)
+            if cli, let previousSender = existing.external?.sender_id,
+               !previousSender.hasPrefix((peer ?? "local") + ":") {
+                throw DesktopDialogueError.requestIdConflict
+            }
             if existing.fingerprint != fp || existing.conversationId != owner ||
                 (containsDelimiter && existing.text != Self.redact(text)) {
                 throw DesktopDialogueError.requestIdConflict
@@ -560,6 +644,23 @@ final class DesktopMacDialogueCoordinator {
             guard let found = state.workItems[workItemId] else {
                 throw DesktopDialogueError.taskNotFound
             }
+            guard found.isExternal == (deviceId == "amber-cli") else { throw DesktopDialogueError.taskNotFound }
+            // A plain CLI follow-up inherits the original sender and cannot reset its hop budget.
+            if kind == "followup", var followup = external,
+               let source = inputIndexById[found.sourceInputId], let origin = state.inputs[source].external {
+                guard (externalAgent?.sender == nil && externalAgent?.sender_name == nil) || followup.sender == origin.sender,
+                      externalAgent?.sender_id == nil || followup.sender_id == origin.sender_id,
+                      externalAgent?.trace_id == nil || followup.trace_id == origin.trace_id else {
+                    throw DesktopDialogueError.invalidRequest
+                }
+                followup.sender = origin.sender
+                followup.sender_id = origin.sender_id
+                followup.sender_name = origin.sender
+                followup.trace_id = origin.trace_id
+                followup.hop = max(followup.hop ?? 0, origin.hop ?? 0)
+                followup.max_hops = min(followup.max_hops ?? origin.max_hops ?? 1, origin.max_hops ?? 1)
+                external = followup
+            }
             if let epoch, epoch < found.maxEpoch {
                 throw DesktopDialogueError.staleEpoch
             }
@@ -568,7 +669,31 @@ final class DesktopMacDialogueCoordinator {
 
         // 3. Lifecycle transition & arrival disposition
         let lifecycle = existingWorkItem?.lifecycle
-        let cancelledFollowup = (kind == "followup" && lifecycle?.isStoppingOrTerminal == true)
+        let now = arrivalTime()
+        var held = false
+        if let original = releasedFrom, let index = inputIndexById[original] {
+            external?.sender_id = state.inputs[index].external?.sender_id
+        } else if let sender = external?.sender_id, external?.requestsAnswer == true {
+            // An accepted follow-up can join its own active task, never start another task on this trace.
+            let trace = external?.trace_id
+            let repeated = trace != nil && state.inputs.contains {
+                $0.external?.trace_id == trace && (kind == "message" || ($0.createdWorkItemId ?? $0.workItemId) != workItemId)
+            }
+            let recent = state.inputs.filter {
+                $0.external?.requestsAnswer == true && $0.held != true && $0.releasedFrom == nil &&
+                    ($0.receivedAt ?? .distantPast) > now.addingTimeInterval(-600)
+            }
+            // A new display name or caller-supplied ID cannot buy another budget on the same launcher.
+            let origin = String(sender.prefix { $0 != ":" }) + ":"
+            let sameSender = recent.filter { $0.external?.sender_id?.hasPrefix(origin) == true }
+            let withinMinute = now.addingTimeInterval(-60)
+            held = repeated || external?.atLimit == true || sameSender.count >= 20 ||
+                sameSender.filter { ($0.receivedAt ?? .distantPast) > withinMinute }.count >= 5 ||
+                recent.filter { ($0.receivedAt ?? .distantPast) > withinMinute }.count >= 12
+        }
+        if external?.trace_id == nil { external?.trace_id = UUID().uuidString.lowercased() }
+        let recordOnly = held || external?.requestsAnswer == false
+        let cancelledFollowup = kind == "followup" && (lifecycle?.isStoppingOrTerminal == true || recordOnly)
         let terminalStop = (kind == "stop" && lifecycle?.isTerminal == true)
         let lateStop = (kind == "stop" && lifecycle == .completed)
         let closedOnArrival = cancelledFollowup || terminalStop
@@ -651,6 +776,10 @@ final class DesktopMacDialogueCoordinator {
             ledgerId: ledgerId,
             fingerprint: fp,
             disposition: disposition,
+            external: external,
+            receivedAt: cli ? now : nil,
+            held: held ? true : nil,
+            releasedFrom: releasedFrom,
             closedOnArrival: closedOnArrival,
             attachments: eventAttachments
         )
@@ -670,7 +799,7 @@ final class DesktopMacDialogueCoordinator {
             DesktopDialogueEvent(
                 id: inputId,
                 kind: userEventKind,
-                role: "user",
+                role: cli ? "external_agent" : "user",
                 text: safeText,
                 topicId: topicId,
                 workItemId: workItemId,
@@ -737,13 +866,19 @@ final class DesktopMacDialogueCoordinator {
             pendingAttachments[inputId] = (attachmentInputs, attachmentBytes)
         }
         if shouldDispatchStart, let item = createdWorkItem {
-            onStartWorkItem?(item)
+            if recordOnly {
+                settle(workItemId: item.workItemId, outcome: held ? "failed" : "completed",
+                    text: held ? "已留在外部收件箱，等待本人放行。" : "已收件，无需回复。")
+            } else {
+                onStartWorkItem?(item)
+            }
         } else if shouldDispatchFollowup, let workItemId {
             onFollowupAccepted?(workItemId)
         } else if shouldDispatchStop, let workItemId {
             onStopWorkItem?(workItemId)
         }
 
+        if cli { onExternalChange?() }
         return (status, receipt)
     }
 
@@ -759,7 +894,7 @@ final class DesktopMacDialogueCoordinator {
     }
 
     func page(after: Int64, limit: Int, legacyClient: Bool = false, supportsAttachments: Bool = true,
-              workItemId: String? = nil) throws -> DesktopDialoguePage {
+              workItemId: String? = nil, hideExternal: Bool = false) throws -> DesktopDialoguePage {
         guard after >= 0, (1...DesktopDialogueContract.maxLimit).contains(limit) else {
             throw DesktopDialogueError.invalidCursor
         }
@@ -769,6 +904,10 @@ final class DesktopMacDialogueCoordinator {
         let sourceID = workItemId.flatMap { state.workItems[$0]?.sourceInputId }
         for var event in state.events where event.seq > after {
             if let workItemId, event.workItemId != workItemId && event.id != sourceID { continue }
+            if hideExternal {
+                if let id = event.workItemId, state.workItems[id]?.isExternal == true { continue }
+                if let index = inputIndexById[event.id], state.inputs[index].deviceId == "amber-cli" { continue }
+            }
             if legacyClient {
                 guard DesktopDialogueContract.legacyVisibleKinds.contains(event.kind) else { continue }
                 if event.kind == "stop_requested" {
@@ -792,6 +931,101 @@ final class DesktopMacDialogueCoordinator {
             nextCursor: nextCursor,
             soulRevision: soulRevisionProvider()
         )
+    }
+
+    // The existing dialogue journal owns external mail. Never create a chat row to display it.
+    var externalConversationIDs: Set<UUID> {
+        Set(state.workItems.values.filter(\.isExternal).compactMap(\.localConversationID))
+    }
+
+    var externalLetters: [DesktopExternalLetter] { inboxLetters(archived: false) }
+
+    func inboxLetters(archived: Bool, includeAll: Bool = false) -> [DesktopExternalLetter] {
+        let marker = state.lastReadExternalID.flatMap { inputIndexById[$0] } ?? -1
+        let releases = Dictionary(uniqueKeysWithValues: state.inputs.compactMap { input -> (String, String)? in
+            guard let original = input.releasedFrom, let task = input.createdWorkItemId ?? input.workItemId else { return nil }
+            return (original, task)
+        })
+        var results: [String: String] = [:]
+        for event in state.events where event.kind == "task_result" {
+            if let id = event.workItemId { results[id] = event.text }
+        }
+        return state.inputs.enumerated().reversed().compactMap { index, input in
+            guard input.deviceId == "amber-cli", input.kind != "stop", input.releasedFrom == nil,
+                  includeAll || (input.inboxArchived == true) == archived else { return nil }
+            let id = releases[input.id] ?? input.createdWorkItemId
+            let pending = input.held == true && input.external?.requestsAnswer == true &&
+                releases[input.id] == nil && input.inboxResolved != true && input.inboxArchived != true &&
+                (input.kind != "followup" || input.workItemId.flatMap { state.workItems[$0] }?.lifecycle.isStoppingOrTerminal == false)
+            let sender = input.external?.sender ?? "外部 CLI"
+            return DesktopExternalLetter(id: input.id, sender: sender, senderID: input.external?.sender_id ?? "legacy", text: input.text,
+                reply: pending || input.external?.requestsAnswer == false ? nil : id.flatMap { results[$0] }, pending: pending,
+                date: input.receivedAt, isRead: index <= marker || input.inboxRead == true, resolved: input.inboxResolved == true,
+                archived: input.inboxArchived == true)
+        }
+    }
+
+    /// Resolving a letter never releases a held request or acknowledges an approval.
+    func updateInboxLetter(id: String, action: String) throws {
+        try ensureStorageAvailable()
+        guard let index = inputIndexById[id], state.inputs[index].deviceId == "amber-cli",
+              state.inputs[index].kind != "stop", state.inputs[index].releasedFrom == nil else {
+            throw DesktopDialogueError.invalidRequest
+        }
+        let old = state.inputs[index]
+        switch action {
+        case "mark_read": state.inputs[index].inboxRead = true
+        case "archive": state.inputs[index].inboxArchived = true
+        case "unarchive": state.inputs[index].inboxArchived = false
+        case "resolve": state.inputs[index].inboxResolved = true
+        default: throw DesktopDialogueError.invalidRequest
+        }
+        state.inputs[index].inboxRead = true
+        guard persist() else {
+            state.inputs[index] = old
+            throw DesktopDialogueError.storageUnavailable
+        }
+        onExternalChange?()
+    }
+
+    func markExternalRead() {
+        guard let id = externalLetters.first?.id, let index = inputIndexById[id],
+              index > (state.lastReadExternalID.flatMap { inputIndexById[$0] } ?? -1) else { return }
+        let previous = state.lastReadExternalID
+        state.lastReadExternalID = id
+        if !persist() { state.lastReadExternalID = previous }
+    }
+
+    func releaseExternalLetter(_ id: String) throws {
+        guard let idx = inputIndexById[id], state.inputs[idx].held == true, state.inputs[idx].external?.requestsAnswer == true,
+              state.inputs[idx].inboxResolved != true, state.inputs[idx].inboxArchived != true,
+              !state.inputs.contains(where: { $0.releasedFrom == id }) else { return }
+        let input = state.inputs[idx]
+        _ = try submit(deviceId: "amber-cli", requestId: UUID().uuidString, text: input.text,
+            kind: input.kind, workItemId: input.workItemId, conversationId: input.conversationId,
+            externalAgent: DesktopExternalAgent(sender: input.external?.sender), releasedFrom: id)
+    }
+
+    func externalHistory(for item: DesktopDialogueWorkItem) -> [DesktopMessage] {
+        guard let key = item.conversationId, let index = inputIndexById[item.sourceInputId] else { return [] }
+        let sender = state.inputs[index].external?.sender_id
+        let prior = state.inputs[..<index].filter {
+            $0.deviceId == "amber-cli" && $0.conversationId == key && $0.external?.sender_id == sender &&
+            $0.external?.requestsAnswer == true && $0.held != true && $0.createdWorkItemId != nil
+        }
+        return prior.suffix(6).flatMap { input -> [DesktopMessage] in
+            guard let id = input.createdWorkItemId, let result = terminalResult(workItemId: id),
+                  result.outcome == "completed" else { return [] }
+            return [DesktopMessage(role: .user, text: "[external_agent] " + input.text),
+                    DesktopMessage(role: .assistant, text: result.text)]
+        }
+    }
+
+    func externalInput(_ item: DesktopDialogueWorkItem) -> DesktopExternalAgent? {
+        guard item.isExternal, let index = inputIndexById[item.sourceInputId] else { return nil }
+        let input = state.inputs[index]
+        guard let external = input.external, external.reply_mode == "inline_only", external.requestsAnswer, !external.atLimit, input.held != true else { return nil }
+        return external
     }
 
     // MARK: - Executor Lifecycle Methods
@@ -1125,7 +1359,8 @@ final class DesktopMacDialogueCoordinator {
             )
         )
         persist()
-        onWorkItemSettled?(workItemId, nextLifecycle.rawValue, resolvedText, artifacts)
+        if item.isExternal { onExternalChange?() }
+        else { onWorkItemSettled?(workItemId, nextLifecycle.rawValue, resolvedText, artifacts) }
     }
 
     /// Called once on live app launch: marks any orphaned active/stopping work items from a previous process
@@ -1148,12 +1383,24 @@ final class DesktopMacDialogueCoordinator {
 
     // MARK: - Private Helpers
 
-    private func decodeSubmitRequest(_ rawBody: String?) throws -> DesktopDialogueSubmitRequest {
+    private func decodeSubmitRequest(_ rawBody: String?, cli: Bool = false) throws -> DesktopDialogueSubmitRequest {
         guard let rawBody, let data = rawBody.data(using: .utf8) else {
             throw DesktopDialogueError.invalidRequest
         }
         guard let decoded = try? JSONDecoder().decode(DesktopDialogueSubmitRequest.self, from: data) else {
             throw DesktopDialogueError.invalidRequest
+        }
+        // Keep plain amber ask/chat working. Structured callers may pass the envelope on stdin.
+        if cli, let text = decoded.text, let bytes = text.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+           object["external_agent"] != nil {
+            struct Envelope: Decodable { let external_agent: DesktopExternalAgent; let text: String }
+            guard decoded.external_agent == nil, let envelope = try? JSONDecoder().decode(Envelope.self, from: bytes)
+            else { throw DesktopDialogueError.invalidRequest }
+            var request = decoded
+            request.external_agent = envelope.external_agent
+            request.text = envelope.text
+            return request
         }
         return decoded
     }
@@ -1200,6 +1447,10 @@ final class DesktopMacDialogueCoordinator {
     private func appendEventRaw(_ event: DesktopDialogueEvent) {
         guard !eventIds.contains(event.id) else { return }
         var assigned = event
+        if assigned.kind == "task_result", let id = assigned.causedByInputId,
+           let index = inputIndexById[id], let external = state.inputs[index].external {
+            assigned.external_agent = external.answer
+        }
         assigned.seq = state.nextSeq
         state.nextSeq += 1
         state.events.append(assigned)
@@ -1228,7 +1479,7 @@ final class DesktopMacDialogueCoordinator {
     }
 
     func lastLocalConversationID(for remoteKey: String) -> UUID? {
-        for input in state.inputs.reversed() where (input.conversationId ?? input.topicId) == remoteKey {
+        for input in state.inputs.reversed() where input.deviceId != "amber-cli" && (input.conversationId ?? input.topicId) == remoteKey {
             if let id = input.createdWorkItemId, let localID = state.workItems[id]?.localConversationID { return localID }
         }
         return nil
@@ -1303,9 +1554,9 @@ final class DesktopMacDialogueCoordinator {
         "\(deviceId)\u{0}\(requestId)"
     }
 
-    static func redact(_ text: String) -> String {
+    nonisolated static func redact(_ text: String) -> String {
         var maskedCredential = false
         let redacted = IOSCredentialRedactor.redact(text) { _, _ in maskedCredential = true }
-        return DesktopHistoryRedaction.redact(maskedCredential ? redacted : text)
+        return DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(maskedCredential ? redacted : text))
     }
 }

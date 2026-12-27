@@ -745,3 +745,49 @@ final class ChatComposerVisionContextTests: ChatViewModelContextTestCase {
         return settings
     }
 }
+
+extension ChatComposerVisionContextTests {
+    func testLongTypedTextUsesLosslessLocalAndCloudFilePayload() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "typed.\(UUID())"))
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: IOSSharedSettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        let original = "  " + String(repeating: "一段原文\n", count: 5_200) + "末尾   "
+        XCTAssertNil(vm.composerPayload(original).file)
+        defaults.set(true, forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile)
+        XCTAssertNil(vm.composerPayload(String(repeating: "字", count: 1000)).file)
+        vm.inputText = original
+        let payload = vm.composerPayload(original)
+        XCTAssertEqual(payload.text, "")
+        let file = try XCTUnwrap(payload.file)
+        XCTAssertFalse(file.isTruncated)
+        XCTAssertEqual(file.bytesRead, original.utf8.count)
+        XCTAssertEqual(IOSSteerQueuedFile(file).asSelectedDocument, file)
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "fp", token: "fixture",
+            transport: { request, _ in
+                XCTAssertEqual(request.url?.path, "/v2/dialogue/events")
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["X-Amber-Dialogue-Features":"attachments-v1"])!)
+            })
+        let items = try await IOSDialogueAttachmentUploader.prepareAttachments(imageDataURLs: [], selectedFile: file, client: client)
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items.first?.filename, file.fileName)
+        XCTAssertEqual(items.first?.dataBase64, Data(original.utf8).base64EncodedString())
+        XCTAssertNil(MacGatewayCloudDialogueInputRequest(text: payload.text, conversationId: "c", attachments: items).validationError)
+        XCTAssertEqual(vm.inputText, original)
+        XCTAssertTrue(vm.sendMessage())
+        let sent = try XCTUnwrap(vm.messages.last).toText()
+        XCTAssertTrue(sent.contains("来源文件：长文本.txt"))
+        XCTAssertEqual(VoiceReading.Source.attachment(in: sent)?.preview, original)
+        XCTAssertEqual(vm.inputText, "")
+        vm.pendingSelectedFilePreview = SelectedDocumentReadResult(fileName: "existing.md", fileType: "md", totalBytes: 3,
+            bytesRead: 3, characterCount: 3, preview: "abc", isTruncated: false, note: nil)
+        XCTAssertTrue(vm.attachLongTextIfNeeded(original))
+        let combined = try XCTUnwrap(vm.pendingSelectedFilePreview)
+        XCTAssertEqual(IOSSteerQueuedFile(combined).asSelectedDocument, combined)
+        let both = try await IOSDialogueAttachmentUploader.prepareAttachments(imageDataURLs: [], selectedFile: combined, client: client)
+        XCTAssertEqual(both.map(\.filename), ["existing.md", "长文本.txt"])
+        XCTAssertEqual(both.last?.dataBase64, Data(original.utf8).base64EncodedString())
+        vm.removeComposerFile(at: 1)
+        XCTAssertEqual(vm.pendingSelectedFilePreview?.preview, "abc")
+    }
+}

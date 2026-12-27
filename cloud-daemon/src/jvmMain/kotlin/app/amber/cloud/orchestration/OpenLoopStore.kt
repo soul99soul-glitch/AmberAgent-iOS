@@ -739,6 +739,34 @@ class OpenLoopStore(
         watch to loop
     }
 
+    /** Only the creating device may resume a public story. Mute scrubs the question and query,
+     * so resumption must supply fresh text and never retrieves scrubbed content. */
+    internal fun editPublicStory(
+        id: String, owner: String, revision: Long, resume: Boolean, question: String?, query: String?, now: Long,
+    ): OpenLoopRecord? = transaction {
+        val old = getLoopLocked(id) ?: return@transaction null
+        val story = old.details.story ?: return@transaction null
+        if (old.ownerId != owner || old.version != revision || old.expiresAtMs <= now ||
+            old.kind != OpenLoopRecord.KIND_LATENT || old.sourceKind != OpenLoopRecord.SOURCE_PUBLIC ||
+            old.authRef != null || old.conversationId != PRIMARY_CONVERSATION_ID.toString()) return@transaction null
+        if (resume) {
+            if (old.status != OpenLoopRecord.STATUS_MUTED || question.isNullOrBlank() || query.isNullOrBlank() ||
+                countActiveOrObservingLocked() >= MAX_ACTIVE_OR_OBSERVING_LOOPS) return@transaction null
+        } else if (old.status !in ACTIVE_OR_OBSERVING_STATUSES) return@transaction null
+        val observe = story.mode == "observe"
+        val updated = old.copy(
+            version = old.version + 1,
+            updatedAtMs = now,
+            status = if (!resume) old.status else if (observe) OpenLoopRecord.STATUS_OBSERVING else OpenLoopRecord.STATUS_ACTIVE,
+            nextCheckAtMs = if (!resume) old.nextCheckAtMs else if (observe) null else now + NEWS_FIRST_CHECK_DELAY_MS,
+            attempts = if (resume) 0 else old.attempts,
+            details = old.details.copy(questionSummary = question ?: old.details.questionSummary, searchQuery = query ?: old.details.searchQuery),
+        )
+        updateLoopLocked(updated)
+        discardEvidenceForLoopLocked(id)
+        updated
+    }
+
     fun getLoop(id: String): OpenLoopRecord? = synchronized(lock) { getLoopLocked(id) }
 
     fun getMailWatch(id: String): MailWatchRecord? = synchronized(lock) { getMailWatchLocked(id) }

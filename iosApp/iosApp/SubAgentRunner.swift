@@ -191,7 +191,7 @@ enum IOSSubAgentToolPolicy {
         PersonalTodoToolCatalog.addToolName,
         PersonalTodoToolCatalog.completeToolName,
         PersonalTodoToolCatalog.listToolName,
-        LeaveNoteToolCatalog.toolName,
+        LeaveNoteToolCatalog.toolName, CloudStorylineTool.name,
     ]
 
     /// WebMount names exposed only to an explicitly selected browser-capable

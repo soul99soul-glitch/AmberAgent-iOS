@@ -1239,7 +1239,7 @@ struct IOSCrossDeviceCardView: View {
                         Divider().overlay(AmberTheme.borderSoft)
                     }
                     HStack(alignment: .top, spacing: 10) {
-                        orchestrationStepIcon(for: step.status)
+                        Self.orchestrationStepIcon(for: step.status)
                             .frame(width: 18, height: 18)
                             .padding(.top, 1)
                         VStack(alignment: .leading, spacing: 3) {
@@ -1341,7 +1341,7 @@ struct IOSCrossDeviceCardView: View {
     }
 
     @ViewBuilder
-    private func orchestrationStepIcon(for status: String) -> some View {
+    static func orchestrationStepIcon(for status: String) -> some View {
         switch status {
         case "running":
             ProgressView()

@@ -175,6 +175,10 @@ struct IOSSkillFileStore {
     }
 
     func readSkillMarkdown(dirName: String) throws -> String {
+        if dirName == AmberManual.name {
+            guard let index = AmberManual.index else { throw IOSSkillFileStoreError.skillMissing(dirName) }
+            return index
+        }
         let directory = try resolveSkillDirectory(name: dirName)
         let fileURL = directory.appendingPathComponent("SKILL.md")
         guard !fileURL.isPackageSymlink else { throw IOSSkillFileStoreError.invalidSkillPackagePath("SKILL.md") }
@@ -922,6 +926,9 @@ struct IOSSkillFileStore {
     }
 
     private func resolveSkillDirectory(name: String) throws -> URL {
+        guard Self.normalizedSkillName(name) != AmberManual.name else {
+            throw IOSSkillFileStoreError.builtinSkillProtected(name)
+        }
         guard !name.isEmpty,
               name != ".",
               name != "..",
@@ -941,6 +948,11 @@ struct IOSSkillFileStore {
             throw IOSSkillFileStoreError.invalidSkillName
         }
         return directory
+    }
+
+    /// Keep the read-only catalog separate from the writable package list used by seed and import.
+    func catalogNames() -> [String] {
+        [AmberManual.name] + listSkillDirNames().filter { Self.normalizedSkillName($0) != AmberManual.name }
     }
 
     /// Lists the directory names of every skill that has a SKILL.md on disk.

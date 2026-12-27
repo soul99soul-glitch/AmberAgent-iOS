@@ -9,12 +9,65 @@ enum DesktopWorkspaceSurface: Equatable, Sendable {
     case chat
     case personalTasks
     case notesWall
+    case externalInbox
     case taskBoard
     case pluginView(pluginID: String, viewID: String)
 }
 
+/// A short-lived ticket is issued at insertion, never by scrolling a row into view.
+/// Keep consumed parts across lazy view recreation, including the last streaming -> final update.
+@MainActor final class DesktopBubbleArrivals {
+    enum Slot: Hashable {
+        case local(UUID, UUID)
+        case cloud(DesktopMessageOriginRef)
+    }
+    enum Part: Hashable {
+        case row, status
+        case text(Int, Int)
+        case media(Int)
+    }
+    final class Ticket {
+        let localSend: Bool
+        var updated: ContinuousClock.Instant
+        private var shown = Set<Part>()
+
+        init(localSend: Bool, now: ContinuousClock.Instant) {
+            self.localSend = localSend
+            updated = now
+        }
+
+        func pending(_ part: Part, now: ContinuousClock.Instant = .now) -> Bool {
+            now < updated + .milliseconds(1500) && shown.count < 512 && !shown.contains(part)
+        }
+
+        func claim(_ part: Part) -> Bool {
+            pending(part) && shown.insert(part).inserted
+        }
+    }
+
+    private var tickets: [Slot: Ticket] = [:]
+
+    func insert(_ slot: Slot, localSend: Bool = false) {
+        guard tickets[slot] == nil else { return }
+        if tickets.count >= 128, let oldest = tickets.min(by: { $0.value.updated < $1.value.updated }) {
+            tickets.removeValue(forKey: oldest.key)
+        }
+        tickets[slot] = Ticket(localSend: localSend, now: .now)
+    }
+
+    subscript(slot: Slot) -> Ticket? { tickets[slot] }
+    func clear() { tickets.removeAll() }
+}
+
 @MainActor @Observable
 final class DesktopWorkspace {
+    let bubbleArrivals = DesktopBubbleArrivals()
+
+    func announceInsertion(_ message: DesktopMessage, in owner: UUID, localSend: Bool = false) {
+        guard owner == selectedID, !message.isHiddenFromTimeline else { return }
+        bubbleArrivals.insert(.local(owner, message.rowIdentity), localSend: localSend)
+    }
+
     var conversations: [DesktopConversation] = [] {
         didSet {
             transcriptRevision &+= 1
@@ -55,6 +108,7 @@ final class DesktopWorkspace {
     var selectedID: UUID? {
         didSet {
             guard oldValue != selectedID else { return }
+            bubbleArrivals.clear()
             for active in activeTasks.values where active.conversationID == oldValue {
                 active.replyTools?.discard()
             }
@@ -195,6 +249,19 @@ final class DesktopWorkspace {
     var gatewayReporter: DesktopGatewayReporter?
     var gatewayControl: DesktopGatewayControl?
     var macDialogue: DesktopMacDialogueCoordinator?
+    var externalConversationIDs = Set<UUID>()
+    var externalLetters: [DesktopExternalLetter] = []
+    var externalUnreadCount: Int { externalLetters.count { !$0.isRead } }
+
+    func openExternalInbox() {
+        activeSurface = .externalInbox
+        refreshExternalInbox()
+    }
+
+    func refreshExternalInbox() {
+        if activeSurface == .externalInbox { macDialogue?.markExternalRead() }
+        externalLetters = macDialogue?.externalLetters ?? []
+    }
     var boardWriter: DesktopBoardWriter?
     /// Outbound pairing to a cloud amberd; a different slot from the local `gateway` server above.
     var cloudSelf: DesktopCloudSelfStore?
@@ -280,10 +347,15 @@ final class DesktopWorkspace {
         activeSurface = .pluginView(pluginID: pluginID, viewID: viewID)
     }
 
+    private var taskInboxAgentRecords: [DesktopAgentTask] {
+        let external = externalConversationIDs
+        return external.isEmpty ? agentTasks.records : agentTasks.records.filter { !external.contains($0.conversationID) }
+    }
+
     func taskInboxProjection() -> DesktopTaskInboxProjection {
         DesktopTaskInboxBuilder.build(
             todoState: personalTodos.state,
-            agentTasks: agentTasks.records,
+            agentTasks: taskInboxAgentRecords,
             collaborations: collaborations.runs,
             mainConversationId: resolvedMainConversationID,
             specialistBots: specialistBots.bots
@@ -291,7 +363,7 @@ final class DesktopWorkspace {
     }
 
     var personalTasksBadgeCount: Int {
-        DesktopTaskInboxBuilder.badgeCount(todoState: personalTodos.state, agentTasks: agentTasks.records,
+        DesktopTaskInboxBuilder.badgeCount(todoState: personalTodos.state, agentTasks: taskInboxAgentRecords,
             collaborations: collaborations.runs)
     }
 
@@ -311,7 +383,7 @@ final class DesktopWorkspace {
     }
 
     /// Executes resident `todo_*` tools for the given conversation.
-    func executeTodoTool(name: String, argumentsJSON: String, conversationID: UUID) -> String {
+    func executeTodoTool(name: String, argumentsJSON: String, conversationID: UUID, userText: String? = nil) -> String {
         let args = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any]) ?? [:]
         let sourceLabel = DesktopTaskInboxBuilder.resolveReadableSource(
             conversationId: conversationID,
@@ -323,7 +395,8 @@ final class DesktopWorkspace {
             arguments: args,
             store: personalTodos,
             conversationID: conversationID,
-            sourceLabel: sourceLabel
+            sourceLabel: sourceLabel,
+            userText: userText
         )
     }
 
@@ -410,7 +483,7 @@ final class DesktopWorkspace {
     func reconcilePluginState() {
         recipes.store.registeredTools = plugins.activeRecipeRegisteredTools()
         switch activeSurface {
-        case .chat, .personalTasks, .notesWall:
+        case .chat, .personalTasks, .notesWall, .externalInbox:
             break
         case .taskBoard:
             if !plugins.isCoreEnabled(.taskBoard) { activeSurface = .chat }
@@ -444,6 +517,7 @@ final class DesktopWorkspace {
     @ObservationIgnored var fileReadFailures: Set<UUID> = []
 
     struct ActiveGeneration {
+        var startedAt = Date()
         var replyTools: DesktopReplyTools?
         let token: UUID
         let conversationID: UUID
@@ -640,7 +714,8 @@ final class DesktopWorkspace {
             agentSoul: self.agentSoul,
             mainConversationIDProvider: { [weak self] in self?.resolvedMainConversationID },
             ensureConversationForBot: { [weak self] bot in _ = self?.ensureSpecialistBotConversation(bot) },
-            dispatcher: dispatcher
+            dispatcher: dispatcher,
+            files: self.files
         )
         dispatcher.workspace = self
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
@@ -881,7 +956,7 @@ final class DesktopWorkspace {
             if isStorageReadOnlyLegacyFallback { errorMessage = Self.readOnlyMessage }
             refreshSidebar()
             let botIDs = specialistBotConversationIDs
-            selectedID = summaries.first(where: { !botIDs.contains($0.id) })?.id ?? summaries.first?.id
+            selectedID = visibleFallbackConversationID
             if let selectedID {
                 if botIDs.contains(selectedID) {
                     specialistBots.setActiveViewedConversation(selectedID)
@@ -1098,7 +1173,7 @@ final class DesktopWorkspace {
     func waitUntilSearchComplete() async { await searchTask?.value }
 
     func refreshSidebar() {
-        let botIDs = specialistBotConversationIDs
+        let botIDs = specialistBotConversationIDs.union(externalConversationIDs).union(archivedConversationIDs)
         let regularSummaries = summaries.filter { !botIDs.contains($0.id) }
         let query = normalizedSearch
         if query.isEmpty { sidebarResults = regularSummaries.map(\.presentation); return }
@@ -1474,8 +1549,10 @@ final class DesktopWorkspace {
         guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         let configuration: DesktopProviderConfiguration?
         var userText: String?
-        if let auxiliary { configuration = settings.configuration(for: auxiliary) }
-        else {
+        if let auxiliary {
+            configuration = settings.configuration(for: auxiliary)
+            if auxiliary == .voice { userText = chatText }
+        } else {
             let owner = conversationID ?? selectedID
             // A branch or a queued request owns its attachments independently of the live draft.
             let media = submission ?? (owner == selectedID ? pendingAttachments.map(DesktopMessageAttachment.init) : [])
@@ -1483,11 +1560,15 @@ final class DesktopWorkspace {
             let hasImages = media.contains { $0.kind == .image }
                 || (!media.contains { $0.kind == .video || $0.kind == .audio }
                     && conversations.first(where: { $0.id == owner })?.messages.contains(where: { !$0.images.isEmpty }) == true)
-            configuration = try DesktopAuxiliaryRouting.chatConfiguration(
-                settings: settings,
-                hasImages: hasImages,
-                pendingMedia: media
-            )
+            if let modelID = specialistBots.find(conversationID: owner)?.modelID {
+                guard let selected = settings.configuration(forModelID: modelID) else {
+                    throw DesktopRuntimeError.message("专职 Bot 的模型不可用。")
+                }
+                configuration = selected
+            } else {
+                configuration = try DesktopAuxiliaryRouting.chatConfiguration(
+                    settings: settings, hasImages: hasImages, pendingMedia: media)
+            }
         }
         guard let config = configuration else { throw DesktopRuntimeError.message("请先在设置中添加并选择服务商。") }
         return try validatedRequest(config, chatText: userText)
@@ -1814,7 +1895,7 @@ final class DesktopWorkspace {
                     layer4BModules.append(skillsCatalog)
                 }
             }
-            if toolsEnabled && interactiveToolsAllowed && !specialistBots.bots.isEmpty {
+            if toolsEnabled && interactiveToolsAllowed && !specialistBots.list().isEmpty {
                 layer4BModules.append(DesktopBotCollaborationCoordinator.mainSessionGuidance)
             }
             let hasNativeUiTool = genUIPolicy.semanticGeneration

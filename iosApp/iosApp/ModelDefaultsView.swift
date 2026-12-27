@@ -20,6 +20,7 @@ struct ModelDefaultsView: View {
     @Bindable var settingsStore: SettingsStore
     let sharedSettings: IOSSharedSettingsStore
     let providerRegistry: ProviderRegistryStore?
+    @AppStorage(TaskModelSlot.voiceModelKey) private var voiceModelID = ""
     @Environment(\.dismiss) private var dismiss
 
     init(
@@ -116,9 +117,30 @@ struct ModelDefaultsView: View {
                         }
                     }
                 }
+                ModelDefaultsDivider()
+                voiceModelRow
             }
 
             ModelDefaultsNote(modelListNote)
+        }
+    }
+
+    private var voiceModelRow: some View {
+        let options = modelOptions(type: .chat, keeping: IOSOrchestrationLaunchPolicy.parseKotlinUuid(voiceModelID))
+        let target = VoiceChatTarget.resolve(in: sharedSettings.snapshot, selectedID: voiceModelID)
+        let selected = options.first { $0.id == voiceModelID && $0.id == target?.model.id.description() }
+        let follow = IOSAppLocalization.string("跟随聊天模型", defaultValue: "跟随聊天模型")
+        return ModelDefaultMenuRow(
+            systemImage: "waveform", iconColor: AmberTheme.accent,
+            title: IOSAppLocalization.string("语音对话模型", defaultValue: "语音对话模型"),
+            subtitle: "", value: selected?.title ?? follow,
+            slot: .voice, levels: target.map { TaskModelSlot.options($0.model, $0.provider) } ?? []
+        ) {
+            ForEach(options) { option in
+                Button(option.menuTitle) { voiceModelID = option.id }
+            }
+            Divider()
+            Button(follow) { voiceModelID = "" }
         }
     }
 
@@ -190,6 +212,7 @@ struct ModelDefaultsView: View {
                     title: "视觉识别模型",
                     subtitle: "当前模型不支持图片时使用",
                     currentId: sharedSettings.snapshot.ocrModelId,
+                    slot: .vision,
                     set: { sharedSettings.setOcrModelId($0) }
                 )
                 ModelDefaultsDivider()
@@ -214,6 +237,7 @@ struct ModelDefaultsView: View {
                     title: "压缩模型",
                     subtitle: "压缩对话历史",
                     currentId: sharedSettings.snapshot.compressModelId,
+                    slot: .compression,
                     set: { sharedSettings.setCompressModelId($0) }
                 )
                 ModelDefaultsDivider()
@@ -237,6 +261,7 @@ struct ModelDefaultsView: View {
         title: String,
         subtitle: String,
         currentId: KotlinUuid,
+        slot: TaskModelSlot? = nil,
         type: ModelType = .chat,
         clearTitle: String = "清除（回退当前聊天模型）",
         set: @escaping (String) -> Void
@@ -257,7 +282,8 @@ struct ModelDefaultsView: View {
                 iconColor: AmberTheme.accent,
                 title: title,
                 subtitle: subtitle,
-                value: auxModelName(currentId)
+                value: auxModelName(currentId),
+                slot: slot, levels: slot == nil ? [] : Self.levels(for: currentId, in: sharedSettings.snapshot)
             ) {
                 ForEach(options) { option in
                     Button(option.menuTitle) { set(option.id) }
@@ -266,6 +292,15 @@ struct ModelDefaultsView: View {
                 Button(clearTitle, role: .destructive) { set("") }
             }
         }
+    }
+
+    static func levels(for id: KotlinUuid, in snapshot: Settings) -> [ComposerReasoningOption] {
+        for case let model? in [snapshot.findModelById(uuid: id), snapshot.getCurrentChatModel()] {
+            if let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers), provider.enabled {
+                return TaskModelSlot.options(model, provider)
+            }
+        }
+        return []
     }
 
     private func auxModelName(_ id: KotlinUuid) -> String {
@@ -282,22 +317,67 @@ private struct ModelDefaultMenuRow<MenuContent: View>: View {
     let title: String
     let subtitle: String
     let value: String
-    var showsChevron = true
+    var slot: TaskModelSlot? = nil
+    var levels: [ComposerReasoningOption] = []
     @ViewBuilder let menuContent: MenuContent
 
     var body: some View {
-        Menu {
-            menuContent
-        } label: {
-            ModelDefaultRowContent(
-                systemImage: systemImage,
-                iconColor: iconColor,
-                title: title,
-                subtitle: subtitle,
-                value: value,
-                showsChevron: showsChevron
-            )
+        HStack(spacing: 0) {
+            Menu {
+                menuContent
+            } label: {
+                ModelDefaultRowContent(
+                    systemImage: systemImage, iconColor: iconColor, title: title,
+                    subtitle: levels.isEmpty ? subtitle : value,
+                    value: levels.isEmpty ? value : nil,
+                    compact: !levels.isEmpty
+                )
+            }
+            if let slot, !levels.isEmpty {
+                TaskReasoningMenu(slot: slot, levels: levels)
+                    .padding(.trailing, 14)
+            }
         }
+    }
+}
+
+private struct TaskReasoningMenu: View {
+    let slot: TaskModelSlot
+    let levels: [ComposerReasoningOption]
+    @AppStorage private var saved: String
+
+    init(slot: TaskModelSlot, levels: [ComposerReasoningOption]) {
+        self.slot = slot
+        self.levels = levels
+        _saved = AppStorage(wrappedValue: slot.initial, slot.key)
+    }
+
+    var body: some View {
+        let choice = slot.choice(saved, options: levels)
+        let follow = IOSAppLocalization.string("跟随聊天", defaultValue: "跟随聊天")
+        let name = ComposerReasoningOption(rawValue: choice)?.title ?? follow
+        let label = IOSAppLocalization.formatted("思考：%@", defaultValue: "思考：%@", arguments: [name])
+        Menu {
+            Picker(label, selection: Binding(get: { choice }, set: { saved = $0 })) {
+                Text(follow).tag(TaskModelSlot.follow)
+                ForEach(levels) { level in
+                    Text(level.title).tag(level.rawValue)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(label).lineLimit(1).minimumScaleFactor(0.75)
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(AmberTheme.accent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(AmberTheme.accent.opacity(0.10), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("model.reasoning." + slot.rawValue)
     }
 }
 
@@ -332,6 +412,7 @@ private struct ModelDefaultRowContent: View {
     let value: String?
     var valueStyle: Color = AmberTheme.muted
     var showsChevron = true
+    var compact = false
 
     var body: some View {
         HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
@@ -347,12 +428,15 @@ private struct ModelDefaultRowContent: View {
                     .foregroundStyle(AmberTheme.foreground)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(AmberTheme.muted)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(compact ? 1 : nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if dynamicTypeSize.isAccessibilitySize, let value {
                     Text(value)
                         .font(.subheadline)

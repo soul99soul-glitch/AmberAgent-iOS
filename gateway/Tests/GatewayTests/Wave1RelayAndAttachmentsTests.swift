@@ -109,6 +109,36 @@ final class Wave1RelayAndAttachmentsTests {
         }
     }
 
+    @Test func pairedApprovalHeadersReachBothMacDecisionRoutes() async throws {
+        try startDaemon()
+        let paired = try await pairDevice(platform: "ios", name: "iPhone")
+        let amber = UnixSocketServer(path: paths.amberSocket.path, queue: DispatchQueue(label: "test.proof")) { data in
+            let request = try? GatewayJSON.decoder().decode(AmberControl.Request.self, from: data)
+            guard request?.deviceId == paired.deviceId, let proof = request?.approvalProof, proof.platform == .ios else { return nil }
+            var reply = AmberControl.Response(status: 200, rawJSON: #"{"resolved":true,"status":"approved"}"#)
+            if !proof.nativeApp || !proof.foreground || !proof.biometric {
+                reply = .failure(403, "请验证", requiresLocalApproval: true)
+                reply.code = "biometric_required"
+            }
+            return try? GatewayJSON.encoder().encode(reply)
+        }
+        try amber.start()
+        defer { amber.stop() }
+        let client = PinnedClient(fingerprint: paired.fingerprint)
+        for path in ["/v1/amber/decision", "/v2/approvals/test/resolve"] {
+            let url = try #require(URL(string: "https://127.0.0.1:\(port)\(path)"))
+            let body: [String: Any] = ["decision": "approve", "sessionKey": "amber:test", "toolCallId": "a",
+                "allow": true, "biometricVerified": true, "trustedForeground": true]
+            let (status, error) = try await client.call("POST", url, token: paired.token, body: body)
+            #expect(status == 403)
+            #expect(error["code"] as? String == "biometric_required")
+            let (ok, _) = try await client.call("POST", url, token: paired.token, headers: [
+                "X-Amber-Surface": "app", "X-Amber-Trusted-Foreground": "true", "X-Amber-Biometric-Verified": "true"
+            ], body: body)
+            #expect(ok == 200)
+        }
+    }
+
     @Test func httpsApprovalsPassThroughAndPreserveStorageError() async throws {
         try startDaemon()
         let paired = try await pairDevice(platform: "ios", name: "iPhone")

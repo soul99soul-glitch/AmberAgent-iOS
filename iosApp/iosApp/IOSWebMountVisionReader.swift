@@ -162,13 +162,15 @@ struct IOSWebMountVisionReader {
 
         let (model, provider) = try resolveVisionModel(settings: settings)
         let assistant = settings.getCurrentAssistant()
+        let resolved = model.resolvingTaskAbilities
+        let level = TaskModelSlot.vision.level(settings: settings, model: resolved, provider: provider)
         let params = TextGenerationParams(
-            model: model,
+            model: resolved,
             temperature: nil,
             topP: nil,
-            maxTokens: KotlinInt(value: Int32(Self.maxOutputTokens)),
+            maxTokens: level == .off ? KotlinInt(value: Int32(Self.maxOutputTokens)) : nil,
             tools: [],
-            reasoningLevel: .off,
+            reasoningLevel: level,
             customHeaders: ChatProviderConfiguration.requestHeaders(
                 for: provider,
                 assistant: assistant.customHeaders,

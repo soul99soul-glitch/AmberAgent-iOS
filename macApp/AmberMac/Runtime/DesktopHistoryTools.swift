@@ -155,6 +155,8 @@ enum DesktopHistoryRedaction {
     /// Well-known token shapes. Deliberately narrow: a false positive only costs readability, but a miss hands a
     /// live credential to the model and then to the provider.
     private static let patterns: [String] = [
+        // A transcript may stop mid-key. Preserve surrounding text only after a closing delimiter.
+        #"(?is)-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 _-]*PRIVATE KEY-----|\z)"#,
         // Anthropic / OpenAI-style keys, including sk-ant-api03-…
         #"\bsk-[A-Za-z0-9_\-]{16,}"#,
         // Bearer tokens in a header dump.

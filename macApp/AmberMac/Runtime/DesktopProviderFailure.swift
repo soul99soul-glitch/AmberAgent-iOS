@@ -3,11 +3,13 @@ import Foundation
 enum DesktopProviderFailure: Equatable, Sendable {
     case moderation
     case rateLimited
+    case invalidImageURL
 
     var message: String {
         switch self {
         case .moderation: "服务商拦下了这轮内容。可以换个说法，或缩小任务范围再试。"
         case .rateLimited: "服务商当前请求较多或额度已用完，请稍后再试。"
+        case .invalidImageURL: "服务商无法读取对话中的图片地址。请重新附上图片，或在新对话中重试。"
         }
     }
 
@@ -27,7 +29,13 @@ enum DesktopProviderFailure: Equatable, Sendable {
 
     static func classify(_ raw: String, status: Int? = nil) -> Self? {
         let lower = raw.lowercased()
-        if let status = status ?? transportStatus(in: raw) {
+        let status = status ?? transportStatus(in: raw)
+        if (status == nil || status == 400) && (raw == Self.invalidImageURL.message || lower.contains("invalid_image_url")
+            || lower.contains("invalid image url")
+            || (lower.contains("invalid 'input[") && lower.contains(".image_url'"))) {
+            return .invalidImageURL
+        }
+        if let status {
             switch status {
             case 422: return .moderation
             case 429: return .rateLimited

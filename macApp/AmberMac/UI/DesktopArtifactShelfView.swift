@@ -43,7 +43,8 @@ struct DesktopArtifactShelfView: View {
             HStack(spacing: 6) {
                 Image(systemName: pin.kind == .code ? "chevron.left.forwardslash.chevron.right" : "text.bubble")
                     .foregroundStyle(DesktopTheme.accent)
-                Text(pin.kind == .code ? (pin.codeLanguage ?? "代码") : "消息")
+                Text(pin.displayName ?? (pin.kind == .code ? (pin.codeLanguage ?? "代码") : "消息"))
+                    .lineLimit(1)
                     .font(.system(size: 12, weight: .medium))
                 Spacer()
                 Text(pin.createdAt, format: .dateTime.month().day().hour().minute())

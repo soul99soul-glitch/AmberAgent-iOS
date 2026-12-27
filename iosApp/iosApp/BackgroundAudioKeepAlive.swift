@@ -165,11 +165,22 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
 
     var isActive: Bool { wantsPlayback && player?.isPlaying == true }
     var isStartingOrActive: Bool { isStarting || isActive }
-    var hasPlaybackIntent: Bool { wantsPlayback }
+    var hasPlaybackIntent: Bool { generationRequested }
 
-    private var wantsPlayback = false
+    // Generation and the single ring turn can finish in either order.
+    private var generationRequested = false
+    private var ringRequested = false
+    private var wantsPlayback: Bool { generationRequested || ringRequested }
+
+    func setRingWaiting(_ waiting: Bool) {
+        guard ringRequested != waiting else { return }
+        ringRequested = waiting
+        if waiting { ensurePlayback() }
+        else if !generationRequested { stopPlayback() }
+    }
     private var interrupted = false
-    private var mediaOwners: Set<String> = []
+    // True if this player takes over our live session and can hand it back.
+    private var mediaOwners: [String: Bool] = [:]
     private var ownsSession = false
     private var ownedSessionEpoch = 0
     private var lastAppliedExclusive: Bool?
@@ -215,9 +226,12 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
     }
 
     func start() {
+        generationRequested = true
+        ensurePlayback()
+    }
+
+    private func ensurePlayback() {
         installObserversIfNeeded()
-        if !wantsPlayback { recoveryAttempts = 0 }
-        wantsPlayback = true
         guard mayPlay, !isActive, !isStarting, retryTask == nil else {
             if isActive { startHealthCheckIfNeeded() }
             return
@@ -227,7 +241,11 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
     }
 
     func stop() {
-        wantsPlayback = false
+        generationRequested = false
+        if !ringRequested { stopPlayback() }
+    }
+
+    private func stopPlayback() {
         invalidateInFlightAttempt()
         retryTask?.cancel()
         retryTask = nil
@@ -241,25 +259,50 @@ final class BackgroundAudioKeepAlive: BackgroundAudioKeepAliveControlling {
 
     /// A key belongs to one utterance/media owner. A late callback can only
     /// release its own key; it cannot resume over a newer utterance.
-    func suspend(for owner: String) {
-        guard mediaOwners.insert(owner).inserted else { return }
+    func suspend(for owner: String, keepingSession: Bool = false) {
+        guard mediaOwners[owner] == nil else { return }
+        mediaOwners[owner] = keepingSession
         invalidateInFlightAttempt()
         retryTask?.cancel()
         retryTask = nil
         stopHealthCheck()
-        destroyPlayer()
-        deactivateOwnedSession()
+        if keepingSession {
+            // Reserve the session before changing category. Fence even a recovery
+            // whose activation is still queued, then let its stale engine stop.
+            ownsSession = false
+            blockingAudioWorkRunner({ Self.recordMediaSessionActivation() }, {})
+            // Keep the silent engine through buffering. endWait releases it on
+            // first progress unless another generation still needs it.
+        } else {
+            destroyPlayer()
+            deactivateOwnedSession()
+        }
         IOSBackgroundLifecycleLog.record("audioKeepAliveMediaSuspended", detail: playbackDetail)
     }
 
-    func resume(for owner: String) {
-        guard mediaOwners.remove(owner) != nil, mediaOwners.isEmpty, wantsPlayback else { return }
+    /// Returns true when the departing player should leave its session active.
+    @discardableResult
+    func resume(for owner: String, returningSession: Bool = false) -> Bool {
+        guard let sharedSession = mediaOwners.removeValue(forKey: owner), mayPlay else { return false }
         startHealthCheckIfNeeded()
+        if sharedSession && returningSession {
+            ownsSession = true
+            ownedSessionEpoch = sessionActivationEpoch.value
+            recoveryAttempts = 0
+            if !isActive {
+                recoverPlayback()
+            } else if lastAppliedExclusive != shouldBeExclusive {
+                reapplySessionCategory(exclusive: shouldBeExclusive)
+            }
+            return true
+        }
         scheduleRecovery(resetAttempts: true)
+        return false
     }
 
     private var mayPlay: Bool { wantsPlayback && !interrupted && mediaOwners.isEmpty }
-    private var shouldBeExclusive: Bool { UIApplication.shared.applicationState == .background }
+    var isBackground: () -> Bool = { UIApplication.shared.applicationState == .background }
+    private var shouldBeExclusive: Bool { !ringRequested && isBackground() }
 
     /// Bumps the generation token and clears `isStarting` synchronously so a
     /// call made right after (e.g. `start()` right after `stop()`) is free to

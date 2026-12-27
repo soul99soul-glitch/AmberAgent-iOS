@@ -2,10 +2,12 @@ import Foundation
 
 enum DesktopBotCollaborationConstants {
     static let botCreateToolName = "bot_create"
+    static let botSetAvatarToolName = "bot_set_avatar"
     static let botListToolName = "bot_list"
     static let botSendMessageToolName = "bot_send_message"
     static let allToolNames: Set<String> = [
         botCreateToolName,
+        botSetAvatarToolName,
         botListToolName,
         botSendMessageToolName
     ]
@@ -42,14 +44,13 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
     ) async -> DesktopBotDispatchResult
 }
 
-/// Coordinates the 3 resident approval-free bot collaboration tools (`bot_create`, `bot_list`,
-/// `bot_send_message`) with strict main-only creation, self-send prevention, `max_hops = 2`,
-/// and subagent exclusion.
+/// Main-only Bot management, cross-bot delivery and subagent exclusion.
 @MainActor final class DesktopBotCollaborationCoordinator {
     private let specialistBotStore: DesktopSpecialistBotStore
     private let agentSoul: DesktopAgentSoulStore
     private let mainConversationIDProvider: @MainActor () -> UUID?
     private let ensureConversationForBot: (@MainActor (DesktopSpecialistBot) -> Void)?
+    private let files: DesktopWorkspaceFiles?
     private let dispatcher: any DesktopBotMessageDispatcher
 
     init(
@@ -57,18 +58,21 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
         agentSoul: DesktopAgentSoulStore,
         mainConversationIDProvider: @escaping @MainActor () -> UUID?,
         ensureConversationForBot: (@MainActor (DesktopSpecialistBot) -> Void)? = nil,
-        dispatcher: any DesktopBotMessageDispatcher
+        dispatcher: any DesktopBotMessageDispatcher,
+        files: DesktopWorkspaceFiles? = nil
     ) {
         self.specialistBotStore = specialistBotStore
         self.agentSoul = agentSoul
         self.mainConversationIDProvider = mainConversationIDProvider
         self.ensureConversationForBot = ensureConversationForBot
         self.dispatcher = dispatcher
+        self.files = files
     }
 
     static let mainSessionGuidance = """
     专职 Bot 协作说明：
     - 你是主化身。当用户希望创建一个长期负责某一垂直方向的专职小 Bot（如管钱助手、日程助手、英语陪练），或希望多个独立助手并行协作时，可直接调用 `bot_create` 并为其撰写清晰、可执行的 `instructions`（职责、边界与口吻）。
+    - 创建时可用 avatar_path 指定当前工作区图片。用 bot_set_avatar 为已有专职 Bot 更换头像，传空字符串恢复默认。
     - 可随时调用 `bot_list` 查看现有专职 Bot 的运行状态与未读数，并调用 `bot_send_message` 异步派发任务或跨 Bot 协作（最大传递跳数 max_hops=\(DesktopBotCollaborationConstants.maxRelayHops)）。
     """
 
@@ -99,6 +103,8 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
                 senderConversationID: senderConversationID,
                 currentHop: currentHop
             )
+        case DesktopBotCollaborationConstants.botSetAvatarToolName:
+            return await setAvatar(arguments: arguments, sender: senderConversationID)
         case DesktopBotCollaborationConstants.botListToolName:
             return executeBotList()
         case DesktopBotCollaborationConstants.botSendMessageToolName:
@@ -113,6 +119,34 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
                 "error": "unsupported_tool",
                 "message": "不支持的 Bot 协作工具：\(name)"
             ])
+        }
+    }
+
+    private func avatarChange(_ path: Any?, sender: UUID) async throws -> DesktopBotAvatarChange {
+        guard let path = path as? String else { throw DesktopRuntimeError.message("请指定 avatar_path，空字符串可恢复默认头像。") }
+        if path.isEmpty { return .clear }
+        guard let files else { throw DesktopRuntimeError.message("当前会话工作区不可用。") }
+        let image = try await files.readBotAvatar(conversationID: sender, path: path)
+        try Task.checkCancellation()
+        return .replace(image)
+    }
+
+    private func setAvatar(arguments: [String: Any], sender: UUID) async -> String {
+        guard specialistBotStore.find(conversationID: sender) == nil else {
+            return Self.encodeJSON(["ok": false, "error": "main_session_only", "message": "请在主对话中更换专职 Bot 头像。"])
+        }
+        let target = Self.stringArg(arguments, keys: ["target", "bot_id"])
+        guard let bot = specialistBotStore.find(idOrName: target) else {
+            return Self.encodeJSON(["ok": false, "error": "bot_not_found", "message": "未找到目标专职 Bot。"])
+        }
+        do {
+            let avatar = try await avatarChange(arguments["avatar_path"], sender: sender)
+            guard let updated = try specialistBotStore.update(id: bot.id, avatar: avatar) else {
+                return Self.encodeJSON(["ok": false, "error": "bot_not_found"])
+            }
+            return Self.encodeJSON(["ok": true, "id": updated.id, "has_custom_avatar": updated.avatarAsset != nil])
+        } catch {
+            return Self.encodeJSON(["ok": false, "error": "avatar_failed", "message": error.localizedDescription])
         }
     }
 
@@ -147,11 +181,18 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
 
         let created: DesktopSpecialistBot
         do {
+            let avatar: DesktopBotAvatarChange
+            if let path = arguments["avatar_path"] {
+                avatar = try await avatarChange(path, sender: senderConversationID)
+            } else {
+                avatar = .unchanged
+            }
             created = try specialistBotStore.create(
                 name: name,
                 rolePrompt: rolePrompt,
                 avatarEmoji: avatarEmoji.isEmpty ? DesktopSpecialistBotStore.defaultAvatarEmoji : avatarEmoji,
-                tagline: tagline
+                tagline: tagline,
+                avatar: avatar
             )
         } catch let error as DesktopSpecialistBotError {
             let code: String
@@ -202,6 +243,7 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
                 "id": created.id,
                 "name": created.name,
                 "avatar_emoji": created.avatarEmoji,
+                "has_custom_avatar": created.avatarAsset != nil,
                 "tagline": created.tagline,
                 "conversation_id": created.conversationID.uuidString.lowercased(),
                 "created_at_ms": created.createdAtMs
@@ -222,8 +264,8 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
         let bots = specialistBotStore.list()
         let mainEntry: [String: Any] = [
             "id": "main",
-            "name": mainName,
-            "tagline": agentSoul.tagline,
+            "name": DesktopMacDialogueCoordinator.redact(mainName),
+            "tagline": DesktopMacDialogueCoordinator.redact(agentSoul.tagline),
             "avatar_emoji": "✨",
             "is_main": true,
             "is_running": mainConvID.map { dispatcher.isRunning(conversationID: $0) } ?? false,
@@ -233,14 +275,15 @@ struct DesktopBotDispatchResult: Equatable, Sendable {
         ]
         let botEntries: [[String: Any]] = bots.map { bot in
             [
-                "id": bot.id,
-                "name": bot.name,
-                "tagline": bot.tagline,
-                "avatar_emoji": bot.avatarEmoji,
+                "id": DesktopMacDialogueCoordinator.redact(bot.id),
+                "name": DesktopMacDialogueCoordinator.redact(bot.name),
+                "tagline": DesktopMacDialogueCoordinator.redact(bot.tagline),
+                "avatar_emoji": DesktopMacDialogueCoordinator.redact(bot.avatarEmoji),
+                "has_custom_avatar": bot.avatarAsset != nil,
                 "is_main": false,
                 "is_running": dispatcher.isRunning(conversationID: bot.conversationID),
                 "unread_count": bot.unreadCount,
-                "last_preview": bot.lastMessagePreview,
+                "last_preview": DesktopMacDialogueCoordinator.redact(bot.lastMessagePreview),
                 "conversation_id": bot.conversationID.uuidString.lowercased()
             ]
         }

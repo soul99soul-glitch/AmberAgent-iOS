@@ -61,7 +61,15 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         )
         var continuations: [CrossDeviceReply] = []
         gateway.continueDeviceReply = { continuations.append($0) }
-        if receiptFirst { gateway.recentCallReceipts = [receipt] }
+        let completed = CrossDeviceEventEnvelope(
+            eventSeq: 1, eventId: "device_call_completed:call-36", type: "device_call.completed",
+            occurredAtMs: 101, conversationId: owner,
+            payloadData: Data(#"{"callId":"call-36","status":"completed","result":{"detailText":"检查完成"}}"#.utf8)
+        )
+        if receiptFirst {
+            if failed { gateway.recentCallReceipts = [receipt] }
+            else { await gateway.handleCrossDeviceStreamEvent(completed) }
+        }
         let response = try await gateway.invokeRemoteDeviceCall(
             deviceId: "mac", tool: "mac_run_task", conversationId: owner
         ).get()
@@ -83,18 +91,20 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         }
         let settled = await gateway.writeBackCrossDeviceCall(receipt, now: 101)
         XCTAssertTrue(settled)
+        if !failed { await gateway.handleCrossDeviceStreamEvent(completed) }
         XCTAssertTrue(CrossDevicePendingCall.load(from: defaults, deviceId: "ios").isEmpty)
         let late = await model.appendOrUpdateCrossDeviceCard(placeholder, targetConversationIdHex: owner)
         XCTAssertTrue(late)
         let replayed = await gateway.writeBackCrossDeviceCall(receipt, now: 102)
         XCTAssertTrue(replayed)
-        XCTAssertEqual(continuations.map(\.key), ["device-call:call-36"])
-        XCTAssertEqual(continuations.first?.conversationId, owner.lowercased())
-        XCTAssertEqual(continuations.first?.succeeded, !failed)
-        XCTAssertEqual(continuations.first?.summary, expected)
         if failed {
+            XCTAssertEqual(continuations.map(\.key), ["device-call:call-36"])
+            XCTAssertEqual(continuations.first?.conversationId, owner.lowercased())
+            XCTAssertEqual(continuations.first?.succeeded, false)
+            XCTAssertEqual(continuations.first?.summary, expected)
             XCTAssertTrue(model.messages.isEmpty)
         } else {
+            XCTAssertTrue(continuations.isEmpty, "Mac 正文已写回，不能再次触发本机复述")
             XCTAssertEqual(model.messages.map(\.id), [question.id, firstID])
             XCTAssertEqual(model.messages.last?.toText(), expected)
         }

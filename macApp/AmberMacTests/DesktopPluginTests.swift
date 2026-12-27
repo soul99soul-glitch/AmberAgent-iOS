@@ -85,6 +85,55 @@ final class DesktopPluginTests: XCTestCase {
         )
     }
 
+    func testExtensionConfigReadsBackPluginAndCollaborationSettingsWithoutCredentialValues() async throws {
+        let store = makeStore()
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        let workspace = DesktopWorkspace(
+            settings: DesktopSettings(defaults: defaults, credentials: credentials),
+            storage: DesktopMemoryConversationStorage([]), provider: NoopPluginTestProvider(),
+            initialConversations: [], agentTasks: tasks, plugins: store
+        )
+        let id = "feishu_calendar"
+        try store.saveSettings(pluginID: id, values: [
+            "app_secret": "test-private-slot", "bot_webhook_url": "https://example.invalid/test-hook-url"
+        ])
+        let result = try await workspace.manageAppConfig(domain: "extensions", action: "get", arguments: ["id": id])
+        let fields = try XCTUnwrap(result["values"] as? [String: Any])
+        let secret = try XCTUnwrap(fields["settings.app_secret"] as? [String: Any])
+        XCTAssertEqual(secret["configured"] as? Bool, true)
+        XCTAssertEqual(secret["writable"] as? Bool, false)
+        XCTAssertEqual(secret["credentialRef"] as? String, store.secretKeyUUID(pluginID: id, key: "app_secret").uuidString)
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
+        XCTAssertFalse(json.contains("test-private-slot"))
+        XCTAssertFalse(json.contains("test-hook-url"))
+
+        let hour = "settings.workday_start_hour"
+        let rejected = try await workspace.manageAppConfig(domain: "extensions", action: "set", arguments: [
+            "id": id, "values": [hour: 8, "settings.app_secret": "replacement"] as [String: Any]
+        ])
+        XCTAssertEqual(rejected["ok"] as? Bool, false)
+        XCTAssertEqual(store.settingValue(pluginID: id, key: "workday_start_hour"), "9")
+        XCTAssertEqual(store.settingValue(pluginID: id, key: "app_secret"), "test-private-slot")
+        let updated = try await workspace.manageAppConfig(domain: "extensions", action: "upsert", arguments: [
+            "id": id, "key": hour, "value": 8
+        ])
+        XCTAssertEqual(updated["ok"] as? Bool, true)
+        XCTAssertEqual((updated["before"] as? [String: Any])?[hour] as? Int, 9)
+        XCTAssertEqual((updated["after"] as? [String: Any])?[hour] as? Int, 8)
+        XCTAssertEqual(makeStore().settingValue(pluginID: id, key: "workday_start_hour"), "8")
+
+        let collaboration = try await workspace.manageAppConfig(domain: "extensions", action: "set", arguments: [
+            "id": "collaborations", "values": ["enabled": false, "subagentsEnabled": true]
+        ])
+        XCTAssertEqual(collaboration["ok"] as? Bool, true)
+        XCTAssertFalse(store.isCoreEnabled(.collaborations))
+        XCTAssertTrue(tasks.subagentsEnabled)
+        let unknown = try await workspace.manageAppConfig(domain: "extensions", action: "get", arguments: [
+            "id": "collaborations", "key": "quickJudgeModel"
+        ])
+        XCTAssertEqual(unknown["status"] as? String, "unsupported")
+    }
+
     func testBuiltInFeishuCalendarPluginSeedsEventsAndBuildsProjections() async throws {
         let now = fixedDate()
         let store = DesktopPluginStore(

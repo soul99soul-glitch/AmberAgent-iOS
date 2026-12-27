@@ -2,6 +2,22 @@ import Foundation
 import CryptoKit
 @preconcurrency import Shared
 
+extension DesktopTextProvider {
+    /// External replies never acquire a DesktopRunContext, tool registry or outbound callbacks.
+    func startInlineReply(to sender: DesktopExternalAgent, configuration: DesktopProviderConfiguration,
+                          apiKey: String, messages: [DesktopMessage]) throws -> DesktopGeneration {
+        guard sender.reply_mode == "inline_only", sender.requestsAnswer, !sender.atLimit else {
+            throw DesktopDialogueError.invalidRequest
+        }
+        return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: UUID())
+    }
+}
+
+private extension DesktopRunContext {
+    var isRoundtripTurn: Bool { roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
+    var canAskUser: Bool { !isSpecialistBot && !isDeviceToolTask && !isRoundtripTurn }
+}
+
 // Adapter only: the existing iOS engine owns every model/tool round.
 @MainActor final class DesktopAgentProvider: DesktopTextProvider {
     private let text: DesktopKMPProvider
@@ -17,6 +33,7 @@ import CryptoKit
     private var recipeExecutors: [UUID: DesktopAgentExecutor] = [:]
     /// Set by the live app once the scheduler exists; conversations then get the `schedule_*` tools.
     weak var scheduler: DesktopScheduler?
+    weak var controlWorkspace: DesktopWorkspace?
 
     init(text: DesktopKMPProvider, tasks: DesktopAgentTasks, files: DesktopWorkspaceFiles,
         knowledge: DesktopKnowledgeStore, mcp: DesktopMCPManager, collaborations: DesktopCollaborations,
@@ -151,7 +168,6 @@ import CryptoKit
         let exposure = IosToolExposureBridge(tools: tools)
         if context.executeVoiceCall != nil { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
         if context.toolsEnabled {
-            let isRoundtripTurn = context.roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             var residentTools = ["agent_soul_get", DesktopMessageReactionTool.toolName,
                                  DesktopCurrentTime.toolName, CurrentLocationTool.name,
                                  DesktopPersonalTodoTools.addToolName,
@@ -168,17 +184,20 @@ import CryptoKit
                                  DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
                                  CrossDeviceToolNames.deviceSendFile,
                                  CrossDeviceToolNames.delegateTo]
-            if !isRoundtripTurn {
+            if !context.isRoundtripTurn {
                 residentTools.append(DesktopCrossDevicePhase2ToolNames.sendToDevice)
             }
+            if context.storylineTool != nil { residentTools.append(DesktopStorylineTool.name) }
             if context.executeHealthTool != nil {
                 residentTools.append(DesktopCloudHealthTools.summaryToolName)
                 residentTools.append(DesktopCloudHealthTools.detailToolName)
             }
+            if context.canAskUser { residentTools.append("ask_user") }
+            residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage"].contains($0) }
             if !context.isSpecialistBot {
-                residentTools.append("ask_user")
                 residentTools.append("agent_soul_update")
                 residentTools.append(DesktopBotCollaborationConstants.botCreateToolName)
+                residentTools.append(DesktopBotCollaborationConstants.botSetAvatarToolName)
             }
             if context.isDeviceToolTask {
                 residentTools.append("terminal_exec")
@@ -213,7 +232,10 @@ import CryptoKit
             do {
                 try Task.checkCancellation()
                 let id = try await tasks.begin(conversationID: context.conversationID,
-                    title: context.taskTitle ?? "工具任务", cancel: { generation.cancel() })
+                    title: context.taskTitle ?? "工具任务",
+                    responseID: responseID,
+                    route: context.deviceCallId.map(DesktopTaskRoute.call) ?? context.roundtripId.map(DesktopTaskRoute.roundtrip),
+                    independentPolicy: context.approvalPolicy.map { $0.followsMacProfile != true } ?? false, cancel: { generation.cancel() })
                 runID = id
                 let latestUserMessage = messages.last(where: { $0.role == .user })
                 let turnArbiter = GenUiTurnArbiter(
@@ -298,6 +320,10 @@ import CryptoKit
             pluginDeclarations: (plugins?.activeToolDeclarations ?? []) + (blocks?.declarations ?? []),
             disabledCorePlugins: plugins?.disabledCorePlugins ?? []
         ).filter { declaration in
+            if ["app_config", "data_manage"].contains(declaration.name) {
+                return controlWorkspace != nil && context.toolsEnabled && !context.isSpecialistBot &&
+                    !context.isDeviceToolTask && !context.isRoundtripTurn && context.approvalPolicy == nil
+            }
             if DesktopToolRegistry.isBlockTool(declaration.name) { return plugins?.isCoreEnabled(.recipes) == true }
             if declaration.name == GenUINativeSurface.renderNativeToolName {
                 return context.toolsEnabled && context.genUIPolicy.semanticGeneration
@@ -307,7 +333,8 @@ import CryptoKit
             }
             if DesktopBotCollaborationConstants.allToolNames.contains(declaration.name) {
                 return context.executeBotTool != nil
-                    && (!context.isSpecialistBot || declaration.name != DesktopBotCollaborationConstants.botCreateToolName)
+                    && (!context.isSpecialistBot || (declaration.name != DesktopBotCollaborationConstants.botCreateToolName
+                        && declaration.name != DesktopBotCollaborationConstants.botSetAvatarToolName))
             }
             if DesktopPersonalTodoTools.allToolNames.contains(declaration.name) {
                 return context.executeTodoTool != nil
@@ -323,8 +350,13 @@ import CryptoKit
             if DesktopCloudHealthTools.allToolNames.contains(declaration.name) {
                 return context.executeHealthTool != nil
             }
-            return !context.isSpecialistBot || (declaration.name != "agent_soul_update" && declaration.name != "ask_user")
+            if declaration.name == "ask_user" {
+                // Remote task approvals have no channel for answering an interactive question.
+                return context.canAskUser
+            }
+            return !context.isSpecialistBot || declaration.name != "agent_soul_update"
         }
+        if context.storylineTool != nil { declarations.append(DesktopStorylineTool.declaration) }
         if context.canUseReplyTools { declarations += DesktopReplyTools.declarations }
         // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
         declarations = DesktopToolRegistry.filteredDeclarationsForRoundtrip(declarations, roundtripId: context.roundtripId)
@@ -352,7 +384,7 @@ import CryptoKit
             executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
             executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
             executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
-            executeHealthTool: context.executeHealthTool,
+            executeHealthTool: context.executeHealthTool, storylineTool: context.storylineTool,
             resolveEgressTarget: context.resolveEgressTarget,
             currentPairedDeviceIDs: context.currentPairedDeviceIDs,
             roundtripId: context.roundtripId,
@@ -360,7 +392,12 @@ import CryptoKit
             assistantResponseID: responseID,
             genUIPolicy: context.genUIPolicy,
             genUiTurnArbiter: genUiTurnArbiter)
-        if context.approvalPolicy == nil { executor.scheduler = scheduler }
+        if context.approvalPolicy == nil {
+            executor.scheduler = scheduler
+            if !context.isSpecialistBot && !context.isDeviceToolTask && !context.isRoundtripTurn {
+                executor.controlWorkspace = controlWorkspace
+            }
+        }
         return executor
     }
 
@@ -745,6 +782,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
     let executeVoiceCall: (@MainActor @Sendable (String) async -> String)?
     let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+    let storylineTool: DesktopStorylineTool?
     let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
     let taintState: DesktopTurnTaintState
     @MainActor private var pendingImports: [String: DesktopPluginStore.PreparedImport] = [:]
@@ -759,9 +797,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let genUiLock = NSLock()
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
+    weak var controlWorkspace: DesktopWorkspace?
 
     private static let approvalFreeResidentTools: Set<String> = [
-        "agent_soul_update", VoiceMessageTool.name, "quote_reply",
+        "agent_soul_update", VoiceMessageTool.name, "quote_reply", "media_playback",
         DesktopMessageReactionTool.toolName,
         DesktopCurrentTime.toolName, CurrentLocationTool.name,
         DesktopPersonalTodoTools.addToolName,
@@ -773,9 +812,11 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         VoiceCallTool.name,
         CrossDeviceToolNames.deviceList,
         CrossDeviceToolNames.deviceCall,
+        DesktopStorylineTool.name,
         DesktopCloudHealthTools.summaryToolName,
         DesktopCloudHealthTools.detailToolName,
         DesktopBotCollaborationConstants.botCreateToolName,
+        DesktopBotCollaborationConstants.botSetAvatarToolName,
         DesktopBotCollaborationConstants.botListToolName,
         DesktopBotCollaborationConstants.botSendMessageToolName
     ]
@@ -794,6 +835,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         executeVoiceCall: (@MainActor @Sendable (String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
+        storylineTool: DesktopStorylineTool? = nil,
         taintState: DesktopTurnTaintState? = nil,
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
@@ -812,11 +854,9 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         self.executeNoteTool = executeNoteTool
         self.executeVoiceCall = executeVoiceCall
         self.executeRelayTool = executeRelayTool
+        self.storylineTool = storylineTool
         self.executeHealthTool = executeHealthTool
-        let initialTaintSources = (roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? ["cross_device_roundtrip"]
-            : []
-        self.taintState = taintState ?? DesktopTurnTaintState(initialSources: initialTaintSources)
+        self.taintState = taintState ?? DesktopTurnTaintState(initialSources: [])
         self.resolveEgressTarget = resolveEgressTarget
         self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.roundtripId = roundtripId
@@ -970,20 +1010,23 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             } catch { return .durabilityFailure("无法保存待回答的问题。") }
         }
         let isTurnTainted = taintState.isTainted || IOSTaintEgressGate.inheritedTaint
-        let autoApproveHighRiskEnabled = await MainActor.run { tasks.autoApproveHighRisk }
-        let enforceTaint = !autoApproveHighRiskEnabled || policy?.autoApproveHighRisk == false
+        let effective = await tasks.effectivePolicy(for: owner, policy: policy)
+        let interactive = policy == nil || policy?.followsMacProfile == true
+        let globalHighRisk = await tasks.autoApproveHighRisk
+        let enforceTaint = !effective.autoApproveHighRisk || (!interactive && !globalHighRisk)
         let taintForcedApproval = isTurnTainted && enforceTaint && DesktopTaintGuard.isProtectedSink(
             toolName: tool.toolName,
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
-        let singleApproval = DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
+        let controlConfirmation = DesktopToolRegistry.requiresControlConfirmation(tool.toolName, arguments: tool.input)
+        let singleApproval = controlConfirmation || DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         // Each child goes through this same gate. Shell scripts also need their own approval.
         let wrapper = await MainActor.run { isIsolatedWrapper(tool.toolName) }
         let approval = taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
             && !wrapper && !Self.approvalFreeResidentTools.contains(tool.toolName))
-        let isFullAutonomousInteractive = policy == nil && autoApproveHighRiskEnabled && !taintForcedApproval
+        let isFullAutonomousInteractive = interactive && effective.autoApproveHighRisk && !taintForcedApproval
         var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
         var allowCrossDeviceUnattended = false
         if approval && (singleApproval || egressApproval) && isFullAutonomousInteractive {
@@ -1002,12 +1045,15 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             )
         }
         let autoApproved: Bool
-        if taintForcedApproval {
+        // A decision already recorded for this call takes precedence over a later profile change.
+        let hasDecision = await tasks.decision(runID: runID, toolID: tool.toolCallId) != nil
+        if hasDecision { allowCrossDeviceUnattended = false }
+        if controlConfirmation || taintForcedApproval || hasDecision {
             autoApproved = false
         } else if allowCrossDeviceUnattended {
             autoApproved = true
         } else if approval && !singleApproval && !egressApproval {
-            autoApproved = await MainActor.run { tasks.autoApproves(tool.toolName, policy: policy) }
+            autoApproved = await MainActor.run { tasks.autoApproves(tool.toolName, policy: effective) }
         } else {
             autoApproved = false
         }
@@ -1117,6 +1163,11 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                 output = try await executeBlock(name, arguments: tool.input)
             case "tool_search": output = await MainActor.run { exposure.executeToolSearch(argumentsJson: tool.input) }
             case "tools_list": output = await MainActor.run { exposure.executeToolsList() }
+            case "app_config", "data_manage":
+                guard let controlWorkspace, !isSpecialistBot, approvalPolicy == nil else {
+                    return .denied("此操作仅限本机主助手。")
+                }
+                output = try await controlWorkspace.runControlTool(tool.toolName, input: tool.input, owner: owner)
             case "workspace_file_list":
                 let listing = try await files.listing(conversationID: owner)
                 let paths = listing.files.map { ["path": $0.id, "bytes": $0.byteCount] as [String: Any] }
@@ -1229,8 +1280,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                         ownedArguments["sourceMessageIds"] = nil
                     }
                 }
-                output = try await knowledge.executeTool(name: tool.toolName, argumentsJSON: Self.json(ownedArguments),
-                                                         owner: owner, isSpecialistBot: isSpecialistBot)
+                let result = try await knowledge.executeTool(name: tool.toolName, argumentsJSON: Self.json(ownedArguments),
+                                                             owner: owner, isSpecialistBot: isSpecialistBot,
+                                                             controlConfirmed: controlConfirmation && hasDecision)
+                output = tool.toolName == "memory_tool" ? DesktopControlOutput.sanitize(result) : result
                 if tool.toolName == "use_skill", let name = args["name"] as? String {
                     let allowed = await MainActor.run { knowledge.allSkills.first(where: { $0.name == name && $0.enabled })?.allowedTools ?? [] }
                     scopeLock.withLock { skillScope.apply(allowed) }
@@ -1245,6 +1298,9 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     taintState.recordToolCompletionIfUntrusted(toolName: name, arguments: tool.input)
                     return .filledParts([UIMessagePart.Text(text: output, metadata: nil), UIMessagePart.Image(url: image, metadata: nil)])
                 }
+            case DesktopStorylineTool.name:
+                guard let storylineTool else { return .failed("当前对话无法管理云端跟进。") }
+                output = try await storylineTool.execute(tool.input)
             case DesktopCloudHealthTools.summaryToolName, DesktopCloudHealthTools.detailToolName:
                 guard let executeHealthTool else {
                     return .failed("当前未配对云端，无法读取 iPhone 同步的健康数据。")
@@ -1253,6 +1309,11 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             case VoiceMessageTool.name:
                 guard let replyTools, let text = args["text"] as? String else { return .failed("缺少语音内容。") }
                 return await replyTools.send(text)
+            case "media_playback":
+                guard let replyTools, args["action"] as? String == "play", args["media_type"] as? String == "voice",
+                      args["url"] == nil else { return .failed("仅支持重播本对话中的语音条。") }
+                guard await replyTools.replayVoice() else { return .failed("当前无法播放或没有可用的语音条。") }
+                output = #"{"ok":true,"status":"requested"}"#
             case "quote_reply":
                 guard let replyTools, let key = args["message_id"] as? String, await replyTools.quote(key) else {
                     return .failed("未找到该短号或本轮已引用另一条消息。")
@@ -1267,6 +1328,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     await applyLocalReaction(targetConv, targetID, emoji)
                 }
             case DesktopBotCollaborationConstants.botCreateToolName,
+                 DesktopBotCollaborationConstants.botSetAvatarToolName,
                  DesktopBotCollaborationConstants.botListToolName,
                  DesktopBotCollaborationConstants.botSendMessageToolName:
                 guard let executeBotTool else {
@@ -1484,4 +1546,55 @@ extension DesktopToolRegistry {
 
 func chatInputDigest(for text: String) -> String {
     SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+enum DesktopControlOutput {
+    static func sanitize(_ raw: String) -> String {
+        func clean(_ value: Any) -> Any {
+            if let fields = value as? [String: Any] {
+                var safe = [String: Any]()
+                for (key, item) in fields {
+                    let normalized = key.lowercased().filter(\.isLetter)
+                    if ["apikey", "token", "accesstoken", "refreshtoken", "oauthtoken", "password",
+                        "privatekey", "sshprivatekey", "secret", "authorization", "clientsecret"].contains(normalized) {
+                        continue
+                    }
+                    safe[key] = clean(item)
+                }
+                return safe
+            }
+            if let array = value as? [Any] { return array.map(clean) }
+            guard let string = value as? String else { return value }
+            if string.contains("PRIVATE KEY-----") { return "[已隐藏]" }
+            return DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(string))
+        }
+        guard let decoded = try? JSONSerialization.jsonObject(with: Data(raw.utf8)),
+              let encoded = try? JSONSerialization.data(withJSONObject: clean(decoded), options: [.sortedKeys])
+        else { return clean(raw) as? String ?? "" }
+        return String(decoding: encoded, as: UTF8.self)
+    }
+}
+
+extension DesktopWorkspace {
+    func runControlTool(_ name: String, input: String, owner: UUID) async throws -> String {
+        guard specialistBots.find(conversationID: owner) == nil, !externalConversationIDs.contains(owner),
+              var args = try JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any],
+              let action = args["action"] as? String else { return #"{"ok":false,"status":"invalid_request"}"# }
+        let domain = args["domain"] as? String ?? ""
+        let receipt: [String: Any]
+        switch name {
+        case "app_config":
+            receipt = try await manageAppConfig(domain: domain, action: action, arguments: args)
+        case "data_manage":
+            args["_owner"] = owner.uuidString
+            if ["todo", "bot", "note", "device"].contains(domain) {
+                receipt = try await manageCoreData(domain: domain, action: action, arguments: args)
+            } else {
+                receipt = try await manageExtendedData(domain: domain, action: action, arguments: args)
+            }
+        default: return #"{"ok":false,"status":"unsupported"}"#
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
+        return DesktopControlOutput.sanitize(String(decoding: bytes, as: UTF8.self))
+    }
 }

@@ -107,6 +107,31 @@ final class DesktopDynamicAvatarTests: XCTestCase {
         XCTAssertEqual(cachedCount, DesktopAvatarDecoder.maxCachedAssets)
     }
 
+    @MainActor func testBotAvatarPreservesAnimationAndRollsBackFailedReplacement() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("bots.json")
+        let store = DesktopSpecialistBotStore(storageFile: url)
+        let source = try DesktopAvatarImport(data: gif())
+        let bot = try store.create(name: "助手", rolePrompt: "负责整理", avatar: .replace(source))
+        let original = try XCTUnwrap(bot.avatarAsset)
+        let restored = DesktopSpecialistBotStore(storageFile: url)
+        XCTAssertEqual(restored.find(id: bot.id)?.avatarAsset, original)
+        let data = try Data(contentsOf: original.url)
+        XCTAssertEqual(DesktopAvatarFrames(data: data)?.count, 2)
+        XCTAssertThrowsError(try DesktopAvatarImport(data: Data("not an image".utf8)))
+
+        // Break just the index write after the new image has been staged.
+        let fm = FileManager.default
+        try fm.moveItem(at: url, to: root.appendingPathComponent("saved.json"))
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try store.update(id: bot.id, avatar: .replace(source)))
+        XCTAssertEqual(store.find(id: bot.id), bot)
+        let files = try fm.contentsOfDirectory(atPath: original.url.deletingLastPathComponent().path)
+        XCTAssertEqual(files, [original.url.lastPathComponent])
+        XCTAssertEqual(try Data(contentsOf: original.url), data)
+    }
+
     private func gif() throws -> Data {
         let data = NSMutableData()
         let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, 2, nil))

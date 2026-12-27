@@ -16,6 +16,7 @@ extension ChatViewModel {
         allowsConcurrentBackgroundJob: Bool = false,
         personaMessage: String? = nil,
         voiceCallId: String? = nil,
+        voiceInput: Bool = false,
         transientInternalUserPrompt: String? = nil,
         suppressTools: Bool = false,
         handoffAutoGreetContinuityId: String? = nil,
@@ -72,7 +73,10 @@ extension ChatViewModel {
         let targetRun = runRegistry.current(for: targetConversationId)
         targetRun.state.isLoading = true
 
-        let providerSetting = makeProviderSetting()
+        let voiceTarget = voiceInput ? VoiceChatTarget.current(in: sharedSettings.snapshot, defaults: sharedSettings.defaults) : nil
+        let bot = SpecialistBotStore.shared.findByConversationId(targetConversationId?.toHexDashString())
+        let botTarget = bot?.modelID.flatMap { VoiceChatTarget.resolve(in: sharedSettings.snapshot, selectedID: $0) }
+        let providerSetting = voiceTarget?.provider ?? botTarget?.provider ?? makeProviderSetting()
         let allowPhoneControl = !suppressTools && phoneControlUserInitiated && !targetRun.state.isOrchestratedChild
         let excludedTools: Set<String> = roundtripReplyContext != nil ? ChatRoundtripReplyContext.excludedToolNames : []
         let baseParams = makeTextGenerationParams(
@@ -80,7 +84,8 @@ extension ChatViewModel {
             state: targetRun.state,
             excludedToolNames: excludedTools,
             reasoningAnchor: anchorUserMessageId,
-            adaptReasoning: transientInternalUserPrompt == nil && voiceCallId == nil && roundtripReplyContext == nil
+            adaptReasoning: transientInternalUserPrompt == nil && voiceCallId == nil && roundtripReplyContext == nil,
+            voiceTarget: voiceTarget
         )
         let params = suppressTools ? baseParams.replacingTools([]) : baseParams
 
@@ -233,7 +238,7 @@ extension ChatViewModel {
         let fullBridgeNames = Set(state.toolExposureBridge?.fullToolDeclarations().map(\.name) ?? [])
         if IOSEditableTool.names.isSubset(of: fullBridgeNames) {
             uploadableWithGuidance.insert(PromptTranscript.shared.sectionMessage(name: "editable",
-                text: "可直接用 mcp_manage 修改并重连 MCP，用 app_config 查询和修改 Amber 设置，用 composer_draft 填写当前输入框。用户明确要求代发时才设 submit=true。"), at: 0)
+                text: "可直接用 mcp_manage 修改并重连 MCP，用 app_config 查询和修改 Amber 设置，用 data_manage 管理待办、便签、专职助手和设备，用 composer_draft 填写当前输入框。用户明确要求代发时才设 submit=true。"), at: 0)
         }
         let visibleBridgeNames = Set(state.toolExposureBridge?.visibleTools().map(\.name) ?? [])
         if !state.isOrchestratedChild, let index = RingReadout.lastUserIndex(messages),
@@ -599,7 +604,8 @@ extension ChatViewModel {
         excludedToolNames: Set<String> = [],
         specialistBotStore: SpecialistBotStore = .shared,
         reasoningAnchor: String? = nil,
-        adaptReasoning: Bool = true
+        adaptReasoning: Bool = true,
+        voiceTarget: VoiceChatTarget? = nil
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
         let conversationIdHex = state.conversationId?.toHexDashString()
@@ -616,8 +622,12 @@ extension ChatViewModel {
             && !phoneControl.isPreparingConnection
             && !phoneControl.isUpdatingPairing
             && !phoneControl.isLoadingApplications
-        let modelId = currentModelId
-        let modelAbilities = currentModelAbilities
+        let botTarget = specialistBotStore.findByConversationId(conversationIdHex)?.modelID.flatMap {
+            VoiceChatTarget.resolve(in: sharedSettings.snapshot, selectedID: $0)
+        }
+        let targetModel = voiceTarget?.model ?? botTarget?.model
+        let modelId = targetModel?.modelId.trimmingCharacters(in: .whitespacesAndNewlines) ?? currentModelId
+        let modelAbilities = targetModel?.abilities ?? currentModelAbilities
         let searchEnabled = sharedSettings.snapshot.enableWebSearch
         // 图片生成现在挂载在「指定的生图模型」上(辅助任务 → 生图模型 / imageGenerationModelId),
         // 不再依赖独立的图片生成配置页。模型能解析到且其 provider 有有效 apiKey/baseURL 才挂工具。
@@ -648,7 +658,7 @@ extension ChatViewModel {
         // Uses the shared generation defaults contract plus resolveSessionDefaults.
         let snapshot = sharedSettings.snapshot
         let assistant = snapshot.getCurrentAssistant()
-        let currentModel = snapshot.getCurrentChatModel()
+        let currentModel = targetModel ?? snapshot.getCurrentChatModel()
         let contextWindow = currentModel?.contextWindowTokens
         // resolveSessionDefaults handles: reasoningLevel AUTO→model default,
         // contextMessageSize 0→group default, maxTokens→group default fallback.
@@ -735,8 +745,10 @@ extension ChatViewModel {
         let dynamicCatalog = IOSDynamicToolRegistry.shared.currentSnapshot
         lastAssembledDynamicToolSnapshot = dynamicCatalog
 
+        let allowEditable = IOSEditableTool.allowed(in: conversationIdHex,
+            isOrchestratedChild: state.isOrchestratedChild, bots: specialistBotStore)
         let excludedToolNames = excludedToolNames.union(IOSEditableTool.names.union(IOSNearbyTools.names).filter {
-            !isCapabilityPolicyEnabled(IOSEditableTool.capability($0))
+            (!allowEditable && IOSEditableTool.names.contains($0)) || !isCapabilityPolicyEnabled(IOSEditableTool.capability($0))
         })
         let cacheKey = ChatStaticToolDeclarationCache.CatalogKey(
             searchEnabled: searchEnabled,
@@ -810,7 +822,7 @@ extension ChatViewModel {
             toolDeclarations.append(contentsOf: ChatStaticToolDeclarationCache.baseBlock3Tools)
             if !state.isOrchestratedChild {
                 toolDeclarations.append(contentsOf: IOSNearbyTools.declarations)
-                toolDeclarations.append(contentsOf: IOSEditableTool.declarations)
+                if allowEditable { toolDeclarations.append(contentsOf: IOSEditableTool.declarations) }
                 toolDeclarations.append(CurrentLocationTool.declaration)
                 toolDeclarations.append(ChatEpisodeRecallTool.declaration)
                 toolDeclarations.append(contentsOf: BotCollaborationToolCatalog.declarations.filter {
@@ -897,8 +909,14 @@ extension ChatViewModel {
         if modelAbilities.contains(.tool), !state.isOrchestratedChild, !excludedToolNames.contains(MediaPlaybackTool.name) {
             extraVoiceCallTools.append(MediaPlaybackTool.declaration)
         }
+        // Pairing can change independently of the static catalog revision.
+        let offersStorylines = !isSpecialistBot && !state.isOrchestratedChild && conversationIdHex != nil
+            && !excludedToolNames.contains(CloudStorylineTool.name)
+            && MacGatewayStore.shared.slot(for: .cloud).connection != nil
+        var declarations = cachedCatalog.toolDeclarations + extraGenUiTools + extraVoiceCallTools
+        if offersStorylines { declarations.append(CloudStorylineTool.declaration) }
         let exposureBridge = IosToolExposureBridge(
-            tools: cachedCatalog.toolDeclarations + extraGenUiTools + extraVoiceCallTools,
+            tools: declarations,
             recipeSearchInfo: cachedCatalog.recipeSearchInfo
         )
         exposureBridge.exposeToolNames(names: IOSCurrentTimeToolCatalog.supportedToolNames.sorted())
@@ -930,6 +948,7 @@ extension ChatViewModel {
                 VoiceCallTool.name,
             ]
             if snapshot.agentRuntime.miniApp.enabled { residentTools.append("miniapp_list") }
+            if offersStorylines { residentTools.append(CloudStorylineTool.name) }
             if canCreateSpecialistBot {
                 residentTools.append(BotCollaborationToolCatalog.createToolName)
             }
@@ -955,14 +974,16 @@ extension ChatViewModel {
             exposureBridge.exposeToolNames(names: passthroughNames)
         }
         exposureBridge.restoreExecutedTools(tools: recentToolsForExposure(in: messages))
-        if let provider = makeProviderSetting(),
+        if let provider = voiceTarget?.provider ?? botTarget?.provider ?? makeProviderSetting(),
            PromptTranscriptCapabilities.companion.resolve(setting: provider, model: model).toolAdditions {
             // Native tool additions remain at their historical load point across user turns.
             // Restore names against this run's filtered catalog, never old schemas/executors.
             exposureBridge.exposeToolNames(names: PromptTranscript.shared.currentToolNames(messages: messages))
         }
         state.toolExposureBridge = exposureBridge
-        let resolvedReasoningLevel = snapshot.chatReasoningLevel(
+        let resolvedReasoningLevel = voiceTarget.map {
+            TaskModelSlot.voice.level(settings: snapshot, model: $0.model, provider: $0.provider, defaults: sharedSettings.defaults)
+        } ?? snapshot.chatReasoningLevel(
             model: model, fallback: resolved.reasoningLevel, messages: messages, anchor: reasoningAnchor,
             adapt: adaptReasoning && !isSpecialistBot && !state.isOrchestratedChild
         )
@@ -1001,6 +1022,7 @@ extension ChatViewModel {
             (["mcp", "url"], ["mcp_manage"]),
             (["设置", "配置", "api key", "provider", "ssh", "云端", "语音", "权限"], ["app_config"]),
             (["输入框", "草稿", "代发"], ["composer_draft"]),
+            (["待办", "便签", "留言", "专职", "设备", "todo", "bot"], ["data_manage"]),
             (["日程", "日历", "会议", "约会", "安排", "calendar", "schedule", "meeting", "event"],
              [IOSAppleAgentToolCatalog.calendarEventsList,
               IOSAppleAgentToolCatalog.calendarEventCreate,
@@ -1394,7 +1416,7 @@ final class ChatStaticToolDeclarationCache {
         ToolKt.createSearchWebToolDeclaration(),
         ToolKt.createScrapeWebToolDeclaration(),
     ]
-    static let memoryWikiTool: Tool = MemoryWikiToolKt.createMemoryWikiEnabledToolDeclaration()
+    static let memoryWikiTool: Tool = IOSMemoryToolExecutor.declaration()
     static let imageGenTool: Tool = ToolKt.createImageGenToolDeclaration()
     static let workspaceTools: [Tool] = ToolKt.iosToolDeclarations(
         names: Array(IOSWorkspaceToolCatalog.supportedToolNames).sorted()
@@ -1462,7 +1484,17 @@ final class ChatStaticToolDeclarationCache {
     }()
     static let baseBlock4Tools: [Tool] = {
         var tools: [Tool] = []
-        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSProviderConfigToolCatalog.toolNames).sorted()))
+        tools.append(contentsOf: ToolKt.iosToolDeclarations(names: IOSProviderConfigToolCatalog.toolNames.sorted()).map { tool in
+            guard tool.name == "settings_set_model_slot" else { return tool }
+            let slots = IOSProviderConfigToolService.availableSlots
+            let schema: [String: Any] = ["type": "object", "required": ["slot"], "properties": [
+                "slot": ["type": "string", "enum": slots] as [String: Any],
+                "model_id": ["type": "string"], "model_ref": ["type": "string"]
+            ]]
+            return IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+                toolId: tool.name, version: "1", description: "按模型 UUID 或唯一匹配的 model_ref 设置模型槽。voice 的 model_id 传空字符串跟随对话。",
+                inputsJson: IOSWorkspaceStore.json(schema), effectClass: "pure")
+        })
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSThemePackToolCatalog.toolNames).sorted()))
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSSSHProfileToolCatalog.toolNames).sorted()))
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSSSHKeyToolCatalog.toolNames).sorted()))

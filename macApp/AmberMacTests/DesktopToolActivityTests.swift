@@ -27,6 +27,10 @@ final class DesktopToolActivityTests: XCTestCase {
     }
 
     func testMemoryActionsDescribeReadAndWrite() {
+        XCTAssertEqual(activity("memory_tool", #"{"action":"archive","dry_run":true}"#).title, "已预览记忆变更")
+        XCTAssertEqual(activity("memory_tool", #"{"action":"unarchive"}"#, .running).title, "正在恢复记忆")
+        XCTAssertEqual(activity("app_config", #"{"action":"get"}"#, .running).title, "正在核对设置")
+        XCTAssertEqual(activity("data_manage", #"{"action":"list"}"#, .running).title, "正在整理记录")
         XCTAssertEqual(activity("memory_tool", #"{"action":"list"}"#, .running).title, "正在读取记忆")
         XCTAssertEqual(activity("memory_tool", #"{"action":"list"}"#).title, "已读取记忆")
         XCTAssertEqual(activity("memory_tool", #"{"action":"create","content":"x"}"#).title, "已写入记忆")
@@ -109,7 +113,7 @@ final class DesktopToolActivityTests: XCTestCase {
             personaPhrase: "正在查资料",
             hasReasoning: true,
             hasVisibleReplyText: false,
-            isBufferingFirstSegment: false
+            isBufferingFirstSegment: false, isSegmented: true
         )
         XCTAssertEqual(withVisibleToolBar, .toolBar)
 
@@ -124,7 +128,7 @@ final class DesktopToolActivityTests: XCTestCase {
             personaPhrase: nil,
             hasReasoning: false,
             hasVisibleReplyText: false,
-            isBufferingFirstSegment: false
+            isBufferingFirstSegment: false, isSegmented: true
         )
         XCTAssertEqual(hiddenTools, .header("正帮你去网上查着呢…"))
 
@@ -138,7 +142,7 @@ final class DesktopToolActivityTests: XCTestCase {
             personaPhrase: nil,
             hasReasoning: false,
             hasVisibleReplyText: false,
-            isBufferingFirstSegment: false
+            isBufferingFirstSegment: false, isSegmented: true
         )
         XCTAssertEqual(hiddenMemory, .header("翻翻咱们的记录…"))
 
@@ -157,7 +161,7 @@ final class DesktopToolActivityTests: XCTestCase {
             personaPhrase: "朕先替你瞧瞧去…",
             hasReasoning: false,
             hasVisibleReplyText: false,
-            isBufferingFirstSegment: false
+            isBufferingFirstSegment: false, isSegmented: true
         )
         XCTAssertEqual(withPersona, .header("朕先替你瞧瞧去…"))
 
@@ -172,9 +176,46 @@ final class DesktopToolActivityTests: XCTestCase {
             personaPhrase: "朕先替你瞧瞧去…",
             hasReasoning: false,
             hasVisibleReplyText: true,
-            isBufferingFirstSegment: false
+            isBufferingFirstSegment: false, isSegmented: true
         )
         XCTAssertEqual(finished, .none)
+    }
+
+    func testSegmentedTailOwnsLiveStatusThroughToolsAndHiddenThirdBubble() throws {
+        let running = DesktopToolCall(id: "s", name: "search_web", input: #"{"query":"private"}"#, status: .running)
+        var done = running
+        done.status = .complete
+        func placement(_ tools: [DesktopToolCall], hidden: Bool = false, segmented: Bool = true,
+                       streaming: Bool = true) -> DesktopHumanStatusPhrase.Placement {
+            DesktopHumanStatusPhrase.resolvePlacement(
+                isStreaming: streaming, isTaskStopping: false, hidesToolCalls: hidden,
+                hasVisibleTools: !hidden && !tools.isEmpty, hasAnyToolActivity: !tools.isEmpty,
+                activeTools: tools, personaPhrase: nil, hasReasoning: true, hasVisibleReplyText: true,
+                isBufferingFirstSegment: false, isSegmented: segmented)
+        }
+        let first = "我看看。\n<amber-split/>\n"
+        XCTAssertEqual(DesktopFinalBubbles.visible(first + "未写完", streaming: true), ["我看看。"])
+        XCTAssertEqual(placement([]), .writing)
+        let initial = InlineReplyStatus.writing(elapsed: 0)
+        XCTAssertEqual(InlineReplyStatus.writing(elapsed: 2.9), initial)
+        XCTAssertNotEqual(InlineReplyStatus.writing(elapsed: 6), initial)
+        XCTAssertEqual(InlineReplyStatus.writing(elapsed: 36, silence: 30), "等待响应")
+        XCTAssertNotEqual(InlineReplyStatus.writing(elapsed: 36, silence: 1), "等待响应")
+        for hidden in [true, false] {
+            XCTAssertEqual(placement([running], hidden: hidden), .header("正帮你去网上查着呢…"))
+            XCTAssertEqual(placement([done], hidden: hidden), .writing)
+        }
+        let during = try XCTUnwrap(DesktopTurnToolProgress(tools: [running], isStreaming: true, hasReplyText: true))
+        XCTAssertTrue(during.showsHistoryOnly(placement: placement([running])))
+        XCTAssertFalse(during.showsHistoryOnly(placement: .toolBar))
+        let after = try XCTUnwrap(DesktopTurnToolProgress(tools: [done], isStreaming: true, hasReplyText: true))
+        XCTAssertFalse(after.showsHistoryOnly(placement: placement([done])))
+        XCTAssertEqual(after.status, .complete)
+        let third = first + "找到了。\n<amber-split/>\n第三段半截"
+        XCTAssertEqual(DesktopFinalBubbles.visible(third, streaming: true), ["我看看。", "找到了。"])
+        XCTAssertEqual(placement([done], streaming: false), .none)
+        XCTAssertEqual(placement([], segmented: false), .none)
+        XCTAssertEqual(placement([running], segmented: false), .toolBar)
     }
 
     func testMultiRoundTurnPreservesUpfrontAckAndSuppressesZeroInfoFiller() {

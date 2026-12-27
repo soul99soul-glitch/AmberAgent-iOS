@@ -2,6 +2,32 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension DesktopSendShortcut {
+    @MainActor
+    func handleReturn(in editor: NSTextView, modifiers: EventModifiers, submit: () -> Void) -> KeyPress.Result {
+        guard !editor.hasMarkedText(), !modifiers.contains(.control) else { return .ignored }
+        let shift = modifiers.contains(.shift)
+        let sends = modifiers.contains(.command) || (self == .returnKey && !shift) || (self == .shiftReturn && shift)
+        if sends && !modifiers.contains(.option) {
+            submit()
+        } else {
+            editor.insertText("\n", replacementRange: editor.selectedRange())
+        }
+        return .handled
+    }
+}
+
+extension View {
+    /// Handle both Return and keypad Enter in the focused chat field, including Command-Return.
+    func chatSendShortcut(_ shortcut: DesktopSendShortcut, submit: @escaping () -> Void) -> some View {
+        onKeyPress(keys: [.return, KeyEquivalent("\u{3}")], phases: .down) { press in
+            let eventWindow = NSApp.currentEvent?.window ?? NSApp.keyWindow
+            guard let editor = eventWindow?.firstResponder as? NSTextView else { return .ignored }
+            return shortcut.handleReturn(in: editor, modifiers: press.modifiers, submit: submit)
+        }
+    }
+}
+
 struct DesktopComposer: View {
     @Bindable var workspace: DesktopWorkspace
     var focusRequest: Int = 0
@@ -9,6 +35,7 @@ struct DesktopComposer: View {
     var onOpenPersona: () -> Void = {}
     var onOpenCommandPalette: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var inputFocused: Bool
     @State private var fileDropTargeted = false
     @State private var previewedAttachment: DesktopImportedDocument?
@@ -25,6 +52,7 @@ struct DesktopComposer: View {
                 DesktopVoiceCallTalkBar(
                     session: workspace.voiceCall,
                     ttsLevelMeter: workspace.speech.levelMeter,
+                    shortcut: shortcut,
                     pendingDocument: callPendingDocument,
                     isPickingDocument: isPickingCallDocument,
                     onPickFile: pickCallReadingFile,
@@ -38,9 +66,6 @@ struct DesktopComposer: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else {
             VStack(alignment: .leading, spacing: 8) {
-                if workspace.selectedConversationActiveTasks.count >= 2 {
-                    activeTasksBar
-                }
                 if !workspace.selectedQueuedMessages.isEmpty {
                     queuedInstructions
                 }
@@ -72,11 +97,11 @@ struct DesktopComposer: View {
             optionsPresented = false
         }
         .onChange(of: workspace.selectedQueuedMessages.isEmpty) { _, empty in if empty { queuePresented = false } }
-        .alert("开启全自动工具执行？", isPresented: $confirmingFullAutomation) {
+        .alert("开启完全托管？", isPresented: $confirmingFullAutomation) {
             Button("取消", role: .cancel) {}
-            Button("开启全自动", role: .destructive) { setToolPolicy(.automatic) }
+            Button("开启完全托管", role: .destructive) { setToolPolicy(.automatic) }
         } message: {
-            Text("终端、删除文件及外部 MCP 等高风险工具也会自动批准。此设置对后续对话生效。")
+            Text("终端、删除文件及外部 MCP 等高风险工具也会自动批准。此设置对后续工具调用生效。")
         }
         .sheet(item: $previewedAttachment) { document in
             DesktopAttachmentPreview(document: document)
@@ -144,7 +169,7 @@ struct DesktopComposer: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(DesktopTheme.inkTertiary)
                 Spacer()
-                Text(matchingSlashCommands.isEmpty ? "回车切换" : "点击填入对话")
+                Text(matchingSlashCommands.isEmpty ? "\(shortcut.sendLabel) 切换" : "点击填入对话")
                     .font(.system(size: 10.5))
                     .foregroundStyle(DesktopTheme.inkTertiary)
             }
@@ -254,100 +279,20 @@ struct DesktopComposer: View {
         return "\(shortcut.sendLabel) 发送 · \(shortcut.newlineLabel) 换行"
     }
 
-    private var activeTasksBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(workspace.selectedConversationActiveTasks, id: \.token) { task in
-                let isSelected = workspace.selectedSupplementRunID == task.token
-                let isStopping = workspace.isTaskStopping(task.token)
-                let toolHeadline = workspace.activeToolHeadlines[task.token]
-                HStack(spacing: 8) {
-                    DesktopPulse()
-                    Text(task.title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(DesktopTheme.ink)
-                        .lineLimit(1)
-                    DesktopPacedInlineStatusText(
-                        active: !isStopping,
-                        rawStatus: toolHeadline.map { "· \($0)" },
-                        fallbackStatus: "· 正在琢磨…",
-                        inactiveText: "· 正在停止…"
-                    )
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(toolHeadline != nil ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    Spacer(minLength: 6)
-                    if !isStopping {
-                        Button {
-                            workspace.toggleSupplementTarget(task.token)
-                            inputFocused = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.bubble")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                Text(isSelected ? "已选补充" : "补充")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(isSelected ? DesktopTheme.accent : DesktopTheme.inkSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                isSelected ? DesktopTheme.honeySoft : DesktopTheme.paper.opacity(0.75),
-                                in: Capsule()
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .help(isSelected ? "取消选中补充此任务（恢复为发送新问题）" : "选中此任务进行补充，将在下次推理边界消费")
-
-                        Button {
-                            workspace.stopTask(task.token)
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "stop.fill")
-                                    .font(.system(size: 9, weight: .bold))
-                                Text("停止")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(DesktopTheme.danger)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(DesktopTheme.danger.opacity(0.1), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help("仅停止任务「\(task.title)」")
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(
-                    isSelected ? DesktopTheme.honeySoft.opacity(0.6) : DesktopTheme.paperDeep,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(isSelected ? DesktopTheme.accent.opacity(0.45) : DesktopTheme.hairline, lineWidth: 0.75)
-                )
-            }
-        }
-    }
-
     private func submit() {
         if workspace.toggleBoostFromDraft() { inputFocused = true; return }
         if workspace.composerMode == .chat { workspace.send() } else { workspace.sendCollaboration() }
     }
 
-    private enum ToolPolicy: String, CaseIterable {
-        case off = "关闭"
-        case ask = "需要时询问"
-        case ordinary = "普通工具自动批准"
-        case automatic = "全自动"
+    private enum ToolPolicy: CaseIterable {
+        case off, ask, ordinary, automatic
 
         var shortTitle: String {
             switch self {
             case .off: "工具关闭"
-            case .ask: "需确认"
-            case .ordinary: "自动批准"
-            case .automatic: "工具全自动"
+            case .ask: DesktopTrustProfile.cautious.title
+            case .ordinary: DesktopTrustProfile.dailyAuto.title
+            case .automatic: DesktopTrustProfile.fullAutonomy.title
             }
         }
 
@@ -364,15 +309,17 @@ struct DesktopComposer: View {
     private var toolPolicy: ToolPolicy {
         let tasks = workspace.agentTasks
         if !tasks.toolsEnabled { return .off }
-        if tasks.autoApproveHighRisk { return .automatic }
-        return tasks.autoApprove ? .ordinary : .ask
+        switch workspace.selectedID.map({ tasks.effectiveProfile(for: $0) }) ?? tasks.trustProfile {
+        case .fullAutonomy: return .automatic
+        case .dailyAuto: return .ordinary
+        case .cautious: return .ask
+        }
     }
 
     private func setToolPolicy(_ policy: ToolPolicy) {
         let tasks = workspace.agentTasks
         if policy != .off {
-            tasks.autoApprove = policy == .ordinary || policy == .automatic
-            tasks.autoApproveHighRisk = policy == .automatic
+            tasks.trustProfile = policy == .automatic ? .fullAutonomy : policy == .ordinary ? .dailyAuto : .cautious
         }
         tasks.toolsEnabled = policy != .off
     }
@@ -440,24 +387,8 @@ struct DesktopComposer: View {
                 .lineLimit(1...8)
                 .focused($inputFocused)
                 .accessibilityIdentifier("message-input")
-                .onKeyPress(.return, phases: .down) { event in
-                    // ⌘Return always sends (button shortcut). Here: the configured send key, otherwise a newline.
-                    guard !event.modifiers.contains(.command),
-                          let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
-                          !editor.hasMarkedText() else { return .ignored }
-                    let shift = event.modifiers.contains(.shift)
-                    let sends = switch workspace.settings.sendShortcut {
-                    case .commandReturn: false
-                    case .returnKey: !shift
-                    case .shiftReturn: shift
-                    }
-                    if sends {
-                        if workspace.toggleBoostFromDraft() { inputFocused = true; return .handled }
-                        if !sendDisabled { submit() }
-                        return .handled
-                    }
-                    editor.insertText("\n", replacementRange: editor.selectedRange())
-                    return .handled
+                .chatSendShortcut(shortcut) {
+                    if !sendDisabled { submit() }
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, hasHeaderContent ? 8 : 13)
@@ -527,6 +458,8 @@ struct DesktopComposer: View {
             .padding(.top, 2)
             .animation(.easeOut(duration: 0.16), value: showsStopPrimaryAction)
         }
+        .animation(reduceMotion || !workspace.draft.isEmpty ? nil : .easeOut(duration: 0.18), value: workspace.draft.isEmpty)
+        .animation(reduceMotion || hasHeaderContent ? nil : .easeOut(duration: 0.18), value: hasHeaderContent)
         .background(DesktopTheme.card, in: cardShape)
         .overlay {
             cardShape
@@ -616,7 +549,6 @@ struct DesktopComposer: View {
             .help(sendHelpText)
             .accessibilityLabel(workspace.selectedSupplementTask != nil ? "发送任务补充" : (workspace.composerMode == .chat ? "发送消息" : "发起\(workspace.composerMode.title)"))
             .accessibilityIdentifier("send-message")
-            .keyboardShortcut(.return, modifiers: .command)
             .background {
                 if workspace.isSelectedConversationGenerating {
                     Button("") { workspace.stop() }
@@ -666,7 +598,7 @@ struct DesktopComposer: View {
                 }
             )) {
                 ForEach(ToolPolicy.allCases, id: \.self) { policy in
-                    Text(policy.rawValue).tag(policy)
+                    Text(policy.shortTitle).tag(policy)
                 }
             }
             .pickerStyle(.inline)
@@ -688,9 +620,9 @@ struct DesktopComposer: View {
         .fixedSize()
         .tint(tint)
         .disabled(workspace.isSelectedConversationMutatingBranch)
-        .help("工具执行权限：\(toolPolicy.rawValue)（点击切换）")
+        .help("工具执行权限：\(toolPolicy.shortTitle)（点击切换）")
         .accessibilityLabel("工具执行权限")
-        .accessibilityValue(toolPolicy.rawValue)
+        .accessibilityValue(toolPolicy.shortTitle)
         .accessibilityIdentifier("composer-tool-policy")
     }
 

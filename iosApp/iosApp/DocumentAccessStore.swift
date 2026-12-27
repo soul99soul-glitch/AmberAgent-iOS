@@ -57,6 +57,32 @@ struct SelectedDocumentReadResult: Hashable {
     let note: String?
     let originalFilePath: String?
     let mimeType: String?
+    // A selected native document and pasted text can coexist in one draft.
+    var additionalText: String?
+
+    static func textAttachment(_ text: String) -> Self {
+        let bytes = text.utf8.count
+        return Self(fileName: "长文本.txt", fileType: "txt", totalBytes: Int64(bytes), bytesRead: bytes,
+                    characterCount: text.count, preview: text, isTruncated: false, note: nil, mimeType: "text/plain")
+    }
+
+    var isComposerText: Bool {
+        originalFilePath == nil && fileName == "长文本.txt" && fileType == "txt" && !isTruncated
+    }
+
+    var composerFiles: [Self] {
+        guard let additionalText else { return [self] }
+        var original = self
+        original.additionalText = nil
+        return [original, .textAttachment(additionalText)]
+    }
+
+    func addingText(_ text: String) -> Self {
+        if isComposerText { return .textAttachment(preview + "\n\n" + text) }
+        var file = self
+        file.additionalText = additionalText.map { $0 + "\n\n" + text } ?? text
+        return file
+    }
 
     init(
         fileName: String,

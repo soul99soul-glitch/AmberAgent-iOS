@@ -192,8 +192,12 @@ class DesktopConversationRepositoryTest {
             val exported = JsonInstant.decodeFromString<Conversation>(reopenedRepo.exportDocument(reopened))
             assertEquals(original, exported)
             // Provider hydration restores amber-blob:// back to the exact inline data URL for LLM requests.
-            val hydratedForProvider = DesktopProviderBridge.messages(Json.encodeToString(Json.decodeFromString<DesktopConversation>(reopened).messages))
+            val history = Json.encodeToString(Json.decodeFromString<DesktopConversation>(reopened).messages)
+            val hydratedForProvider = DesktopProviderBridge.messages(history)
             assertTrue(hydratedForProvider.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().any { it.url == canonicalInlineImageFixture() })
+            // Foundation's JSONEncoder escapes slashes, including those inside canonicalJSON.
+            val swiftHistory = history.replace("/", "\\/")
+            assertEquals(hydratedForProvider, DesktopProviderBridge.messages(swiftHistory))
             reopenedRepo.close()
         } finally { directory.deleteRecursively() }
     }

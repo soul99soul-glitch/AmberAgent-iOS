@@ -1215,7 +1215,7 @@ struct ChatRuntimeContextBuilder {
         let enabledNames = Array(sharedSettings.currentAssistantEnabledSkillNames).sorted()
         guard !enabledNames.isEmpty else { return nil }
 
-        let installed = Set(skillFileStore.listSkillDirNames())
+        let installed = Set(skillFileStore.catalogNames())
         var entries: [String] = []
         for name in enabledNames {
             guard installed.contains(name),

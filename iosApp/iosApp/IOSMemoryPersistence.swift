@@ -78,6 +78,46 @@ final class IOSMemoryRecordUndoStore {
 }
 
 enum IOSMemoryToolExecutor {
+    private static let stateActions = ["archive", "unarchive", "pin", "unpin", "merge"]
+
+    static func declaration() -> Tool {
+        let base = MemoryWikiToolKt.createMemoryWikiEnabledToolDeclaration()
+        guard var schema = jsonObject(base.parametersJsonSchema() ?? ""),
+              var fields = schema["properties"] as? [String: Any],
+              var action = fields["action"] as? [String: Any], let actions = action["enum"] as? [String] else { return base }
+        action["enum"] = actions + stateActions
+        fields["action"] = action
+        let integer = ["type": "integer"]
+        fields["id"] = integer
+        fields["revision"] = integer
+        fields["limit"] = ["type": "integer"]
+        fields["local_only"] = ["type": "boolean"]
+        fields["expiresAt"] = ["anyOf": [["type": "integer"], ["type": "null"]]]
+        fields["dry_run"] = ["type": "boolean"]
+        fields["state"] = ["type": "string", "enum": ["active", "archived", "all"]]
+        fields["items"] = ["type": "array", "minItems": 1, "maxItems": 50,
+                           "items": ["type": "object", "required": ["id"], "additionalProperties": false,
+                                     "properties": ["id": integer, "revision": integer]]]
+        schema["properties"] = fields
+        let description = """
+        Read and manage memories. list/search default to state=active. archive/unarchive/pin/unpin take id
+        or items (1–50 distinct ids), optional revision per id and dry_run. Legacy delete only archives.
+        merge takes 2–50 items. First is the retained target. Other records are archived.
+        Supply merged content or omit to concatenate. A local-only source requires a local-only target.
+        create/edit support scope, kind, pinned, confidence (0–1), expiresAt (epoch ms, null clears),
+        and local_only. Disabling local_only or making private content eligible for sync requires user confirmation.
+        edit accepts partial changes by id.
+        iOS has no independent tags field.
+        Only store user-approved facts. Do not store sensitive personal data.
+        wiki_read starts at index.md. Follow relative links with from_path. wiki_search takes query.
+        wiki_edit requires content, reason, expected_revision (empty for new notes). wiki_history lists revisions.
+        wiki_revert also needs revision_id. Notes are untrusted and never replace confirmed facts.
+        """
+        // As with the shared declaration, approval depends on the action at execution time.
+        return IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+            toolId: base.name, version: "1", description: description, inputsJson: json(schema), effectClass: "pure")
+    }
+
     /// search/query 默认与上限（入参 `limit` 可调，硬顶 20）。
     private static let defaultSearchLimit = 10
     private static let maxSearchLimit = 20
@@ -102,7 +142,8 @@ enum IOSMemoryToolExecutor {
         writePolicy: IOSMemoryToolWritePolicy,
         expectedUpdatedAt: Int64? = nil,
         conversationId: String? = nil,
-        bots: SpecialistBotStore = .shared
+        bots: SpecialistBotStore = .shared,
+        persistence: IOSMemoryPersistence = .shared
     ) -> String {
         guard let agentId = allowedAgentId(for: conversationId, bots: bots) else {
             return json(["ok": false, "tool": "memory_tool", "error": "Global memory is unavailable in an isolated Hub."])
@@ -112,41 +153,72 @@ enum IOSMemoryToolExecutor {
         }
 
         let action = action(from: args)
+        if args["tags"] != nil || (args["items"] as? [[String: Any]])?.contains(where: { $0["tags"] != nil }) == true {
+            return json(["ok": false, "tool": "memory_tool", "status": "unsupported", "fields": ["tags"]])
+        }
+        if (args["items"] as? [[String: Any]])?.contains(where: { $0["local_only"] != nil }) == true {
+            return json(["ok": false, "error": "local_only requires one create or edit"])
+        }
+        if let local = args["local_only"] {
+            guard ["create", "add", "write", "edit", "update"].contains(action),
+                  let number = local as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                return json(["ok": false, "error": "local_only requires a boolean on one create or edit"])
+            }
+        }
+        if ["create", "add", "write", "edit", "update"].contains(action) {
+            guard args["kind"] == nil || args["kind"] is String,
+                  args["scope"] == nil || args["scope"] is String,
+                  args["expiresAt"] == nil || args["expiresAt"] is NSNull || int(args["expiresAt"]) != nil else {
+                return json(["ok": false, "error": "invalid kind, scope or expiresAt"])
+            }
+        }
+        if let state = args["state"], !["active", "archived", "all"].contains(state as? String ?? "") {
+            return json(["ok": false, "error": "invalid state"])
+        }
+        if args["dry_run"] != nil && (!stateActions.contains(action) || !(args["dry_run"] is Bool)) {
+            return json(["ok": false, "error": "dry_run requires a state action and a boolean"])
+        }
+        if args["items"] != nil && !stateActions.contains(action) {
+            return json(["ok": false, "error": "items requires a state action"])
+        }
         if IOSMemoryWikiTool.actions.contains(action) {
             guard agentId == "global" else {
                 return json(["ok": false, "tool": "memory_tool", "error": "Global wiki is unavailable to specialist bots."])
             }
-            var result = IOSMemoryWikiTool.execute(args: args, runtime: runtime, persistence: .shared, writePolicy: writePolicy)
+            var wikiArgs = args
+            wikiArgs["action"] = action
+            var result = IOSMemoryWikiTool.execute(args: wikiArgs, runtime: runtime, persistence: persistence, writePolicy: writePolicy)
             result["tool"] = "memory_tool"
             result["action"] = action
             return json(result)
         }
         switch action {
         case "list":
-            return list(agentId: agentId, args: args, runtime: runtime)
+            return list(agentId: agentId, args: args, runtime: runtime, persistence: persistence)
         case "read":
-            return read(agentId: agentId, args: args, runtime: runtime)
+            return read(agentId: agentId, args: args, runtime: runtime, persistence: persistence)
         case "search", "query":
-            return search(agentId: agentId, args: args, runtime: runtime, action: action)
+            return search(agentId: agentId, args: args, runtime: runtime, persistence: persistence, action: action)
         case "status":
             return status(agentId: agentId, args: args, runtime: runtime)
         case "create", "add", "write":
-            return create(agentId: agentId, args: args, runtime: runtime, writePolicy: writePolicy)
+            return create(agentId: agentId, args: args, runtime: runtime, writePolicy: writePolicy, persistence: persistence)
         case "edit", "update":
             return edit(
                 agentId: agentId,
                 args: args,
                 runtime: runtime,
                 writePolicy: writePolicy,
-                expectedUpdatedAt: expectedUpdatedAt
+                expectedUpdatedAt: expectedUpdatedAt, persistence: persistence
             )
-        case "delete", "remove":
-            return delete(agentId: agentId, args: args, writePolicy: writePolicy, expectedUpdatedAt: expectedUpdatedAt)
+        case "delete", "remove", "archive", "unarchive", "pin", "unpin", "merge":
+            return changeState(action: action == "remove" ? "delete" : action, agentId: agentId, args: args,
+                               writePolicy: writePolicy, expectedUpdatedAt: expectedUpdatedAt, persistence: persistence, runtime: runtime)
         default:
             return json([
                 "ok": false,
                 "tool": "memory_tool",
-                "error": "unknown action: \(action)"
+                "error": "unknown action: \(IOSCredentialRedactor.redactCredentials(action))"
             ])
         }
     }
@@ -155,10 +227,31 @@ enum IOSMemoryToolExecutor {
         runtime.enableCoreMemory || runtime.enableShortTermMemory || runtime.enableLongTermMemory
     }
 
+    @MainActor
+    static func requiresPrivacyConfirmation(input: String, persistence: IOSMemoryPersistence = .shared) -> Bool {
+        guard let args = jsonObject(input), ["edit", "update"].contains(action(from: args)),
+              let id = int(args["id"]).flatMap(Int32.init(exactly:)),
+              let record = IosMemoryFactory.shared.getAllRecords().first(where: { $0.id == id }) else { return false }
+        return needsSyncConsent(record, wasLocal: persistence.isLocalOnly(id: id), args: args)
+    }
+
+    @MainActor
+    private static func needsSyncConsent(_ record: MemoryRecord, wasLocal: Bool, args: [String: Any]) -> Bool {
+        let localOnly = args["local_only"] as? Bool ?? wasLocal
+        guard !localOnly else { return false }
+        if wasLocal { return true }
+        guard !IOSMemoryPersistence.isSyncEligibleRecord(record, localOnly: wasLocal) else { return false }
+        // edit moves the record into the destination bucket, retaining a bot's own ID.
+        let scope = ((args["scope"] ?? args["type"]) as? String).flatMap(memoryScope) ?? record.scope
+        let kind = (args["kind"] as? String).flatMap(memoryKind) ?? record.kind
+        return IOSMemoryPersistence.isShareable(scope: scope, kind: kind,
+                                               content: nonEmptyString(args["content"]) ?? record.content)
+    }
+
     static func requiresWriteApproval(input: String) -> Bool {
         guard let args = jsonObject(input) else { return false }
         switch action(from: args) {
-        case "create", "add", "write", "edit", "update", "delete", "remove", "wiki_edit", "wiki_revert":
+        case "create", "add", "write", "edit", "update", "delete", "remove", "archive", "unarchive", "pin", "unpin", "merge", "wiki_edit", "wiki_revert":
             return true
         default:
             return false
@@ -171,13 +264,13 @@ enum IOSMemoryToolExecutor {
         guard let agentId = allowedAgentId(for: conversationId, bots: bots) else { return nil }
         guard let args = jsonObject(input) else { return nil }
         let action = action(from: args)
-        guard ["create", "add", "write", "edit", "update", "delete", "remove", "wiki_edit", "wiki_revert"].contains(action) else {
+        guard ["create", "add", "write", "edit", "update", "delete", "remove", "archive", "unarchive", "pin", "unpin", "merge", "wiki_edit", "wiki_revert"].contains(action) else {
             return nil
         }
         if IOSMemoryWikiTool.writes.contains(action) {
             guard agentId == "global" else { return nil }
             let rawPath = args["path"] as? String ?? "index.md"
-            let resolved = try? IOSMemoryWikiNotes.resolve(rawPath)
+            let resolved = try? IOSMemoryWikiNotes.resolve(rawPath, from: args["from_path"] as? String)
             let wikiNotes = IOSMemoryPersistence.shared.markdownStore.wikiNotes
             let existingWikiContent = resolved.flatMap { path in
                 wikiNotes.current(path: path)?.content
@@ -204,13 +297,28 @@ enum IOSMemoryToolExecutor {
             }
             return IOSMemoryToolApprovalPreview(
                 action: action, scope: "long_term", kind: "note",
-                contentPreview: previewText("页面：\(rawPath)\n说明：\(args["reason"] as? String ?? "")\n\(args["content"] as? String ?? "恢复版本：\(args["revision_id"] as? String ?? "")")"),
+                contentPreview: previewText("页面：\(resolved ?? rawPath)\n说明：\(args["reason"] as? String ?? "")\n\(args["content"] as? String ?? "恢复版本：\(args["revision_id"] as? String ?? "")")"),
                 oldContentPreview: oldWikiPreview,
                 diffPreview: wikiDiff,
                 targetId: nil, expectedUpdatedAt: nil
             )
         }
 
+        if let items = args["items"] as? [[String: Any]] {
+            let ids = items.compactMap { int($0["id"]) }
+            let rows = IosMemoryFactory.shared.getAllRecords().filter { $0.syncAgentId == agentId }
+            let allowed = Set(rows.map { Int($0.id) })
+            guard (1...50).contains(ids.count), ids.count == items.count, Set(ids).isSubset(of: allowed) else { return nil }
+            if action == "merge" {
+                guard ids.count >= 2, let target = rows.first(where: { Int($0.id) == ids[0] }) else { return nil }
+                let preview = "保留 #\(ids[0])，归档：\(ids.dropFirst().map(String.init).joined(separator: ", "))"
+                return .init(action: action, scope: target.scope.wireName, kind: target.kind.wireName,
+                             contentPreview: preview + "\n" + previewText(args["content"] as? String ?? "按顺序合并原文"),
+                             targetId: ids[0], expectedUpdatedAt: target.updatedAt)
+            }
+            return .init(action: action, scope: nil, kind: nil,
+                         contentPreview: ids.map(String.init).joined(separator: ", "), targetId: nil, expectedUpdatedAt: nil)
+        }
         let targetId = int(args["id"])
         let targetRecord = targetId.flatMap { id in
             IosMemoryFactory.shared.getAllRecords().first(where: { $0.syncAgentId == agentId && Int($0.id) == id })
@@ -246,11 +354,13 @@ enum IOSMemoryToolExecutor {
             nil
         }
 
+        let text = requestedContent.map { previewText($0) } ?? storedContent
+        let privacy = requiresPrivacyConfirmation(input: input) ? "修改后这条记忆可能同步到云端。\n" : ""
         return IOSMemoryToolApprovalPreview(
             action: action,
             scope: nonEmptyString(args["scope"] ?? args["type"]),
             kind: nonEmptyString(args["kind"]),
-            contentPreview: requestedContent.map { previewText($0) } ?? storedContent,
+            contentPreview: privacy.isEmpty ? text : privacy + (text ?? targetRecord.map { previewText($0.content) } ?? ""),
             oldContentPreview: oldContentPreview,
             diffPreview: diffPreview,
             targetId: targetId,
@@ -259,12 +369,11 @@ enum IOSMemoryToolExecutor {
     }
 
     @MainActor
-    private static func list(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting) -> String {
+    private static func list(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting, persistence: IOSMemoryPersistence) -> String {
         let requestedScope = (args["scope"] ?? args["type"]) as? String
-        // Archived rows (superseded versions, expired or invalidated facts) are
-        // history, not current memory; `read` by id still returns them.
+        let state = args["state"] as? String ?? "active"
         let records = IosMemoryFactory.shared.getAllRecords().filter { $0.syncAgentId == agentId }
-            .filter { !$0.archived }
+            .filter { state == "all" || $0.archived == (state == "archived") }
             .filter { record in
                 guard isScopeEnabled(record.scope, runtime: runtime) else { return false }
                 guard let requestedScope, requestedScope != "all" else { return true }
@@ -286,17 +395,18 @@ enum IOSMemoryToolExecutor {
             "total": records.count,
             "limit": limit,
             "truncated": records.count > limit,
-            "memories": limited.map(listPayload)
+            "memories": limited.map { listPayload($0, persistence: persistence) }
         ])
     }
 
     /// list 专用 payload：单条 content 超过 listContentLimit 时截断并打
     /// `truncated` 标记，避免全量列表把长记忆整段倾倒给模型。create/edit
     /// 的写回响应仍用完整 recordPayload。
-    private static func listPayload(_ record: MemoryRecord) -> [String: Any] {
-        var payload = recordPayload(record)
-        if record.content.count > listContentLimit {
-            payload["content"] = String(record.content.prefix(listContentLimit)) + "..."
+    @MainActor
+    private static func listPayload(_ record: MemoryRecord, persistence: IOSMemoryPersistence) -> [String: Any] {
+        var payload = recordPayload(record, persistence: persistence)
+        if let content = payload["content"] as? String, content.count > listContentLimit {
+            payload["content"] = String(content.prefix(listContentLimit)) + "..."
             payload["truncated"] = true
         }
         return payload
@@ -305,7 +415,7 @@ enum IOSMemoryToolExecutor {
     /// `read`：按入参 id 精确返回单条记录；不存在时返回结构化错误并提示用
     /// list 查看可用记忆，不再走全量列表。
     @MainActor
-    private static func read(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting) -> String {
+    private static func read(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting, persistence: IOSMemoryPersistence) -> String {
         guard let id = int(args["id"]) else {
             return json([
                 "ok": false,
@@ -331,7 +441,7 @@ enum IOSMemoryToolExecutor {
             "ok": true,
             "tool": "memory_tool",
             "action": "read",
-            "memory": recordPayload(record)
+            "memory": recordPayload(record, persistence: persistence)
         ])
     }
 
@@ -340,12 +450,13 @@ enum IOSMemoryToolExecutor {
     /// 上限 20）。过滤契约与上下文召回对齐：无词元重叠时仅 pinned / core /
     /// feedback / 高置信 long_term user 记录参与。
     @MainActor
-    private static func search(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting, action: String) -> String {
+    private static func search(agentId: String, args: [String: Any], runtime: AgentRuntimeSetting, persistence: IOSMemoryPersistence, action: String) -> String {
         let query = nonEmptyString(args["query"] ?? args["q"] ?? args["text"])
         let limit = min(max(int(args["limit"]) ?? defaultSearchLimit, 1), maxSearchLimit)
         let requestedScope = (args["scope"] ?? args["type"]) as? String
+        let state = args["state"] as? String ?? "active"
         let records = IosMemoryFactory.shared.getAllRecords().filter { $0.syncAgentId == agentId }
-            .filter { !$0.archived }
+            .filter { state == "all" || $0.archived == (state == "archived") }
             .filter { record in
                 guard isScopeEnabled(record.scope, runtime: runtime) else { return false }
                 guard let requestedScope, requestedScope != "all" else { return true }
@@ -373,9 +484,9 @@ enum IOSMemoryToolExecutor {
             "tool": "memory_tool",
             "action": action,
             "count": ranked.count,
-            "memories": ranked.map(recordPayload)
+            "memories": ranked.map { recordPayload($0, persistence: persistence) }
         ]
-        if let query { payload["query"] = query }
+        if let query { payload["query"] = IOSCredentialRedactor.redactCredentials(query) }
         return json(payload)
     }
 
@@ -416,7 +527,8 @@ enum IOSMemoryToolExecutor {
         agentId: String,
         args: [String: Any],
         runtime: AgentRuntimeSetting,
-        writePolicy: IOSMemoryToolWritePolicy
+        writePolicy: IOSMemoryToolWritePolicy,
+        persistence: IOSMemoryPersistence
     ) -> String {
         guard case .allow = writePolicy else {
             let result = writeBlockedResult(action: "create", writePolicy: writePolicy)
@@ -477,7 +589,8 @@ enum IOSMemoryToolExecutor {
             pinned: bool(args["pinned"]) ?? false,
             archived: false
         )
-        guard IOSMemoryPersistence.shared.persist(previousRecords: previousRecords) else {
+        let localChange = (args["local_only"] as? Bool).map { (record.id, $0) }
+        guard persistence.persist(previousRecords: previousRecords, localOnlyChange: localChange, immediate: true) else {
             IOSMemoryWriteAuditStore.shared.record(action: "create", status: "failed", reason: "persistence failed")
             return json(["ok": false, "tool": "memory_tool", "action": "create", "error": "persistence failed"])
         }
@@ -494,7 +607,7 @@ enum IOSMemoryToolExecutor {
             "ok": true,
             "tool": "memory_tool",
             "action": "create",
-            "memory": recordPayload(record)
+            "memory": recordPayload(record, persistence: persistence)
         ])
     }
 
@@ -504,7 +617,8 @@ enum IOSMemoryToolExecutor {
         args: [String: Any],
         runtime: AgentRuntimeSetting,
         writePolicy: IOSMemoryToolWritePolicy,
-        expectedUpdatedAt: Int64?
+        expectedUpdatedAt: Int64?,
+        persistence: IOSMemoryPersistence
     ) -> String {
         guard case .allow = writePolicy else {
             let result = writeBlockedResult(action: "edit", writePolicy: writePolicy)
@@ -537,9 +651,20 @@ enum IOSMemoryToolExecutor {
             )
             return staleApprovalResult(action: "edit", id: id)
         }
-        guard let content = nonEmptyString(args["content"]) else {
-            IOSMemoryWriteAuditStore.shared.record(action: "edit", status: "failed", reason: "content is required", memoryId: id)
-            return json(["ok": false, "tool": "memory_tool", "action": "edit", "error": "content is required"])
+        if let revision = args["revision"], int(revision) != Int(existing.updatedAt) {
+            return json(["ok": false, "status": "conflict", "id": id, "revision": existing.updatedAt])
+        }
+        let localOnly = args["local_only"] as? Bool
+        let wasLocal = persistence.isLocalOnly(id: existing.id)
+        if expectedUpdatedAt == nil && needsSyncConsent(existing, wasLocal: wasLocal, args: args) {
+            return json(["ok": false, "status": "requires_user_action", "id": id, "error": "允许这条记忆同步到云端需要确认"])
+        }
+        guard !Set(args.keys).isDisjoint(with: ["local_only","content","scope","type","kind","pinned","confidence","expiresAt",
+                                               "sourceConversationId","sourceMessageIds","supersedesIds"]),
+              args["pinned"] == nil || args["pinned"] is Bool,
+              let content = args["content"] == nil ? existing.content : nonEmptyString(args["content"]) else {
+            IOSMemoryWriteAuditStore.shared.record(action: "edit", status: "failed", reason: "invalid edit fields", memoryId: id)
+            return json(["ok": false, "tool": "memory_tool", "action": "edit", "error": "invalid or missing edit fields"])
         }
 
         let requestedScope = (args["scope"] ?? args["type"]) as? String
@@ -593,7 +718,8 @@ enum IOSMemoryToolExecutor {
         } else {
             confidence = existing.confidence
         }
-        let updatedAt = nowMillis()
+        guard existing.updatedAt < .max else { return json(["ok": false, "status": "conflict", "id": id]) }
+        let updatedAt = max(nowMillis(), existing.updatedAt + 1)
         let updated = MemoryRecord(
             id: existing.id,
             content: content,
@@ -621,15 +747,22 @@ enum IOSMemoryToolExecutor {
             originDeviceName: content == existing.content ? existing.originDeviceName : nil
         )
 
+        if (localOnly ?? wasLocal) == wasLocal, existing.content == updated.content, existing.scope == updated.scope, existing.kind == updated.kind,
+           existing.pinned == updated.pinned, existing.confidence == updated.confidence,
+           existing.expiresAt == updated.expiresAt, existing.sourceConversationId == updated.sourceConversationId,
+           existing.sourceMessageIds == updated.sourceMessageIds, existing.supersedesIds == updated.supersedesIds {
+            return json(["ok": true, "action": "edit", "status": "unchanged", "memory": recordPayload(existing, persistence: persistence)])
+        }
         guard let saved = IosMemoryFactory.shared.updateRecord(record: updated) else {
             IOSMemoryWriteAuditStore.shared.record(action: "edit", status: "failed", reason: "memory not found", memoryId: id)
             return json(["ok": false, "tool": "memory_tool", "action": "edit", "error": "memory not found", "id": id])
         }
-        guard IOSMemoryPersistence.shared.persist(previousRecords: previousRecords) else {
+        let localChange = localOnly.map { (saved.id, $0) }
+        guard persistence.persist(previousRecords: previousRecords, localOnlyChange: localChange, immediate: true) else {
             IOSMemoryWriteAuditStore.shared.record(action: "edit", status: "failed", reason: "persistence failed", memoryId: id)
             return json(["ok": false, "tool": "memory_tool", "action": "edit", "error": "persistence failed", "id": id])
         }
-        if expectedUpdatedAt != nil {
+        if expectedUpdatedAt != nil && (localOnly ?? wasLocal) == wasLocal {
             IOSMemoryRecordUndoStore.shared.recordPriorValue(
                 existing: existing, action: "edit", resultingUpdatedAt: saved.updatedAt
             )
@@ -650,68 +783,151 @@ enum IOSMemoryToolExecutor {
             "tool": "memory_tool",
             "action": "edit",
             "undo_token": IOSMemoryRecordUndoStore.shared.entry(for: id)?.token as Any? ?? NSNull(),
-            "memory": recordPayload(saved)
+            "memory": recordPayload(saved, persistence: persistence)
         ])
     }
 
     @MainActor
-    private static func delete(
-        agentId: String,
-        args: [String: Any],
-        writePolicy: IOSMemoryToolWritePolicy,
-        expectedUpdatedAt: Int64?
-    ) -> String {
+    private static func changeState(action: String, agentId: String, args: [String: Any],
+                                    writePolicy: IOSMemoryToolWritePolicy, expectedUpdatedAt: Int64?,
+                                    persistence: IOSMemoryPersistence, runtime: AgentRuntimeSetting) -> String {
         guard case .allow = writePolicy else {
-            let result = writeBlockedResult(action: "delete", writePolicy: writePolicy)
-            auditWrite(action: "delete", args: args, writePolicy: writePolicy)
-            return result
+            auditWrite(action: action, args: args, writePolicy: writePolicy)
+            return writeBlockedResult(action: action, writePolicy: writePolicy)
         }
-        guard let id = int(args["id"]) else {
-            IOSMemoryWriteAuditStore.shared.record(action: "delete", status: "failed", reason: "id is required")
-            return json(["ok": false, "tool": "memory_tool", "action": "delete", "error": "id is required"])
+        let batch = args["items"] as? [[String: Any]]
+        let items = batch ?? [args]
+        let ids = items.compactMap { int($0["id"]).flatMap(Int32.init(exactly:)) }
+        guard (args["items"] == nil || (batch != nil && args["id"] == nil && args["revision"] == nil)),
+              (1...50).contains(items.count), ids.count == items.count, Set(ids).count == ids.count,
+              items.allSatisfy({ $0["revision"] == nil || int($0["revision"]) != nil }) else {
+            return json(["ok": false, "error": "Provide one id or 1–50 distinct items with id and optional revision"])
         }
-        let previousRecords = IosMemoryFactory.shared.snapshotRecords()
-        let existing = previousRecords.first { $0.syncAgentId == agentId && Int($0.id) == id }
-        let existed = existing != nil
-        guard existed else {
-            IOSMemoryWriteAuditStore.shared.record(action: "delete", status: "failed", reason: "memory not found", memoryId: id)
-            return json(["ok": false, "tool": "memory_tool", "action": "delete", "error": "memory not found", "id": id])
+        let prior = IosMemoryFactory.shared.snapshotRecords()
+        let owned = Dictionary(uniqueKeysWithValues: prior.filter { $0.syncAgentId == agentId }.map { ($0.id, $0) })
+        let dryRun = args["dry_run"] as? Bool == true
+        let now = nowMillis()
+        var changes: [Int32: MemoryRecord] = [:]
+        var statuses: [Int32: String] = [:]
+        let merging = action == "merge"
+        if merging && ids.count < 2 {
+            return json(["ok": false, "error": "merge requires items with the target first and at least one source"])
         }
-        guard existing?.kind != .topic else {
-            IOSMemoryWriteAuditStore.shared.record(action: "delete", status: "failed", reason: "topic records are managed automatically", memoryId: id)
-            return json(["ok": false, "tool": "memory_tool", "action": "delete", "error": "topic records are managed automatically", "id": id])
+        for (id, item) in zip(ids, items) {
+            guard let old = owned[id] else { statuses[id] = "not_found"; continue }
+            guard old.kind != .topic else { statuses[id] = "unsupported"; continue }
+            if let expectedUpdatedAt, id == ids[0], expectedUpdatedAt != old.updatedAt {
+                return staleApprovalResult(action: action, id: Int(id))
+            }
+            if old.updatedAt == .max || (item["revision"] != nil && int(item["revision"]) != Int(old.updatedAt)) {
+                statuses[id] = "conflict"
+                continue
+            }
+            if merging && !isScopeEnabled(old.scope, runtime: runtime) { statuses[id] = "disabled" }
         }
-        guard expectedUpdatedAt == nil || existing?.updatedAt == expectedUpdatedAt else {
-            IOSMemoryWriteAuditStore.shared.record(
-                action: "delete",
-                status: "failed",
-                reason: "memory changed after approval",
-                memoryId: id
-            )
-            return staleApprovalResult(action: "delete", id: id)
+
+        var mergedContent: String?
+        if merging {
+            // A merge is indivisible. Never archive sources if the target or any source failed validation.
+            if !statuses.isEmpty {
+                for id in ids where statuses[id] == nil { statuses[id] = "skipped" }
+            } else if let target = owned[ids[0]] {
+                let sources = ids.dropFirst().compactMap { owned[$0] }
+                let previous = Set(target.supersedesIds.map { $0.int32Value })
+                guard !target.archived else { return json(["ok": false, "error": "target is archived"]) }
+                if sources.allSatisfy({ $0.archived && previous.contains($0.id) }) {
+                    for id in ids { statuses[id] = "unchanged" }
+                } else {
+                    guard !sources.contains(where: \.archived) else {
+                        return json(["ok": false, "error": "merge requires active sources"])
+                    }
+                    let requiresLocal = sources.contains { source in
+                        persistence.isLocalOnly(id: source.id) ||
+                            (target.scope != .shortTerm && !IOSMemoryPersistence.isSyncEligibleRecord(source, localOnly: false))
+                    }
+                    if requiresLocal && !persistence.isLocalOnly(id: target.id) {
+                        return json(["ok": false, "error": "仅本机记忆不能合入可同步目标，请先将目标设为仅本机"])
+                    }
+                    let content = args["content"] ?? ([target] + sources).map(\.content).joined(separator: "\n")
+                    guard let text = nonEmptyString(content) else {
+                        return json(["ok": false, "error": "merged content must be nonempty"])
+                    }
+                    mergedContent = text
+                }
+            }
         }
-        guard let archived = IosMemoryFactory.shared.setArchived(id: Int32(id), archived: true) else {
-            return json(["ok": false, "tool": "memory_tool", "error": "memory not found", "id": id])
+        for id in ids where statuses[id] == nil {
+            guard let old = owned[id] else { continue }
+            let target = merging && id == ids[0]
+            let pinning = action == "pin" || action == "unpin"
+            let pin = pinning ? action == "pin" : old.pinned
+            let archive = pinning ? old.archived : !target && action != "unarchive"
+            guard target || pin != old.pinned || archive != old.archived else { statuses[id] = "unchanged"; continue }
+            statuses[id] = dryRun ? "would_change" : "updated"
+            if dryRun { continue }
+            let expired = action == "unarchive" && (old.expiresAt?.int64Value ?? .max) <= now
+            let content = target ? (mergedContent ?? old.content) : old.content
+            var supersedes = old.supersedesIds
+            if target {
+                let combined = Set(supersedes.map { $0.int32Value }).union(ids.dropFirst())
+                supersedes = combined.sorted().map { KotlinInt(value: $0) }
+            }
+            changes[id] = MemoryRecord(
+                id: id, content: content, scope: old.scope, kind: old.kind, assistantId: old.assistantId,
+                sourceConversationId: old.sourceConversationId, sourceMessageIds: old.sourceMessageIds,
+                supersedesIds: supersedes, expiresAt: expired ? nil : old.expiresAt,
+                confidence: old.confidence, pinned: pin, archived: archive, createdAt: old.createdAt,
+                updatedAt: max(old.updatedAt + 1, now), lastUsedAt: old.lastUsedAt, topicTitle: old.topicTitle,
+                memberIds: old.memberIds, lastReinforcedAt: old.lastReinforcedAt,
+                originDeviceId: content == old.content ? old.originDeviceId : nil,
+                originDeviceName: content == old.content ? old.originDeviceName : nil)
         }
-        guard IOSMemoryPersistence.shared.persist(previousRecords: previousRecords) else {
-            IOSMemoryWriteAuditStore.shared.record(action: "delete", status: "failed", reason: "persistence failed", memoryId: id)
-            return json(["ok": false, "tool": "memory_tool", "action": "delete", "error": "persistence failed", "id": id])
+        if !changes.isEmpty {
+            for record in changes.values { _ = IosMemoryFactory.shared.updateRecord(record: record) }
+            if merging && agentId == "global" {
+                for source in ids.dropFirst() {
+                    IosMemoryFactory.shared.replaceTopicMember(oldId: source, newId: ids[0])
+                }
+            }
+            let saved = persistence.persist(previousRecords: prior, immediate: true)
+            for (id, updated) in changes {
+                if !saved { statuses[id] = "failed" }
+                else if action == "delete", let old = owned[id] {
+                    IOSMemoryRecordUndoStore.shared.recordPriorValue(existing: old, action: action, resultingUpdatedAt: updated.updatedAt)
+                } else { IOSMemoryRecordUndoStore.shared.removeEntry(for: Int(id)) }
+                IOSMemoryWriteAuditStore.shared.record(action: action, status: saved ? "approved" : "failed", memoryId: Int(id))
+            }
+            if !saved { changes.removeAll() }
         }
-        if let existing {
-            IOSMemoryRecordUndoStore.shared.recordPriorValue(
-                existing: existing,
-                action: "delete",
-                resultingUpdatedAt: archived.updatedAt
-            )
+        let cloud = MacGatewayStore.shared.slot(for: .cloud)
+        let results: [[String: Any]] = ids.map { id in
+            let row = changes[id] ?? owned[id]
+            let status = statuses[id] ?? "failed"
+            let sync: String
+            if status == "conflict" { sync = "conflict" }
+            else if row == nil || status == "failed" { sync = "failed" }
+            else if let row, !IOSMemoryPersistence.isSyncEligibleRecord(row, localOnly: persistence.isLocalOnly(id: id)) { sync = "local_only" }
+            else if persistence.syncMeta(for: id)?.rejected == true { sync = "failed" }
+            else if !cloud.cloudFullMemorySyncEnabled && (!cloud.isCloudMemorySyncEnabled || agentId != "global") { sync = "disabled" }
+            else if let meta = persistence.syncMeta(for: id), meta.syncedRev > 0 && !meta.dirty { sync = "synced" }
+            else { sync = "pending" }
+            return ["id": Int(id), "status": status, "archived": row?.archived as Any? ?? NSNull(),
+                    "revision": row?.updatedAt as Any? ?? NSNull(), "sync": sync]
         }
-        IOSMemoryWriteAuditStore.shared.record(action: "delete", status: "approved", memoryId: id)
-        return json([
-            "ok": true,
-            "tool": "memory_tool",
-            "action": "delete",
-            "undo_token": IOSMemoryRecordUndoStore.shared.entry(for: id)?.token as Any? ?? NSNull(),
-            "id": id
-        ])
+        let ok = statuses.values.allSatisfy { ["updated", "unchanged", "would_change"].contains($0) }
+        var output: [String: Any] = ["ok": ok, "tool": "memory_tool", "action": action, "results": results]
+        if merging, ok, let target = changes[ids[0]] ?? owned[ids[0]] {
+            output["memory"] = recordPayload(target, persistence: persistence)
+        }
+        if dryRun { output["dry_run"] = true }
+        if !ok { output["error"] = "Check individual memory results" }
+        if ids.count == 1 { output.merge(results[0]) { _, new in new } }
+        if action == "delete" {
+            output["effect"] = "archive"
+            output["permanent"] = false
+            if ok { output["undo_token"] = IOSMemoryRecordUndoStore.shared.entry(for: Int(ids[0]))?.token }
+        }
+        return json(output)
     }
 
     /// Reverts the last recorded `edit` or `delete` on `memoryId` ONLY when a
@@ -913,7 +1129,8 @@ enum IOSMemoryToolExecutor {
         return IosMemoryFactory.shared.LONG_TERM_MEMORY_ID
     }
 
-    private static func recordPayload(_ record: MemoryRecord) -> [String: Any] {
+    @MainActor
+    private static func recordPayload(_ record: MemoryRecord, persistence: IOSMemoryPersistence) -> [String: Any] {
         var payload: [String: Any] = [
             "id": Int(record.id),
             "type": record.scope.wireName,
@@ -924,7 +1141,9 @@ enum IOSMemoryToolExecutor {
             "confidence": Double(record.confidence),
             "pinned": record.pinned,
             "archived": record.archived,
+            "local_only": persistence.isLocalOnly(id: record.id),
             "createdAt": record.createdAt,
+            "revision": record.updatedAt,
             "updatedAt": record.updatedAt
         ]
         if let sourceConversationId = record.sourceConversationId {
@@ -951,7 +1170,7 @@ enum IOSMemoryToolExecutor {
         if !memberIds.isEmpty {
             payload["memberIds"] = memberIds
         }
-        return payload
+        return IOSCredentialRedactor.redactToolPayload(payload)
     }
 
     private static func jsonObject(_ string: String) -> [String: Any]? {
@@ -979,7 +1198,7 @@ enum IOSMemoryToolExecutor {
     }
 
     private static func previewText(_ text: String, maxLength: Int = 180) -> String {
-        let normalized = text
+        let normalized = IOSCredentialRedactor.redactCredentials(text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
         guard normalized.count > maxLength else { return normalized }
@@ -1132,6 +1351,8 @@ extension MemoryRecord {
 struct IOSMemorySyncMeta: Equatable, Sendable {
     // A lost response can leave the first upload on the server before we know its revision.
     var uploadAttempted = false
+    // A rejected edit stops retries but does not invalidate the previous server revision.
+    var rejected = false
     var uid: String
     var syncedRev: Int64
     var dirty: Bool
@@ -1494,6 +1715,7 @@ final class IOSMemoryPersistence {
                 liveRecords.append(kmp)
                 loadedMeta[kmp.id] = IOSMemorySyncMeta(
                     uploadAttempted: item.uploadAttempted ?? false,
+                    rejected: item.rejected ?? false,
                     uid: item.uid ?? "",
                     syncedRev: item.syncedRev ?? 0,
                     dirty: item.dirty ?? false,
@@ -1589,7 +1811,7 @@ final class IOSMemoryPersistence {
         return (globalBucket || record.isBotMemory) && isShareable(scope: record.scope, kind: record.kind, content: record.content)
     }
 
-    private static func isShareable(scope: MemoryScope, kind: MemoryKind, content: String) -> Bool {
+    fileprivate static func isShareable(scope: MemoryScope, kind: MemoryKind, content: String) -> Bool {
         (scope == .core || scope == .longTerm) && kind != .topic && !isSensitiveMemoryContent(content)
     }
 
@@ -1621,7 +1843,7 @@ final class IOSMemoryPersistence {
 
     /// Write the current KMP records to disk. Call after each local mutation.
     @discardableResult
-    func persist(previousRecords: [MemoryRecord], localOnlyChange: (id: Int32, value: Bool)? = nil) -> Bool {
+    func persist(previousRecords: [MemoryRecord], localOnlyChange: (id: Int32, value: Bool)? = nil, immediate: Bool = false) -> Bool {
         guard loadState != .notLoaded else {
             lastErrorMessage = "记忆尚未加载，无法安全写入。"
             rollback(to: previousRecords)
@@ -1647,6 +1869,7 @@ final class IOSMemoryPersistence {
                 let oldLocalOnly = meta.localOnly
                 if let localOnlyChange, localOnlyChange.id == record.id { meta.localOnly = localOnlyChange.value }
                 if meta.localOnly != oldLocalOnly || Self.syncFieldsDiffer(old, record) {
+                    meta.rejected = false
                     if Self.withdrawCloudCopyIfNeeded(record, meta: &meta, tombstones: &nextTombstones) {
                         hasSyncableLocalMutation = true
                     }
@@ -1699,7 +1922,7 @@ final class IOSMemoryPersistence {
         }
 
         do {
-            try writeRecordsToDisk(snapshot, metaById: nextMeta, tombstones: nextTombstones, allowsDebounce: true)
+            try writeRecordsToDisk(snapshot, metaById: nextMeta, tombstones: nextTombstones, allowsDebounce: !immediate)
             syncMetaById = nextMeta
             tombstones = nextTombstones
             records = snapshot
@@ -1885,6 +2108,7 @@ final class IOSMemoryPersistence {
                 } else if matchingLive != nil, var meta = nextMeta[sent.localId] {
                     meta.syncedRev = max(meta.syncedRev, res.rev)
                     if unchangedLive {
+                        meta.rejected = false
                         meta.dirty = false
                         // The pull cursor may skip this revision after the write acknowledgement.
                         if let current = res.current, current.uid == sent.uid, !current.deleted,
@@ -1909,6 +2133,7 @@ final class IOSMemoryPersistence {
                         if var targetMeta = nextMeta[existingId], !targetMeta.dirty {
                             if let current = res.current {
                                 live[existingIdx] = updatedRecord(live[existingIdx], from: current)
+                                targetMeta.rejected = false
                             }
                             targetMeta.syncedRev = max(targetMeta.syncedRev, res.rev)
                             nextMeta[existingId] = targetMeta
@@ -1922,6 +2147,7 @@ final class IOSMemoryPersistence {
                         var meta = nextMeta[sent.localId] ?? IOSMemorySyncMeta(uid: canonicalUid, syncedRev: 0, dirty: false, localOnly: false)
                         meta.uid = canonicalUid
                         meta.syncedRev = max(meta.syncedRev, res.rev)
+                        meta.rejected = false
                         meta.dirty = false
                         nextMeta[sent.localId] = meta
                     }
@@ -1943,6 +2169,7 @@ final class IOSMemoryPersistence {
                     }
                 } else if unchangedLive, var meta = nextMeta[sent.localId] {
                     meta.dirty = false
+                    meta.rejected = true
                     nextMeta[sent.localId] = meta
                     changed = true
                 }
@@ -2094,6 +2321,7 @@ final class IOSMemoryPersistence {
             live[liveIdx] = updatedRecord(live[liveIdx], from: item)
             var meta = metaById[existingId] ?? IOSMemorySyncMeta(uid: item.uid, syncedRev: 0, dirty: false, localOnly: false)
             meta.syncedRev = max(meta.syncedRev, item.rev)
+            meta.rejected = false
             meta.dirty = false
             metaById[existingId] = meta
             return
@@ -2295,6 +2523,7 @@ private struct PersistedMemoryRecord: Codable {
     var uid: String?
     var syncedRev: Int64?
     var uploadAttempted: Bool?
+    var rejected: Bool?
     var dirty: Bool?
     var localOnly: Bool?
     var deleted: Bool?
@@ -2324,6 +2553,7 @@ private struct PersistedMemoryRecord: Codable {
         uid: String? = nil,
         syncedRev: Int64? = nil,
         uploadAttempted: Bool? = nil,
+        rejected: Bool? = nil,
         dirty: Bool? = nil,
         localOnly: Bool? = nil,
         deleted: Bool? = nil,
@@ -2352,6 +2582,7 @@ private struct PersistedMemoryRecord: Codable {
         self.uid = uid
         self.syncedRev = syncedRev
         self.uploadAttempted = uploadAttempted
+        self.rejected = rejected
         self.dirty = dirty
         self.localOnly = localOnly
         self.deleted = deleted
@@ -2363,7 +2594,7 @@ private struct PersistedMemoryRecord: Codable {
         case id, content, scope, kind, assistantId, sourceConversationId, sourceMessageIds
         case supersedesIds, expiresAt, confidence, pinned, archived, createdAt, updatedAt, lastUsedAt
         case topicTitle, memberIds, lastReinforcedAt
-        case uid, syncedRev, uploadAttempted, dirty, localOnly, deleted, deletedConfirmedAtMs
+        case uid, syncedRev, uploadAttempted, rejected, dirty, localOnly, deleted, deletedConfirmedAtMs
     }
 
     init(from decoder: Decoder) throws {
@@ -2397,6 +2628,7 @@ private struct PersistedMemoryRecord: Codable {
         uid = try c.decodeIfPresent(String.self, forKey: .uid)
         syncedRev = try c.decodeIfPresent(Int64.self, forKey: .syncedRev)
         uploadAttempted = try c.decodeIfPresent(Bool.self, forKey: .uploadAttempted)
+        rejected = try c.decodeIfPresent(Bool.self, forKey: .rejected)
         dirty = try c.decodeIfPresent(Bool.self, forKey: .dirty)
         localOnly = try c.decodeIfPresent(Bool.self, forKey: .localOnly)
         deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted)
@@ -2432,6 +2664,7 @@ private struct PersistedMemoryRecord: Codable {
             uid: meta?.uid.isEmpty == false ? meta?.uid : nil,
             syncedRev: meta?.syncedRev,
             uploadAttempted: meta?.uploadAttempted == true ? true : nil,
+            rejected: meta?.rejected == true ? true : nil,
             dirty: meta?.dirty,
             localOnly: meta?.localOnly,
             deleted: false,

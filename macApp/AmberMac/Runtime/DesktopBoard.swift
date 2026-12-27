@@ -40,7 +40,7 @@ import Foundation
                     )
                 }
                 items.append(.init(id: "run:\(task.id.uuidString)", kind: .run, column: approval == nil ? .running : .needsYou,
-                    title: task.name, detail: approval == nil ? "运行中" : "等你确认 · " + (approval?.tool ?? ""),
+                    title: task.name, detail: approval.map { "等你确认 · " + DesktopHumanStatusPhrase.stepTitle($0.tool) } ?? "运行中",
                     updatedAt: task.lastRun?.startedAt ?? now, scheduleId: task.id.uuidString,
                     conversationId: run.conversationID?.uuidString,
                     // An approval without a gateway session can only be answered on the Mac.

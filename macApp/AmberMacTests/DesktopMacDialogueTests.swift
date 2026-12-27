@@ -296,6 +296,193 @@ final class DesktopMacDialogueTests: XCTestCase {
 
     // MARK: - 2. Local Agent Bridge: Missing Provider Fails Clearly (Never Stalls)
 
+    func testWorkspaceLifecycleArchiveAndInboxIsolation() async throws {
+        let suite = "test.lifecycle.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let first = DesktopConversation(title: "当前对话", messages: [])
+        let old = DesktopConversation(title: "一次性问题", messages: [DesktopMessage(role: .user, text: "保留")])
+        let storage = DesktopMemoryConversationStorage([first, old])
+        let workspace = DesktopWorkspace(settings: settings, storage: storage,
+            provider: StubDialogueProvider(), initialConversations: [first, old])
+        let folder = tempDir("inbox-state")
+        let ledger = folder.appendingPathComponent("state.json")
+        let coordinator = DesktopMacDialogueCoordinator(fileURL: ledger)
+        workspace.attachMacDialogue(coordinator)
+        let owner = first.id.uuidString
+        @discardableResult
+        func apply(_ domain: String, _ action: String, _ id: String, _ values: [String: Any] = [:]) async throws -> [String: Any] {
+            let result = try await workspace.manageExtendedData(domain: domain, action: action,
+                arguments: ["id": id, "values": values, "_owner": owner])
+            XCTAssertEqual(result["ok"] as? Bool, true)
+            return result
+        }
+        try await apply("conversation", "pin", old.id.uuidString)
+        try await apply("conversation", "rename", old.id.uuidString, ["title": "已完成"])
+        try await apply("conversation", "archive", old.id.uuidString)
+        XCTAssertEqual(workspace.visibleFallbackConversationID, first.id)
+        XCTAssertFalse(workspace.sidebarResults.contains { $0.conversationID == old.id })
+        let retained = try await storage.load(old.id)
+        XCTAssertEqual(retained?.title, "已完成")
+        XCTAssertTrue(retained?.isPinned == true)
+        XCTAssertEqual(retained?.messages.first?.text, "保留")
+        try await apply("conversation", "unarchive", old.id.uuidString)
+        XCTAssertTrue(workspace.sidebarResults.contains { $0.conversationID == old.id })
+
+        let entry = try coordinator.submit(deviceId: "amber-cli", requestId: "notice", text: "通知", kind: "message",
+                                           externalAgent: .init(intent: .notify)).receipt.eventId
+        try await apply("inbox", "mark_read", entry)
+        XCTAssertEqual(workspace.externalUnreadCount, 0)
+        try await apply("inbox", "resolve", entry)
+        try coordinator.releaseExternalLetter(entry)
+        XCTAssertEqual(coordinator.externalLetters.count, 1)
+        XCTAssertTrue(coordinator.externalLetters.first?.resolved == true)
+        XCTAssertFalse(coordinator.externalLetters.first?.pending == true)
+        try await apply("inbox", "archive", entry)
+        let reloaded = DesktopMacDialogueCoordinator(fileURL: ledger)
+        XCTAssertTrue(reloaded.externalLetters.isEmpty)
+        XCTAssertEqual(reloaded.inboxLetters(archived: true).first?.id, entry)
+        try await apply("inbox", "unarchive", entry)
+        XCTAssertEqual(coordinator.externalLetters.first?.id, entry)
+        XCTAssertEqual(workspace.summaries.count, 2)
+        workspace.artifactShelf.pin(messageID: UUID(), kind: .code, text: "snippet", in: first.id)
+        let artifact = try XCTUnwrap(workspace.artifactShelf.pins(for: first.id).first)
+        try await apply("artifact", "rename", artifact.id.uuidString, ["name": "代码"])
+        XCTAssertEqual(workspace.artifactShelf.pins(for: first.id).first?.displayName, "代码")
+        try await apply("artifact", "delete", artifact.id.uuidString)
+        XCTAssertTrue(workspace.artifactShelf.pins(for: first.id).isEmpty)
+    }
+
+    func testExternalInboxAndNoCallback() async throws {
+        let defaults = UserDefaults(suiteName: "mac.external.\(UUID())")!
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.modelID = "stub"
+        try settings.saveProvider(config, apiKey: "fake")
+        let provider = StubDialogueProvider()
+        let main = DesktopConversation(title: "我的主对话", messages: [DesktopMessage(role: .user, text: "私有历史")])
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([main]),
+            provider: provider, initialConversations: [main])
+        let c = DesktopMacDialogueCoordinator()
+        workspace.attachMacDialogue(c)
+        let inbound = #"{"external_agent":{"sender":"Grok Bot","intent":"ask","hop":1,"max_hops":2},"text":"在吗？"}"#
+        let data = try JSONEncoder().encode(["text": inbound, "requestId": "first", "conversationId": "foo"])
+        let response = c.handleControl(.init(action: .dialogueMessage, deviceId: "amber-cli",
+            dialogueVersion: "1", rawBody: String(decoding: data, as: UTF8.self)))
+        let receipt = try JSONDecoder().decode(DesktopDialogueReceipt.self, from: Data(XCTUnwrap(response.rawJSON).utf8))
+        let work = try XCTUnwrap(receipt.workItemIds.first)
+        try await waitUntil { provider.startedRuns.count == 1 }
+        XCTAssertNil(provider.lastContext)
+        XCTAssertTrue(provider.requests[0].last?.text.contains("external_agent") == true)
+        XCTAssertFalse(provider.requests[0].contains { $0.text.contains("私有历史") })
+        provider.startedRuns[0].yield(.snapshot(text: "收到", reasoning: ""))
+        provider.startedRuns[0].yield(.complete)
+        try await waitUntil { c.terminalResult(workItemId: work) != nil }
+        let event = try XCTUnwrap(c.terminalResult(workItemId: work))
+        XCTAssertEqual(event.external_agent?.hop, 2)
+        XCTAssertEqual(event.external_agent?.expect_reply, false)
+        XCTAssertEqual(event.external_agent?.intent, .ack)
+        XCTAssertEqual(workspace.externalLetters.first?.sender, "Grok Bot")
+        XCTAssertEqual(workspace.externalLetters.first?.reply, "收到")
+        XCTAssertEqual(workspace.externalUnreadCount, 1)
+        workspace.openExternalInbox()
+        XCTAssertEqual(workspace.externalUnreadCount, 0)
+        XCTAssertEqual(workspace.selectedID, main.id)
+        XCTAssertEqual(workspace.summaries.map(\.id), [main.id])
+        XCTAssertEqual(workspace.selectedConversation?.messages.map(\.text), ["私有历史"])
+        _ = try c.submit(deviceId: "amber-cli", requestId: "ack", text: "收到", kind: "message", externalAgent: event.external_agent)
+        XCTAssertEqual(provider.startedRuns.count, 1)
+        XCTAssertEqual(workspace.externalLetters.count, 2)
+    }
+
+    func testExternalFollowupRetainsSenderAndHopBudget() throws {
+        let c = DesktopMacDialogueCoordinator()
+        let request = try c.submit(deviceId: "amber-cli", requestId: "ask", text: "来信", kind: "message",
+            externalAgent: .init(sender: "Bot", hop: 0, max_hops: 1))
+        let id = try XCTUnwrap(request.receipt.workItemIds.first)
+        _ = try c.submit(deviceId: "amber-cli", requestId: "plain", text: "补充", kind: "followup", workItemId: id)
+        XCTAssertEqual(c.pendingFollowups(workItemId: id).first?.external?.sender, "Bot")
+        XCTAssertThrowsError(try c.submit(deviceId: "amber-cli", requestId: "other", text: "冒用", kind: "followup",
+            workItemId: id, externalAgent: .init(sender: "Other")))
+        _ = try c.submit(deviceId: "amber-cli", requestId: "limit", text: "再转", kind: "followup",
+            workItemId: id, externalAgent: .init(hop: 1, max_hops: 10))
+        XCTAssertEqual(c.pendingFollowups(workItemId: id).count, 1)
+        XCTAssertEqual(c.externalLetters.first?.pending, true)
+        let held = try XCTUnwrap(c.externalLetters.first?.id)
+        var accepted: [String] = []
+        c.onFollowupAccepted = { accepted.append($0) }
+        try c.releaseExternalLetter(held)
+        try c.releaseExternalLetter(held)
+        XCTAssertEqual(accepted, [id])
+        XCTAssertEqual(c.pendingFollowups(workItemId: id).last?.text, "再转")
+        XCTAssertEqual(c.externalLetters.first?.pending, false)
+    }
+
+    func testExternalTraceBindingAndTenMinuteLimit() throws {
+        var now = Date()
+        let c = DesktopMacDialogueCoordinator(arrivalTime: { now })
+        var count = 0
+        c.onStartWorkItem = { _ in count += 1 }
+        let agent = DesktopExternalAgent(sender_id: "bot", sender_name: "同名", trace_id: "trace")
+        for id in ["1", "1", "2"] {
+            _ = try c.submit(deviceId: "amber-cli", requestId: id, text: "消息", kind: "message",
+                             externalAgent: agent, peer: "app-a")
+        }
+        XCTAssertEqual(count, 1)
+        XCTAssertTrue(c.externalLetters.first?.pending == true)
+        _ = try c.submit(deviceId: "amber-cli", requestId: "3", text: "转发", kind: "message",
+                         externalAgent: agent, peer: "app-b")
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(Set(c.externalLetters.map(\.senderID)).count, 2)
+        XCTAssertThrowsError(try c.submit(deviceId: "amber-cli", requestId: "invalid", text: "消息", kind: "message",
+            externalAgent: .init(reply_mode: "callback")))
+        _ = try c.submit(deviceId: "amber-cli", requestId: "hop", text: "消息", kind: "message", externalAgent: .init(hop: 1))
+        XCTAssertEqual(count, 1)
+        for i in 0..<21 {
+            if i % 5 == 0 { now.addTimeInterval(61) }
+            _ = try c.submit(deviceId: "amber-cli", requestId: "window-\(i)", text: "测试", kind: "message",
+                             externalAgent: .init(sender_id: "bot-\(i)", sender_name: "变化的名称\(i)"), peer: "app-c")
+        }
+        XCTAssertEqual(count, 21)
+        XCTAssertTrue(c.externalLetters.first?.pending == true)
+        now.addTimeInterval(601)
+        _ = try c.submit(deviceId: "amber-cli", requestId: "after", text: "测试", kind: "message", peer: "app-c")
+        XCTAssertEqual(count, 22)
+    }
+
+    func testExternalLimitsAndRestart() throws {
+        let file = tempDir("external-limits").appendingPathComponent("state.json")
+        let c = DesktopMacDialogueCoordinator(fileURL: file)
+        var starts = 0
+        c.onStartWorkItem = { _ in starts += 1 }
+        for (index, agent) in [DesktopExternalAgent(intent: .notify), .init(intent: .ack),
+            .init(expect_reply: false), .init(hop: 2, max_hops: 99)].enumerated() {
+            let receipt = try c.submit(deviceId: "amber-cli", requestId: "n\(index)", text: "来信", kind: "message",
+                externalAgent: agent).receipt
+            XCTAssertNotNil(c.terminalResult(workItemId: try XCTUnwrap(receipt.workItemIds.first)))
+            XCTAssertEqual(c.externalLetters.first?.pending, index == 3)
+            if index < 3 { try c.releaseExternalLetter(receipt.eventId) }
+        }
+        XCTAssertEqual(starts, 0)
+        for i in 0..<5 {
+            _ = try c.submit(deviceId: "amber-cli", requestId: "m\(i)", text: "普通 ask", kind: "message")
+        }
+        XCTAssertEqual(starts, 5)
+        let reloaded = DesktopMacDialogueCoordinator(fileURL: file)
+        reloaded.onStartWorkItem = { _ in starts += 1 }
+        let limited = try reloaded.submit(deviceId: "amber-cli", requestId: "limit", text: "再试", kind: "message").receipt
+        XCTAssertEqual(starts, 5)
+        XCTAssertTrue(reloaded.externalLetters.first?.pending == true)
+        let replay = try reloaded.submit(deviceId: "amber-cli", requestId: "limit", text: "再试", kind: "message").receipt
+        XCTAssertTrue(replay.replayed)
+        XCTAssertEqual(replay.eventId, limited.eventId)
+        try reloaded.releaseExternalLetter(limited.eventId)
+        try reloaded.releaseExternalLetter(limited.eventId)
+        XCTAssertEqual(starts, 6)
+        XCTAssertFalse(reloaded.externalLetters.first?.pending == true)
+    }
+
     func testMissingProviderProducesClearFailedTaskResult() async throws {
         let dir = tempDir("no-provider")
         let settings = DesktopSettings(

@@ -346,7 +346,7 @@ enum PersonalTodoToolService {
         ])
     }
 
-    private static func toolDict(for item: PersonalTodoItem) -> [String: Any] {
+    fileprivate static func toolDict(for item: PersonalTodoItem) -> [String: Any] {
         var dict: [String: Any] = [
             "id": item.id,
             "title": item.title,
@@ -415,5 +415,258 @@ enum PersonalTodoToolService {
             return #"{"ok":false,"error":"encoding_failed"}"#
         }
         return encoded
+    }
+}
+
+extension ChatToolRuntime {
+    func manageData(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval,
+                    todos: PersonalTodoStore = .shared, notes: AgentNotesStore = .shared,
+                    bots: SpecialistBotStore = .shared, gateway: MacGatewayStore = .shared) async throws -> Fields {
+        let result = try await performDataAction(action, args, pending, todos: todos, notes: notes, bots: bots, gateway: gateway)
+        return IOSCredentialRedactor.redactToolPayload(result)
+    }
+
+    private func performDataAction(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval,
+                                   todos: PersonalTodoStore, notes: AgentNotesStore,
+                                   bots: SpecialistBotStore, gateway: MacGatewayStore) async throws -> Fields {
+        let domain = args["domain"] as? String
+        let id = (args["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let values = args["values"] as? Fields ?? [:]
+        let source = args["source"] as? String ?? "local"
+        let state = args["state"] as? String ?? "active"
+        let unsupported: Fields = ["ok": false, "status": "unsupported"]
+        let missing: Fields = ["ok": false, "status": "not_found"]
+        let conversation = pending.conversationId?.toHexDashString()
+        guard IOSMemoryToolExecutor.allowedAgentId(for: conversation, bots: bots) == "global" else {
+            return ["ok": false, "status": "denied", "error": "请在主对话中管理个人数据"]
+        }
+        guard ["active","archived","all"].contains(state),
+              args["values"] == nil || args["values"] is Fields,
+              source == "local" || (domain == "note" && source == "cloud") || (domain == "inbox" && source == "intent"),
+              !id.isEmpty || ["list","sync_now","sync_status","clear","clear_completed"].contains(action) else { return unsupported }
+        func visible(_ archived: Bool) -> Bool { state == "all" || archived == (state == "archived") }
+        func list(_ rows: [Fields]) -> Fields { ["ok": true, "items": rows, "count": rows.count] }
+        func row(_ value: Fields) -> Fields { ["ok": true, "item": value] }
+        func validate(_ allowed: Set<String>) throws {
+            guard !values.isEmpty, Set(values.keys).isSubset(of: allowed) else { throw InvalidEdit("请核对 values 字段") }
+            for (key, value) in values where key != "dueAtMs" && key != "remindAtMs" {
+                guard value is String else { throw InvalidEdit("需要文本字段 \(key)") }
+            }
+        }
+        switch domain {
+        case "conversation": return try await manageConversation(action, args, pending)
+        case "inbox": return try await manageInbox(action, args, pending)
+        case "storyline": return try await manageStoryline(action, args, pending)
+        case "schedule": return try await manageSchedule(action, args, pending)
+        case "recipe": return try await manageRecipe(action, args, pending)
+        case "artifact": return try await manageArtifact(action, args, pending)
+        case "miniapp": return try await manageMiniApp(action, args, pending)
+        case "device" where action == "unpair" || action == "revoke":
+            return await managePairing(action, id: id, values: values, gateway: gateway)
+        default: break
+        }
+        guard values.isEmpty || ["update", "rename", "set_model"].contains(action) else { return unsupported }
+        switch domain {
+        case "todo":
+            func todoRow(_ item: PersonalTodoItem) -> Fields {
+                var result = PersonalTodoToolService.toolDict(for: item)
+                result["archived"] = item.archived
+                return result
+            }
+            if action == "clear_completed" {
+                guard args["id"] == nil, args["state"] == nil, values.isEmpty else { return unsupported }
+                return ["ok": true, "cleared": try todos.clearCompletedAndPersist()]
+            }
+            if action == "list" { return list(todos.state.items.filter { visible($0.archived) }.map(todoRow)) }
+            guard let current = todos.findById(id) else { return missing }
+            let saved: PersonalTodoItem?
+            switch action {
+            case "update":
+                try validate(["title","note","dueAtMs","remindAtMs"])
+                func date(_ key: String) throws -> Int64?? {
+                    guard let value = values[key] else { return nil }
+                    if value is NSNull { return .some(nil) }
+                    guard let ms = value as? Int64, ms > 0 else { throw InvalidEdit("需要毫秒时间戳或 null") }
+                    return .some(ms)
+                }
+                saved = try todos.update(id: id, title: values["title"] as? String, note: values["note"] as? String,
+                                         dueAtMs: date("dueAtMs"), remindAtMs: date("remindAtMs"))
+            case "reopen": saved = current.isDoneBucket ? todos.setCompleted(id: id, completed: false) : current
+            case "pin", "unpin": saved = try todos.update(id: id, pinned: action == "pin")
+            case "archive", "unarchive": saved = try todos.update(id: id, archived: action == "archive")
+            case "delete":
+                guard todos.delete(id: id) != nil else { throw InvalidEdit("待办删除失败") }
+                return ["ok": true, "deleted": id]
+            default: return unsupported
+            }
+            guard let saved else { throw InvalidEdit("待办保存失败") }
+            return row(todoRow(saved))
+        case "note" where source == "cloud":
+            let cloud = gateway.slot(for: .cloud)
+            let events = (cloud.cloudDialogueEvents + cloud.cloudWallFollowupEvents).filter {
+                $0.kind == .proactiveMessage && !$0.isLegacySilentNote
+            }
+            let cards = Dictionary(events.map { (MacGatewayStore.resolvedProactiveSignalKey(for: $0), $0) },
+                                   uniquingKeysWith: { _, last in last })
+            func card(_ key: String, _ event: MacGatewayCloudDialogueEvent) -> Fields {
+                ["id": key, "source": "cloud", "title": event.proactive?.title ?? "", "body": event.text,
+                 "read": notes.state.readCloudSignalSet.contains(key),
+                 "archived": notes.state.archivedCloudSignalSet.contains(key), "pinned": notes.state.pinnedCloudSignalSet.contains(key)]
+            }
+            if action == "list" {
+                return list(cards.filter { visible(notes.state.archivedCloudSignalSet.contains($0.key)) }.map { card($0.key, $0.value) })
+            }
+            guard let event = cards[id] else { return missing }
+            switch action {
+            case "read": break
+            case "mark_read": try notes.setCloudState(id: id, read: true)
+            case "pin", "unpin": try notes.setCloudState(id: id, pinned: action == "pin")
+            case "archive", "unarchive": try notes.setCloudState(id: id, archived: action == "archive")
+            default: return unsupported
+            }
+            return row(card(id, event))
+        case "note":
+            func noteRow(_ item: AgentNoteItem) -> Fields {
+                ["id": item.id, "source": "local", "title": item.title, "body": item.body,
+                 "read": item.read, "archived": item.archived, "pinned": item.pinned]
+            }
+            if action == "list" { return list(notes.state.notes.filter { visible($0.archived) }.map(noteRow)) }
+            if action == "clear" {
+                guard id.isEmpty, args["state"] == nil else { return unsupported }
+                return ["ok": true, "cleared": try notes.clearLocalNotes()]
+            }
+            let saved: AgentNoteItem?
+            switch action {
+            case "read": saved = notes.findById(id)
+            case "mark_read": saved = try notes.update(id: id, read: true)
+            case "update":
+                try validate(["title","body"])
+                saved = try notes.update(id: id, title: values["title"] as? String, body: values["body"] as? String)
+            case "pin", "unpin": saved = try notes.update(id: id, pinned: action == "pin")
+            case "archive", "unarchive": saved = try notes.update(id: id, archived: action == "archive")
+            default: return unsupported
+            }
+            guard let saved else { return missing }
+            return row(noteRow(saved))
+        case "bot":
+            func botRow(_ item: SpecialistBot) -> Fields {
+                ["id": item.id, "name": item.name, "tagline": item.tagline, "model_id": item.modelID ?? "",
+                 "hasCustomAvatar": item.avatarFileName != nil, "pinned": item.pinned, "archived": item.archived]
+            }
+            if action == "list" { return list(bots.bots.filter { visible($0.archived) }.map(botRow)) }
+            guard let bot = bots.findById(id) else { return missing }
+            switch action {
+            case "update", "rename":
+                try validate(action == "rename" ? ["name"] : ["name","instructions","avatarEmoji","avatarPath","tagline"])
+                try await Self.writePersona(values, id: bot.id, deleting: false, bots: bots,
+                                            workspace: workspaceStore, soul: agentSoulStore ?? .shared,
+                                            canReadWorkspace: isToolCapabilityEnabledNow("workspace_file_read", policy: pending.executionPolicy))
+            case "set_model":
+                try validate(["model_id"])
+                guard let model = values["model_id"] as? String, model.isEmpty ||
+                        VoiceChatTarget.resolve(in: sharedSettings.snapshot, selectedID: model)?.model.id.toHexDashString()
+                            .caseInsensitiveCompare(model) == .orderedSame else { throw InvalidEdit("模型未配置或不可用") }
+                _ = try bots.setState(id: bot.id, modelID: model)
+            case "pin", "unpin": _ = try bots.setState(id: bot.id, pinned: action == "pin")
+            case "archive", "unarchive": _ = try bots.setState(id: bot.id, archived: action == "archive")
+            case "delete":
+                guard try bots.delete(id: bot.id) != nil else { return missing }
+                return ["ok": true, "deleted": bot.id]
+            default: return unsupported
+            }
+            guard let saved = bots.findById(id) else { return missing }
+            return row(botRow(saved))
+        case "device":
+            let cloud = gateway.slot(for: .cloud)
+            if action == "sync_status" {
+                return ["ok": true, "paired": cloud.connection != nil, "syncing": cloud.isSyncingUnifiedData,
+                        "memory": cloud.isCloudMemorySyncEnabled, "fullMemory": cloud.cloudFullMemorySyncEnabled,
+                        "chat": cloud.cloudChatSyncEnabled, "lastSync": cloud.lastUnifiedSyncSummary ?? "",
+                        "localConsent": cloud.localSharingFlags,
+                        "cloudDeviceId": cloud.connection?.deviceId ?? "", "macDeviceId": cloud.macSlot?.connection?.deviceId ?? ""]
+            }
+            guard let client = cloud.client else { return ["ok": false, "status": "requires_user_action", "error": "请先配对云端"] }
+            switch action {
+            case "list":
+                let devices = try await client.fetchDeviceCapabilitiesWithPeerDirect().snapshots
+                guard cloud.client === client else { throw InvalidEdit("云端已切换") }
+                return list(devices.map { ["id": $0.deviceId, "name": $0.deviceName, "platform": $0.platform, "live": $0.live] })
+            case "rename":
+                try validate(["name"])
+                let result = await cloud.renameDevice(deviceId: id, name: values["name"] as? String ?? "")
+                guard result.ok else { throw InvalidEdit(result.errorMessage ?? "改名失败") }
+                return ["ok": true, "id": result.deviceId, "name": result.name ?? ""]
+            case "sync_now":
+                guard !cloud.isSyncingUnifiedData else { return ["ok": false, "status": "pending"] }
+                await cloud.syncAllCrossDeviceData()
+                guard cloud.client === client else { throw InvalidEdit("云端已切换") }
+                return ["ok": cloud.notice?.isError == false, "summary": cloud.lastUnifiedSyncSummary ?? ""]
+            default: return unsupported
+            }
+        default: return unsupported
+        }
+    }
+}
+
+extension ChatToolRuntime {
+    private func managePairing(_ action: String, id: String, values: Fields, gateway: MacGatewayStore) async -> Fields {
+        let unsupported: Fields = ["ok": false, "status": "unsupported"]
+        if action == "revoke" {
+            // Mailbox consents belong to this phone. A peer id cannot revoke another phone's OS permissions.
+            let cloud = gateway.slot(for: .cloud)
+            guard id == "local", values.count == 1, let scope = values["scope"] as? String,
+                  let before = cloud.localSharingFlags[scope] else { return unsupported }
+            if before { cloud.revokeLocalSharing(scope) }
+            guard cloud.localSharingFlags[scope] == false else { return ["ok": false, "status": "failed"] }
+            return ["ok": true, "scope": scope, "before": before, "after": false]
+        }
+        guard values.count == 1, let raw = values["role"] as? String,
+              let role = MacGatewayEndpointRole(rawValue: raw) else { return unsupported }
+        let slot = gateway.slot(for: role)
+        guard slot.endpointRole == role, slot.connection?.deviceId == id else {
+            return ["ok": false, "status": "not_found"]
+        }
+        guard !slot.isBusy else { return ["ok": false, "status": "busy"] }
+        await slot.unpair()
+        guard slot.connection == nil else { return ["ok": false, "status": "conflict"] }
+        if let notice = slot.notice {
+            return ["ok": false, "status": "local_only", "paired": false, "error": notice.text]
+        }
+        return ["ok": true, "paired": false, "role": raw]
+    }
+}
+
+// Mirror the combined switches in IOSLocalDevicePermissionsTabView. Disabling live calls
+// alone would leave the corresponding periodic summary enabled.
+private extension MacGatewayStore {
+    var localSharingFlags: [String: Bool] {
+        var flags = deviceToolConsent.consentMap
+        flags["deviceStatus"] = deviceToolConsent.deviceStatus || shareLiveDevicePresenceEnabled
+        flags["calendar"] = deviceToolConsent.calendar || shareCalendarUpcomingEnabled
+        flags["reminders"] = deviceToolConsent.reminders || shareRemindersDueEnabled
+        flags["workspaceArtifacts"] = shareWorkspaceArtifactsEnabled
+        return flags
+    }
+
+    func revokeLocalSharing(_ scope: String) {
+        switch scope {
+        case "deviceStatus":
+            deviceToolConsent.deviceStatus = false
+            setShareLiveDevicePresence(false)
+        case "calendar":
+            deviceToolConsent.calendar = false
+            setShareCalendarUpcoming(false)
+        case "reminders":
+            deviceToolConsent.reminders = false
+            setShareRemindersDue(false)
+        case "workspaceArtifacts": setShareWorkspaceArtifacts(false)
+        case "clipboard": deviceToolConsent.clipboard = false
+        case "mediaBridge": deviceToolConsent.mediaBridge = false
+        case "health": deviceToolConsent.health = false
+        case "miniApps": deviceToolConsent.miniApps = false
+        case "block_run": deviceToolConsent.blocks = false
+        case "screen.snapshot": deviceToolConsent.screenSnapshot = false
+        default: break
+        }
     }
 }

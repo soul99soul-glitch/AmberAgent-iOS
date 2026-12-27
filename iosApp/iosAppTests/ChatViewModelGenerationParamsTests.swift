@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @preconcurrency import Shared
 @testable import iosApp
@@ -101,6 +102,42 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         return (settings, viewModel)
     }
 
+    func testVoiceModelFollowsChatAndSupportsEveryAdvertisedLevelAndFallback() throws {
+        let settings = makeDeepSeekFlashSettings(defaults: isolatedDefaults())
+        let chatModel = try XCTUnwrap(settings.snapshot.getCurrentChatModel())
+        let owner = try XCTUnwrap(ChatProviderConfiguration.provider(for: chatModel, providers: settings.snapshot.providers))
+        _ = settings.updateProviderApiKey(providerId: owner.id.description(), apiKey: "test")
+        settings.updateCurrentAssistantReasoningLevel(.high)
+        let voice = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Voice", apiKey: "test", baseUrl: "https://example.invalid/v1",
+            modelName: "Voice", modelId: "gpt-5.4"
+        ))
+        let id = try XCTUnwrap(voice.models.first).id.description()
+        let key = TaskModelSlot.voice.key
+        let previous = settings.defaults.string(forKey: key)
+        defer { settings.defaults.set(previous, forKey: key) }
+        settings.defaults.removeObject(forKey: key)
+        XCTAssertEqual(VoiceChatTarget.resolve(in: settings.snapshot, selectedID: "")?.model.id, chatModel.id)
+        let target = try XCTUnwrap(VoiceChatTarget.resolve(in: settings.snapshot, selectedID: id))
+        XCTAssertEqual(target.model.id.description(), id)
+        let chat = ChatViewModel(settingsStore: SettingsStore(userDefaults: isolatedDefaults()),
+                                 sharedSettings: settings, autoGenerateResponses: false)
+        XCTAssertEqual(chat.makeTextGenerationParams(voiceTarget: target).reasoningLevel, .high)
+        let options = TaskModelSlot.options(target.model, target.provider)
+        XCTAssertTrue(options.contains(.xhigh))
+        for option in options {
+            settings.defaults.set(option.rawValue, forKey: key)
+            XCTAssertEqual(chat.makeTextGenerationParams(voiceTarget: target).reasoningLevel, option.reasoningLevel)
+        }
+        XCTAssertEqual(TaskModelSlot.voice.choice("xhigh", options: [.low, .high]), TaskModelSlot.follow)
+        XCTAssertEqual(TaskModelSlot.compression.choice("off", options: [.auto, .low, .high]), "low")
+        _ = settings.updateProviderBasics(providerId: voice.id.description(), name: "Voice", enabled: false)
+        XCTAssertEqual(VoiceChatTarget.resolve(in: settings.snapshot, selectedID: id)?.model.id, chatModel.id)
+        _ = settings.updateProviderBasics(providerId: voice.id.description(), name: "Voice", enabled: true)
+        _ = settings.removeProviderChatModel(providerId: voice.id.description(), modelUuid: id)
+        XCTAssertEqual(VoiceChatTarget.resolve(in: settings.snapshot, selectedID: id)?.model.id, chatModel.id)
+    }
+
     func testOnlyAutomaticReasoningFollowsTheAnchoredQuestion() throws {
         let (settings, chat) = try automaticChatModel()
         let short = UIMessage.companion.user(prompt: "你好呀！")
@@ -125,6 +162,53 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         XCTAssertNil(ChatTurnGuidance.automaticLevel(for: "继续", supported: ["low", "high"], name: { $0 }))
         XCTAssertNil(ChatTurnGuidance.automaticLevel(for: "你好", supported: ["high"], name: { $0 }))
         XCTAssertEqual(ChatTurnGuidance.automaticLevel(for: "收到", supported: ["off", "auto"], name: { $0 }), "off")
+    }
+
+    func testVoiceSendAndReplayThroughLiveToolCatalog() async throws {
+        let (settings, chat) = try automaticChatModel()
+        let readout = RingReadout.shared
+        defer { readout.newPress(); AgentMediaPlayback.shared.stop() }
+        readout.withVoiceReply { chat.appendUserMessage(text: "发一条语音", images: []) }
+        let user = try XCTUnwrap(chat.messages.last)
+        let params = chat.textGenerationParamsForTesting()
+        let names = [VoiceMessageTool.name, MediaPlaybackTool.name]
+        XCTAssertTrue(Set(names).isSubset(of: Set(params.tools.map(\.name))))
+        let restored = IOSChatBackgroundGenerationCoordinator.rehydratedVisibleTools(
+            names: names, legacyTools: [], additionalDeclarations: [])
+        XCTAssertEqual(restored.map(\.name), names)
+        let snapshot = IOSChatBackgroundMessagesSnapshot([user])
+        let executors = chat.makeBackgroundToolRuntimeForTesting().backgroundToolExecutors(
+            providerSetting: try XCTUnwrap(settings.snapshot.providers.first { $0.name == "Fixture" }),
+            params: params, runId: "voice-reply", mediaSnapshot: snapshot)
+        struct Invocation: @unchecked Sendable {
+            let executor: any IOSToolExecutor
+            nonisolated func run(_ name: String, _ input: String) async -> IOSAgentToolOutcome {
+                await executor.execute(name: name, arguments: input, isUserInitiated: false)
+            }
+        }
+        let send = Invocation(executor: try XCTUnwrap(executors[VoiceMessageTool.name]))
+        let output = await send.run(VoiceMessageTool.name, #"{"text":"测试一条新语音，应该自动播放。"}"#)
+        guard case .filledParts(let parts) = output, let audio = parts.first as? UIMessagePart.Audio,
+              let clip = VoiceClip(audio) else { return XCTFail("Missing playable voice tool result") }
+        defer { try? FileManager.default.removeItem(at: clip.url) }
+        XCTAssertTrue(readout.isAnnouncing)
+        readout.stop()
+        let reply = IOSChatForegroundFixtures.assistantMessage(parts: parts)
+        readout.completed([user, reply], baseline: [user])
+        XCTAssertFalse(readout.isAnnouncing, "Do not replay at turn completion")
+        let other = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Text(text: "[音乐](https://example.invalid/other.mp3)", metadata: nil)
+        ])
+        snapshot.replace(with: [user, reply, other])
+        let replay = Invocation(executor: try XCTUnwrap(executors[MediaPlaybackTool.name]))
+        let result = await replay.run(MediaPlaybackTool.name, #"{"action":"play","media_type":"voice"}"#)
+        guard case .filled(let json) = result else { return XCTFail("Missing replay status") }
+        XCTAssertFalse(json.contains("rejected"))
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])?["media_type"] as? String, "voice")
+        XCTAssertEqual(AgentMediaPlayback.shared.source?.url, clip.url.resolvingSymlinksInPath())
+        let player = try XCTUnwrap(AgentMediaPlayback.shared.player)
+        for _ in 0..<100 where player.currentTime().seconds <= 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertGreaterThan(player.currentTime().seconds, 0)
     }
 
     func testMediaToolAndRingHintReachOnlyTheMatchedTurn() async throws {

@@ -199,14 +199,27 @@ extension SMAppService: DesktopGatewayService {}
         pairing = nil
     }
 
+    func pairedDevices() throws -> [PairedDevice] {
+        try DeviceStore(url: paths.devices).loadStrict()
+    }
+
+    func revokeDevice(id: String) throws -> Bool {
+        defer { refresh() }
+        let removed = try DeviceStore(url: paths.devices).update { devices -> PairedDevice? in
+            guard let index = devices.firstIndex(where: { $0.id == id }) else { return nil }
+            return devices.remove(at: index)
+        }
+        guard let removed else { return false }
+        AuditLog(url: paths.audit).record("revoke", ["device": id, "name": removed.name])
+        return true
+    }
+
     func revoke(_ device: PairedDevice) {
         do {
-            try DeviceStore(url: paths.devices).update { $0.removeAll { $0.id == device.id } }
-            AuditLog(url: paths.audit).record("revoke", ["device": device.id, "name": device.name])
+            _ = try revokeDevice(id: device.id)
         } catch {
             message = "吊销失败：\(error.localizedDescription)"
         }
-        refresh()
     }
 
     func testPush(_ device: PairedDevice) async {

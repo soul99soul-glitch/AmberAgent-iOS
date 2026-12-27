@@ -77,8 +77,12 @@ struct DesktopToolActivity: Equatable {
         var englishAction: (running: String, done: String)?
         var detail: String?
         switch tool.name {
+        case "app_config":
+            action = ("正在核对设置", "已核对设置")
+        case "data_manage":
+            action = ("正在整理记录", "已核对处理结果")
         case "memory_tool":
-            action = Self.memoryAction(string("action"))
+            action = arguments["dry_run"] as? Bool == true ? ("正在预览记忆变更", "已预览记忆变更") : Self.memoryAction(string("action"))
             detail = string("query")
         case "search_web", "exa_search":
             action = ("正在搜索网页", "已搜索网页"); detail = string("query")
@@ -102,7 +106,7 @@ struct DesktopToolActivity: Equatable {
         case "terminal_exec":
             action = ("正在运行命令", "已运行命令"); detail = string("command")
         case "tool_search", "tools_list":
-            action = ("正在查找可用工具", "已查找可用工具"); detail = string("query")
+            action = ("正在查找可用方法", "已查找可用方法")
         case "skills_list":
             action = ("正在查看技能", "已查看技能")
         case "use_skill":
@@ -169,6 +173,14 @@ struct DesktopToolActivity: Equatable {
             action = ("正在读取历史对话", "已读取历史对话"); detail = string("conversation_id", "title")
         case "agent_soul_get":
             action = ("正在读取形象人设", "已读取形象人设")
+        case DesktopStorylineTool.name:
+            switch string("action") {
+            case "watch": action = ("在交给云端持续盯着", "已交给云端跟进")
+            case "stop": action = ("在帮云端停掉这条跟进", "已停止跟进")
+            case "mute": action = ("在给这条跟进静音", "已静音")
+            default: action = ("在看云端跟进列表", "已查看云端跟进列表")
+            }
+            englishAction = ("Managing cloud follow-ups", "Updated cloud follow-ups")
         case DesktopCloudHealthTools.summaryToolName:
             action = ("正在读取健康概览", "已读取健康概览")
             englishAction = ("Reading health summary", "Read health summary")
@@ -178,6 +190,9 @@ struct DesktopToolActivity: Equatable {
             detail = DesktopCloudHealthTools.domainDisplayName(string("domain"))
         case "agent_soul_update":
             action = ("正在更新形象人设", "已更新形象人设"); detail = string("display_name", "displayName")
+        case "media_playback":
+            action = ("正在重播语音", "已请求重播语音")
+            englishAction = ("Replaying voice message", "Requested voice replay")
         case "quote_reply":
             action = ("正在引用消息", "已引用消息")
             englishAction = ("Quoting message", "Quoted message")
@@ -192,6 +207,8 @@ struct DesktopToolActivity: Equatable {
             englishAction = action
         case "bot_create":
             action = ("正在创建专职 Bot", "已创建专职 Bot"); detail = string("name")
+        case "bot_set_avatar":
+            action = ("正在更新专职 Bot 头像", "已更新专职 Bot 头像"); detail = string("target")
         case "bot_list":
             action = ("正在查看专职 Bot 列表", "已查看专职 Bot 列表")
         case "bot_send_message":
@@ -348,6 +365,9 @@ struct DesktopToolActivity: Equatable {
         case "search", "query": ("正在搜索记忆", "已搜索记忆")
         case "create": ("正在写入记忆", "已写入记忆")
         case "edit": ("正在更新记忆", "已更新记忆")
+        case "archive": ("正在归档记忆", "已核对归档结果")
+        case "unarchive": ("正在恢复记忆", "已核对恢复结果")
+        case "merge": ("正在合并记忆", "已核对合并结果")
         case "delete": ("正在删除记忆", "已删除记忆")
         default: ("正在使用记忆", "已使用记忆")
         }
@@ -386,6 +406,7 @@ enum DesktopHumanStatusPhrase {
     enum Placement: Equatable, Sendable {
         case none
         case header(String)
+        case writing
         case toolBar
     }
 
@@ -486,11 +507,21 @@ enum DesktopHumanStatusPhrase {
         personaPhrase: String?,
         hasReasoning: Bool,
         hasVisibleReplyText: Bool,
-        isBufferingFirstSegment: Bool
+        isBufferingFirstSegment: Bool,
+        isSegmented: Bool
     ) -> Placement {
         guard isStreaming else { return .none }
         if isTaskStopping {
             return .header("正在停止…")
+        }
+        // A committed bubble can push the tool bar off screen. Keep the live line
+        // at the tail and leave the bar available for inspecting tool history.
+        if isSegmented && hasVisibleReplyText {
+            if let tool = activeTools.last(where: { $0.status == .running || $0.status == .pending }) {
+                return .header(livePhrase(for: tool, hidesDetails: true))
+            }
+            if let phrase = sanitizedPersonaPhrase(personaPhrase) { return .header(phrase) }
+            return .writing
         }
         if !hidesToolCalls && hasVisibleTools {
             return .toolBar
@@ -498,11 +529,12 @@ enum DesktopHumanStatusPhrase {
         if let activeTool = activeTools.last(where: { $0.status == .running || $0.status == .pending }) {
             return .header(livePhrase(for: activeTool, hidesDetails: hidesToolCalls))
         }
+        if hasVisibleReplyText { return .none }
         if hasAnyToolActivity {
             if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
                 return .header(naturalPersona)
             }
-            return .header(hasVisibleReplyText ? "顺手收个尾…" : "理一下头绪，马上说…")
+            return .header("理一下头绪，马上说…")
         }
         if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
             return .header(naturalPersona)
@@ -510,10 +542,10 @@ enum DesktopHumanStatusPhrase {
         if isBufferingFirstSegment {
             return .header("理一下头绪，马上说…")
         }
-        if hasReasoning && !hasVisibleReplyText {
+        if hasReasoning {
             return .header("琢磨一下…")
         }
-        return .header(hasVisibleReplyText ? "还在写着呢…" : "想一下怎么说…")
+        return .header("想一下怎么说…")
     }
 
     private static func runningPhrase(
@@ -523,6 +555,8 @@ enum DesktopHumanStatusPhrase {
         hidesDetails: Bool
     ) -> String {
         switch tool.name {
+        case DesktopStorylineTool.name:
+            return activity.title
         case "search_web", "exa_search":
             if hidesDetails { return "正帮你去网上查着呢…" }
             if let detail { return "去网上翻翻「\(detail)」…" }
@@ -535,9 +569,15 @@ enum DesktopHumanStatusPhrase {
             if hidesDetails { return "正顺藤摸瓜查着呢…" }
             if let detail { return "查一下「\(detail)」…" }
             return "顺藤摸瓜查一下…"
+        case "app_config": return "我看一下现在的设置…"
+        case "data_manage": return "正帮你理着呢…"
         case "memory_tool":
             let args = DesktopToolActivity.argumentsForStatus(tool.input)
+            if args["dry_run"] as? Bool == true { return "先看看会改到哪些记忆…" }
             switch (args["action"] as? String)?.lowercased() {
+            case "archive": return "正把旧记忆收起来…"
+            case "unarchive": return "正把记忆找回来…"
+            case "merge": return "我把重复的记忆理一理…"
             case "create", "edit":
                 return "顺手记进咱们的备忘里…"
             case "delete":
@@ -593,6 +633,8 @@ enum DesktopHumanStatusPhrase {
         hidesDetails: Bool
     ) -> String {
         switch tool.name {
+        case DesktopStorylineTool.name:
+            return activity.title
         case "search_web", "exa_search":
             if let detail { return "网上查好了 · \(detail)" }
             return "网上查好了"
@@ -602,9 +644,13 @@ enum DesktopHumanStatusPhrase {
         case "exa_answer", "exa_find_similar":
             if let detail { return "查到眉目了 · \(detail)" }
             return "查到眉目了"
+        case "app_config": return "设置核对过了"
+        case "data_manage": return "处理结果看过了"
         case "memory_tool":
             let args = DesktopToolActivity.argumentsForStatus(tool.input)
+            if args["dry_run"] as? Bool == true { return "预览好了，还没改动" }
             switch (args["action"] as? String)?.lowercased() {
+            case "archive", "unarchive", "merge": return "记忆变动核对过了"
             case "create", "edit": return "已经记下来了"
             case "delete": return "旧记录理好了"
             default: return "翻过咱们的记录了"
@@ -633,10 +679,19 @@ struct DesktopTurnToolProgress: Equatable {
     let hasReplyText: Bool
     let status: DesktopToolCall.Status
     let headline: String
+    var compactHeadline: String {
+        guard let tool = tools.last(where: { $0.status == .running || $0.status == .pending }) ?? tools.last else { return "" }
+        if isStreaming && !hasReplyText && tool.status == .complete { return "理一下头绪，马上说…" }
+        return DesktopHumanStatusPhrase.livePhrase(for: tool, hidesDetails: true)
+    }
     let englishHeadline: String
     let stepBadge: String?
     let stepCount: Int
     let completedCount: Int
+
+    func showsHistoryOnly(placement: DesktopHumanStatusPhrase.Placement) -> Bool {
+        isStreaming && placement != .toolBar && (status == .running || status == .pending)
+    }
 
     init?(tools: [DesktopToolCall], isStreaming: Bool, hasReplyText: Bool) {
         guard !tools.isEmpty else { return nil }
@@ -958,7 +1013,7 @@ enum DesktopToolHumanDetailFormatter {
         "workspace_artifact_delete", "mcp_call_tool", "mcp_describe_tool", "mcp_list",
         "plugin_install", "plugin_import", "plugin_list", "plugins_list", "plugin_sdk", "plugin_read", "plugin_trigger_control", "plugin_validate", "plugin_test", "plugin_enable", "plugin_disable", "plugin_delete", "subagent_dispatch", "interrupt_agent",
         "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
-        "memory_tool", "ask_user", "mac_run_task", "mac_open_url", "android_virtual_screen_run"
+        "memory_tool", "app_config", "data_manage", "ask_user", "mac_run_task", "mac_open_url", "android_virtual_screen_run"
     ]
 
     static func humanTitle(for toolName: String, arguments: String) -> String {
@@ -1082,9 +1137,9 @@ enum DesktopToolHumanDetailFormatter {
                 items.append(DetailItem(label: "内容", value: clipped(text, limit: 140)))
             }
 
-        case "terminal_exec":
-            if let cmd = str("command") {
-                items.append(DetailItem(label: "命令", value: clipped(cmd, limit: 220)))
+        case "terminal_exec", "terminal_job_start":
+            if let cmd = args["command"] as? String, !cmd.isEmpty {
+                items.append(DetailItem(label: "命令", value: IOSCredentialRedactor.redactCredentials(cmd)))
             }
 
         case "workspace_file_write":

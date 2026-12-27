@@ -45,7 +45,7 @@ enum IOSWakeTaskPresentation {
     private static func activeSortRank(_ status: IOSWakeTask.Status) -> Int {
         switch status {
         case .running: 0
-        case .scheduled: 1
+        case .scheduled, .paused: 1
         case .interrupted: 2
         case .failed: 3
         case .completed, .cancelled: 4
@@ -55,6 +55,7 @@ enum IOSWakeTaskPresentation {
     static func badgeTitle(for status: IOSWakeTask.Status) -> String {
         switch status {
         case .scheduled: "等待触发"
+        case .paused: "已暂停"
         case .running: "正在执行"
         case .completed: "已完成"
         case .failed: "执行失败"
@@ -68,7 +69,7 @@ enum IOSWakeTaskPresentation {
         case .scheduled, .running: .active
         case .failed, .interrupted: .danger
         case .completed: .success
-        case .cancelled: .neutral
+        case .cancelled, .paused: .neutral
         }
     }
 

@@ -356,8 +356,9 @@ struct VoiceClip: Equatable, Sendable {
 
     func part() throws -> UIMessagePart.Audio {
         let metadata: [String: Any] = ["kind": "voice_message", "durationSeconds": seconds, "transcript": transcript]
+        let mime = url.pathExtension.lowercased() == "caf" ? "audio/x-caf" : "audio/mpeg"
         let record: [String: Any] = ["type": "audio", "url": url.absoluteString, "fileName": url.lastPathComponent,
-                                     "mime": "audio/mpeg", "metadata": metadata]
+                                     "mime": mime, "metadata": metadata]
         let json = try JSONSerialization.data(withJSONObject: [record])
         guard let audio = try IosToolOutputJsonBridge.shared.decode(json: String(decoding: json, as: UTF8.self)).first as? UIMessagePart.Audio
         else { throw CloudTTSError.emptyAudio }
@@ -403,7 +404,7 @@ enum VoiceMessageTool {
     static var declaration: Tool {
         let base = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
             toolId: name, version: "1",
-            description: "想亲口叫一声、哄一哄、提醒或传达情绪，说话更自然时，发一条不超过60秒的语音。口语化，自然停顿，不念 Markdown、列表或代码。查资料、长文用文字。需要补充可随本轮写短句，语音成功即可结束，不重复原文。",
+            description: "想亲口叫一声、哄一哄、提醒或传达情绪，说话更自然时，发一条不超过60秒的语音。口语化，自然停顿，不念 Markdown、列表或代码。查资料、长文用文字。需要补充可随本轮写短句，发出后按用户设置自动播放，无需再调用播放工具。重播已有语音请用 media_playback 的 play 和 media_type=voice，不要重复发送。",
             inputsJson: #"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#, effectClass: "sideEffect")
         return Tool(name: base.name, description: base.description_, parameters: base.parameters,
                     systemPrompt: base.systemPrompt, needsApproval: false, allowsAutoApproval: true,
@@ -463,12 +464,12 @@ enum VoiceMessageTool {
                 let profile = store.activeTtsProfile()
                 try check(text, speed: profile.clampedSpeed)
                 if profile.provider == .system {
-                    guard eventID != nil else { throw Failure.unavailable }
                     #if os(iOS)
                     let language = IOSTTSPlayer.resolvedAppLanguageCode()
                     let rate = IOSTTSPlayer.avSpeechRate(forMultiplier: profile.clampedSpeed)
                     let voiceID: String? = nil
                     #else
+                    guard eventID != nil else { throw Failure.unavailable }
                     let language = DesktopSpeechPlayer.resolvedAppLanguageCode()
                     let rate = Float(store.speechRate)
                     let voiceID = store.speechVoiceIdentifier.isEmpty ? nil : store.speechVoiceIdentifier

@@ -480,6 +480,7 @@ struct ChatActivityIslandView: View {
         if let activeSpecialistBot {
             SpecialistBotTopMedallionView(
                 emoji: activeSpecialistBot.avatarEmoji,
+                avatarURL: SpecialistBotStore.shared.avatarURL(activeSpecialistBot.avatarFileName),
                 diameter: ChatTopBarLayout.avatarDiameter,
                 isRunning: state.isActive || backgroundRunningCount > 0
             )
@@ -745,26 +746,21 @@ struct AmberCircularAvatarPressStyle: ButtonStyle {
     }
 }
 
-/// Circular emoji medallion rendered in the top bar when a local Specialist Bot is active.
+/// Circular medallion rendered in the top bar when a local Specialist Bot is active.
 struct SpecialistBotTopMedallionView: View {
     let emoji: String
+    var avatarURL: URL?
     var diameter: CGFloat = ChatTopBarLayout.avatarDiameter
     var isRunning: Bool = false
 
     var body: some View {
-        let resolvedEmoji: String = {
-            let trimmed = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? SpecialistBotStore.defaultAvatarEmoji : trimmed
-        }()
         ZStack {
             Circle()
                 .fill(.ultraThinMaterial)
                 .overlay {
                     Circle().fill(AmberTheme.glass.opacity(0.22))
                 }
-            Text(verbatim: resolvedEmoji)
-                .font(.system(size: diameter * 0.44))
-                .lineLimit(1)
+            SpecialistBotAvatarView(url: avatarURL, emoji: emoji, diameter: diameter)
         }
         .frame(width: diameter, height: diameter)
         .clipShape(Circle())

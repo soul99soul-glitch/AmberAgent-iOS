@@ -80,7 +80,7 @@ extension DesktopAgentExecutor {
         if let approval = result.pendingApproval {
             _ = await tasks.awaitDecision(runID: runID, toolID: approval.toolCallId)
             if Task.isCancelled, tasks.records.first(where: { $0.id == runID })?.approval?.id == approval.toolCallId {
-                _ = await tasks.decide(runID: runID, allow: false)?.value
+                _ = await tasks.decide(runID: runID, toolID: approval.toolCallId, allow: false)?.value
             }
             try Task.checkCancellation()
             guard tasks.decision(runID: runID, toolID: approval.toolCallId) != nil else { throw CancellationError() }
@@ -194,7 +194,10 @@ extension DesktopAgentExecutor {
         if name == "recipes_list" { return try blocks.listRecipes() }
         if name.hasPrefix("recipe__") {
             let inputs = try DesktopJSON.decode([String: DesktopRecipeJSONValue].self, from: arguments)
-            let result = await blocks.recipes.run(name: String(name.dropFirst(8)), inputs: inputs) { [self] tool, json in
+            let outerRecipe = DesktopBlockStack.frames.filter { $0.name.hasPrefix("recipe__") }.count <= 1
+            let result = await blocks.recipes.run(name: String(name.dropFirst(8)), inputs: inputs, progress: { steps in
+                if outerRecipe { self.tasks.updateRecipeProgress(self.runID, steps: steps) }
+            }) { [self] tool, json in
                 try await executeNested(tool, arguments: json)
             }
             if let failure = result.failure { throw failure }
@@ -240,9 +243,9 @@ extension DesktopAgentProvider {
         guard authorized(), let blocks, let name = blocks.remoteName(requested) else { return nil }
         let owner = UUID()
         let context = DesktopRunContext(conversationID: owner, toolsEnabled: true,
-            approvalPolicy: tasks.globalApprovalPolicy, isDeviceToolTask: true)
+            approvalPolicy: tasks.delegatedPolicy(for: owner), isDeviceToolTask: true)
         var pending: Task<String, Error>?
-        let id = try await tasks.begin(conversationID: owner, title: "跨端 · \(name) · \(callID)", cancel: { pending?.cancel() })
+        let id = try await tasks.begin(conversationID: owner, title: "执行跨端任务", route: .call(callID), cancel: { pending?.cancel() })
         do {
             try Task.checkCancellation()
             let executor = try standaloneExecutor(id: id, context: context)

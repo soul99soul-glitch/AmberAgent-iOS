@@ -195,23 +195,23 @@ class MemorySyncTest {
             assertEquals(canonical.uid, archivedDevice.uid)
             assertEquals(1, store.listMemories().size)
             val archiveCloud = MemoryBatchOpDto("archive-cloud", cloud.uid, cloud.rev, "upsert", cloud.copy(archived = true))
-            store.applySyncBatch(listOf(archiveCloud), "cloud")
+            val archivedCloud = requireNotNull(store.applySyncBatch(listOf(archiveCloud), "cloud").results.single().current)
             assertTrue(store.listMemories().isEmpty())
-            store.upsertMemory("喜欢 无糖拿铁", kind = MemoryKind.USER)
+            assertTrue(store.upsertMemory("喜欢 无糖拿铁", kind = MemoryKind.USER).archived)
             val after = store.getSyncChanges(0).items
             assertEquals(2, after.size)
             assertEquals(archivedDevice, after.single { it.uid == canonical.uid })
-            val reactivated = after.single { !it.archived }
-            assertEquals(cloud.uid, reactivated.uid)
-            assertFalse(reactivated.archived)
+            assertEquals(archivedCloud, after.single { it.uid == cloud.uid })
+            assertTrue(after.all { it.archived })
+            assertEquals(archivedCloud.rev, store.currentMemoryRev())
             assertEquals(2, store.listMemories(includeArchived = true).size)
             // Reactivating the device's canonical UID also leaves the cloud copy untouched.
             val restore = MemoryBatchOpDto("restore", canonical.uid, archivedDevice.rev, "upsert", canonical)
             val restored = requireNotNull(store.applySyncBatch(listOf(restore), "dev-mac").results.single().current)
             assertEquals(canonical.uid, restored.uid)
             assertFalse(restored.archived)
-            assertEquals(reactivated, store.getSyncChanges(0).items.single { it.uid == cloud.uid })
-            assertEquals(2, store.listMemories().size)
+            assertEquals(archivedCloud, store.getSyncChanges(0).items.single { it.uid == cloud.uid })
+            assertEquals(1, store.listMemories().size)
         } finally {
             dir.deleteRecursively()
         }

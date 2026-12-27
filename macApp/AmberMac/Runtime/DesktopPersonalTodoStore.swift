@@ -35,6 +35,7 @@ struct DesktopPersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
     var note: String = ""
     var kind: DesktopPersonalTodoKind = .todo
     var completed: Bool = false
+    var archived: Bool = false
     var pinned: Bool = false
     var resultSummary: String = ""
     var createdAtMs: Int64 = 0
@@ -53,6 +54,7 @@ struct DesktopPersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         note: String = "",
         kind: DesktopPersonalTodoKind = .todo,
         completed: Bool = false,
+        archived: Bool = false,
         pinned: Bool = false,
         resultSummary: String = "",
         createdAtMs: Int64 = 0,
@@ -66,6 +68,7 @@ struct DesktopPersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         self.note = note
         self.kind = kind
         self.completed = completed
+        self.archived = archived
         self.pinned = pinned
         self.resultSummary = resultSummary
         self.createdAtMs = createdAtMs
@@ -76,7 +79,7 @@ struct DesktopPersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, note, kind, completed, pinned, resultSummary
+        case id, title, note, kind, completed, archived, pinned, resultSummary
         case createdAtMs, updatedAtMs, completedAtMs, conversationId, sourceLabel
     }
 
@@ -87,6 +90,7 @@ struct DesktopPersonalTodoItem: Codable, Equatable, Identifiable, Sendable {
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
         kind = try c.decodeIfPresent(DesktopPersonalTodoKind.self, forKey: .kind) ?? .todo
         completed = try c.decodeIfPresent(Bool.self, forKey: .completed) ?? false
+        archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         resultSummary = try c.decodeIfPresent(String.self, forKey: .resultSummary) ?? ""
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
@@ -164,7 +168,7 @@ final class DesktopPersonalTodoStore {
     }
 
     func list() -> [DesktopPersonalTodoItem] {
-        state.items
+        state.items.filter { !$0.archived }
     }
 
     func findById(_ id: String?) -> DesktopPersonalTodoItem? {
@@ -249,7 +253,7 @@ final class DesktopPersonalTodoStore {
         completed: Bool = true,
         resultSummary: String? = nil
     ) throws -> DesktopPersonalTodoItem? {
-        let items = state.items
+        let items = list()
         let cleanId = id?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyTodo
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyTodo
         let target: DesktopPersonalTodoItem?
@@ -265,6 +269,31 @@ final class DesktopPersonalTodoStore {
         }
         guard let target else { return nil }
         return try setCompleted(id: target.id, completed: completed, resultSummary: resultSummary)
+    }
+
+    func update(id: String, title: String? = nil, note: String? = nil, archived: Bool? = nil,
+                reopen: Bool = false) throws -> DesktopPersonalTodoItem? {
+        guard let index = state.items.firstIndex(where: { $0.id == id }) else { return nil }
+        let existing = state.items[index]
+        var item = existing
+        if let title {
+            item.title = Self.sanitizeSingleLine(title, maxLength: Self.maxTitleLength)
+            guard !item.title.isEmpty else { throw DesktopPersonalTodoError.emptyTitle }
+        }
+        if let note { item.note = Self.sanitizeMultiLine(note, maxLength: Self.maxNoteLength) }
+        if let archived { item.archived = archived }
+        if reopen {
+            item.archived = false
+            item.completed = false
+            item.completedAtMs = nil
+            if item.kind == .done { item.kind = .todo }
+        }
+        guard item != existing else { return existing }
+        item.updatedAtMs = modificationTime(after: existing, now: clockMs())
+        var next = state
+        next.items[index] = item
+        try commit(next)
+        return item
     }
 
     @discardableResult
@@ -286,7 +315,7 @@ final class DesktopPersonalTodoStore {
         sourceLabel: String? = nil
     ) throws -> DesktopPersonalTodoItem? {
         guard let index = state.items.firstIndex(where: { $0.id == id }),
-              state.items[index].kind == .suggested, !state.items[index].completed,
+              state.items[index].kind == .suggested, !state.items[index].completed, !state.items[index].archived,
               let cleanConvId = conversationId.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyTodo else {
             return nil
         }
@@ -325,12 +354,15 @@ final class DesktopPersonalTodoStore {
     }
 
     func exportSyncItems(deviceId: String) -> [DesktopSyncTodoItem] {
-        var result: [DesktopSyncTodoItem] = state.items.map { item in
-            DesktopSyncTodoItem(
+        var result: [DesktopSyncTodoItem] = state.items.compactMap { item in
+            // Cloud only has open/done/archived. An unaccepted idea must not become
+            // an active task on the user's other devices.
+            guard item.kind != .suggested else { return nil }
+            return DesktopSyncTodoItem(
                 id: item.id,
                 title: item.title,
                 notes: item.note.isEmpty ? nil : item.note,
-                status: item.isDoneBucket ? "done" : "open",
+                status: item.archived ? "archived" : item.isDoneBucket ? "done" : "open",
                 dueAtMs: nil,
                 priority: item.pinned ? 1 : nil,
                 sourceDeviceId: deviceId,
@@ -384,13 +416,17 @@ final class DesktopPersonalTodoStore {
             if remoteModified > localModified || (remoteModified == localModified && localDeletedAt == nil) {
                 let cleanTitle = Self.sanitizeSingleLine(remote.title, maxLength: Self.maxTitleLength)
                 guard !cleanTitle.isEmpty else { continue }
-                let isDone = remote.status == "done" || remote.status == "archived"
+                guard ["open", "done", "archived"].contains(remote.status) else { continue }
+                let archived = remote.status == "archived"
+                // The wire has one status. Preserve a known prior completion, never infer it from archive.
+                let isDone = remote.status == "done" || (archived && localItem?.isDoneBucket == true)
                 let updatedItem = DesktopPersonalTodoItem(
                     id: cleanId,
                     title: cleanTitle,
                     note: Self.sanitizeMultiLine(remote.notes ?? "", maxLength: Self.maxNoteLength),
                     kind: localItem.map { !isDone && $0.kind == .done ? .todo : $0.kind } ?? (isDone ? .done : .todo),
                     completed: isDone,
+                    archived: archived,
                     pinned: (remote.priority ?? 0) > 0,
                     resultSummary: localItem?.resultSummary ?? "",
                     createdAtMs: localItem?.createdAtMs ?? remote.updatedAtMs,
@@ -466,21 +502,24 @@ final class DesktopPersonalTodoStore {
     }
 
     @discardableResult
-    func clearCompleted(completedExternalIdsToDismiss: Set<String> = []) throws -> Int {
-        let remainingItems = state.items.filter { !$0.isDoneBucket }
+    func clearCompleted(completedExternalIdsToDismiss: Set<String> = [], personalIDs: Set<String>? = nil) throws -> Int {
+        func selected(_ item: DesktopPersonalTodoItem) -> Bool {
+            !item.archived && item.isDoneBucket && (personalIDs?.contains(item.id) ?? true)
+        }
+        let remainingItems = state.items.filter { !selected($0) }
         let removedPersonalCount = state.items.count - remainingItems.count
-        let toDismiss = Set(
+        let toDismiss: Set<String> = personalIDs != nil ? [] : Set(
             state.completedExternalIds.union(completedExternalIdsToDismiss)
                 .compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmptyTodo }
         )
         let newlyDismissed = toDismiss.subtracting(state.dismissedExternalIds)
-        if removedPersonalCount == 0 && newlyDismissed.isEmpty && state.completedExternalIds.isEmpty {
+        if removedPersonalCount == 0 && newlyDismissed.isEmpty && (personalIDs != nil || state.completedExternalIds.isEmpty) {
             return 0
         }
         var next = state
         next.items = remainingItems
         let now = clockMs()
-        for item in state.items where item.isDoneBucket {
+        for item in state.items where selected(item) {
             next.deletedTimestamps[item.id] = modificationTime(after: item, now: now)
         }
         if next.deletedTimestamps.count > Self.maxTrackedExternalIds {
@@ -488,7 +527,7 @@ final class DesktopPersonalTodoStore {
             next.deletedTimestamps = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
         }
         next.pinnedExternalIds.subtract(toDismiss)
-        next.completedExternalIds = []
+        if personalIDs == nil { next.completedExternalIds = [] }
         next.dismissedExternalIds = Self.capSet(state.dismissedExternalIds.union(toDismiss))
         try commit(next)
         return removedPersonalCount + newlyDismissed.count
@@ -661,7 +700,7 @@ enum DesktopTaskInboxBuilder {
         func isActive(_ id: String) -> Bool {
             !todoState.dismissedExternalIds.contains(id) && !todoState.completedExternalIds.contains(id)
         }
-        return todoState.items.count { !$0.isDoneBucket && $0.kind != .suggested && !isPlaceholderTitle($0.title) }
+        return todoState.items.count { !$0.archived && !$0.isDoneBucket && $0.kind != .suggested && !isPlaceholderTitle($0.title) }
             + agentTasks.count {
                 $0.status != .cancelled && $0.status != .completed
                     && isActive(DesktopPersonalTodoStore.localTaskExternalId($0.id))
@@ -761,7 +800,7 @@ enum DesktopTaskInboxBuilder {
         var completedExternalIds = Set<String>()
 
         // 1. Personal todos, proactive suggestions, and recorded recap items.
-        for item in todoState.items {
+        for item in todoState.items where !item.archived {
             if isPlaceholderTitle(item.title) { continue }
             let validConvId = item.conversationId.flatMap(UUID.init(uuidString:))
             let resolvedSource = resolveReadableSource(
@@ -850,6 +889,9 @@ enum DesktopTaskInboxBuilder {
             let sourceLabel = (convLabel != nil && convLabel != "主对话") ? convLabel : "本机"
 
             if isCompleted {
+                // Every chat turn has a journal entry, even a greeting or quick
+                // lookup. Only surface distinct work or a user's explicit override.
+                guard isUserCompleted || isPinned || task.hasIndependentWork else { continue }
                 completedExternalIds.insert(extId)
                 doneList.append(DesktopTaskInboxEntry(
                     id: extId,

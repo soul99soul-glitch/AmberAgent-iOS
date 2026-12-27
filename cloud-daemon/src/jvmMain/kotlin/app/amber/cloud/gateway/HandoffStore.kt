@@ -70,6 +70,7 @@ data class HandoffCreateRequest(
     val continuity: HandoffContinuityPacket? = null,
     val roundtripId: String? = null,
     val autoReturn: Boolean = false,
+    val phase: String? = null,
 )
 
 @Serializable
@@ -96,6 +97,7 @@ data class HandoffItem(
     val continuity: HandoffContinuityPacket? = null,
     val roundtripId: String? = null,
     val autoReturn: Boolean = false,
+    val phase: String? = null,
 )
 
 @Serializable
@@ -131,8 +133,29 @@ class HandoffStore(
     private val lock = Any()
     private val secureRandom = SecureRandom()
     private val items = LinkedHashMap<String, HandoffItem>()
+    internal data class InboxState(val read: Boolean = false, val archived: Boolean = false, val resolved: Boolean = false)
+    // Broadcast handoffs have a separate view per recipient, with the same lifetime as the handoff.
+    private val inbox = mutableMapOf<String, MutableMap<String, InboxState>>()
 
-    fun create(device: PairedDevice, request: HandoffCreateRequest): HandoffCreateOutcome {
+    internal fun inboxState(id: String, device: PairedDevice, action: String): InboxState? = synchronized(lock) {
+        if (getForTarget(id, device) == null) return null
+        val current = inbox[id]?.get(device.id) ?: InboxState()
+        val next = when (action) {
+            "mark_read" -> current.copy(read = true)
+            "archive" -> current.copy(archived = true)
+            "unarchive" -> current.copy(archived = false)
+            "resolve" -> current.copy(read = true, resolved = true)
+            else -> return current
+        }
+        if (next != current) inbox.getOrPut(id) { mutableMapOf() }[device.id] = next
+        next
+    }
+
+    fun create(
+        device: PairedDevice,
+        request: HandoffCreateRequest,
+        beforeDelivery: ((HandoffItem) -> Boolean)? = null,
+    ): HandoffCreateOutcome {
         val kind = request.kind?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: KIND_CONTINUE
         if (kind !in ALLOWED_KINDS) {
             return HandoffCreateOutcome.Invalid(400, "invalid_handoff_kind")
@@ -161,6 +184,9 @@ class HandoffStore(
         val roundtripId = rawRoundtripId?.trim()?.takeIf { it.isNotEmpty() }
         if (roundtripId != null && roundtripId.length > 128) {
             return HandoffCreateOutcome.Invalid(400, "invalid_roundtrip_id")
+        }
+        if (request.phase != null && (kind != KIND_RETURN_RESULT || request.phase !in setOf("completed", "failed", "cancelled"))) {
+            return HandoffCreateOutcome.Invalid(400, "invalid_return_phase")
         }
         val autoReturn = if (kind == KIND_RETURN_RESULT) false else request.autoReturn
         val targetDeviceId = request.targetDeviceId?.trim()?.takeIf { it.isNotEmpty() }
@@ -285,22 +311,32 @@ class HandoffStore(
             targetDeviceId = targetDeviceId,
             targetPlatform = targetPlatform,
             createdAtMs = now,
-            expiresAtMs = now + ttlSeconds * 1_000L,
+            expiresAtMs = now + if (kind == KIND_RETURN_RESULT && roundtripId != null) TASK_RETENTION_MS else ttlSeconds * 1_000L,
             continuity = sanitizedContinuity,
             roundtripId = roundtripId,
             autoReturn = autoReturn,
+            phase = request.phase,
         )
 
+        if (beforeDelivery?.invoke(item) == false) return HandoffCreateOutcome.Invalid(409, "roundtrip_conflict")
         synchronized(lock) {
             pruneExpiredLocked(now)
             if (items.size >= maxItems) {
                 // A busy device replaces its own oldest entry before displacing another device's handoff.
                 val evictedId = items.values.firstOrNull { it.sourceDeviceId == device.id }?.id ?: items.keys.first()
                 items.remove(evictedId)
+                inbox.remove(evictedId)
             }
             items[item.id] = item
         }
         return HandoffCreateOutcome.Created(item)
+    }
+
+    internal fun restoreReturns(returns: List<HandoffItem>) = synchronized(lock) {
+        val now = clockMs()
+        for (item in returns.asReversed()) {
+            if (item.kind == KIND_RETURN_RESULT && item.expiresAtMs > now) items[item.id] = item
+        }
     }
 
     fun listLatestForTarget(device: PairedDevice, sinceMs: Long = 0L): HandoffListResponse = synchronized(lock) {
@@ -328,6 +364,7 @@ class HandoffStore(
         val existing = items[id.trim()] ?: return@synchronized null
         if (!existing.canAccess(device)) return@synchronized null
         items.remove(existing.id)
+        inbox.remove(existing.id)
         existing
     }
 
@@ -342,7 +379,9 @@ class HandoffStore(
     private fun pruneExpiredLocked(now: Long) {
         val iterator = items.entries.iterator()
         while (iterator.hasNext()) {
-            if (now >= iterator.next().value.expiresAtMs) {
+            val item = iterator.next().value
+            if (now >= item.expiresAtMs) {
+                inbox.remove(item.id)
                 iterator.remove()
             }
         }

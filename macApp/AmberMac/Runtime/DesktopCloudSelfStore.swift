@@ -48,10 +48,11 @@ import Observation
     var storylines: [DesktopCloudStoryline] { storylinePage?.storylines ?? proactiveSummary?.storylines ?? [] }
 
     var proactiveCards: [DesktopProactiveCard] {
-        let notes = (storylinePage?.silentNotes ?? []) + (proactiveSummary?.silentNotes ?? [])
-        var seen = Set<String>()
-        return ((dialogueSession?.proactiveCards ?? []) + notes.compactMap(\.card))
-            .filter { seen.insert($0.signalId).inserted }
+        // Both endpoints return the same pool. Unioning snapshots revives an archived card.
+        let notes = storylinePage?.silentNotes ?? proactiveSummary?.silentNotes ?? []
+        var seen = dialogueSession?.dismissedSignalIds ?? []
+        let silent = notes.compactMap(\.card).map { $0.applying(dialogueSession?.noteViews[$0.signalId]) }
+        return ((dialogueSession?.proactiveCards ?? []) + silent).filter { seen.insert($0.signalId).inserted }
     }
 
     private(set) var isUpdatingHeartbeat = false
@@ -75,6 +76,9 @@ import Observation
     var relayInboxItems: [RelayItemMetadata] = []
     var isRefreshingRelay = false
     var relayError: String?
+    enum DeviceListState { case idle, loading, loaded, failed }
+    var deviceListState: DeviceListState = .idle
+    @ObservationIgnored var fetchingRoster = false
     var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [] {
         didSet {
             var names: [String: String] = [:]
@@ -121,6 +125,9 @@ import Observation
     var lastUnifiedSyncAt: Date? = nil
     var lastUnifiedSyncSummary: String? = nil
     @ObservationIgnored weak var boundPersonalTodoStore: DesktopPersonalTodoStore?
+    @ObservationIgnored weak var boundAgentNotes: DesktopAgentNotesStore?
+    @ObservationIgnored private var syncingArchiveClient: DesktopCloudClient?
+    private(set) var archiveSyncFailed = false
     @ObservationIgnored var activeConversationHandoffProvider: (@MainActor () -> HandoffCreateRequest?)? = nil
     @ObservationIgnored var activeConversationFullHandoffProvider: (@MainActor (_ targetDeviceId: String?, _ pendingTask: String?, _ conversationId: String?, _ kind: DesktopHandoffKind) async -> CrossDeviceHandoffCreateRequest?)? = nil
     /// P0 Cross-Device Unified Contract state (404 degradation, inbox polling, recent activities, card insertion).
@@ -368,6 +375,11 @@ import Observation
         let dialogue = DesktopCloudDialogueSession(client: client, connection: connection)
         dialogue.voiceSettings = settings
         dialogue.onRevoked = { [weak self] in _ = self?.handleWave2Error(DesktopCloudError.unauthorized, for: client) }
+        dialogue.onNotesRestored = { [weak self] ids in
+            guard let self, self.client === client else { return }
+            do { try self.boundAgentNotes?.restoreCloudNotes(ids, gateway: connection.gatewayId) }
+            catch { self.archiveSyncFailed = true }
+        }
         dialogue.onProactiveMessage = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.client === client else { return }
@@ -415,6 +427,10 @@ import Observation
         heartbeatError = nil
         isUpdatingHeartbeat = false
         self.client = client
+        archiveSyncFailed = false
+        fetchingRoster = false
+        deviceListState = .idle
+        pairedDevicesCapabilities = []
         self.activeCloudToken = token
         self.sync = makeSync(client, connection)
         self.rulesSync = makeRulesSync(client, connection)
@@ -524,21 +540,23 @@ import Observation
             }
             pendingPairing = nil
             notice = nil
+            await refreshPairedDevicesCapabilities()
+            guard connection == saved else { return }
             await refresh()
         } catch {
             notice = Notice(text: error.localizedDescription, isError: true)
         }
     }
 
-    func unpair() async {
-        guard !isBusy else { return }
+    @discardableResult func unpair() async -> Bool {
+        guard !isBusy else { return false }
         isBusy = true
         defer { isBusy = false }
         let previousClient = client
         forget()
         // Best effort: if the cloud is unreachable the device stays listed there until revoked server-side.
         // 401 means the cloud already dropped this device, which is the outcome we wanted.
-        var reached = true
+        var reached = previousClient != nil
         do {
             try await previousClient?.unpair()
         } catch DesktopCloudError.unauthorized {
@@ -546,6 +564,7 @@ import Observation
             reached = false
         }
         notice = reached ? nil : Notice(text: "云端当前不可达，请在云端核对并移除此设备。", isError: false)
+        return reached
     }
 
     func retryCredentialCleanup() {
@@ -605,6 +624,37 @@ import Observation
         }
     }
 
+    /// Only sync IDs from the bound cloud feed. Local bot messages and cron notes never leave this Mac.
+    func syncNoteArchives() async {
+        guard let client, let gateway = connection?.gatewayId, let notes = boundAgentNotes,
+              syncingArchiveClient !== client else { return }
+        syncingArchiveClient = client
+        defer { if syncingArchiveClient === client { syncingArchiveClient = nil } }
+        do {
+            try notes.migrateDismissals(gateway: gateway, cards: proactiveCards)
+            var attempted = Set<String>()
+            while let pending = notes.state.pendingDismissals?[gateway],
+                  let id = pending.first(where: { !attempted.contains($0) }) {
+                guard self.client === client, !Task.isCancelled else { return }
+                attempted.insert(id)
+                if dialogueSession?.dismissedSignalIds.contains(id) != true {
+                    do {
+                        try await client.dismissProactiveNote(signalID: id)
+                    } catch {
+                        guard self.client === client, !forgetIfRevoked(error) else { return }
+                        // Expired signals are already absent. Acknowledge them like successful archives.
+                        guard error as? DesktopCloudError == .notFound else { throw error }
+                    }
+                }
+                guard self.client === client else { return }
+                try notes.acknowledgeDismissals([id], gateway: gateway)
+            }
+            archiveSyncFailed = notes.state.pendingDismissals?[gateway]?.isEmpty == false
+        } catch {
+            if self.client === client { archiveSyncFailed = true }
+        }
+    }
+
     func refreshProactiveSummary() async {
         guard let client else { return }
         proactiveGeneration += 1
@@ -613,6 +663,9 @@ import Observation
             let summary = try await client.fetchProactiveSummary()
             guard self.client === client, generation == proactiveGeneration else { return }
             if summary != proactiveSummary { proactiveSummary = summary }
+            if storylinePage != nil, storylinePage?.silentNotes != summary.silentNotes {
+                storylinePage?.silentNotes = summary.silentNotes
+            }
             heartbeatError = nil
         } catch is CancellationError {
             return
@@ -621,13 +674,21 @@ import Observation
             if forgetIfRevoked(error) { return }
             heartbeatError = error.localizedDescription
         }
+        // Older hosts may provide only the summary. Keep it usable if the page is unavailable.
+        try? await refreshStorylines()
+    }
+
+    func refreshStorylines() async throws {
+        guard let client else { throw DesktopCloudError.server("云端未配对。") }
+        proactiveGeneration += 1
+        let generation = proactiveGeneration
         do {
             let page = try await client.fetchStorylines()
-            guard self.client === client, generation == proactiveGeneration else { return }
+            guard self.client === client, generation == proactiveGeneration else { throw CancellationError() }
             if page != storylinePage { storylinePage = page }
         } catch {
-            // Older hosts expose only /summary. Keep their notes and heartbeat controls usable.
             _ = handleWave2Error(error, for: client)
+            throw error
         }
     }
 
@@ -764,6 +825,8 @@ import Observation
         guard poll == nil, connection != nil else { return }
         poll = Task { [weak self] in
             while !Task.isCancelled {
+                await self?.refreshPairedDevicesCapabilities()
+                guard !Task.isCancelled else { return }
                 await self?.refresh()
                 try? await Task.sleep(for: .seconds(10))
             }
@@ -1205,6 +1268,7 @@ import Observation
         defaults.removeObject(forKey: Self.connectionKey)
         dialogueSession?.invalidate()
         dialogueSession = nil
+        archiveSyncFailed = false
         proactiveSummary = nil
         storylinePage = nil
         heartbeatError = nil
@@ -1255,6 +1319,7 @@ import Observation
         isRefreshingRelay = false
         relayError = nil
         pairedDevicesCapabilities = []
+        deviceListState = .idle
         sync = nil
         rulesSync = nil
         pairingBootstrapSync = nil

@@ -15,12 +15,14 @@ struct DesktopSettingsView: View {
     private let gateway: DesktopGateway?
     private let cloudSelf: DesktopCloudSelfStore?
     private let plugins: DesktopPluginStore?
-    @State private var speechPreviewID = UUID()
+    @State private var promptDraft = ""
+    @State private var editingPrompt = false
+    @State private var showingProvider = false
+    @State private var pluginDestination: Int?
     @State private var login: DesktopCodexLogin
     @State private var siwcLogin: DesktopSIWCLogin
     @State private var catalogRequest = DesktopCatalogRequest()
     @State private var tab = 0
-    @State private var previousTab = 0
     @State private var editingID: UUID?
     @State private var draft = Self.emptyProvider()
     @State private var savedDraft: DesktopProviderConfiguration?
@@ -37,7 +39,6 @@ struct DesktopSettingsView: View {
     @State private var confirmsDelete = false
     @State private var pendingDestination: Destination?
     @State private var confirmsSwitch = false
-    @State private var didLoad = false
     @State private var deleting = false
     @State private var grokSignedIn = false
     @State private var siwcLoggingOut = false
@@ -46,7 +47,7 @@ struct DesktopSettingsView: View {
     @State private var pendingPreset: (DesktopProviderPreset, Bool)?
     @State private var recoveryExportMessage: String?
 
-    private enum Destination { case provider(UUID?), tab(Int), preset(DesktopProviderPreset, Bool) }
+    private enum Destination { case provider(UUID?), providerList, tab(Int), preset(DesktopProviderPreset, Bool) }
     private struct ModelParameters: Equatable {
         var context: String
         var temperature: String
@@ -68,7 +69,7 @@ struct DesktopSettingsView: View {
         onOpenBackup: (() -> Void)? = nil, mcp: DesktopMCPManager? = nil, syncWorkspace: DesktopWorkspace? = nil,
         notifications: DesktopNotifications? = nil, onOpenStorage: (() -> Void)? = nil, speech: DesktopSpeechPlayer? = nil,
         backgroundMode: DesktopBackgroundMode? = nil, gateway: DesktopGateway? = nil,
-        cloudSelf: DesktopCloudSelfStore? = nil, plugins: DesktopPluginStore? = nil, initialTab: Int = 0) {
+        cloudSelf: DesktopCloudSelfStore? = nil, plugins: DesktopPluginStore? = nil, initialTab: Int = 1) {
         self.settings = settings
         self.catalog = catalog
         self.onOpenBackup = onOpenBackup
@@ -82,20 +83,19 @@ struct DesktopSettingsView: View {
         self.cloudSelf = cloudSelf
         self.plugins = plugins ?? syncWorkspace?.plugins
         _tab = State(initialValue: initialTab)
-        _previousTab = State(initialValue: initialTab)
         _login = State(initialValue: DesktopCodexLogin(authorizer: oauth))
         _siwcLogin = State(initialValue: DesktopSIWCLogin(authorizer: siwc ?? DesktopMacSIWCAuthorizer()))
     }
     /// Changes whenever a new preset draft becomes fetchable (key typed, or keyless local server).
     private var autoFetchKey: String? {
-        guard !draft.usesMagpie, editingID == nil, let preset = DesktopProviderPreset.matching(draft), preset.id != "custom" else { return nil }
+        guard showingProvider, !draft.usesMagpie, editingID == nil, let preset = DesktopProviderPreset.matching(draft), preset.id != "custom" else { return nil }
         if !preset.needsKey { return draft.baseURL + ":" }
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         return key.count >= 8 ? draft.baseURL + "|" + key : nil
     }
 
     private var hasUnsavedChanges: Bool {
-        draft != savedDraft || apiKey != savedKey || parameters != savedParameters
+        showingProvider && (draft != savedDraft || apiKey != savedKey || parameters != savedParameters)
     }
     private var canSave: Bool {
         !credentialLoadFailed && !deleting && !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -108,14 +108,22 @@ struct DesktopSettingsView: View {
 
     var body: some View {
         observedTabs
-        .onAppear {
-            guard !didLoad else { return }
-            didLoad = true
-            apply(.provider(settings.selectedProviderID ?? settings.providers.first?.id))
-        }
         .onDisappear {
             catalogRequest.cancel(); login.cancel(); siwcLogin.cancel()
-            speech?.stop(messageID: speechPreviewID)
+        }
+        .sheet(isPresented: $editingPrompt) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("系统提示词").font(.headline)
+                TextEditor(text: $promptDraft).desktopEditor()
+                HStack {
+                    Spacer()
+                    Button("取消") { editingPrompt = false }.keyboardShortcut(.cancelAction)
+                    Button("保存") { settings.systemPrompt = promptDraft; editingPrompt = false }
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20).frame(width: 540, height: 320)
+            .interactiveDismissDisabled(promptDraft != settings.systemPrompt)
         }
         .confirmationDialog("有尚未保存的配置", isPresented: $confirmsSwitch, titleVisibility: .visible) {
             Button("保存并继续") {
@@ -188,105 +196,150 @@ struct DesktopSettingsView: View {
         }
     }
 
-    private var tabOptions: [(value: Int, title: String)] {
-        var options: [(value: Int, title: String)] = [(0, "服务商"), (1, "通用"), (7, "语音与朗读")]
-        if mcp != nil { options.append((2, "MCP")) }
-        if plugins != nil { options.append((5, "插件")) }
-        if syncWorkspace != nil { options.append((3, "同步")) }
-        if gateway != nil || cloudSelf != nil { options.append((6, "Amber 多终端")) }
-        return options
-    }
-
     private var tabs: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 24) {
-                Text("设置").font(DesktopTheme.serif(size: 22, weight: .semibold)).foregroundStyle(DesktopTheme.ink)
-                Spacer()
-                DesktopSegmented(options: tabOptions,
-                    selection: Binding(get: { tab }, set: { request(.tab($0)) }))
-                    .accessibilityLabel("设置分类")
-            }
-            .padding(.horizontal, 28)
-            .padding(.top, 22)
-            .padding(.bottom, 18)
-            if settings.hasSettingsRecoveryCopy {
-                HStack(alignment: .top, spacing: 10) {
-                    Label(
-                        settings.settingsRecoveryMessage ?? "已保留原始设置恢复副本。",
-                        systemImage: settings.settingsRecoveryMessage == nil ? "archivebox" : "exclamationmark.triangle"
-                    )
-                        .font(.system(size: 12))
-                        .foregroundStyle(settings.settingsRecoveryMessage == nil ? DesktopTheme.inkTertiary : DesktopTheme.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button("导出原始设置…", action: exportRecoverySettings)
-                        .buttonStyle(.borderless)
+        NavigationSplitView {
+            List {
+                Section("基本") {
+                    sidebarItem(1, icon: "gearshape")
+                    sidebarItem(7, icon: "waveform")
                 }
-                .padding(.horizontal, 28)
-                .padding(.bottom, 12)
-                if let recoveryExportMessage {
-                    Text(recoveryExportMessage)
-                        .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                        .padding(.horizontal, 28)
-                        .padding(.bottom, 12)
+                Section("模型与扩展") {
+                    sidebarItem(0, icon: "cpu")
+                    if mcp != nil { sidebarItem(2, icon: "network") }
+                    if plugins != nil { sidebarItem(5, icon: "puzzlepiece.extension") }
+                }
+                Section("设备与数据") {
+                    if syncWorkspace != nil || gateway != nil || cloudSelf != nil {
+                        sidebarItem(6, icon: "laptopcomputer.and.iphone")
+                    }
+                    if syncWorkspace != nil || onOpenBackup != nil {
+                        sidebarItem(3, icon: "arrow.triangle.2.circlepath")
+                    }
                 }
             }
-            Rectangle().fill(DesktopTheme.hairline).frame(height: 1)
-            ZStack {
-                switch tab {
-                case 1: general.modifier(DesktopTabTransition(forward: tab > previousTab))
-                case 2: if let mcp { DesktopMCPSettingsView(manager: mcp).modifier(DesktopTabTransition(forward: tab > previousTab)) }
-                case 3: if let syncWorkspace { DesktopWebDAVSettingsView(workspace: syncWorkspace).modifier(DesktopTabTransition(forward: tab > previousTab)) }
-                case 4: DesktopMultiDeviceSettingsView(cloudStore: cloudSelf, gateway: gateway, initialTab: .phones).modifier(DesktopTabTransition(forward: tab > previousTab))
-                case 5: if let plugins { DesktopPluginsSettingsView(plugins: plugins, workspace: syncWorkspace).modifier(DesktopTabTransition(forward: tab > previousTab)) }
-                case 6: DesktopMultiDeviceSettingsView(cloudStore: cloudSelf, gateway: gateway, initialTab: .cloud).modifier(DesktopTabTransition(forward: tab > previousTab))
-                case 7: DesktopVoiceSettingsView(settings: settings, speech: speech).modifier(DesktopTabTransition(forward: tab > previousTab))
-                default: providers.modifier(DesktopTabTransition(forward: tab > previousTab))
-                }
+            .listStyle(.sidebar).scrollContentBackground(.hidden).background(DesktopTheme.paperSide)
+            .navigationSplitViewColumnWidth(min: 168, ideal: 184, max: 210)
+            .navigationTitle("设置")
+        } detail: {
+            VStack(spacing: 0) {
+                recoveryNotice
+                settingsPage
+                    .frame(maxWidth: 720, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .onChange(of: tab) { old, _ in previousTab = old }
+            .background(DesktopTheme.paper)
+            .navigationTitle(Self.pageTitle(tab))
         }
-        .background(DesktopTheme.paper)
-        .frame(width: 880, height: 700)
+        .frame(minWidth: 810, idealWidth: 960, minHeight: 560, idealHeight: 720)
         .tint(DesktopTheme.accent)
         .preferredColorScheme(DesktopTheme.colorScheme(for: settings.appearance))
     }
 
-    private var providers: some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                // Selection is the amber glow, not the system highlight (which turns rows blue and kills ink contrast).
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(settings.providers) { provider in
-                            DesktopSelectableRow(selected: editingID == provider.id, action: { request(.provider(provider.id)) }) {
-                                HStack(spacing: 10) {
-                                    Circle().fill(settings.selectedProviderID == provider.id ? DesktopTheme.accent : DesktopTheme.hairlineStrong)
-                                        .frame(width: 6, height: 6)
-                                        .help(settings.selectedProviderID == provider.id ? "当前对话使用的服务商" : "")
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(provider.name).font(.system(size: 14)).foregroundStyle(DesktopTheme.ink).lineLimit(1)
-                                        Text("\(provider.models.filter(\.enabled).count) 个启用模型").font(.system(size: 12)).foregroundStyle(editingID == provider.id ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                            }
+    private func sidebarItem(_ id: Int, icon: String) -> some View {
+        let selected = (tab == 4 ? 6 : tab) == id
+        return Button {
+            guard !selected else { return }
+            if tab == 5 { pluginDestination = id }
+            else { request(.tab(id)) }
+        } label: {
+            Label(Self.pageTitle(id), systemImage: icon)
+                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? DesktopTheme.accentInk : DesktopTheme.ink)
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .padding(.horizontal, 8)
+                .background(selected ? DesktopTheme.honey : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    static func pageTitle(_ tab: Int) -> String {
+        switch tab {
+        case 1: "通用"
+        case 2: "MCP"
+        case 3: "同步与备份"
+        case 4, 6: "连接与权限"
+        case 5: "插件"
+        case 7: "语音与朗读"
+        default: "服务商与模型"
+        }
+    }
+
+    @ViewBuilder private var settingsPage: some View {
+        switch tab {
+        case 1: general
+        case 2: if let mcp { DesktopMCPSettingsView(manager: mcp) }
+        case 3:
+            if let syncWorkspace {
+                DesktopWebDAVSettingsView(workspace: syncWorkspace, onOpenBackup: onOpenBackup)
+            } else if let onOpenBackup { Button("备份与恢复…", action: onOpenBackup) }
+        case 4, 6: DesktopMultiDeviceSettingsView(cloudStore: cloudSelf, gateway: gateway, tasks: syncWorkspace?.agentTasks)
+        case 5:
+            if let plugins {
+                DesktopPluginsSettingsView(plugins: plugins, workspace: syncWorkspace,
+                    requestedPage: $pluginDestination, switchPage: { request(.tab($0)) })
+            }
+        case 7: DesktopVoiceSettingsView(settings: settings, speech: speech)
+        default: providers
+        }
+    }
+
+    @ViewBuilder private var recoveryNotice: some View {
+        if settings.hasSettingsRecoveryCopy {
+            HStack(alignment: .top, spacing: 10) {
+                Label(
+                    settings.settingsRecoveryMessage ?? "已保留原始设置恢复副本。",
+                    systemImage: settings.settingsRecoveryMessage == nil ? "archivebox" : "exclamationmark.triangle"
+                )
+                    .font(.system(size: 12))
+                    .foregroundStyle(settings.settingsRecoveryMessage == nil ? DesktopTheme.inkTertiary : DesktopTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("导出原始设置…", action: exportRecoverySettings)
+                    .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 12)
+            if let recoveryExportMessage {
+                Text(recoveryExportMessage)
+                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 12)
+            }
+        }
+    }
+
+    @ViewBuilder private var providers: some View {
+        if !showingProvider {
+            Form {
+                Section("默认模型") {
+                    Picker("对话模型", selection: Binding(get: { settings.selectedModelID }, set: { id in
+                        if let id { settings.selectModel(id) }
+                    })) {
+                        if settings.selectedModelID == nil { Text("未配置").tag(nil as UUID?) }
+                        ForEach(settings.modelSelections(including: settings.selectedModelID)) { model in
+                            Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
                         }
                     }
-                    .padding(8)
+                    auxiliaryModelRow(.voice)
+                    DisclosureGroup("辅助模型") {
+                        ForEach(DesktopAuxiliaryModelTask.allCases.filter { $0 != .voice }) { auxiliaryModelRow($0) }
+                    }
                 }
-                HStack {
-                    Button { presetPickerPresented = true } label: { Image(systemName: "plus").frame(width: 26, height: 26) }
-                        .help("添加服务商").accessibilityLabel("添加服务商")
-                    Button { confirmsDelete = true } label: { Image(systemName: "minus").frame(width: 26, height: 26) }
-                        .disabled(editingID == nil).help("移除服务商").accessibilityLabel("移除服务商")
-                    Spacer()
-                }.buttonStyle(DesktopQuietButtonStyle()).padding(.horizontal, 10).frame(height: 40)
-                .overlay(alignment: .top) { Rectangle().fill(DesktopTheme.hairline).frame(height: 1) }
-            }.frame(minWidth: 190, idealWidth: 210, maxWidth: 260)
+                Section("服务商") {
+                    ForEach(settings.providers) { provider in
+                        DesktopSettingsRow(provider.name, icon: "server.rack",
+                            value: "\(provider.models.filter(\.enabled).count) 个启用模型") {
+                            request(.provider(provider.id))
+                        }
+                    }
+                    Button("添加服务商…", systemImage: "plus") { presetPickerPresented = true }
+                }
+            }.formStyle(.grouped).scrollContentBackground(.hidden)
+        } else {
             VStack(spacing: 0) {
+                DesktopSettingsBackButton("服务商与模型") { request(.providerList) }
                 Form {
                     providerConfiguration
                     if draft.authMode == .chatgptSiwc { siwcAuthentication }
@@ -304,10 +357,13 @@ struct DesktopSettingsView: View {
                             catalogPicker
                         }
                     }
+                    if editingID != nil {
+                        Section { Button("移除服务商…", role: .destructive) { confirmsDelete = true } }
+                    }
                 }.formStyle(.grouped).scrollContentBackground(.hidden)
                 statusFooter
-            }.frame(minWidth: 560, maxWidth: .infinity)
-        }.disabled(deleting)
+            }.disabled(deleting)
+        }
     }
 
     private func gatewayAddress(_ path: WritableKeyPath<DesktopProviderConfiguration, String?>) -> Binding<String> {
@@ -755,6 +811,31 @@ struct DesktopSettingsView: View {
         }.disabled(!model.enabled || !canSave)
     }
 
+    private func auxiliaryModelRow(_ task: DesktopAuxiliaryModelTask) -> some View {
+        let levels = settings.thinkingLevels(for: task)
+        let selected = settings.auxiliaryModelIDs[task.rawValue]
+        let placeholder = task == .vision ? "不自动回退" : task == .imageGeneration ? "未配置" : "跟随聊天模型"
+        return LabeledContent(task.title) {
+            Picker(task.title, selection: Binding(get: { selected }, set: { settings.setAuxiliaryModel($0, for: task) })) {
+                Text(placeholder).tag(nil as UUID?)
+                ForEach(settings.modelSelections(including: selected)) { model in
+                    Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
+                }
+            }.labelsHidden().lineLimit(1)
+            if !levels.isEmpty {
+                Picker("思考等级", selection: Binding(
+                    get: { settings.auxiliaryLevel(for: task) },
+                    set: { settings.setAuxiliaryLevel($0, for: task) }
+                )) {
+                    Text("跟随聊天").tag(nil as DesktopReasoningLevel?)
+                    ForEach(levels) { Text($0.title).tag(Optional($0)) }
+                }
+                .labelsHidden().controlSize(.small).fixedSize()
+                .help("\(task.title)思考等级")
+            }
+        }
+    }
+
     private var catalogPicker: some View {
         DesktopCatalogPicker(models: catalogRequest.models, provider: draft) { selectedModels in
             draft.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -789,28 +870,24 @@ struct DesktopSettingsView: View {
 
     private var general: some View {
         Form {
-            Section("外观") {
-                LabeledContent("主题") {
-                    DesktopSegmented(options: [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")], selection: $settings.appearance)
+            Section("外观与输入") {
+                Picker("主题", selection: $settings.appearance) {
+                    Text("跟随系统").tag("system")
+                    Text("浅色").tag("light")
+                    Text("深色").tag("dark")
                 }
-            }
-            Section("系统提示词") {
-                Text("用于之后发送的请求。已有消息会保留原样。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                TextEditor(text: $settings.systemPrompt).font(.system(size: 13)).frame(minHeight: 140)
-                    .desktopEditor()
-                    .accessibilityLabel("系统提示词")
+                Picker("发送快捷键", selection: $settings.sendShortcut) {
+                    ForEach(settings.sendShortcut.choices, id: \.self) { Text($0.title).tag($0) }
+                }
+                DesktopSettingsRow("系统提示词", icon: "text.alignleft", value: settings.systemPrompt.isEmpty ? "未设置" : "编辑") {
+                    promptDraft = settings.systemPrompt
+                    editingPrompt = true
+                }
             }
             Section("聊天显示") {
-                LabeledContent("回复呈现方式") {
-                    DesktopSegmented(
-                        options: DesktopReplyDeliveryMode.allCases.map { ($0, $0.title) },
-                        selection: $settings.replyDeliveryMode
-                    )
-                    .accessibilityLabel("回复呈现方式")
-                }
-                Text(settings.replyDeliveryMode.detail)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
+                Picker("回复呈现方式", selection: $settings.replyDeliveryMode) {
+                    ForEach(DesktopReplyDeliveryMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.help(settings.replyDeliveryMode.detail)
                 Picker("字体", selection: $settings.messageFontFamily) {
                     ForEach(DesktopMessageFontFamily.allCases) { Text($0.title).tag($0) }
                 }
@@ -822,38 +899,22 @@ struct DesktopSettingsView: View {
                 }
                 TextField("助手称呼", text: $settings.assistantName, prompt: Text("Amber"))
                 TextField("用户昵称", text: $settings.userNickname, prompt: Text("你"))
-                LabeledContent("思考过程") {
-                    DesktopSegmented(
-                        options: DesktopThinkingDisplayMode.allCases.map { ($0, $0.title) },
-                        selection: $settings.thinkingDisplayMode
-                    )
-                    .accessibilityLabel("思考过程显示方式")
-                }
-                Text(settings.thinkingDisplayMode.detail)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
+                Picker("思考过程", selection: $settings.thinkingDisplayMode) {
+                    ForEach(DesktopThinkingDisplayMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.help(settings.thinkingDisplayMode.detail)
                 if settings.thinkingDisplayMode == .collapsed {
                     Toggle("思考时自动展开", isOn: $settings.autoExpandThinking)
-                    Text("模型思考时展开思考过程，开始作答后自动收起。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                }
-                Toggle("在对话中隐藏工具调用", isOn: $settings.hidesToolCalls)
-                Text("只影响显示；工具调用和结果仍保存在会话里，导出完整会话时会保留。")
-                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                Toggle("启用原生智能 UI 任务卡", isOn: $settings.intelligentUIEnabled)
-                Text("允许模型在回答中生成可交互的方案选择、表单填写、参数探索与练习卡片（task-ui）。")
-                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                Toggle("每轮注入当前时间", isOn: $settings.injectCurrentTimePerTurn)
-                Text("开启后每轮请求会自动向当前用户消息附带本机日期、时间、星期与时区（不写入历史记录，不影响前缀缓存）。")
-                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                Picker("发送消息", selection: $settings.sendShortcut) {
-                    ForEach(DesktopSendShortcut.allCases) { Text($0.title).tag($0) }
+                        .help("开始作答后自动收起")
                 }
                 Toggle("生成时自动跟随", isOn: $settings.automaticallyFollowGeneration)
-                Text("自动跟随仅在你已位于对话底部时生效；查看历史消息时不会抢回滚动位置。")
-                    .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-            }
-            if let tasks = syncWorkspace?.agentTasks {
-                DesktopToolApprovalSettings(tasks: tasks)
+                    .help("只在对话底部跟随，阅读历史时保持位置")
+                DisclosureGroup("更多对话选项") {
+                    Toggle("在对话中隐藏工具调用", isOn: $settings.hidesToolCalls)
+                        .help("工具调用和结果仍保存在会话和完整导出中")
+                    Toggle("启用智能 UI 任务卡", isOn: $settings.intelligentUIEnabled)
+                    Toggle("每轮附带当前时间", isOn: $settings.injectCurrentTimePerTurn)
+                        .help("附带本机日期、时间、星期与时区，不写入历史记录")
+                }
             }
             Section("长程任务") {
                 Picker("工具轮数上限", selection: $settings.agentToolRoundLimit) {
@@ -866,47 +927,6 @@ struct DesktopSettingsView: View {
                 }
                 Text("一轮 = 一次模型往返 + 一批工具调用（可并行多个工具）。长程任务按轮数与运行时长双重兜底，到任一条就停止，已收到的结果保留在会话里；中途审批也占用轮数，因此长任务建议保留较大值。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-            }
-            Section("辅助任务模型") {
-                ForEach(DesktopAuxiliaryModelTask.allCases) { task in
-                    Picker(task.title, selection: Binding(get: { settings.auxiliaryModelIDs[task.rawValue] }, set: { settings.setAuxiliaryModel($0, for: task) })) {
-                        Text(task == .imageGeneration ? "未配置" : task == .vision ? "不自动回退" : "跟随当前模型").tag(nil as UUID?)
-                        ForEach(settings.modelSelections(including: settings.auxiliaryModelIDs[task.rawValue])) { model in
-                            Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
-                        }
-                    }
-                }
-                Text("仅显示已启用模型。图片生成必须明确选择生图模型；当前模型未标为支持图片时使用已配置的回退模型。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-            }
-            if let speech {
-                Section("系统朗读") {
-                    Picker("声音", selection: $settings.speechVoiceIdentifier) {
-                        Text("系统默认").tag("")
-                        ForEach(speech.availableVoices) { voice in
-                            Text("\(voice.name) · \(voice.language)").tag(voice.id)
-                        }
-                        if !settings.speechVoiceIdentifier.isEmpty,
-                           !speech.availableVoices.contains(where: { $0.id == settings.speechVoiceIdentifier }) {
-                            Text("已选声音暂不可用").tag(settings.speechVoiceIdentifier)
-                        }
-                    }
-                    HStack {
-                        Text("语速")
-                        Text("慢").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                        Slider(value: $settings.speechRate, in: 0.2...0.6, step: 0.05).frame(maxWidth: 240)
-                        Text("快").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                    }
-                    HStack {
-                        Button("试听") {
-                            speech.speak(text: "你好，我是\(settings.assistantDisplayName)。这是系统朗读试听。", messageID: speechPreviewID)
-                        }.disabled(speech.isReservedForCall)
-                        Button("停止朗读") { speech.stop(messageID: speechPreviewID) }
-                            .disabled(speech.currentMessageID != speechPreviewID)
-                        if speech.isLoadingVoices { ProgressView().controlSize(.small) }
-                    }
-                    if let error = speech.error { Text(error).font(.system(size: 12)).foregroundStyle(DesktopTheme.accent) }
-                    Text("使用这台 Mac 已安装的系统声音；消息操作菜单可朗读正文。").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                }.task { await speech.loadVoices() }
             }
             if let notifications {
                 Section("任务通知") {
@@ -952,15 +972,14 @@ struct DesktopSettingsView: View {
                             }
                         }
                     }
-                    Text("新会话第一次保存文件时，会在这里建一个以会话标题命名的子文件夹，可在访达里直接查看。已有会话的文件不会移动；在会话工作区里也可以改用任意已有文件夹。")
+                    Text("新会话首次保存文件时会按标题建立子文件夹，已有文件不会移动。")
                         .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
                 }
             }
-            Section("数据与凭证") {
-                Text("会话保存在这台 Mac。API Key 和登录凭证保存在系统钥匙串，不包含在会话导出文件里。")
-                    .font(.system(size: 13)).foregroundStyle(DesktopTheme.inkTertiary)
-                if let onOpenBackup { Button("备份与恢复…", action: onOpenBackup) }
-                if let onOpenStorage { Button("存储用量…", action: onOpenStorage) }
+            if let onOpenStorage {
+                Section("存储") {
+                    DesktopSettingsRow("存储用量", icon: "internaldrive", action: onOpenStorage)
+                }
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
     }
@@ -1075,7 +1094,7 @@ struct DesktopSettingsView: View {
     }
     private func request(_ destination: Destination) {
         guard !deleting else { return }
-        if case .provider(let id) = destination, id == editingID, id != nil { return }
+        if case .provider(let id) = destination, showingProvider, id == editingID, id != nil { return }
         if case .tab(let value) = destination, value == tab { return }
         if hasUnsavedChanges { pendingDestination = destination; confirmsSwitch = true }
         else { apply(destination) }
@@ -1084,13 +1103,20 @@ struct DesktopSettingsView: View {
         pendingDestination = nil
         switch destination {
         case .preset(let preset, let usePlan):
+            showingProvider = true
             load(nil)
             draft = preset.configuration(plan: usePlan)
             advancedConnection = preset.id == "custom"
             savedDraft = nil
-        case .provider(let id): load(id); advancedConnection = false
+        case .provider(let id):
+            showingProvider = true
+            load(id)
+            advancedConnection = false
+        case .providerList:
+            showingProvider = false
+            load(nil)
         case .tab(let value):
-            if hasUnsavedChanges { load(editingID) }
+            if showingProvider { showingProvider = false; load(nil) }
             tab = value
         }
     }
@@ -1157,7 +1183,7 @@ struct DesktopSettingsView: View {
                 do { try await siwcLogin.removeCredentials(id) }
                 catch DesktopSIWCError.revocationUnconfirmed { revocationWarning = DesktopSIWCError.revocationUnconfirmed.localizedDescription }
                 try settings.deleteProvider(id)
-                load(settings.providers.first?.id)
+                apply(.providerList)
                 if let revocationWarning { status = revocationWarning; failed = true }
             } catch { status = "移除服务商失败，请解锁钥匙串后重试。"; failed = true }
         }
@@ -1395,4 +1421,48 @@ private func routingGroupBadge(custom: Bool) -> some View {
         .background(DesktopTheme.honeySoft, in: Capsule())
         .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.5))
         .fixedSize()
+}
+
+struct DesktopSettingsRow: View {
+    let title: String
+    let icon: String
+    let value: String
+    let action: () -> Void
+
+    init(_ title: String, icon: String, value: String = "", action: @escaping () -> Void) {
+        self.title = title
+        self.icon = icon
+        self.value = value
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).foregroundStyle(DesktopTheme.accent).frame(width: 18)
+                Text(title).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if !value.isEmpty { Text(value).foregroundStyle(.secondary).lineLimit(1) }
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+            }
+            .frame(minHeight: 26).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+struct DesktopSettingsBackButton: View {
+    let title: String
+    let action: () -> Void
+
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        Button(title, systemImage: "chevron.left", action: action)
+            .buttonStyle(.borderless).keyboardShortcut("[", modifiers: .command)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 22).padding(.top, 12)
+    }
 }

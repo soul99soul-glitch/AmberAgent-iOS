@@ -24,6 +24,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
@@ -108,7 +109,45 @@ internal fun Application.configureDeviceToolRoutes(
         }
     }
 
+    suspend fun ApplicationCall.reportProgress(id: String, isCall: Boolean) {
+        val device = authenticateDevice() ?: return
+        if (device.nodeRole == "viewer") return respondError(403, "executor_device_required")
+        val update = try {
+            val bytes = receiveChannel().readBoundedBody(32 * 1024) ?: return respondError(413, "progress_too_large")
+            json.decodeFromString<TaskProgress>(bytes.decodeToString(throwOnInvalidSequence = true))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return respondError(400, "invalid_progress")
+        }
+        if (!update.valid()) return respondError(400, "invalid_progress")
+        val snapshot = state.crossDeviceTasks.progress(device, id, isCall, update)
+            ?: return respondError(404, "task_not_found")
+        respondText(taskJson.encodeToString(snapshot), ContentType.Application.Json)
+    }
+
     routing {
+        post("/v2/devices/calls/{callId}/progress") {
+            call.reportProgress(call.parameters["callId"].orEmpty(), true)
+        }
+        post("/v2/handoffs/{roundtripId}/progress") {
+            call.reportProgress(call.parameters["roundtripId"].orEmpty(), false)
+        }
+        get("/v2/handoffs/{roundtripId}/status") {
+            val device = call.authenticateDevice() ?: return@get
+            val payload = state.crossDeviceTasks.payload(device, call.parameters["roundtripId"].orEmpty(), call = false)
+                ?: return@get call.respondError(404, "task_not_found")
+            call.respondText(payload.toString(), ContentType.Application.Json)
+        }
+        get("/v2/cross-device/tasks/active") {
+            val device = call.authenticateDevice() ?: return@get
+            val tasks = state.crossDeviceTasks.list(device)
+            call.respondText(buildJsonObject {
+                put("items", taskJson.encodeToJsonElement(tasks))
+                put("serverTimeMs", mailbox.clockMs())
+            }.toString(), ContentType.Application.Json)
+        }
+
         get("/v2/devices/capabilities") {
             call.authenticateDevice() ?: return@get
             val includeAllPeerDirect = call.request.queryParameters["peerDirect"] == "1"
@@ -469,7 +508,8 @@ internal fun Application.configureDeviceToolRoutes(
                 )
             }
             call.respondText(
-                clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
+                state.crossDeviceTasks.payload(requester, response.callId, call = true)?.toString()
+                    ?: clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )
@@ -482,7 +522,8 @@ internal fun Application.configureDeviceToolRoutes(
             val response = mailbox.getClientCall(requester, callId)
                 ?: return@get call.respondError(404, "call_not_found")
             call.respondText(
-                clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
+                state.crossDeviceTasks.payload(requester, response.callId, call = true)?.toString()
+                    ?: clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )

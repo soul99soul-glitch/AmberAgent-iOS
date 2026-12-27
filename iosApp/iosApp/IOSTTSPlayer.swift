@@ -32,7 +32,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     @ObservationIgnored private var onFinishedAllCallback: (@MainActor () -> Void)?
     @ObservationIgnored private weak var attachedSettingsStore: IOSSharedSettingsStore?
     @ObservationIgnored private var isSystemStreamFinished = true
-    @ObservationIgnored private var playbackActivationCancellation: OSAllocatedUnfairLock<Bool>?
+    @ObservationIgnored private var playbackActivation: OSAllocatedUnfairLock<Bool>?
 
     private(set) var isPaused = false
     @ObservationIgnored private var readingRate: Double?
@@ -86,7 +86,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
 
     private func configureDelegates() {
         cloudPlayer.onSentenceStarted = { [weak self] sequence, text in
-            self?.onSentenceStarted?(sequence, text)
+            self?.reportSentenceStarted(sequence, text)
         }
         cloudPlayer.onChunkStarted = { [weak self] in self?.reportPlaybackStarted() }
         cloudPlayer.onOutputLevelChanged = { [weak self] level in
@@ -272,16 +272,13 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
         isSystemStreamFinished = false
 
         acquireAudioKeepAliveIfNeeded(manage: manageAudioKeepAlive)
-        if manageAudioKeepAlive {
-            preparePlaybackAudioSessionIfNeeded()
-        }
-
         if canUseCloud {
             cloudPlayer.startSession(
                 config: .init(profile: profile, apiKey: trimmedKey, baseUrl: baseUrl),
                 playbackRate: Float(readingRate ?? 1)
             )
         }
+        if manageAudioKeepAlive { preparePlaybackAudioSessionIfNeeded() }
     }
 
     /// Feeds incremental text deltas from a streaming LLM response into `StreamingSentenceChunker`.
@@ -329,6 +326,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
             levelMeter.outputLevel = 0.42
         }
         isPaused = false
+        if playbackActivation != nil { return true }
         guard cloudPlayer.resume() else {
             isPaused = true
             return false
@@ -406,7 +404,7 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func startNextSystemUtterance() {
-        guard !isPaused, currentUtterance == nil else { return }
+        guard playbackActivation == nil, !isPaused, currentUtterance == nil else { return }
         guard !pendingSystemUtterances.isEmpty else {
             if activeStreamingConfig?.usesCloud != true && isSystemStreamFinished {
                 handlePlaybackSessionCompleted()
@@ -445,34 +443,41 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func preparePlaybackAudioSessionIfNeeded() {
-        guard !VoiceCallRuntimeRegistry.shared.hasActiveCall else { return }
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
-        playbackActivationCancellation = cancelled
-        BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
-            guard !cancelled.withLock({ $0 }) else { return }
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            if (try? session.setActive(true)) != nil { BackgroundAudioKeepAlive.recordMediaSessionActivation() }
-        }, {})
+        // Synthesis can prefetch during activation, but neither output may start yet.
+        cloudPlayer.pause()
+        playbackActivation = AppAudioFocus.shared.activate(video: false, spoken: true) { [weak self] ready in
+            guard let self else { return }
+            self.playbackActivation = nil
+            guard ready, !AppAudioFocus.shared.busy else {
+                let finish = self.onFinishedAllCallback
+                self.stop()
+                self.lastError = "音频暂时不可用"
+                finish?()
+                return
+            }
+            guard !self.isPaused else { return }
+            if self.activeStreamingConfig?.usesCloud == true { self.cloudPlayer.resume() }
+            else { self.startNextSystemUtterance() }
+        }
     }
 
     private func cancelPlaybackActivation() {
-        playbackActivationCancellation?.withLock { $0 = true }
-        playbackActivationCancellation = nil
+        playbackActivation?.withLock { $0 = false }
+        playbackActivation = nil
     }
 
     private func acquireAudioKeepAliveIfNeeded(manage: Bool) {
         guard manage, currentAudioKeepAliveOwner == nil else { return }
         let owner = "tts-\(UUID().uuidString)"
         currentAudioKeepAliveOwner = owner
-        BackgroundAudioKeepAlive.shared.suspend(for: owner)
+        let readout = RingReadout.shared.owns(self)
+        BackgroundAudioKeepAlive.shared.suspend(for: owner, keepingSession: readout && RingReadout.shared.isBackground())
+        if readout { onPlaybackStarted = { RingReadout.shared.playbackStarted() } }
     }
 
     private func releaseAudioKeepAlive() {
-        AppAudioFocus.shared.deactivate(self)
-        guard let owner = currentAudioKeepAliveOwner else { return }
+        AppAudioFocus.shared.deactivate(self, resuming: currentAudioKeepAliveOwner)
         currentAudioKeepAliveOwner = nil
-        BackgroundAudioKeepAlive.shared.resume(for: owner)
     }
 
     deinit {
@@ -524,11 +529,18 @@ final class IOSTTSPlayer: NSObject, AVSpeechSynthesizerDelegate {
             if self.activeStreamingConfig?.usesCloud == true {
                 self.cloudPlayer.systemFallbackDidStart()
             } else {
-                self.onSentenceStarted?(self.systemSequence, current.speechString)
+                self.reportSentenceStarted(self.systemSequence, current.speechString)
                 self.systemSequence += 1
             }
             self.reportPlaybackStarted()
         }
+    }
+
+    private func reportSentenceStarted(_ sequence: Int, _ text: String) {
+        if currentAudioKeepAliveOwner != nil, RingReadout.shared.owns(self) {
+            RingReadout.shared.renewPlaybackTimeout(allowing: text.count)
+        }
+        onSentenceStarted?(sequence, text)
     }
 
     private func reportPlaybackStarted() {

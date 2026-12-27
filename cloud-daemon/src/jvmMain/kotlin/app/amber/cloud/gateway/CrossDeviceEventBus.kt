@@ -287,6 +287,7 @@ class CrossDeviceEventBus(
                     else -> sourceDeviceId != device.id
                 }
             }
+            EVENT_APPROVAL_CREATED -> (payloadObj["sourceDeviceId"] as? JsonPrimitive)?.contentOrNull != device.id
             EVENT_DEVICE_PRESENCE -> {
                 val sourceId = (payloadObj["deviceId"] as? JsonPrimitive)?.contentOrNull
                 sourceId == null || sourceId != device.id
@@ -408,6 +409,7 @@ class CrossDeviceEventBus(
         const val EVENT_RELAY_CREATED = "relay.created"
         const val EVENT_RELAY_DELETED = "relay.deleted"
         const val EVENT_DEVICE_CALL_QUEUED = "device_call.queued"
+        const val EVENT_DEVICE_CALL_PROGRESS = "device_call.progress"
         const val EVENT_DEVICE_CALL_COMPLETED = "device_call.completed"
         const val EVENT_LAN_TICKET_ISSUED = "lan_ticket.issued"
         const val EVENT_DIALOGUE_EVENT = "dialogue.event"

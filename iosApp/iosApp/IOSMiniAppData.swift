@@ -34,6 +34,24 @@ enum MiniAppFailure: LocalizedError {
 typealias MiniAppFields = [String: IOSMiniAppJSONValue]
 
 extension IOSMiniAppJSONValue {
+    fileprivate func redactedForTool(key: String? = nil) -> Self {
+        if let key, IOSCredentialRedactor.isHeaderSensitive(key) {
+            return .string(IOSCredentialRedactor.redactionMask)
+        }
+        switch self {
+        case .string(let text):
+            return .string(IOSCredentialRedactor.redactCredentials(text))
+        case .array(let items):
+            return .array(items.map { $0.redactedForTool() })
+        case .object(let fields):
+            return .object(fields.reduce(into: MiniAppFields()) { result, field in
+                result[field.key] = field.value.redactedForTool(key: field.key)
+            })
+        default:
+            return self
+        }
+    }
+
     var dataType: String {
         switch self {
         case .object: "object"
@@ -81,13 +99,16 @@ extension IOSMiniAppRepository {
                        forPage: Bool) throws -> MiniAppFields {
         var result: MiniAppFields = ["key": .string(key), "found": .bool(value != nil), "etag": .string("absent")]
         guard let value else { return result }
-        let text = try value.jsonText()
-        result["etag"] = .string(sha256(text))
+        // CAS always compares the original. Only agent reads use the sanitized representation.
+        let raw = try value.jsonText()
+        result["etag"] = .string(sha256(raw))
+        let visible = forPage ? value : value.redactedForTool(key: key)
+        let text = try (visible == value ? raw : visible.jsonText())
         if !forPage && (text.utf8.count > 5000 || offset != nil) {
             result["segmented"] = .bool(true)
             result.merge(try chunk(text, offset: offset)) { _, new in new }
         } else {
-            result["value"] = value
+            result["value"] = visible
         }
         return result
     }

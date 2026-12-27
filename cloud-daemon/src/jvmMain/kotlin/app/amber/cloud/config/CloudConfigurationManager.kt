@@ -12,6 +12,7 @@ import app.amber.cloud.security.EnvelopeCredentialVault
 import app.amber.cloud.soul.SoulStateDto
 import app.amber.cloud.tasks.CloudSearch
 import app.amber.cloud.tasks.PublicHttp
+import app.amber.core.settings.PromptRendererVersion
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -98,7 +99,101 @@ class CloudConfigurationManager internal constructor(
     }
     fun snapshot(): RuntimeConfigurationSnapshot = active.get()
 
-    fun promptRendererVersion(): app.amber.core.settings.PromptRendererVersion = bootstrap.promptRendererVersion
+    private var renderer = vault.getSecret(RENDERER_KEY)?.let(PromptRendererVersion::valueOf)
+    @Synchronized fun promptRendererVersion(): PromptRendererVersion = renderer ?: bootstrap.promptRendererVersion
+
+    /** The owner tool never receives the vault, credential values or an import/export envelope. */
+    @Synchronized internal fun agentView(domain: String): JsonObject = buildJsonObject {
+        fun credential(name: String) = buildJsonObject {
+            put("configured", !keys[KEY_NAMES.getValue(name)].isNullOrBlank())
+            put("writable", false)
+            put("credentialRef", name)
+        }
+        when (domain) {
+            "models" -> {
+                put("modelId", safeAgentText(state.model.modelId))
+                put("proactiveL2ModelId", safeAgentText(state.resolvedProactiveL2(bootstrap).modelId))
+                val decisions = state.resolvedGeminiDecisions(bootstrap)
+                put("geminiDecisionsEnabled", decisions.enabled)
+                put("geminiDecisionsActive", snapshot().geminiDecisionPreFilter != null)
+                put("geminiDecisionsModelId", safeAgentText(decisions.modelId))
+            }
+            "providers" -> {
+                put("provider", safeAgentText(state.model.provider))
+                fun putEndpoint(key: String, raw: String) {
+                    val url = runCatching { URI(raw) }.getOrNull()
+                    if (url != null && url.userInfo == null && url.rawQuery == null && url.rawFragment == null)
+                        put(key, safeAgentText(raw))
+                }
+                putEndpoint("baseUrl", state.model.baseUrl)
+                putEndpoint("geminiDecisionsEndpoint", state.resolvedGeminiDecisions(bootstrap).endpoint)
+                put("modelCredential", credential("modelApiKey"))
+                put("proactiveL2Credential", credential("proactiveL2ApiKey"))
+                put("geminiDecisionsCredential", credential("geminiDecisionsApiKey"))
+            }
+            "search" -> {
+                put("mode", state.search.mode)
+                put("sources", JsonArray(state.search.sources.map { JsonPrimitive(it) }))
+                put("exaCredential", credential("exaApiKey"))
+                put("braveCredential", credential("braveApiKey"))
+            }
+        }
+    }
+
+    @Synchronized internal fun safeAgentText(value: String): String {
+        if ("PRIVATE KEY-----" in value || keys.values.filterNotNull().any { it.isNotBlank() && (it == value || it.length >= 8 && value.contains(it)) }) {
+            return CredentialRedactor.MASK
+        }
+        return CredentialRedactor.redact(value)
+    }
+
+    /** Called under the same lock as agentView for the complete read / modify / read sequence. */
+    @Synchronized internal fun patchAgentSettings(domain: String, values: JsonObject, reset: Boolean) {
+        fun text(field: String) = values[field]?.jsonPrimitive?.content?.trim()
+        val model = state.model
+        val l2 = state.resolvedProactiveL2(bootstrap)
+        val gd = state.resolvedGeminiDecisions(bootstrap)
+        val patch = when (domain) {
+            "models" -> ConfigurationPatch(
+                model = text("modelId")?.let { ModelSettingsPatch(model.provider, it, model.baseUrl) },
+                proactiveL2 = text("proactiveL2ModelId")?.let {
+                    ProactiveL2SettingsPatch(PROACTIVE_L2_MODE_DEDICATED, l2.provider, it, l2.baseUrl)
+                },
+                geminiDecisions = if ("geminiDecisionsEnabled" in values || "geminiDecisionsModelId" in values) {
+                    val id = text("geminiDecisionsModelId") ?: gd.modelId
+                    require(id.isNotBlank() && id.length <= 200 && !id.any(Char::isISOControl))
+                    GeminiDecisionsSettingsPatch(values["geminiDecisionsEnabled"]?.jsonPrimitive?.boolean ?: gd.enabled, id)
+                } else null,
+            )
+            "providers" -> ConfigurationPatch(
+                model = if ("provider" in values || "baseUrl" in values) ModelSettingsPatch(
+                    text("provider") ?: model.provider, model.modelId, text("baseUrl") ?: model.baseUrl,
+                ) else null,
+                geminiDecisions = text("geminiDecisionsEndpoint")?.let {
+                    // Validate even when the prefilter is inactive. applyPatch also rejects credential forwarding.
+                    val uri = URI.create(it)
+                    require(uri.scheme == "https" && !uri.host.isNullOrBlank() &&
+                        uri.userInfo == null && uri.rawQuery == null && uri.rawFragment == null)
+                    GeminiDecisionsSettingsPatch(gd.enabled, endpoint = it)
+                },
+            )
+            "search" -> ConfigurationPatch(search = ManagedSearchSettings(
+                if (reset && "sources" in values) bootstrap.searchSources.split(',').map(String::trim).filter(String::isNotBlank)
+                else values["sources"]?.jsonArray?.map { it.jsonPrimitive.content.trim() } ?: state.search.sources,
+                if (reset && "mode" in values) bootstrap.searchMode else text("mode") ?: state.search.mode,
+            ))
+            "settings" -> {
+                val renderer = if (reset) null else PromptRendererVersion.valueOf(requireNotNull(text("promptRendererVersion")).uppercase())
+                if (this.renderer != renderer) {
+                    vault.updateSecrets(mapOf(RENDERER_KEY to renderer?.name))
+                    this.renderer = renderer
+                }
+                return
+            }
+            else -> fail(422, "unsupported")
+        }
+        applyPatch(patch, null, emptyMap(), null)
+    }
 
     @Synchronized fun view(device: PairedDevice): ConfigurationView {
         requireManagementDevice(device)
@@ -257,6 +352,17 @@ class CloudConfigurationManager internal constructor(
         if (payload.expiresAt <= now) fail(410, "envelope_expired")
         if (payload.issuedAt < now - 300 || payload.issuedAt > now + 60 || payload.expiresAt <= payload.issuedAt || payload.expiresAt - payload.issuedAt > 300) fail(400, "invalid_envelope")
         if (payload.expectedRevision != state.revision) throw ConfigurationApiException(409, "revision_conflict", state.revision)
+        applyPatch(patch, payload.credentials, mutations, RequestRecord(device.id, payload.requestId, "v2:$hash", state.revision + 1))
+        return ConfigurationReceipt(payload.requestId, state.revision, state.revision, false)
+    }
+
+    private fun applyPatch(
+        patch: ConfigurationPatch?,
+        credentials: CredentialPatch?,
+        mutations: Map<String, String?>,
+        receipt: RequestRecord?,
+    ) {
+        val model = patch?.model
         val nextModel = model?.let {
             val settings = it.settings()
             if (destination(settings) == destination(state.model)) settings.copy(
@@ -275,7 +381,7 @@ class CloudConfigurationManager internal constructor(
         val nextProactiveL2 = resolveNextProactiveL2(
             patch = lookupPatch,
             current = currentProactiveL2,
-            credentialMutation = payload.credentials?.proactiveL2ApiKey,
+            credentialMutation = credentials?.proactiveL2ApiKey,
             candidateKey = candidateKeys[l2KeyName],
         )
         val gdKeyName = CloudConfigLoader.KEY_GEMINI_DECISIONS_API_KEY
@@ -283,14 +389,14 @@ class CloudConfigurationManager internal constructor(
         val nextGeminiDecisions = resolveNextGeminiDecisions(
             patch = patch?.geminiDecisions,
             current = currentGeminiDecisions,
-            credentialMutation = payload.credentials?.geminiDecisionsApiKey,
+            credentialMutation = credentials?.geminiDecisionsApiKey,
             candidateKey = candidateKeys[gdKeyName],
         )
         val next = state.copy(
             revision = state.revision + 1,
             model = nextModel,
-            search = payload.configuration?.search ?: state.search,
-            requests = state.requests + RequestRecord(device.id, payload.requestId, "v2:$hash", state.revision + 1),
+            search = patch?.search ?: state.search,
+            requests = if (receipt == null) state.requests else state.requests + receipt,
             proactiveL2 = if (lookupPatch != null || l2KeyName in mutations) {
                 nextProactiveL2
             } else state.proactiveL2,
@@ -309,7 +415,7 @@ class CloudConfigurationManager internal constructor(
             currentGeminiDecisions.endpoint.trim().trimEnd('/') != nextGeminiDecisions.endpoint.trim().trimEnd('/')
         ) fail(422, "credential_action_required")
         val allSecrets = (keys.values + candidateKeys.values).filterNotNull().filter(String::isNotBlank)
-        val outwardValues = listOf(next.model.provider, next.model.modelId, next.model.baseUrl, next.search.mode, payload.requestId) + next.search.sources
+        val outwardValues = listOf(next.model.provider, next.model.modelId, next.model.baseUrl, next.search.mode, receipt?.requestId.orEmpty()) + next.search.sources
         if (allSecrets.any { secret ->
                 outwardValues.any { it == secret || secret.length >= 8 && it.contains(secret) }
             }) fail(422, "invalid_configuration")
@@ -321,6 +427,11 @@ class CloudConfigurationManager internal constructor(
         if (allSecrets.any { secret ->
                 gdOutwardValues.any { it == secret || secret.length >= 8 && it.contains(secret) }
             }) fail(400, "invalid_configuration")
+        if (receipt == null && state == next.copy(revision = state.revision)) return
+        commit(next, candidateKeys, mutations)
+    }
+
+    private fun commit(next: State, candidateKeys: Map<String, String?>, mutations: Map<String, String?>) {
         val candidate = try { buildSnapshot(next, candidateKeys) }
             catch (_: Exception) { fail(422, "invalid_configuration") }
         // All validation/client construction precedes a single existing-vault atomic replacement.
@@ -329,7 +440,6 @@ class CloudConfigurationManager internal constructor(
         state = next
         keys = candidateKeys
         active.set(candidate)
-        return ConfigurationReceipt(payload.requestId, state.revision, state.revision, false)
     }
 
     private fun buildSnapshot(config: State, credentials: Map<String, String?>): RuntimeConfigurationSnapshot {
@@ -476,6 +586,7 @@ class CloudConfigurationManager internal constructor(
     }
 
     companion object {
+        private const val RENDERER_KEY = "daemon.prompt-renderer.v1"
         const val STATE_KEY = "daemon.configuration.state.v1"
         const val PROACTIVE_L2_MODE_FOLLOW_MAIN = "follow_main"
         const val PROACTIVE_L2_MODE_DEDICATED = "dedicated"

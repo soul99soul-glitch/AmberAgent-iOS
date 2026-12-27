@@ -4,9 +4,6 @@ import UniformTypeIdentifiers
 
 // MARK: - DesktopPluginsSettingsView (Arquiel Design 2.0)
 
-/// Arquiel Design 2.0 plugin management pane inside Settings:
-/// - Left sidebar: Extension Plugins + Core Plugins + Import / Reload / Remove toolbar.
-/// - Right detail: Quiet layered hierarchy ("概览与模块 → 连接设置 → 通用设置 → 高级设置（默认折叠） → 权限摘要与技术详情（默认折叠）").
 struct DesktopPluginsSettingsView: View {
     @Bindable var plugins: DesktopPluginStore
     var workspace: DesktopWorkspace?
@@ -16,6 +13,10 @@ struct DesktopPluginsSettingsView: View {
         case ext(String)
     }
 
+    @Binding var requestedPage: Int?
+    let switchPage: (Int) -> Void
+    @State var showingDetail = false
+    @State private var confirmLeaving = false
     @State var selection: Selection = .ext("feishu_calendar")
     @State var draftSettings: [String: String] = [:]
     @State var feishuModule: DesktopFeishuModule = .calendar
@@ -29,11 +30,15 @@ struct DesktopPluginsSettingsView: View {
     init(
         plugins: DesktopPluginStore,
         workspace: DesktopWorkspace? = nil,
+        requestedPage: Binding<Int?> = .constant(nil),
+        switchPage: @escaping (Int) -> Void = { _ in },
         initialFeishuModule: DesktopFeishuModule = .calendar,
         initialSelection: Selection = .ext("feishu_calendar"),
         initialAdvancedExpanded: Bool = false,
         initialTechnicalDetailsExpanded: Bool = false
     ) {
+        self._requestedPage = requestedPage
+        self.switchPage = switchPage
         self.plugins = plugins
         self.workspace = workspace
         _selection = State(initialValue: initialSelection)
@@ -42,27 +47,58 @@ struct DesktopPluginsSettingsView: View {
         _isTechnicalDetailsExpanded = State(initialValue: initialTechnicalDetailsExpanded)
     }
 
+    private var editedPlugin: DesktopInstalledPlugin? {
+        guard showingDetail, case .ext(let id) = selection,
+              let plugin = plugins.plugins.first(where: { $0.id == id }),
+              hasUnsavedChanges(for: plugin) else { return nil }
+        return plugin
+    }
+
+    private func leave() {
+        showingDetail = false
+        draftSettings = [:]
+        if let page = requestedPage {
+            requestedPage = nil
+            switchPage(page)
+        }
+    }
+
+    private func requestLeave() {
+        if editedPlugin != nil { confirmLeaving = true } else { leave() }
+    }
+
     var body: some View {
-        HSplitView {
-            sidebar
-                .frame(minWidth: 210, idealWidth: 232, maxWidth: 255, maxHeight: .infinity)
-            detail
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            if showingDetail {
+                HStack {
+                    DesktopSettingsBackButton("插件") { requestLeave() }
+                    if let plugin = editedPlugin {
+                        Button("保存配置") { saveDraftSettings(for: plugin.id) }
+                            .keyboardShortcut("s", modifiers: .command)
+                    }
+                    if case .ext(let id) = selection,
+                       let plugin = plugins.plugins.first(where: { $0.id == id }), !plugin.isBuiltIn {
+                        Button("移除…", role: .destructive) { confirmsDeletePluginID = id }
+                    }
+                }.padding(.trailing, 22)
+                detail
+            } else {
+                pluginList
+            }
         }
-        .onAppear {
-            ensureValidSelection()
-            loadDraftSettings()
+        .onChange(of: requestedPage) { _, page in
+            if page != nil { requestLeave() }
         }
-        .onChange(of: selection) { _, _ in
-            statusMessage = nil
-            statusIsError = false
-            isAdvancedExpanded = false
-            isTechnicalDetailsExpanded = false
-            loadDraftSettings()
+        .confirmationDialog("插件配置尚未保存", isPresented: $confirmLeaving, titleVisibility: .visible) {
+            Button("保存并继续") {
+                if let plugin = editedPlugin, !saveDraftSettings(for: plugin.id) { requestedPage = nil; return }
+                leave()
+            }
+            Button("放弃修改", role: .destructive) { leave() }
+            Button("取消", role: .cancel) { requestedPage = nil }
         }
-        .onChange(of: plugins.plugins.map(\.id)) { _, _ in
-            ensureValidSelection()
-            loadDraftSettings()
+        .onChange(of: plugins.plugins.map(\.id)) { _, ids in
+            if case .ext(let id) = selection, !ids.contains(id) { showingDetail = false }
         }
         .confirmationDialog(
             "移除这个扩展插件？",
@@ -75,6 +111,7 @@ struct DesktopPluginsSettingsView: View {
             Button("移除插件", role: .destructive) {
                 if let id = confirmsDeletePluginID {
                     removePlugin(id: id)
+                    if !plugins.plugins.contains(where: { $0.id == id }) { showingDetail = false }
                 }
                 confirmsDeletePluginID = nil
             }
@@ -94,8 +131,7 @@ struct DesktopPluginsSettingsView: View {
                     onApprove: {
                         do {
                             let id = try plugins.importPlugin(from: plan.sourceURL, approvePermissions: true)
-                            selection = .ext(id)
-                            loadDraftSettings()
+                            show(.ext(id))
                             setStatus("已批准权限并导入插件「\(plan.manifest.name)」。", isError: false)
                         } catch {
                             setStatus(error.localizedDescription, isError: true)
@@ -110,127 +146,40 @@ struct DesktopPluginsSettingsView: View {
         }
     }
 
-    // MARK: - Left Sidebar
+    func show(_ item: Selection) {
+        selection = item
+        statusMessage = nil
+        isAdvancedExpanded = false
+        isTechnicalDetailsExpanded = false
+        loadDraftSettings()
+        showingDetail = true
+    }
 
-    var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        sectionHeader("扩展插件", count: plugins.plugins.count)
-                        ForEach(plugins.plugins) { plugin in
-                            DesktopSelectableRow(selected: selection == .ext(plugin.id), action: {
-                                selection = .ext(plugin.id)
-                            }) {
-                                HStack(spacing: 9) {
-                                    Image(systemName: plugin.manifest.icon)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(plugin.enabled ? DesktopTheme.accent : DesktopTheme.inkTertiary)
-                                        .frame(width: 18)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 5) {
-                                            Text(plugin.manifest.name)
-                                                .font(.system(size: 13, weight: .medium))
-                                                .foregroundStyle(DesktopTheme.ink)
-                                                .lineLimit(1)
-                                            if plugin.isBuiltIn {
-                                                Text("内置")
-                                                    .font(.system(size: 10, weight: .medium))
-                                                    .foregroundStyle(DesktopTheme.inkTertiary)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1)
-                                                    .background(DesktopTheme.paperDeep, in: Capsule())
-                                            }
-                                        }
-                                        Text(sidebarSubtitle(for: plugin))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(DesktopTheme.inkTertiary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 4)
-                                    Circle()
-                                        .fill(plugin.enabled ? DesktopTheme.accent : DesktopTheme.inkTertiary.opacity(0.35))
-                                        .frame(width: 7, height: 7)
-                                }
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        sectionHeader("核心插件", count: DesktopCorePlugin.allCases.count)
-                        ForEach(DesktopCorePlugin.allCases) { core in
-                            let enabled = plugins.isCoreEnabled(core)
-                            DesktopSelectableRow(selected: selection == .core(core), action: {
-                                selection = .core(core)
-                            }) {
-                                HStack(spacing: 9) {
-                                    Image(systemName: core.symbol)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(enabled ? DesktopTheme.inkSecondary : DesktopTheme.inkTertiary)
-                                        .frame(width: 18)
-                                    Text(core.title)
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(DesktopTheme.ink)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Circle()
-                                        .fill(enabled ? DesktopTheme.accent : DesktopTheme.inkTertiary.opacity(0.35))
-                                        .frame(width: 7, height: 7)
-                                }
-                            }
-                        }
+    private var pluginList: some View {
+        Form {
+            Section("扩展插件") {
+                ForEach(plugins.plugins) { plugin in
+                    DesktopSettingsRow(plugin.manifest.name, icon: plugin.manifest.icon,
+                        value: plugin.enabled ? sidebarSubtitle(for: plugin) : "已停用") {
+                        show(.ext(plugin.id))
                     }
                 }
-                .padding(10)
+                HStack {
+                    Button("导入插件…", systemImage: "plus", action: presentImportPanel)
+                    Spacer()
+                    Button("重新加载", systemImage: "arrow.clockwise") { plugins.reload() }
+                        .labelStyle(.iconOnly).help("重新加载插件")
+                }
+                if let error = plugins.loadError { Text(error).foregroundStyle(DesktopTheme.danger) }
+                if statusIsError, let statusMessage { Text(statusMessage).foregroundStyle(DesktopTheme.danger) }
             }
-
-            Rectangle().fill(DesktopTheme.hairline).frame(height: 1)
-            HStack(spacing: 4) {
-                Button(action: presentImportPanel) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                        Text("导入插件")
-                            .font(.system(size: 12))
-                    }
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
+            Section("核心插件") {
+                ForEach(DesktopCorePlugin.allCases) { core in
+                    DesktopSettingsRow(core.title, icon: core.symbol,
+                        value: plugins.isCoreEnabled(core) ? "已启用" : "已停用") { show(.core(core)) }
                 }
-                .buttonStyle(DesktopQuietButtonStyle())
-                .help("从包含 plugin.json 的文件夹或文件导入扩展插件")
-                .accessibilityLabel("导入扩展插件")
-
-                if case .ext(let id) = selection,
-                   let plugin = plugins.plugins.first(where: { $0.id == id }),
-                   !plugin.isBuiltIn {
-                    Button {
-                        confirmsDeletePluginID = id
-                    } label: {
-                        Image(systemName: "minus")
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(DesktopQuietButtonStyle())
-                    .help("移除当前选中的自定义插件")
-                    .accessibilityLabel("移除自定义插件")
-                }
-
-                Spacer()
-
-                Button {
-                    plugins.reload()
-                    loadDraftSettings()
-                    setStatus("已重新扫描插件目录", isError: false)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(DesktopQuietButtonStyle())
-                .help("重新加载插件目录")
-                .accessibilityLabel("重新加载插件目录")
             }
-            .padding(.horizontal, 10)
-            .frame(height: 40)
-        }
-        .background(DesktopTheme.paperSide)
+        }.formStyle(.grouped).scrollContentBackground(.hidden)
     }
 
     func sidebarSubtitle(for plugin: DesktopInstalledPlugin) -> String {
@@ -251,20 +200,6 @@ struct DesktopPluginsSettingsView: View {
         return "v\(plugin.manifest.version) · \(plugin.manifest.tools.count) 项工具"
     }
 
-    func sectionHeader(_ title: String, count: Int) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(DesktopTheme.inkTertiary)
-            Text("\(count)")
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(DesktopTheme.inkTertiary)
-            Spacer()
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 2)
-    }
-
     // MARK: - Right Detail
 
     @ViewBuilder
@@ -282,7 +217,7 @@ struct DesktopPluginsSettingsView: View {
                     if let plugin = plugins.plugins.first(where: { $0.id == id }) {
                         extensionDetail(plugin)
                     } else {
-                        ContentUnavailableView("选择左侧插件", systemImage: "puzzlepiece.extension")
+                        ContentUnavailableView("请选择插件", systemImage: "puzzlepiece.extension")
                     }
                 }
             }

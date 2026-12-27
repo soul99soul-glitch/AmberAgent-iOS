@@ -563,6 +563,12 @@ extension DesktopCloudSelfStore {
         )
     }
 
+    func isLocalApproval(_ item: DesktopPendingApprovalItem) -> Bool {
+        if let local = connection?.deviceId, !local.isEmpty,
+           item.sourceDeviceId?.caseInsensitiveCompare(local) == .orderedSame { return true }
+        return macCloudBridge?.waitingRun(for: item.id) != nil
+    }
+
     func refreshPendingCrossDeviceApprovals() async {
         guard let client = activeCloudClient else { return }
         approvalRefreshGeneration += 1
@@ -570,7 +576,7 @@ extension DesktopCloudSelfStore {
         do {
             let res = try await client.fetchPendingApprovals()
             guard activeCloudClient === client, approvalRefreshGeneration == generation else { return }
-            pendingCrossDeviceApprovals = res.items
+            pendingCrossDeviceApprovals = res.items.filter { !isLocalApproval($0) }
         } catch {
             _ = handleWave2Error(error, for: client)
         }
@@ -583,6 +589,16 @@ extension DesktopCloudSelfStore {
         answer: String? = nil,
         reason: String? = nil
     ) async -> Bool {
+        if isLocalApproval(item) {
+            guard ["approve", "deny", "answer"].contains(decision),
+                  await macCloudBridge?.decideLocally(id: item.id, toolID: item.toolCallId, allow: decision != "deny", answer: answer) == true else {
+                notice = .init(text: "本机审批未生效，请核对待批任务或存储权限。", isError: true)
+                return false
+            }
+            approvalRefreshGeneration += 1
+            pendingCrossDeviceApprovals.removeAll { $0.id == item.id }
+            return true
+        }
         guard let client = activeCloudClient, let connection, pendingCrossDeviceApprovals.contains(item) else { return false }
         guard !busyCrossDeviceApprovalIds.contains(item.id) else { return false }
         busyCrossDeviceApprovalIds.insert(item.id)
@@ -654,7 +670,11 @@ extension DesktopCloudSelfStore {
         } catch {
             guard activeCloudClient === client else { return false }
             if !handleWave2Error(error, for: client) {
-                notice = .init(text: "暂时无法提交审批，请重试", isError: true)
+                let message: String
+                if case DesktopCloudError.server(let reason) = error {
+                    message = IOSCredentialRedactor.redactCredentials(reason)
+                } else { message = "暂时无法提交审批，请重试" }
+                notice = .init(text: message, isError: true)
             }
             return false
         }
@@ -956,7 +976,13 @@ extension DesktopCloudSelfStore {
                 capabilities: item.tools
             )
         }
-        .sorted(by: CrossDeviceListEntry.sortByPresenceAndActivity)
+        .sorted { lhs, rhs in
+            let localID = connection?.deviceId
+            if lhs.deviceId == localID || rhs.deviceId == localID {
+                return lhs.deviceId == localID && rhs.deviceId != localID
+            }
+            return CrossDeviceListEntry.sortByPresenceAndActivity(lhs, rhs)
+        }
     }
 
     /// §1 Recent cross-device activities (up to 5 items).
@@ -1283,7 +1309,7 @@ extension DesktopCloudSelfStore {
 
             if resetVisibleApprovals {
                 pendingCrossDeviceApprovals = CrossDeviceInboxDeduplicator.mergeByID(
-                    incoming: response.approvals,
+                    incoming: response.approvals.filter { !isLocalApproval($0) },
                     existing: [],
                     isRetained: { ($0.expiresAtMs ?? .max) > response.now },
                     orderBy: { $0.createdAtMs > $1.createdAtMs }
@@ -1312,7 +1338,7 @@ extension DesktopCloudSelfStore {
             )
 
             do {
-                for item in response.approvals where resetVisibleApprovals && !item.isAskUser {
+                for item in pendingCrossDeviceApprovals where resetVisibleApprovals && !item.isAskUser {
                     let cardId = "approval:\(item.id)"
                     guard cardHistory[cardId] == nil else { continue }
                     guard approvalRefreshGeneration == approvalGeneration, (item.expiresAtMs ?? .max) > response.now else { continue }

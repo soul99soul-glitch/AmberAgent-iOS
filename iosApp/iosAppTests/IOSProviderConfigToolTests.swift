@@ -347,7 +347,7 @@ final class IOSProviderConfigToolTests: XCTestCase {
         XCTAssertEqual(openAI?.apiKey, secret)
     }
 
-    func testApplyHighRiskAutoApproveWritesWithoutPrompt() async {
+    func testProviderCredentialStillRequiresConfirmationWhenManaged() async {
         let store = makeStore()
         let providerId = seedProvider(store: store, apiKey: "")
         let runtime = makeRuntime(store: store)
@@ -378,9 +378,11 @@ final class IOSProviderConfigToolTests: XCTestCase {
             ChatPendingToolCall(kind: .advanced, toolCall: toolCall),
             context: pending
         )
-        guard case .completed(let messages) = result else {
-            return XCTFail("高风险自动批准应直接完成，实际: \(result)")
-        }
+        guard case .waitingForApproval(.mcp(let card)) = result else { return XCTFail("需要明确确认密钥修改") }
+        XCTAssertFalse(card.argumentsPreview.contains(secret))
+        XCTAssertTrue(store.snapshot.providers.filter { $0.id.description() == providerId }
+            .allSatisfy { IOSProviderConfigToolService.apiKey(of: $0).isEmpty })
+        let messages = await runtime.finishMcpApproval(pending: pending, allow: true)
         let finishedTool = messages
             .flatMap(\.parts)
             .compactMap { $0 as? UIMessagePart.Tool }

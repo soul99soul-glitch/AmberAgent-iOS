@@ -347,17 +347,49 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var role: DesktopMessageRole
     var text: String
     var reasoning = ""
+    /// Variants share a timeline slot and its presentation state.
+    var rowIdentity: UUID { variantIDs.first ?? id }
     var state: DesktopMessageState = .complete
     // Display projection only. Preserve the text boundary when removing hidden tools.
     var hasTrailingHiddenTool = false
     var canonicalJSON: String? {
         didSet {
-            hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
+            canonicalFlags = CanonicalFlags.scan(canonicalJSON)
             parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         }
     }
-    // Ordinary history rows have no call metadata. Check once when their source changes.
-    private var hasVoiceCallKey: Bool
+    // Derived only from canonicalJSON. Normal rows skip repeated metadata scans during projection.
+    private var canonicalFlags: CanonicalFlags
+
+    private struct CanonicalFlags: OptionSet, Sendable {
+        let rawValue: UInt8
+        static let voice = Self(rawValue: 1 << 0)
+        static let card = Self(rawValue: 1 << 1)
+        static let remote = Self(rawValue: 1 << 2)
+        static let submission = Self(rawValue: 1 << 3)
+        static let event = Self(rawValue: 1 << 4)
+
+        private static let keys: [(Data, Self)] = [
+            (Data(voiceCallIDKey.utf8), .voice),
+            (Data(CrossDeviceCard.metadataKey.utf8), .card),
+            (Data(remoteSourceLabelKey.utf8), .remote),
+            (Data(DesktopIntelligentUISubmission.metadataKey.utf8), .submission),
+            (Data(GenUINativeSurface.eventMetadataKey.utf8), .event)
+        ]
+
+        static func scan(_ json: String?) -> Self {
+            guard let json, !json.isEmpty else { return [] }
+            let bytes = Data(json.utf8)
+            var flags: Self = []
+            for (key, flag) in keys where bytes.range(of: key) != nil {
+                flags.insert(flag)
+            }
+            return flags
+        }
+    }
+
+    var mayHaveSubmission: Bool { canonicalFlags.contains(.submission) }
+    var mayHaveNativeEvent: Bool { canonicalFlags.contains(.event) }
     var createdAt: Date?
     private var parsedCanonicalCreatedAt: Date?
     var effectiveCreatedAt: Date? {
@@ -581,8 +613,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var crossDeviceCard: CrossDeviceCard? {
-        guard let canonicalJSON,
-              canonicalJSON.contains(CrossDeviceCard.metadataKey),
+        guard canonicalFlags.contains(.card), let canonicalJSON,
               let data = canonicalJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let parts = root["parts"] as? [[String: Any]] else {
@@ -624,8 +655,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var crossDeviceScreenVideoPayload: DesktopScreenCardVideoPayload? {
-        guard let canonicalJSON,
-              canonicalJSON.contains(CrossDeviceCard.metadataKey),
+        guard canonicalFlags.contains(.card), let canonicalJSON,
               let data = canonicalJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let parts = root["parts"] as? [[String: Any]] else {
@@ -679,8 +709,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var orchestrationCard: DesktopOrchestrationCard? {
-        guard let canonicalJSON,
-              canonicalJSON.contains(CrossDeviceCard.metadataKey),
+        guard canonicalFlags.contains(.card), let canonicalJSON,
               let data = canonicalJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let parts = root["parts"] as? [[String: Any]] else {
@@ -798,7 +827,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     var remoteSourceLabel: String? {
-        canonicalTextMetadataValue(forKey: Self.remoteSourceLabelKey)
+        guard canonicalFlags.contains(.remote) else { return nil }
+        return canonicalTextMetadataValue(forKey: Self.remoteSourceLabelKey)
     }
 
     var remoteResultID: String? {
@@ -821,10 +851,6 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
             }
         }
         return nil
-    }
-
-    private static func containsVoiceCallKey(_ json: String?) -> Bool {
-        json?.contains(voiceCallIDKey) == true
     }
 
     /// Lightweight ASCII parser for Kotlinx `LocalDateTime` / ISO-8601 `"createdAt":"..."` inside `canonicalJSON`.
@@ -883,7 +909,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     }
 
     private func canonicalVoiceCallMetadata() -> [String: Any]? {
-        guard hasVoiceCallKey, let canonicalJSON,
+        guard canonicalFlags.contains(.voice), let canonicalJSON,
               let data = canonicalJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let parts = root["parts"] as? [[String: Any]] else {
@@ -970,7 +996,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.reasoning = reasoning
         self.state = state
         self.canonicalJSON = canonicalJSON
-        hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
+        canonicalFlags = CanonicalFlags.scan(canonicalJSON)
         self.createdAt = createdAt
         parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         self.unsupportedPartCount = unsupportedPartCount
@@ -1006,7 +1032,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         reasoning = try container.decodeIfPresent(String.self, forKey: .reasoning) ?? ""
         state = try container.decodeIfPresent(DesktopMessageState.self, forKey: .state) ?? .complete
         canonicalJSON = try container.decodeIfPresent(String.self, forKey: .canonicalJSON)
-        hasVoiceCallKey = Self.containsVoiceCallKey(canonicalJSON)
+        canonicalFlags = CanonicalFlags.scan(canonicalJSON)
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
         parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         unsupportedPartCount = try container.decodeIfPresent(Int.self, forKey: .unsupportedPartCount) ?? 0

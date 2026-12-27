@@ -636,18 +636,20 @@ extension IOSSharedSettingsStore {
         return profile.provider.defaultBaseUrl
     }
 
-    func setCloudAsrApiKey(_ apiKey: String?) {
+    @discardableResult
+    func setCloudAsrApiKey(_ apiKey: String?) -> Bool {
         var settings = voiceSettings
         let keyRef = IOSCredentialSideTable.voiceAsrApiKey()
         if let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            if storeVoiceCredential(key: keyRef, value: trimmed) {
-                settings.cloudAsrApiKeyRef = keyRef
-            }
+            guard storeVoiceCredential(key: keyRef, value: trimmed),
+                  loadVoiceCredential(key: keyRef) == trimmed else { return false }
+            settings.cloudAsrApiKeyRef = keyRef
         } else {
-            _ = deleteVoiceCredential(key: keyRef)
+            guard deleteVoiceCredential(key: keyRef), loadVoiceCredential(key: keyRef) == nil else { return false }
             settings.cloudAsrApiKeyRef = nil
         }
         voiceSettings = settings
+        return voiceSettings.cloudAsrApiKeyRef == settings.cloudAsrApiKeyRef
     }
 
     func resolvedCloudAsrConfiguration() -> (baseUrl: String, apiKey: String?, model: String) {

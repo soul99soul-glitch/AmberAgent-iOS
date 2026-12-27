@@ -28,7 +28,7 @@ class TaskWorkspace(private val root: File, private val processes: TaskProcessRu
         outputLimit: Int = if (op == "read") 100_000 * 6 + 64 else 256_000,
     ): JsonElement {
         val request = JsonObject(args + ("op" to JsonPrimitive(op))).toString().toByteArray()
-        val result = processes.run(id, directory(id), listOf(processes.python,"-c",helper), 30, request, outputLimit,allowClosed=op in setOf("list","read","search","artifact","bytes"))
+        val result = processes.run(id, directory(id), listOf(processes.python,"-c",helper), 30, request, outputLimit,allowClosed=op in setOf("list","read","search","artifact","bytes","artifact_rename","artifact_delete"))
         if (result.exitCode != 0) throw IllegalStateException("文件操作失败(state=${result.state},exit=${result.exitCode}): ${result.stdout.ifBlank { result.stderr }.take(1000)}")
         check(!result.truncated) { "文件操作输出超出传输上限，结果不完整" }
         return json.parseToJsonElement(result.stdout).jsonObject.getValue("result")

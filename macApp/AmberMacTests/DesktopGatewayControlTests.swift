@@ -35,6 +35,38 @@ import XCTest
         return id
     }
 
+    func testVerifiedGatewayL3RequiresPairedAppAndMatchingActor() async throws {
+        let (control, tasks, _, paths, conversation) = try await make()
+        let key = await sessionKey(paths)
+        let id = try await waitingRun(tasks, conversation: conversation, tool: "terminal_exec")
+        let headers = ["x-amber-surface": "app", "x-amber-trusted-foreground": "true", "x-amber-biometric-verified": "true"]
+        for (field, code) in [("x-amber-surface", "native_app_required"),
+                              ("x-amber-trusted-foreground", "foreground_required"),
+                              ("x-amber-biometric-verified", "biometric_required")] {
+            let denied = await control.handle(.init(action: .decide, sessionKey: key, toolCallId: "call-1", allow: true,
+                deviceId: "ios", approvalProof: .init(platform: .ios, headers: headers.filter { $0.key != field })))
+            XCTAssertEqual(denied.status, 403)
+            XCTAssertEqual(denied.code, code)
+            XCTAssertEqual(tasks.records.first?.status, .waiting)
+        }
+        let raw = #"{"decision":"approve","actorDeviceId":"ios","actorPlatform":"ios","trustedForeground":true,"biometricVerified":true}"#
+        let canonical = DesktopCloudMacBridge.canonicalApprovalId(runID: id, toolCallId: "call-1")
+        let mismatch = await control.handle(.init(action: .resolveApproval, deviceId: "other", rawBody: raw,
+            approvalId: canonical, approvalProof: .init(platform: .ios, headers: headers)))
+        XCTAssertEqual(mismatch.code, "approval_actor_mismatch")
+        let result = await control.handle(.init(action: .resolveApproval, deviceId: "ios", rawBody: raw,
+            approvalId: canonical, approvalProof: .init(platform: .ios, headers: headers)))
+        XCTAssertEqual(result.status, 200)
+        XCTAssertEqual(tasks.decision(runID: id, toolID: "call-1"), true)
+        let another = try await waitingRun(tasks, conversation: conversation, tool: "terminal_exec")
+        let legacy = await control.handle(.init(action: .decide, sessionKey: key, toolCallId: "call-1", allow: true,
+            deviceId: "ios", approvalProof: .init(platform: .ios, headers: headers)))
+        XCTAssertEqual(legacy.status, 200)
+        XCTAssertEqual(tasks.decision(runID: another, toolID: "call-1"), true)
+        XCTAssertEqual(DesktopCloudClient.responseError(status: 403, data: Data(#"{"code":"biometric_required","requiresLocalApproval":true}"#.utf8)),
+                       .server("请先通过生物识别验证。"))
+    }
+
     func testPhoneApprovalAnswersTheExactPendingCall() async throws {
         let (control, tasks, _, paths, conversation) = try await make()
         let key = await sessionKey(paths)
@@ -178,7 +210,41 @@ import XCTest
             return page.items.filter { $0.kind == "user_message" }.map(\.text)
         }
         XCTAssertEqual(try messages(local), ["本机"])
-        XCTAssertEqual(try messages(phone), ["手机", "本机"])
+        XCTAssertEqual(try messages(phone), ["手机"])
+        let page = try JSONDecoder().decode(DesktopDialoguePage.self, from: Data(XCTUnwrap(local.rawJSON).utf8))
+        XCTAssertEqual(page.items.first?.role, "external_agent")
+    }
+
+    func testBundledCLIInlineProtocolAndSocketIdentity() async throws {
+        let (control, _, _, paths, _) = try await make()
+        let coordinator = DesktopMacDialogueCoordinator()
+        control.dialogue = coordinator
+        control.start()
+        defer { control.stop() }
+        let executable = try XCTUnwrap(Bundle.main.url(forAuxiliaryExecutable: "amber-gateway"))
+        let output = try await Task.detached {
+            let process = Process()
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.executableURL = executable
+            process.environment = [GatewayPaths.stateDirEnv: paths.stateDir.path]
+            process.arguments = ["ask", "收到吗", "--intent", "notify", "--sender-id", "test",
+                "--sender-name", "测试来源", "--trace-id", "one", "--json", "--timeout", "5"]
+            try process.run()
+            process.waitUntilExit()
+            return (process.terminationStatus, pipe.fileHandleForReading.readDataToEndOfFile())
+        }.value
+        XCTAssertEqual(output.0, 0)
+        struct Reply: Decodable { let external_agent: AmberControl.ExternalAgent }
+        let ack = try JSONDecoder().decode(Reply.self, from: output.1).external_agent
+        XCTAssertEqual(ack.trace_id, "one")
+        XCTAssertEqual(ack.intent, .ack)
+        XCTAssertEqual(ack.expect_reply, false)
+        XCTAssertEqual(ack.reply_mode, "inline_only")
+        let letter = try XCTUnwrap(coordinator.externalLetters.first)
+        XCTAssertEqual(letter.sender, "测试来源")
+        XCTAssertTrue(letter.pending)
+        XCTAssertFalse(letter.senderID.hasPrefix("local:"))
     }
 
     func testSocketRoundTripAndGarbage() async throws {

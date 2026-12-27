@@ -1748,12 +1748,14 @@ final class VoiceCallSession {
             return VoiceCallTool.result("ended")
         }
         let generation = callGeneration
+        // A tool-only turn can arrive before any new audio or transcript.
+        if isRealtimeFullDuplex && !gracefulHangup.isPending { gracefulHangup.realtimeTurnBegan() }
         gracefulHangup.request(realtime: isRealtimeFullDuplex) { [weak self] in
             guard let self, self.callGeneration == generation else { return }
             self.endCall()
         }
         if !isRealtimeFullDuplex, phase.acceptsUserSpeech, !isTTSStillPlaying {
-            gracefulHangup.finish(after: .milliseconds(800))
+            gracefulHangup.finish()
         }
         return VoiceCallTool.result("ending")
     }
@@ -1902,7 +1904,7 @@ final class VoiceCallSession {
         let preservesDelegation = transport?.hasActiveDelegation == true
 
         if isRealtimeFullDuplex {
-            if phase == .speaking || !liveAgentCaption.isEmpty || levelMeter.outputLevel > 0 {
+            if phase == .speaking || !liveAgentCaption.isEmpty || levelMeter.outputLevel > 0 || transport is GeminiLiveVoiceTransport {
                 transport?.interruptPlayback()
             }
             phase = .interrupted
@@ -2115,6 +2117,7 @@ final class VoiceCallSession {
     private func sentenceHandler(for generation: Int) -> @MainActor (Int, String) -> Void {
         { [weak self] sequence, text in
             guard let self, self.callGeneration == generation else { return }
+            self.gracefulHangup.playbackBegan()
             self.sentenceStarted(sequence: sequence, text: text)
         }
     }
@@ -2238,7 +2241,7 @@ final class VoiceCallSession {
 
     private var acceptsRingInput: Bool {
         isActive && callStartedAt != nil && phase != .reconnecting
-            && !isMuted && !isAudioSessionInterrupted && !isSpeakingInteractionPrompt && !gracefulHangup.isPending
+            && !isMuted && !isAudioSessionInterrupted && !gracefulHangup.isPending
     }
 
     var ringLiveTransport: GeminiLiveVoiceTransport? {
@@ -2248,9 +2251,21 @@ final class VoiceCallSession {
 
     func beginRingInput() -> Bool {
         // A captured turn can finish recognition even if the ring has since disconnected.
-        guard usesRingInput, acceptsRingInput, transport != nil else { return false }
-        if phase == .speaking || phase == .thinking || phase == .acting {
+        guard usesRingInput, acceptsRingInput, let transport else { return false }
+        // The next reading chunk can be scheduled while the phase is listening.
+        pauseReading()
+        if isSpeakingInteractionPrompt {
+            // An explicit press may silence the prompt without cancelling its pending interaction.
+            isSpeakingInteractionPrompt = false
+            isTTSStillPlaying = false
+            ttsPlayer.stop()
+            liveAgentCaption = ""
+            updatePipelineSpeakingGate()
+        } else if phase == .speaking || phase == .thinking || phase == .acting {
             interruptAndListen(startASRNatively: false)
+        } else if let live = transport as? GeminiLiveVoiceTransport {
+            // A server turn can finish before the speaker drains its queued PCM.
+            live.interruptPlayback()
         }
         resetUserUtterance()
         suppressRealtimeDelegationForUserTurn = false
@@ -2481,10 +2496,13 @@ final class VoiceCallSession {
     private func handleRealtimePhaseChanged(_ nextPhase: VoiceCallPhase) {
         guard isActive, phase != .reconnecting else { return }
         if nextPhase == .listening && awaitingPlaybackDrain && pendingAudio { return }
+        if callEngineMode == .geminiLive, nextPhase == .speaking, phase != .speaking {
+            gracefulHangup.realtimeTurnBegan()
+        }
         if phase == .speaking && nextPhase != .speaking {
             awaitingSpeechUntil = nil
             pacing.interacted(at: .now, user: false)
-            gracefulHangup.realtimeTurnFinished()
+            if callEngineMode != .geminiLive { gracefulHangup.realtimeTurnFinished() }
         }
         phase = nextPhase
         if nextPhase == .listening {
@@ -2497,7 +2515,9 @@ final class VoiceCallSession {
         pauseReading()
         guard isActive else { return }
         if gracefulHangup.isPending {
-            endCall()
+            // A closed Gemini socket can still have buffered local audio.
+            if callEngineMode == .geminiLive { gracefulHangup.realtimeTurnFinished() }
+            else { endCall() }
             return
         }
 
@@ -2877,6 +2897,8 @@ final class VoiceCallSession {
             },
             onAssistantTurnCompleted: { [weak self] in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
+                // Gemini transcript completion can precede the last audio packet.
+                if self.callEngineMode == .geminiLive { self.gracefulHangup.realtimeTurnFinished() }
                 self.handleAssistantTurnCompleted()
             },
             onAssistantTurnFailed: { [weak self] message in
@@ -2908,12 +2930,18 @@ final class VoiceCallSession {
                 self.levelMeter.inputLevel = inputLevel
                 self.levelMeter.outputLevel = outputLevel
                 if self.isRealtimeFullDuplex {
-                    self.gracefulHangup.updateRealtimeOutput(level: outputLevel)
+                    if self.callEngineMode != .geminiLive {
+                        self.gracefulHangup.updateRealtimeOutput(level: outputLevel)
+                    }
                     self.noteRealtimeSpeechOnset(inputLevel: inputLevel, outputLevel: outputLevel)
                 }
             },
             onPlaybackProgress: { [weak self] played, pending in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
+                if self.callEngineMode == .geminiLive {
+                    // Count queued samples even when captions are hidden or the last buffer is quiet.
+                    self.gracefulHangup.updateRealtimePlayback(active: pending > 0)
+                }
                 self.updateRealtimeLyrics(played: played, pending: pending)
             },
             onAudioRouteChanged: { [weak self] route in
@@ -3280,6 +3308,7 @@ final class VoiceCallSession {
             }
             self.isSpeakingInteractionPrompt = false
             self.isTTSStillPlaying = false
+            if self.phase.acceptsUserSpeech { self.gracefulHangup.finish() }
             self.pacing.interacted(at: .now, user: false)
             self.updatePipelineSpeakingGate()
             if interruptible && self.didBeginUserUtterance {
@@ -3409,7 +3438,11 @@ final class VoiceCallSession {
             }
             return
         }
+        // The delegated result is already in the timeline. Do not restart TTS
+        // during a ring press or its final transcription (phone VAD is muted).
+        guard ideaRing?.inCall != true else { return }
         if !hasReceivedTextInCurrentTurn {
+            gracefulHangup.playbackBegan()
             hasReceivedTextInCurrentTurn = true
             thinkingCueTask?.cancel()
             thinkingCueTask = nil
@@ -3450,6 +3483,7 @@ final class VoiceCallSession {
         if isRealtimeFullDuplex {
             awaitingSpeechUntil = nil
             pacing.interacted(at: .now, user: false)
+            let ringIsHearing = phase == .hearing && ideaRing?.inCall == true
             let isAcknowledgement = acknowledgement || isDelegationInFlight
             let buffered = isAcknowledgement ? realtimeAcknowledgementBuffer : realtimeAssistantBuffer
             let finalText = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3463,10 +3497,12 @@ final class VoiceCallSession {
                 // Its completion may arrive after the next reply has already started.
                 if !realtimeAssistantBuffer.isEmpty { return }
             } else {
-                pendingUserTranscript = ""
+                if !ringIsHearing { pendingUserTranscript = "" }
                 realtimeAssistantBuffer = ""
             }
-            gracefulHangup.realtimeTurnFinished()
+            if callEngineMode != .geminiLive { gracefulHangup.realtimeTurnFinished() }
+            // Commit the old transcript but leave the new capture in charge of the phase.
+            if ringIsHearing { return }
             // Gemini can finish the transcript and turn while local PCM is still playing.
             if callEngineMode == .geminiLive, pendingAudio, phase == .speaking, !isDelegationInFlight {
                 awaitingPlaybackDrain = true
@@ -3538,7 +3574,7 @@ final class VoiceCallSession {
         isTTSStillPlaying = false
         guard isActive, didAgentFinishStreamingText else { return }
         pacing.interacted(at: .now, user: false)
-        gracefulHangup.finish(after: hasReceivedTextInCurrentTurn ? .zero : .milliseconds(800))
+        gracefulHangup.finish()
         fallbackNotice = ttsPlayer.fallbackNotice
         // Keep the live ASR segment and its interaction binding across the last audio chunk.
         if isSpeakingASRActive, patience.detected, didBeginUserUtterance {
@@ -4019,7 +4055,7 @@ final class VoiceCallSession {
     private func generateLocalPulse(_ prompt: String, optional: Bool) {
         guard let vm = boundViewModel, vm.currentRun.state === callConversation,
               let settings = boundSettingsStore,
-              let model = settings.snapshot.getCurrentChatModel() ?? vm.resolveAuxModel(settings.snapshot.suggestionModelId),
+              let target = VoiceChatTarget.current(in: settings.snapshot, defaults: settings.defaults),
               let callConversation, let activeCallId else { return }
         let history = ChatVoiceCallMetadata.transcriptEntries(forCallId: activeCallId, in: callConversation.messages)
             .suffix(8).map { "\($0.isUser ? "对方" : "你")：\($0.text.prefix(500))" }.joined(separator: "\n")
@@ -4030,8 +4066,10 @@ final class VoiceCallSession {
         localPulseTask = Task { @MainActor [weak self] in
             // Omit a tiny maxTokens cap: reasoning models (e.g. gemini-4-hydrogen) count thinking tokens
             // toward maxOutputTokens and can otherwise exhaust 600 tokens before emitting spoken text.
-            let reply = await vm.runAuxModel(model: model, prompt: input, conversationId: callConversation.conversationId,
-                                             maxTokens: nil)
+            let reply = await vm.runAuxModel(
+                model: target.model, prompt: input, conversationId: callConversation.conversationId,
+                reasoningLevel: TaskModelSlot.voice.level(settings: settings.snapshot, model: target.model, provider: target.provider, defaults: settings.defaults)
+            )
             guard !Task.isCancelled, let self else { return }
             self.localPulseTask = nil
             guard self.proactiveTask == nil, self.canSpeakProactively(), self.work.results.isEmpty,
@@ -4102,7 +4140,7 @@ final class VoiceCallSession {
 
     private func requestAutomaticHangup() {
         gracefulHangup.request(realtime: isRealtimeFullDuplex) { [weak self] in self?.endCall() }
-        if !isRealtimeFullDuplex, !isTTSStillPlaying { gracefulHangup.finish(after: .zero) }
+        if !isRealtimeFullDuplex, !isTTSStillPlaying { gracefulHangup.finish() }
     }
 
     private func startDurationTimer() {

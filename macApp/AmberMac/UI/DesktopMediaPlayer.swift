@@ -405,6 +405,21 @@ struct DesktopVideoPlayerSheet: View {
 @Observable
 final class DesktopAudioPlayerController {
     private static weak var active: DesktopAudioPlayerController?
+    // Voice bubbles and agent replay share one transport, independent of row virtualization.
+    static let voice = DesktopAudioPlayerController()
+    static var busy: Bool { active?.isPlaying == true || active?.isLoading == true }
+
+    func owns(_ clip: VoiceClip) -> Bool { loadedURLString == clip.url.absoluteString }
+
+    static func playVoice(_ clip: VoiceClip) -> Bool {
+        guard !VoiceCallRuntimeRegistry.shared.hasActiveCall,
+              DesktopSpeechPlayer.activePlayer?.isReservedForCall != true,
+              clip.url.isFileURL || clip.url.absoluteString.hasPrefix(DesktopConversationBlobResolver.schemePrefix),
+              DesktopMediaURLResolver.resolve(clip.url.absoluteString, defaultExtension: "mp3") != nil else { return false }
+        voice.stopAndCleanup()
+        voice.toggle(urlString: clip.url.absoluteString)
+        return voice.isPlaying && !voice.hasFailed
+    }
     private var playbackID = UUID()
     private var didReachEnd = false
 
@@ -464,11 +479,11 @@ final class DesktopAudioPlayerController {
 
     private func prepareAndPlay(urlString: String) {
         stopAndCleanup()
+        loadedURLString = urlString
         guard let resolved = DesktopMediaURLResolver.resolve(urlString, defaultExtension: "mp3") else {
             hasFailed = true
             return
         }
-        loadedURLString = urlString
         hasFailed = false
         isLoading = true
 
@@ -483,6 +498,9 @@ final class DesktopAudioPlayerController {
                 guard let self, self.playbackID == id else { return }
                 let sec = CMTimeGetSeconds(time)
                 if sec.isFinite, sec >= 0 {
+                    if self === Self.voice, self.currentTime == 0, sec > 0, let url = self.loadedURLString {
+                        UserDefaults.standard.set(true, forKey: "voice.heard." + VoiceMessageTool.cacheName(url))
+                    }
                     self.currentTime = sec
                 }
                 if let itemDuration = self.player?.currentItem?.duration {
@@ -653,7 +671,9 @@ struct DesktopAudioCard: View {
 struct DesktopVoiceBubble<Transcript: View>: View {
     let clip: VoiceClip
     @ViewBuilder let transcript: () -> Transcript
-    @State private var player = DesktopAudioPlayerController()
+    private let player = DesktopAudioPlayerController.voice
+    private var playing: Bool { player.owns(clip) && player.isPlaying }
+    private var failed: Bool { player.owns(clip) && player.hasFailed }
     @State private var expanded = false
     @State private var heard = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -672,7 +692,7 @@ struct DesktopVoiceBubble<Transcript: View>: View {
                     player.toggle(urlString: clip.url.absoluteString)
                 } label: {
                     HStack(spacing: 9) {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: playing ? "pause.fill" : "play.fill")
                             .frame(width: 16)
                         waveform
                         Text("\(clip.seconds)″").monospacedDigit().font(.callout.weight(.medium))
@@ -683,7 +703,7 @@ struct DesktopVoiceBubble<Transcript: View>: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(player.isPlaying ? "暂停语音" : "播放语音，\(clip.seconds)秒")
+                .accessibilityLabel(playing ? "暂停语音" : "播放语音，\(clip.seconds)秒")
                 .overlay(alignment: .topTrailing) {
                     if !heard { Circle().fill(.red).frame(width: 7, height: 7).accessibilityLabel("未听") }
                 }
@@ -696,12 +716,11 @@ struct DesktopVoiceBubble<Transcript: View>: View {
                 .buttonStyle(.plain).help(caption).accessibilityLabel(caption)
             }
             .contextMenu { Button(caption, action: toggleCaption) }
-            if expanded || player.hasFailed {
+            if expanded || failed {
                 transcript().transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
             }
         }
         .task(id: clip.url) {
-            player.stopAndCleanup()
             expanded = false
             heard = UserDefaults.standard.bool(forKey: heardKey)
         }
@@ -709,16 +728,12 @@ struct DesktopVoiceBubble<Transcript: View>: View {
             if active { DesktopAudioPlayerController.pauseActive() }
         }
         .onChange(of: player.currentTime) { _, time in
-            if time > 0 && !heard {
-                heard = true
-                UserDefaults.standard.set(true, forKey: heardKey)
-            }
+            if player.owns(clip), time > 0 { heard = true }
         }
-        .onDisappear { player.stopAndCleanup() }
     }
 
     private var waveform: some View {
-        let progress = player.currentTime / (player.duration > 0 ? player.duration : Double(clip.seconds))
+        let progress = player.owns(clip) ? player.currentTime / (player.duration > 0 ? player.duration : Double(clip.seconds)) : 0
         let count = 14 + clip.seconds / 2
         return HStack(spacing: 2) {
             ForEach(0..<count, id: \.self) { i in

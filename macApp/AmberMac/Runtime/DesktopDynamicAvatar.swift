@@ -186,7 +186,36 @@ struct DesktopAvatarStateStabilizer: Equatable, Sendable {
 
 struct DesktopAvatarAsset: Identifiable, Equatable, Sendable {
     let url: URL
-    let id = UUID()
+    let id: UUID
+
+    init(url: URL, id: UUID = UUID()) {
+        self.url = url
+        self.id = id
+    }
+}
+
+/// Validate once before the editor, agent or persona importer commits the local copy.
+struct DesktopAvatarImport: Sendable {
+    let data: Data
+    let poster: CGImage
+
+    init(url: URL) throws {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard metadata.isRegularFile == true, let size = metadata.fileSize,
+              size > 0, size <= 20 * 1024 * 1024 else { throw DesktopAvatarImportError.size }
+        try self.init(data: Data(contentsOf: url))
+    }
+
+    init(data: Data) throws {
+        guard !data.isEmpty, data.count <= 20 * 1024 * 1024 else { throw DesktopAvatarImportError.size }
+        guard let image = DesktopAvatarFrames(data: data)?.image(at: 0) else {
+            throw DesktopAvatarImportError.format
+        }
+        self.data = data
+        self.poster = image
+    }
 }
 
 @MainActor @Observable final class DesktopAvatarStore {
@@ -217,16 +246,7 @@ struct DesktopAvatarAsset: Identifiable, Equatable, Sendable {
         defer { importingSlots.remove(slot) }
         let destination = fileURL(for: slot)
         try await Task.detached(priority: .userInitiated) {
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard metadata.isRegularFile == true, let size = metadata.fileSize,
-                  size > 0, size <= 20 * 1024 * 1024 else { throw DesktopAvatarImportError.size }
-            let data = try Data(contentsOf: url)
-            guard data.count <= 20 * 1024 * 1024 else { throw DesktopAvatarImportError.size }
-            guard let frames = DesktopAvatarFrames(data: data), frames.image(at: 0) != nil else {
-                throw DesktopAvatarImportError.format
-            }
+            let data = try DesktopAvatarImport(url: url).data
             try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: destination, options: .atomic)
         }.value

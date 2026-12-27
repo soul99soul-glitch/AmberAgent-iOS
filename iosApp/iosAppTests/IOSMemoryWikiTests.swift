@@ -63,6 +63,25 @@ final class IOSMemoryWikiTests: XCTestCase {
         XCTAssertFalse(index.contains("仅 Agent 笔记"))
         XCTAssertTrue(IOSMemoryToolExecutor.requiresWriteApproval(input: #"{"action":"wiki_edit"}"#))
         XCTAssertFalse(IOSMemoryToolExecutor.requiresWriteApproval(input: #"{"action":"wiki_read"}"#))
+
+        @MainActor func invoke(_ args: [String: Any]) throws -> [String: Any] {
+            let result = IOSMemoryToolExecutor.execute(input: IOSWorkspaceStore.json(args), runtime: runtime,
+                                                       writePolicy: .allow, persistence: persistence)
+            return try XCTUnwrap(ChatToolCallParsing.jsonObject(result))
+        }
+        let firstRevision = try XCTUnwrap(page["revision"] as? String)
+        let history = try invoke(["action":"wiki_history","path":"9-习惯.md","from_path":"topics/9-习惯.md"])
+        XCTAssertEqual(history["revision"] as? String, firstRevision)
+        let second = try invoke(["action":"wiki_edit", "path":"topics/9-习惯.md", "content":"修订笔记",
+                                 "expected_revision":firstRevision, "reason":"补充背景"])
+        XCTAssertEqual(try invoke(args)["status"] as? String, "conflict")
+        let search = try invoke(["action":"wiki_search", "query":"修订笔记"])
+        XCTAssertEqual(search["total"] as? Int, 1)
+        let restored = try invoke(["action":"wiki_revert", "path":"topics/9-习惯.md", "revision_id":firstRevision,
+                                   "expected_revision":try XCTUnwrap(second["revision"] as? String), "reason":"回到首版"])
+        XCTAssertEqual(restored["editable_note"] as? String, "仅 Agent 笔记")
+        XCTAssertEqual(persistence.wikiNotes.history(path: "topics/9-习惯.md").count, 3)
+        XCTAssertEqual(IosMemoryFactory.shared.getAllRecords().first?.content, "用户确认的原始记忆")
     }
 
     private func topic(title: String) -> MemoryRecord {

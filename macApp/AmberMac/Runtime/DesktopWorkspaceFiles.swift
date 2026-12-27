@@ -84,6 +84,11 @@ actor DesktopWorkspaceFiles {
     /// Opened folders are the user's own files: never copied into backups.
     nonisolated func isExternal(_ owner: UUID) -> Bool { locations.kind(of: owner) == .external }
 
+    func readBotAvatar(conversationID: UUID, path: String) throws -> DesktopAvatarImport {
+        let source = try location(conversationID, path: path, createParents: false)
+        return try DesktopAvatarImport(url: source)
+    }
+
     func read(conversationID: UUID, path: String) throws -> Data {
         let url = try location(conversationID, path: path, createParents: false)
         guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw failure("请选择普通文件。") }

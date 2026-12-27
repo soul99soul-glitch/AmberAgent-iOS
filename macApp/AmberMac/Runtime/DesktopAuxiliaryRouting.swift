@@ -35,7 +35,7 @@ import Foundation
         if selected.selectedModel?.supportsVision == true || selected.selectedModel?.inputModalities?.contains(.image) == true {
             return selected
         }
-        if let fallback = settings.configuredAuxiliaryModel(for: .vision) {
+        if settings.configuredAuxiliaryModel(for: .vision) != nil, let fallback = settings.configuration(for: .vision) {
             guard fallback.selectedModel?.supportsVision != false else {
                 throw DesktopRuntimeError.message("视觉辅助模型被设为仅文本，请在模型设置中修改能力或选择支持图片的模型。")
             }

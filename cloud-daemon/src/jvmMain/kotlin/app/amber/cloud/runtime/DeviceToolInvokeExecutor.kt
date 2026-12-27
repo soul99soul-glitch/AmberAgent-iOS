@@ -274,7 +274,7 @@ class DeviceToolInvokeExecutor(
         val pairedDevices = runCatching { gatewayState.loadDevicesStrict() }.getOrDefault(emptyList())
         val targetDevice = pairedDevices.firstOrNull { it.id == deviceId }
             ?: return errorResponse("device_not_found", "目标设备未配对或不存在", deviceId = deviceId)
-        val requester = if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL || toolName == DeviceToolMailbox.MAC_RUN_TASK) {
+        val requester = if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL || toolName == DeviceToolMailbox.MAC_RUN_TASK || toolName == ToolRiskPolicy.BLOCK_RUN) {
             pairedDevices.firstOrNull { it.id == workerAuth?.sourceDeviceId }
         } else null
         if (toolName == DeviceToolMailbox.SCREEN_RECORD_TOOL && requester == null) {
@@ -348,7 +348,9 @@ class DeviceToolInvokeExecutor(
             background = false,
             requester = requester,
             conversationId = workerAuth?.conversationId,
-            macTaskWorkerId = workerAuth?.workItemId?.takeIf { toolName == DeviceToolMailbox.MAC_RUN_TASK },
+            macTaskWorkerId = workerAuth?.workItemId,
+            workerStepId = trackedStepId,
+            workerStepTitle = stepTitleHint,
         )
 
         val response = when (outcome) {

@@ -8,11 +8,12 @@ struct IOSWakeOrigin: Codable, Equatable, Sendable {
 
 struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
     enum Status: String, Codable, Sendable {
-        case scheduled, running, completed, failed, cancelled, interrupted
+        case scheduled, paused, running, completed, failed, cancelled, interrupted
 
         var title: String {
             switch self {
             case .scheduled: "等待触发"
+            case .paused: "已暂停"
             case .running: "正在执行"
             case .completed: "已完成"
             case .failed: "执行失败"
@@ -28,12 +29,12 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
     var executionConversationID: String? = nil
     let sourceRunID: String
     let origin: IOSWakeOrigin
-    let title: String
-    let prompt: String
+    fileprivate(set) var title: String
+    fileprivate(set) var prompt: String
     let createdAt: Date
     var fireAt: Date?
     let event: String?
-    let requiresForeground: Bool
+    fileprivate(set) var requiresForeground: Bool
     var intervalMinutes: Int? = nil
     var watchCondition: String? = nil
     var stopWhenTriggered: Bool = true
@@ -317,22 +318,7 @@ final class IOSWakeTaskStore {
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let event = event?.trimmingCharacters(in: .whitespacesAndNewlines)
         let watchCondition = watchCondition?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, title.count <= 200, !prompt.isEmpty, prompt.count <= 8_000 else {
-            throw IOSWakeError.invalid("标题须为 1–200 字，续跑说明须为 1–8000 字。")
-        }
-        guard event == nil || (event?.isEmpty == false && event!.count <= 200) else {
-            throw IOSWakeError.invalid("事件名须为 1–200 字。")
-        }
-        if let intervalMinutes {
-            guard (15...43_200).contains(intervalMinutes) else {
-                throw IOSWakeError.invalid("周期巡检间隔须在 15 分钟到 30 天（43200 分钟）之间。")
-            }
-        }
-        if let watchCondition {
-            guard !watchCondition.isEmpty, watchCondition.count <= 1_000 else {
-                throw IOSWakeError.invalid("盯梢触发条件须为 1–1000 字。")
-            }
-        }
+        try validatePlan(title: title, prompt: prompt, event: event, intervalMinutes: intervalMinutes, watchCondition: watchCondition)
         let currentTime = now()
         let resolvedFireAt: Date?
         if let fireAt {
@@ -380,6 +366,70 @@ final class IOSWakeTaskStore {
         )
         try commit(tasks + [task])
         return task
+    }
+
+    private func validatePlan(title: String, prompt: String, event: String?, intervalMinutes: Int?, watchCondition: String?) throws {
+        guard !title.isEmpty, title.count <= 200, !prompt.isEmpty, prompt.count <= 8_000 else {
+            throw IOSWakeError.invalid("标题须为 1–200 字，续跑说明须为 1–8000 字。")
+        }
+        guard event == nil || (event?.isEmpty == false && event!.count <= 200) else {
+            throw IOSWakeError.invalid("事件名须为 1–200 字。")
+        }
+        if let intervalMinutes {
+            guard (15...43_200).contains(intervalMinutes) else {
+                throw IOSWakeError.invalid("周期巡检间隔须在 15 分钟到 30 天（43200 分钟）之间。")
+            }
+        }
+        if let watchCondition {
+            guard !watchCondition.isEmpty, watchCondition.count <= 1_000 else {
+                throw IOSWakeError.invalid("盯梢触发条件须为 1–1000 字。")
+            }
+        }
+    }
+
+    /// Edit only the existing plan. The conversation, origin, request and execution history stay host-owned.
+    func revise(id: String, conversationID: String, enabled: Bool? = nil,
+                title: String? = nil, prompt: String? = nil, fireAt: Date? = nil,
+                intervalMinutes: Int? = nil, watchCondition: String? = nil,
+                stopWhenTriggered: Bool? = nil, requiresForeground: Bool? = nil) throws -> IOSWakeTask {
+        try update(id: id) { task in
+            guard task.conversationID.caseInsensitiveCompare(conversationID) == .orderedSame else { throw IOSWakeError.wrongConversation }
+            guard task.status == .scheduled || task.status == .paused else { throw IOSWakeError.invalid("仅可修改等待触发或暂停的计划。") }
+            let before = task
+            if let enabled {
+                if enabled, task.status == .paused, tasks.filter({ $0.status == .scheduled || $0.status == .running }).count >= 32 {
+                    throw IOSWakeError.invalid("待执行任务已达 32 项。")
+                }
+                task.status = enabled ? .scheduled : .paused
+            }
+            if let title { task.title = title.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let prompt { task.prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let requiresForeground { task.requiresForeground = requiresForeground }
+            if let intervalMinutes { task.intervalMinutes = intervalMinutes }
+            if let watchCondition { task.watchCondition = watchCondition.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let stopWhenTriggered { task.stopWhenTriggered = stopWhenTriggered }
+            try validatePlan(title: task.title, prompt: task.prompt, event: task.event,
+                             intervalMinutes: task.intervalMinutes, watchCondition: task.watchCondition)
+            if let fireAt {
+                guard fireAt.timeIntervalSince1970.isFinite else { throw IOSWakeError.invalid("触发时间无效。") }
+                task.fireAt = fireAt
+            } else if let intervalMinutes, intervalMinutes != before.intervalMinutes {
+                task.fireAt = now().addingTimeInterval(TimeInterval(intervalMinutes * 60))
+            }
+            if task != before {
+                task.reminderRequestedAt = nil
+                task.lastMessage = nil
+            }
+        }
+        guard let task = task(id: id) else { throw IOSWakeError.missingTask }
+        return task
+    }
+
+    func deletePlan(id: String, conversationID: String) throws {
+        guard let task = task(id: id) else { throw IOSWakeError.missingTask }
+        guard task.conversationID.caseInsensitiveCompare(conversationID) == .orderedSame else { throw IOSWakeError.wrongConversation }
+        guard task.status != .running else { throw IOSWakeError.invalid("请先停止正在执行的计划。") }
+        try commit(tasks.filter { $0.id != id })
     }
 
     func task(id: String) -> IOSWakeTask? { tasks.first { $0.id == id } }

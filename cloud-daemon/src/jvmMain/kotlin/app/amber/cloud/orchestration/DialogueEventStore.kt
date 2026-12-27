@@ -239,6 +239,11 @@ object DialogueEventKinds {
     fun historyText(): String = voiceMessage?.historyText(text) ?: text
 }
 
+internal fun DialogueEvent.isPublicNote(): Boolean =
+    kind == "proactive_message" && !privateAudienceOnly && audienceOwnerId == null &&
+        proactive?.category != "MAIL_WATCH" && mailConsentReceipt == null &&
+        (conversationId == null || conversationId == PRIMARY_CONVERSATION_ID.toString())
+
 internal fun DialogueEvent.isVisibleTo(deviceId: String): Boolean =
     !privateAudienceOnly || audienceOwnerId == deviceId
 
@@ -334,6 +339,11 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             )
             """.trimIndent()
         )
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS proactive_note_views(
+                signal_id TEXT PRIMARY KEY, view_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
+            )
+        """.trimIndent())
         restorePrivateQuoteAudiences()
     } }
 
@@ -1486,6 +1496,86 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             stmt.bindText(2, action)
             stmt.bindLong(3, nowEpochMs)
             stmt.step()
+        }
+        db.prepare("UPDATE proactive_note_views SET view_json=json_remove(view_json,'$.restored') WHERE signal_id=?").use {
+            it.bindText(1, clean)
+            it.step()
+        }
+    }
+
+    /** An owner edit changes the note, never the immutable delivered message. */
+    @Serializable
+    internal data class NoteView(
+        val title: String? = null,
+        val body: String? = null,
+        val read: Boolean = false,
+        val pinned: Boolean = false,
+        val restored: Boolean = false,
+    )
+
+    internal fun noteViews(): Map<String, NoteView> = synchronized(lock) {
+        db.prepare("SELECT signal_id,view_json FROM proactive_note_views ORDER BY updated_at_ms DESC").use { q ->
+            buildMap { while (q.step()) put(q.getText(0), json.decodeFromString<NoteView>(q.getText(1))) }
+        }
+    }
+
+    internal fun saveNoteView(id: String, view: NoteView, now: Long) = synchronized(lock) {
+        db.prepare("INSERT OR REPLACE INTO proactive_note_views VALUES(?,?,?)").use { q ->
+            q.bindText(1, id)
+            q.bindText(2, json.encodeToString(view))
+            q.bindLong(3, now)
+            q.step()
+        }
+    }
+
+    /** Only an explicit dismissal is reversible. Muting a topic or disabling an alert is separate. */
+    internal fun restoreNote(id: String, now: Long): Boolean = transaction {
+        val action = db.prepare("SELECT action FROM proactive_dismissals WHERE signal_id=?").use { q ->
+            q.bindText(1, id)
+            if (q.step()) q.getText(0) else null
+        }
+        if (action == null) return@transaction false
+        require(action == "dismiss") { "not_dismissed" }
+        db.prepare("DELETE FROM proactive_dismissals WHERE signal_id=?").use { q -> q.bindText(1, id); q.step() }
+        saveNoteView(id, (noteViews()[id] ?: NoteView()).copy(restored = true), now)
+        true
+    }
+
+    /** Return only IDs and a stable upper bound, including notes older than the latest client page. */
+    internal fun noteSnapshot(viewer: String, includeDismissed: Boolean = false, publicOnly: Boolean = false): Pair<Long, List<String>> = synchronized(lock) {
+        db.prepare(
+            """
+            SELECT e.seq, e.payload FROM dialogue_events e
+            WHERE e.id LIKE 'proactive:%'
+              AND json_extract(e.payload,'$.kind') = 'proactive_message'
+              AND COALESCE(json_extract(e.payload,'$.conversationId'), ?) = ?
+              AND (? = 1 OR NOT EXISTS (SELECT 1 FROM proactive_dismissals d WHERE e.id = 'proactive:' || d.signal_id))
+            ORDER BY e.seq
+            """.trimIndent()
+        ).use { stmt ->
+            val primary = PRIMARY_CONVERSATION_ID.toString()
+            stmt.bindText(1, primary)
+            stmt.bindText(2, primary)
+            stmt.bindLong(3, if (includeDismissed) 1L else 0L)
+            val ids = mutableListOf<String>()
+            var through = 0L
+            while (stmt.step()) {
+                val event = json.decodeFromString<DialogueEvent>(stmt.getText(1))
+                if (!event.isVisibleTo(viewer) || (publicOnly && !event.isPublicNote())) continue
+                through = stmt.getLong(0)
+                ids.add(event.id.removePrefix("proactive:"))
+            }
+            through to ids
+        }
+    }
+
+    /** The silent pool may contain much older entries than the incremental client dismissal feed. */
+    internal fun dismissedSignalsIn(ids: List<String>): Set<String> = synchronized(lock) {
+        if (ids.isEmpty()) return@synchronized emptySet()
+        val placeholders = ids.joinToString(",") { "?" }
+        db.prepare("SELECT signal_id FROM proactive_dismissals WHERE signal_id IN ($placeholders)").use { stmt ->
+            ids.forEachIndexed { index, id -> stmt.bindText(index + 1, id) }
+            buildSet { while (stmt.step()) add(stmt.getText(0)) }
         }
     }
 

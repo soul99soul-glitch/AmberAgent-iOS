@@ -5,7 +5,7 @@ import XCTest
 /// `ssh_profile_list/create/update/delete` agent tools.
 ///
 /// Covered contract: schema shape, high-risk approval (ordinary auto-approve
-/// must not pass, high-risk auto-approve must), list without credentials, full
+/// must not pass, credential changes require confirmation), list without credentials, full
 /// create→update→delete chain with Keychain cleanup, argument rejection, and
 /// redaction of credential arguments in persistence/preview.
 @MainActor
@@ -232,20 +232,19 @@ final class IOSSSHProfileToolTests: XCTestCase {
         XCTAssertTrue(store.sshProfiles.isEmpty, "未批准前不得写入")
     }
 
-    func testWriteToolsRunWhenHighRiskAutoApproveIsOn() async {
+    func testSSHCredentialStillRequiresConfirmationWhenManaged() async {
         let store = makeStore()
         let runtime = makeRuntime(store)
         let toolCall = makeToolCall(
             name: IOSSSHProfileToolCatalog.createToolName,
             input: #"{"name":"auto","host":"auto.test","port":2222,"username":"amber","password":"auto-secret"}"#
         )
-        let result = await runtime.execute(
-            ChatPendingToolCall(kind: .advanced, toolCall: toolCall),
-            context: makePending(toolCall: toolCall, executionPolicy: policy(highRisk: true))
-        )
-        guard case .completed(let messages) = result else {
-            return XCTFail("高风险自动批准应直接执行，实际: \(result)")
-        }
+        let pending = makePending(toolCall: toolCall, executionPolicy: policy(highRisk: true))
+        let result = await runtime.execute(ChatPendingToolCall(kind: .advanced, toolCall: toolCall), context: pending)
+        guard case .waitingForApproval(.mcp(let card)) = result else { return XCTFail("需要明确确认凭据写入") }
+        XCTAssertTrue(store.sshProfiles.isEmpty)
+        XCTAssertFalse(card.argumentsPreview.contains("auto-secret"))
+        let messages = await runtime.finishMcpApproval(pending: pending, allow: true)
         let output = toolOutputText(messages)
         let payload = parseJSON(output)
         XCTAssertEqual(payload["ok"] as? Bool, true, output)
@@ -625,7 +624,7 @@ final class IOSSSHProfileToolTests: XCTestCase {
 
     // MARK: - Review fixes: Jev auto-approval gate
 
-    func testCredentialWritesBypassJevAndFollowTheHighRiskSwitchOnly() async {
+    func testCredentialWritesBypassJevForHumanReview() async {
         let store = makeStore()
         let runtime = makeRuntime(store)
         let writeCall = makeToolCall(
@@ -640,7 +639,7 @@ final class IOSSSHProfileToolTests: XCTestCase {
         )
         XCTAssertFalse(tightenedOff, "未开高风险自动批准时不应送 Jev 复核")
 
-        // 开了高风险自动批准：直接放行，也不送 Jev（否则 withoutAutoApprove 会反向拦住）。
+        // 完全托管也走人工确认，凭据不送 Jev。
         let on = makePending(toolCall: writeCall, executionPolicy: policy(highRisk: true))
         let tightenedOn = await runtime.shouldTightenAutoApproval(
             toolCall: writeCall, recentUserTexts: ["建个 ssh"], runId: on.runId,

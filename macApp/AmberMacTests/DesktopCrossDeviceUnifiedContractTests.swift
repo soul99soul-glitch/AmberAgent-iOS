@@ -147,6 +147,10 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertTrue(workspace.appendOrUpdateCrossDeviceCard(resultCard, conversationIdHex: mainID.uuidString.lowercased()))
         let updatedConv = try XCTUnwrap(workspace.conversations.first(where: { $0.id == mainID }))
         XCTAssertEqual(updatedConv.messages.last?.crossDeviceCard, resultCard)
+        let cardSlot = DesktopBubbleArrivals.Slot.local(mainID, try XCTUnwrap(updatedConv.messages.last?.rowIdentity))
+        XCTAssertTrue(try XCTUnwrap(workspace.bubbleArrivals[cardSlot]).claim(.row))
+        XCTAssertTrue(workspace.appendOrUpdateCrossDeviceCard(resultCard, conversationIdHex: mainID.uuidString))
+        XCTAssertFalse(try XCTUnwrap(workspace.bubbleArrivals[cardSlot]).claim(.row))
         XCTAssertTrue(updatedConv.messages.last?.text.contains("延迟 28ms") == true)
 
         // 2) Accept incoming handoff -> continues in CURRENT local conversation with one-line marker + persistent continuity (not new conversation or draft!)
@@ -461,6 +465,73 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         }
     }
 
+    // MARK: - Note archive feedback
+
+    func testNoteArchiveFeedbackRetriesAfterServerFailure() async throws {
+        let suite = "test.note.archive.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            DeviceRenameStubURLProtocol.setHandler(nil)
+        }
+        let tokens = DesktopCloudSelfTests.MemoryTokens()
+        let paired = DesktopCloudConnection(gatewayId: suite, name: "Cloud", addrs: ["127.0.0.1"],
+            port: 47821, fingerprint: "test", deviceId: "test")
+        defaults.set(try JSONEncoder().encode(paired), forKey: "desktop.cloudSelf.connection.v1")
+        tokens.store(key: "cloudSelf.deviceToken", value: "test")
+        let cloud = DesktopCloudSelfStore(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: tokens, autoStartDeviceToolLoop: false)
+        cloud.client = DesktopCloudClient(addrs: paired.addrs, port: paired.port, fingerprint: "test", token: "test",
+            protocolClasses: [DeviceRenameStubURLProtocol.self])
+        DeviceRenameStubURLProtocol.setHandler { request, _ in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/v2/proactive/notes/snapshot")
+            return (200, Data(#"{"throughSeq":50,"signalIds":["old","abc_1"]}"#.utf8))
+        }
+        let client = try XCTUnwrap(cloud.client)
+        let snapshot = try await client.noteArchiveSnapshot()
+        XCTAssertEqual(snapshot, ["old", "abc_1"])
+        let notes = DesktopAgentNotesStore()
+        cloud.boundAgentNotes = notes
+        let card = DesktopProactiveCard(signalId: "abc_1", eventId: "event", seq: 1, title: "提醒", text: "正文")
+        let entries = DesktopNotesWallBuilder.build(notesState: notes.state, cloudCards: [card]).entries
+        try notes.archiveEntries(entries, gateway: suite)
+        DeviceRenameStubURLProtocol.setHandler { _, _ in (500, Data()) }
+        await cloud.syncNoteArchives()
+        XCTAssertTrue(cloud.archiveSyncFailed)
+        XCTAssertEqual(notes.state.pendingDismissals?[suite], ["abc_1"])
+        DeviceRenameStubURLProtocol.setHandler { request, body in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/v2/proactive/signals/abc_1/feedback")
+            XCTAssertEqual(request.url?.query, "conversationId=" + DesktopCloudDialogueProjection.primaryConversationID)
+            XCTAssertEqual(try? JSONDecoder().decode([String: String].self, from: body ?? Data()), ["action": "archive"])
+            return (200, Data(#"{"ok":true,"action":"archive","applied":false}"#.utf8))
+        }
+        await cloud.syncNoteArchives()
+        XCTAssertFalse(cloud.archiveSyncFailed)
+        XCTAssertTrue(notes.state.pendingDismissals?[suite]?.isEmpty == true)
+        XCTAssertTrue(notes.state.archivedCloudSignalIds.contains("abc_1"))
+        try notes.archiveEntries([], gateway: suite, snapshot: ["old"])
+        DeviceRenameStubURLProtocol.setHandler { _, _ in (404, Data(#"{"error":"signal_not_found"}"#.utf8)) }
+        await cloud.syncNoteArchives()
+        XCTAssertFalse(cloud.archiveSyncFailed)
+        XCTAssertTrue(notes.state.pendingDismissals?[suite]?.isEmpty == true)
+        let page = try JSONDecoder().decode(DesktopCloudDialoguePage.self, from:
+            Data(#"{"items":[],"nextCursor":1,"noteViews":{"abc_1":{"title":"新标题","body":"新正文","read":true,"pinned":true}}}"#.utf8))
+        var projection = DesktopCloudDialogueProjection()
+        projection.apply(page, conversationID: DesktopCloudDialogueProjection.primaryConversationID)
+        let edited = card.applying(projection.noteViews?[card.signalId])
+        let wall = DesktopNotesWallBuilder.build(notesState: .init(), cloudCards: [edited])
+        XCTAssertEqual(wall.entries.first?.title, "新标题")
+        XCTAssertEqual(wall.entries.first?.body, "新正文")
+        XCTAssertEqual(wall.entries.first?.pinned, true)
+        XCTAssertEqual(wall.unreadCount, 0)
+        let local = DesktopAgentNotesStore()
+        XCTAssertFalse(try local.toggleCloudCardPinned(signalId: edited.signalId, cloudPinned: true))
+        XCTAssertEqual(DesktopNotesWallBuilder.build(notesState: local.state, cloudCards: [edited]).entries.first?.pinned, false)
+        XCTAssertTrue(try local.toggleCloudCardPinned(signalId: edited.signalId, cloudPinned: true))
+    }
+
     // MARK: - Device Manual Rename (`PATCH /v2/devices/{deviceId}`)
 
     func testRenameDeviceSendsPatchUpdatesLocalStateAndTriggersRefresh() async throws {
@@ -508,6 +579,7 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
                 return (200, Data(resp.utf8))
             }
             if method == "GET", path == "/v2/devices/capabilities" {
+                XCTAssertEqual(request.url?.query, "peerDirect=1")
                 if recorder.failCapabilitiesRefresh {
                     return (500, Data(#"{"error":"transient"}"#.utf8))
                 }
@@ -546,6 +618,7 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertNil(result.errorMessage)
         XCTAssertEqual(store.pairedDevicesCapabilities.first?.deviceName, "Xiaomi 18")
         XCTAssertEqual(store.pairedDeviceListEntries.first?.name, "Xiaomi 18")
+        XCTAssertEqual(store.deviceListState, .loaded)
 
         XCTAssertEqual(recorder.requests.count, 2)
         XCTAssertEqual(recorder.requests[0].method, "PATCH")
@@ -555,11 +628,24 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(recorder.requests[1].method, "GET")
         XCTAssertEqual(recorder.requests[1].path, "/v2/devices/capabilities")
 
+        let workspace = DesktopWorkspace(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            storage: DesktopMemoryConversationStorage(), provider: DesktopKMPProvider(), initialConversations: [])
+        workspace.cloudSelf = store
+        let rename = try await workspace.manageCoreData(domain: "device", action: "rename",
+            arguments: ["id": "android-xiaomi-1", "values": ["name": "工作机"]])
+        XCTAssertEqual(rename["name"] as? String, "工作机")
+        XCTAssertEqual(recorder.requests[2].method, "PATCH")
+        XCTAssertEqual(store.pairedDeviceListEntries.first?.name, "工作机")
+
         // Even if the follow-up capabilities refresh fails transiently, the optimistic local rename remains intact.
         recorder.failCapabilitiesRefresh = true
         let second = await store.renameDevice(deviceId: "android-xiaomi-1", name: "小米 18 备用机")
         XCTAssertTrue(second.ok)
         XCTAssertEqual(store.pairedDevicesCapabilities.first?.deviceName, "小米 18 备用机")
+        XCTAssertEqual(store.deviceListState, .failed)
+        recorder.failCapabilitiesRefresh = false
+        await store.refreshPairedDevicesCapabilities()
+        XCTAssertEqual(store.deviceListState, .loaded)
     }
 
     func testRenameDeviceValidationAndFriendlyChineseErrors() async {
@@ -734,6 +820,17 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertEqual(entries[2].statusDisplayText, "待机 · 推送可达")
         XCTAssertEqual(entries[4].presenceState, .offline)
         XCTAssertEqual(entries[4].statusDisplayText, "离线")
+
+        let tokens = DesktopCloudSelfTests.MemoryTokens()
+        let paired = DesktopCloudConnection(gatewayId: "fixture", name: "Cloud", addrs: ["127.0.0.1"],
+            port: 47821, fingerprint: "test", deviceId: "offline-old")
+        defaults.set(try JSONEncoder().encode(paired), forKey: "desktop.cloudSelf.connection.v1")
+        tokens.store(key: "cloudSelf.deviceToken", value: "test")
+        let local = DesktopCloudSelfStore(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: tokens)
+        local.pairedDevicesCapabilities = snapshots
+        XCTAssertEqual(local.pairedDeviceListEntries.map(\.deviceId),
+            ["offline-old", "online-new", "online-old", "standby-new", "standby-old", "offline-new"])
     }
 }
 

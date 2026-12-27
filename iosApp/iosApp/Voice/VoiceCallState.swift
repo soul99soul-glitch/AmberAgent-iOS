@@ -452,19 +452,32 @@ final class VoiceCallGracefulHangup {
     func request(realtime: Bool, end: @escaping () -> Void) {
         guard self.end == nil else { return }
         self.end = end
-        timeout = task(after: realtime ? .seconds(5) : .seconds(10))
+        renewTimeout()
         if realtime { finishRealtimeIfQuiet() }
     }
 
-    func finish(after delay: Duration) {
+    // Limit stalls, not the time from the tool request to the last audible frame.
+    private func renewTimeout() {
+        guard isPending else { return }
+        timeout?.cancel()
+        timeout = task(after: .seconds(45))
+    }
+
+    func playbackBegan() {
+        completion?.cancel()
+        completion = nil
+        renewTimeout()
+    }
+
+    func finish(after delay: Duration = .milliseconds(800)) {
         guard end != nil, completion == nil else { return }
+        timeout?.cancel()
         completion = task(after: delay)
     }
 
     func realtimeTurnBegan() {
         realtimeSegmentFinished = false
-        completion?.cancel()
-        completion = nil
+        playbackBegan()
     }
 
     func realtimeTurnFinished() {
@@ -475,11 +488,15 @@ final class VoiceCallGracefulHangup {
     func updateRealtimeOutput(level: Float) {
         let active = level >= 0.015
         guard realtimeOutputActive != active else { return }
+        updateRealtimePlayback(active: active)
+    }
+
+    func updateRealtimePlayback(active: Bool) {
         realtimeOutputActive = active
         if active {
-            completion?.cancel()
-            completion = nil
+            playbackBegan()
         } else {
+            renewTimeout()
             finishRealtimeIfQuiet()
         }
     }

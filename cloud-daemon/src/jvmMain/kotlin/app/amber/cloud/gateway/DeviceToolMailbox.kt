@@ -4,7 +4,6 @@ import app.amber.cloud.runtime.ToolRiskPolicy
 import app.amber.cloud.security.CredentialRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -92,6 +91,8 @@ data class DeviceCallPollItem(
     val deadlineAt: Long,
     val invocationId: String? = null,
     val requesterDeviceId: String? = null,
+    val originConversationId: String? = null,
+    val workItemId: String? = null,
 )
 
 @Serializable
@@ -160,9 +161,7 @@ sealed interface DeviceInvokeOutcome {
 }
 
 /**
- * Pure in-memory P3 mailbox and device capability registry.
- *
- * - No SQLite persistence: after a cloud daemon restart, all prior in-flight calls are gone (semantically expired).
+ * In-memory P3 execution queue. The gateway persists client task snapshots and validated receipts separately.
  * - Device identity comes exclusively from authenticated [PairedDevice] via Bearer token.
  * - Tool schemas/descriptions are static server-side definitions; devices only announce supported L1 tool names and consents.
  * - Two-state liveness (`live` / `offline`): live while a long-poll waiter is active or within [LIVE_GRACE_MS] of the last poll return.
@@ -171,7 +170,8 @@ class DeviceToolMailbox(
     private val relayStore: RelayStore? = null,
     internal val clockMs: () -> Long = System::currentTimeMillis,
 ) {
-    private val lock = Any()
+    internal val lock = Any()
+    internal var tasks: CrossDeviceTasks? = null
     private val secureRandom = SecureRandom()
 
     internal data class StoredCapabilities(
@@ -235,8 +235,6 @@ class DeviceToolMailbox(
         var submittedResult: JsonElement? = null,
         var submittedDurationMs: Long? = null,
         var macWorkItemId: String? = null,
-        val macAcceptance: CompletableDeferred<Unit>? =
-            if (tool == MAC_RUN_TASK) CompletableDeferred() else null,
         val completion: CompletableDeferred<DeviceInvokeOutcome> = CompletableDeferred(),
     ) {
         fun toPollItem(): DeviceCallPollItem = DeviceCallPollItem(
@@ -245,9 +243,58 @@ class DeviceToolMailbox(
             args = args,
             deadlineAt = deadlineAtMs,
             invocationId = invocationId,
+            originConversationId = conversationId,
+            workItemId = macTaskWorkerId,
             requesterDeviceId = requester?.id
                 ?: if (tool == ToolRiskPolicy.BLOCK_RUN || tool in ToolRiskPolicy.P3_MINIAPP_TOOLS) "cloud" else null,
         )
+    }
+
+    private fun registerCall(record: CallRecord, name: String, workerStep: TaskStep? = null) {
+        val requester = record.requester
+        if (requester != null) {
+            val recording = record.state == DeviceCallState.AWAITING_APPROVAL
+            val snap = TaskSnapshot(
+                taskId = record.callId, callId = record.callId, conversationId = record.conversationId,
+                originDeviceId = requester.id, targetDeviceId = record.deviceId, targetDeviceName = name,
+                startedAtMs = record.createdAtMs, workItemId = record.macTaskWorkerId,
+                phase = if (recording) "waiting_approval" else "queued",
+                approvalId = if (recording) SCREEN_RECORD_APPROVAL_PREFIX + record.callId else null,
+                steps = listOfNotNull(workerStep),
+            )
+            tasks?.begin(StoredTask(snap, record.deadlineAtMs, tool = record.tool,
+                workerId = record.macTaskWorkerId, workerStepId = workerStep?.stepId,
+                fixedDeadline = record.invocationId != null))
+        }
+        callsById[record.callId] = record
+    }
+
+    // Reattach result validation only. Never redispatch a potentially side-effecting operation after a restart.
+    internal fun restoreCall(task: StoredTask, requester: PairedDevice) = synchronized(lock) {
+        val snap = task.snapshot
+        val id = requireNotNull(snap.callId)
+        callsById[id] = CallRecord(
+            callId = id, deviceId = snap.targetDeviceId, tool = requireNotNull(task.tool),
+            args = JsonObject(emptyMap()), background = false, accountBinding = null, mailModelDestination = null,
+            createdAtMs = task.createdMs, deadlineAtMs = task.deadlineMs, requester = requester,
+            conversationId = snap.conversationId, macWorkItemId = task.acceptedWorkId,
+            state = if (task.acceptedWorkId != null) DeviceCallState.ACCEPTED else DeviceCallState.DELIVERED,
+        )
+        if (snap.approvalId == SCREEN_RECORD_APPROVAL_PREFIX + id) cancelCall(id)
+    }
+
+    internal fun renewCall(id: String, deadline: Long) = synchronized(lock) {
+        callsById[id]?.let { if (!it.state.isTerminal) it.deadlineAtMs = deadline }
+    }
+
+    private fun persistTerminal(record: CallRecord) {
+        if (record.requester == null) return
+        val phase = when (record.state) {
+            DeviceCallState.COMPLETED -> "completed"
+            DeviceCallState.CANCELLED -> "cancelled"
+            else -> "failed"
+        }
+        tasks?.settle(toClientCallResponseLocked(record), phase, record.state == DeviceCallState.EXPIRED, record.submittedDurationMs)
     }
 
     private enum class RateLimitBucket(val maxCallsPerMinute: Int) {
@@ -400,6 +447,7 @@ class DeviceToolMailbox(
             callsById.values.filter {
                 !it.state.isTerminal && (it.deviceId == deviceId || it.requester?.id == deviceId)
             }.forEach { cancelCall(it.callId) }
+            tasks?.unpair(deviceId)
             RateLimitBucket.entries.forEach { bucket ->
                 rateWindowByDevice.remove(deviceId to bucket)
                 clientRateWindowByRequester.remove(deviceId to bucket)
@@ -582,6 +630,7 @@ class DeviceToolMailbox(
             ?: return@synchronized false
         if (allow) {
             record.state = DeviceCallState.QUEUED
+            tasks?.recordingApproved(callId)
             livenessByDevice[record.deviceId]?.waiter?.complete(Unit)
             publishQueuedCall(record)
         } else {
@@ -699,6 +748,7 @@ class DeviceToolMailbox(
                     record.submittedStatus = status
                     record.submittedResult = request.result
                     record.submittedDurationMs = request.durationMs?.coerceAtLeast(0L)
+                    persistTerminal(record)
                     val invokeOutcome = DeviceInvokeOutcome.Completed(
                         callId = record.callId,
                         deviceId = record.deviceId,
@@ -721,7 +771,7 @@ class DeviceToolMailbox(
     }
 
     private fun acceptMacTaskLocked(record: CallRecord, result: JsonElement, now: Long): DeviceCallSubmitOutcome {
-        val acceptance = record.macAcceptance ?: return DeviceCallSubmitOutcome.Invalid("invalid_result_status")
+        if (record.tool != MAC_RUN_TASK) return DeviceCallSubmitOutcome.Invalid("invalid_result_status")
         when (record.state) {
             DeviceCallState.EXPIRED -> return DeviceCallSubmitOutcome.Expired
             DeviceCallState.CANCELLED -> return DeviceCallSubmitOutcome.Cancelled
@@ -740,8 +790,8 @@ class DeviceToolMailbox(
         }
         record.state = DeviceCallState.ACCEPTED
         record.macWorkItemId = workItemId
-        record.deadlineAtMs = now + MAC_TASK_RESULT_TIMEOUT_MS
-        acceptance.complete(Unit)
+        record.deadlineAtMs = minOf(record.createdAtMs + MAX_TASK_MS, now + IDLE_MS)
+        tasks?.accepted(record.callId, workItemId, record.deadlineAtMs)
         return DeviceCallSubmitOutcome.Accepted(replayed = false, status = "accepted")
     }
 
@@ -799,6 +849,7 @@ class DeviceToolMailbox(
             if (record.state.isTerminal) return@synchronized false
             record.state = DeviceCallState.CANCELLED
             record.terminalAtMs = now
+            persistTerminal(record)
             toComplete = record.completion
             targetDeviceId = record.deviceId
             record.requester?.let { req ->
@@ -1006,6 +1057,8 @@ class DeviceToolMailbox(
         requester: PairedDevice? = null,
         conversationId: String? = null,
         macTaskWorkerId: String? = null,
+        workerStepId: String? = null,
+        workerStepTitle: String? = null,
     ): DeviceInvokeOutcome {
         val maxAllowedTimeout = when {
             tool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
@@ -1112,7 +1165,9 @@ class DeviceToolMailbox(
                 conversationId = conversationId,
                 macTaskWorkerId = macTaskWorkerId,
             )
-            callsById[callId] = record
+            registerCall(record, caps.deviceName, workerStepId?.let {
+                TaskStep(it, taskLabel(workerStepTitle, "处理任务"), "running")
+            })
             livenessByDevice[deviceId]?.waiter?.complete(Unit)
             record
         }
@@ -1135,63 +1190,29 @@ class DeviceToolMailbox(
 
         return try {
             publishNewCall(created)
-            val remainingTimeoutMs = (created.deadlineAtMs - clockMs()).coerceAtLeast(1L)
-            val acceptance = created.macAcceptance
-            if (acceptance != null) {
-                return awaitMacTask(created, acceptance, remainingTimeoutMs)
-            }
-            val result = withTimeoutOrNull(remainingTimeoutMs) {
-                created.completion.await()
-            }
-            if (result != null) {
-                result
-            } else {
-                synchronized(lock) {
-                    val now = clockMs()
-                    if (!created.state.isTerminal) {
-                        markExpiredLocked(created, now)
-                    }
-                }
-                DeviceInvokeOutcome.Error(
-                    code = "device_timeout",
-                    message = "设备调用在 ${clampedTimeoutMs}ms 内未返回结果",
-                    deviceId = deviceId,
-                    callId = created.callId,
-                )
-            }
+            awaitResult(created, clampedTimeoutMs)
         } catch (ce: CancellationException) {
             cancelCall(created.callId)
             throw ce
         }
     }
 
-    private suspend fun awaitMacTask(
-        record: CallRecord,
-        acceptance: CompletableDeferred<Unit>,
-        initialTimeoutMs: Long,
-    ): DeviceInvokeOutcome {
-        val first = withTimeoutOrNull(initialTimeoutMs) {
-            select<DeviceInvokeOutcome?> {
-                record.completion.onAwait { it }
-                acceptance.onAwait { null }
+    private suspend fun awaitResult(record: CallRecord, timeoutMs: Long): DeviceInvokeOutcome {
+        // The executor can extend the deadline while this coroutine is asleep.
+        while (true) {
+            val deadline = synchronized(lock) { record.deadlineAtMs }
+            withTimeoutOrNull((deadline - clockMs()).coerceAtLeast(1L)) { record.completion.await() }?.let { return it }
+            synchronized(lock) {
+                if (record.deadlineAtMs <= deadline && !record.state.isTerminal) {
+                    markExpiredLocked(record, clockMs())
+                    if (record.tool != MAC_RUN_TASK) {
+                        return DeviceInvokeOutcome.Error("device_timeout", "设备调用在 ${timeoutMs}ms 内未返回结果",
+                            deviceId = record.deviceId, callId = record.callId)
+                    }
+                }
             }
+            if (record.completion.isCompleted) return record.completion.await()
         }
-        if (first != null) return first
-
-        val deadline = synchronized(lock) {
-            if (record.macWorkItemId != null) {
-                record.deadlineAtMs
-            } else {
-                markExpiredLocked(record, clockMs())
-                null
-            }
-        }
-        if (deadline == null) return record.completion.await()
-
-        val result = withTimeoutOrNull(deadline - clockMs()) { record.completion.await() }
-        if (result != null) return result
-        synchronized(lock) { markExpiredLocked(record, clockMs()) }
-        return record.completion.await()
     }
 
     private sealed interface ClientCallAttempt {
@@ -1388,7 +1409,7 @@ class DeviceToolMailbox(
                 conversationId = conversationId,
                 invocationId = invocationId,
             )
-            callsById[callId] = record
+            registerCall(record, caps.deviceName)
             livenessByDevice[targetDeviceId]?.waiter?.complete(Unit)
             ClientCallAttempt.Created(record)
         }
@@ -1441,7 +1462,7 @@ class DeviceToolMailbox(
         val now = clockMs()
         expireStaleCallsLocked(now)
         pruneOldTerminalCallsLocked(now)
-        val record = callsById[cleanCallId] ?: return@synchronized null
+        val record = callsById[cleanCallId] ?: return@synchronized tasks?.receipt(requester, cleanCallId)
         if (record.requester?.id != requester.id) return@synchronized null
         toClientCallResponseLocked(record)
     }
@@ -1453,6 +1474,7 @@ class DeviceToolMailbox(
         val now = clockMs()
         expireStaleCallsLocked(now)
         pruneOldTerminalCallsLocked(now)
+        tasks?.let { return@synchronized it.receipts(requester, sinceMs) }
         callsById.values
             .asSequence()
             .filter { it.requester?.id == requester.id && it.state.isTerminal }
@@ -1500,7 +1522,7 @@ class DeviceToolMailbox(
         DeviceCallState.EXPIRED -> clientCallFailed(
             callId = record.callId,
             code = "device_timeout",
-            message = if (record.macWorkItemId != null) MAC_TASK_TIMEOUT_MESSAGE else "目标设备在规定时间内未返回结果",
+            message = if (record.macWorkItemId != null) record.timeoutMessage() else "目标设备在规定时间内未返回结果",
         )
         DeviceCallState.CANCELLED -> clientCallFailed(
             callId = record.callId,
@@ -1607,11 +1629,16 @@ class DeviceToolMailbox(
             updatedAtMs = stored.updatedAtMs,
         )
 
-    internal fun expireStaleCalls() = synchronized(lock) { expireStaleCallsLocked(clockMs()) }
+    internal fun expireStaleCalls() = synchronized(lock) {
+        val time = clockMs()
+        expireStaleCallsLocked(time)
+        tasks?.expire(time)
+    }
 
     internal fun isWorkerAwaitingMacTask(workItemId: String): Boolean = synchronized(lock) {
         val now = clockMs()
-        callsById.values.any { it.macTaskWorkerId == workItemId && it.state == DeviceCallState.ACCEPTED && now < it.deadlineAtMs }
+        callsById.values.any { it.macTaskWorkerId == workItemId && !it.state.isTerminal && now < it.deadlineAtMs &&
+            (it.state == DeviceCallState.ACCEPTED || it.tool == ToolRiskPolicy.BLOCK_RUN && it.deadlineAtMs > it.createdAtMs + MAX_TIMEOUT_MS) }
     }
 
     private fun expireStaleCallsLocked(now: Long) {
@@ -1622,14 +1649,18 @@ class DeviceToolMailbox(
         }
     }
 
+    private fun CallRecord.timeoutMessage() =
+        if (deadlineAtMs >= createdAtMs + MAX_TASK_MS) "Mac 任务已达到 300 分钟上限" else MAC_TASK_TIMEOUT_MESSAGE
+
     private fun markExpiredLocked(record: CallRecord, now: Long) {
         if (record.state.isTerminal) return
         record.state = DeviceCallState.EXPIRED
         record.terminalAtMs = now
+        persistTerminal(record)
         record.completion.complete(
             DeviceInvokeOutcome.Error(
                 code = "device_timeout",
-                message = if (record.macWorkItemId != null) MAC_TASK_TIMEOUT_MESSAGE else "设备调用已过期",
+                message = if (record.macWorkItemId != null) record.timeoutMessage() else "设备调用已过期",
                 deviceId = record.deviceId,
                 callId = record.callId,
             )
@@ -1674,7 +1705,6 @@ class DeviceToolMailbox(
         const val SCREEN_SNAPSHOT_TOOL = "screen.snapshot"
         const val SCREEN_RECORD_TOOL = "screen.record"
         internal const val MAC_RUN_TASK = "mac_run_task"
-        private const val MAC_TASK_RESULT_TIMEOUT_MS = 30 * 60_000L
         private const val MAC_TASK_TIMEOUT_MESSAGE = "Mac 没有在 30 分钟内返回结果"
         internal const val SCREEN_RECORD_APPROVAL_PREFIX = "screen_record:"
         const val LEGACY_SCREEN_SNAPSHOT_TOOL = "android_virtual_screen_screenshot"
@@ -1705,7 +1735,7 @@ class DeviceToolMailbox(
         const val MAX_BACKGROUND_CONCURRENT_PER_DEVICE = 1
         const val MAX_RESULT_PAYLOAD_BYTES = 65_536
         const val MAX_CLIENT_CALL_BODY_BYTES = 65_536
-        private const val TERMINAL_RETENTION_MS = 10 * 60_000L
+        internal const val TERMINAL_RETENTION_MS = 10 * 60_000L
         private const val MAX_RETAINED_CALLS = 512
 
         val ALLOWED_PLATFORMS = setOf("ios", "macos", "android", "harmony")

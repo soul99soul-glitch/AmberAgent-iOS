@@ -16,8 +16,7 @@ final class IOSSkillInjectionAndIOErrorTests: XCTestCase {
 
     // MARK: - Skill injection
 
-    func testNoSkillCatalogWhenSkillPackagesMissing() throws {
-        // Default assistant may list required skill names; catalog only injects for packages on disk.
+    func testBundledManualAloneWhenSkillPackagesMissing() throws {
         let sharedSettings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("IOSSkillInjectionEmpty-\(UUID().uuidString)")
@@ -36,11 +35,10 @@ final class IOSSkillInjectionAndIOErrorTests: XCTestCase {
             into: [UIMessage.companion.user(prompt: "hello")],
             coalesceSystemMessages: true
         )
-        let hasSkillBlock = prepared.contains { msg in
-            let text = msg.toText()
-            return text.contains("<available_skills>") || text.contains("<skills>")
-        }
-        XCTAssertFalse(hasSkillBlock)
+        let prompt = prepared.filter { $0.role == MessageRole.system }.map { $0.toText() }.joined()
+        XCTAssertTrue(prompt.contains("<name>amber-manual</name>"))
+        XCTAssertFalse(prompt.contains("references/01-voice"))
+        XCTAssertFalse(prompt.contains("<name>skill-creator</name>"))
     }
 
     func testEnabledSkillInjectsCatalogNotFullBody() throws {

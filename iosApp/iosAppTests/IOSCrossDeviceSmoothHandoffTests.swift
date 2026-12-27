@@ -1574,7 +1574,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(viewModel.messages.last?.toText(), "《燕云十六声》二周年「破界」版 12 月 25 日上线。")
     }
 
-    func testAndroidHighRiskApprovalWithForeignConversationIdProjectsAndUpdatesInCurrentConversation() async throws {
+    func testAndroidHighRiskApprovalUsesGlobalBannerOrExplicitOrigin() async throws {
         let suiteName = "test.android.approval.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1588,7 +1588,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
         viewModel.conversationStore = convStore
         viewModel.reloadFromStore()
-        XCTAssertNotNil(viewModel.currentConversationId)
+        let original = try XCTUnwrap(viewModel.currentConversationId)
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         let androidDeviceId = "b8131813-8d6e-4cb5-b9ae-0922df2dacd0"
@@ -1598,6 +1598,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
           "now": \(nowMs + 100),
           "approvals": [{
             "id": "android_apr_inbox_2",
+            "originConversationId": "\(original.toHexDashString())",
             "kind": "tool_approval",
             "conversationId": "\(foreignAndroidConvId)",
             "toolCallId": "tc-inbox-2",
@@ -1640,6 +1641,10 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
                 updatedAtMs: nowMs
             )
         ]
+        store.activeCrossDeviceConversationExists = { id in
+            guard let uuid = KotlinUuid.companion.parseOrNull(uuidString: id) else { return false }
+            return try? await convStore.conversationExistsOrThrow(id: uuid)
+        }
         store.activeCrossDeviceCardInserter = { card, targetConv in
             await viewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: targetConv)
         }
@@ -1647,7 +1652,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
             await viewModel.updateCrossDeviceCardStatus(cardId: cardId, status: status, targetConversationIdHex: targetConv)
         }
 
-        // 1. SSE approval.created from Android with foreign conversationId falls back to iPhone's current conversation
+        // 1. An executor-local conversation ID alone cannot identify an iPhone chat.
         let sseApprovalJSON = """
         {
           "id": "android_apr_sse_1",
@@ -1669,36 +1674,56 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
             conversationId: foreignAndroidConvId, payloadData: Data(sseApprovalJSON.utf8)
         ))
         XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.id), ["android_apr_sse_1"])
-        let sseCard = viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).first { $0.cardId == "approval:android_apr_sse_1" }
-        XCTAssertNotNil(sseCard, "Android 外源 conversationId 审批卡必须回落到 iPhone 当前对话展示")
-        XCTAssertEqual(sseCard?.sourceDeviceName, "OPPO Find X8 Ultra")
-        XCTAssertEqual(sseCard?.status, .pending)
+        let visible = IOSCrossDeviceApprovalsBanner.visibleItems(
+            allPending: store.pendingCrossDeviceApprovals, suppressedRequestIds: [])
+        XCTAssertEqual(visible.map(\.id), ["android_apr_sse_1"])
+        let item = try XCTUnwrap(visible.first)
+        XCTAssertEqual(item.sourceDeviceId, androidDeviceId)
+        XCTAssertTrue(item.highRisk)
+        XCTAssertNil(store.approvalOwner(item))
+        XCTAssertTrue(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).isEmpty)
 
-        // 2. approval.status_synced with foreign conversationId clears pending list AND updates inline card status
+        let revised = sseApprovalJSON.replacingOccurrences(of: "rm -rf /tmp/test", with: "更新后的操作")
+        await store.handleCrossDeviceStreamEvent(CrossDeviceEventEnvelope(
+            eventSeq: 11, eventId: "apr-11", type: "approval.created", occurredAtMs: nowMs + 5,
+            conversationId: foreignAndroidConvId, payloadData: Data(revised.utf8)
+        ))
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.detail), ["更新后的操作"])
+        XCTAssertTrue(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).isEmpty)
+
+        // 2. A status sync clears the global entry without creating a chat card.
         let syncedJSON = """
         {"id":"android_apr_sse_1","status":"approved","actorDeviceId":"\(androidDeviceId)","conversationId":"\(foreignAndroidConvId)"}
         """
         await store.handleCrossDeviceStreamEvent(CrossDeviceEventEnvelope(
-            eventSeq: 11, eventId: "apr-11", type: "approval.status_synced", occurredAtMs: nowMs + 10,
+            eventSeq: 12, eventId: "apr-12", type: "approval.status_synced", occurredAtMs: nowMs + 10,
             conversationId: foreignAndroidConvId, payloadData: Data(syncedJSON.utf8)
         ))
         XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty, "approval.status_synced 必须清除顶部横幅中的待审批项")
-        let updatedCard = viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).first { $0.cardId == "approval:android_apr_sse_1" }
-        XCTAssertEqual(updatedCard?.status, .done, "外源 conversationId 的审批解决事件必须同步更新当前会话内联卡状态")
+        XCTAssertTrue(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).isEmpty)
 
-        // 3. Inbox poll with foreign conversationId also succeeds and advances inbox cursor
-        let polled = await store.pollCrossDeviceInboxOnce()
-        XCTAssertTrue(polled, "外源 conversationId 审批在 inbox 轮询中回落当前对话后必须推进游标")
-        let inboxCard = viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).first { $0.cardId == "approval:android_apr_inbox_2" }
-        XCTAssertEqual(inboxCard?.sourceDeviceName, "OPPO Find X8 Ultra")
-
-        let original = try XCTUnwrap(viewModel.currentConversationId)
+        // 3. Deliver a linked inbox approval after switching away from its origin.
         let switched = await viewModel.startNewConversation(reuseEmpty: false)
         XCTAssertTrue(switched)
         viewModel.reloadFromStore()
         XCTAssertNotEqual(original, viewModel.currentConversationId)
-        await viewModel.updateCrossDeviceCardStatus(cardId: "approval:android_apr_inbox_2", status: .done,
-                                                   targetConversationIdHex: foreignAndroidConvId)
+        let polled = await store.pollCrossDeviceInboxOnce()
+        XCTAssertTrue(polled)
+        XCTAssertEqual(store.lastCrossDeviceInboxCursorMs, nowMs + 100)
+        XCTAssertEqual(store.pendingCrossDeviceApprovals.map(\.id), ["android_apr_inbox_2"])
+        let pending = try await convStore.loadConversationForOrchestration(original)
+        let inboxCard = pending?.currentMessages.compactMap(ChatCrossDeviceCardMetadata.card(for:))
+            .first { $0.cardId == "approval:android_apr_inbox_2" }
+        XCTAssertEqual(inboxCard?.sourceDeviceName, "OPPO Find X8 Ultra")
+        XCTAssertEqual(inboxCard?.status, .pending)
+        XCTAssertTrue(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).isEmpty)
+
+        let resolved = syncedJSON.replacingOccurrences(of: "android_apr_sse_1", with: "android_apr_inbox_2")
+        await store.handleCrossDeviceStreamEvent(CrossDeviceEventEnvelope(
+            eventSeq: 13, eventId: "apr-13", type: "approval.status_synced", occurredAtMs: nowMs + 110,
+            conversationId: foreignAndroidConvId, payloadData: Data(resolved.utf8)
+        ))
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
         let saved = try await convStore.loadConversationForOrchestration(original)
         let cards = saved?.currentMessages.compactMap(ChatCrossDeviceCardMetadata.card(for:))
         XCTAssertEqual(cards?.filter { $0.cardId == "approval:android_apr_inbox_2" }.map(\.status), [.done])
@@ -1708,7 +1733,11 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         var opaqueCard = try XCTUnwrap(inboxCard)
         opaqueCard.cardId = "approval:android_apr_opaque"
         let inserted = await viewModel.appendOrUpdateCrossDeviceCard(opaqueCard, targetConversationIdHex: opaqueID)
-        XCTAssertTrue(inserted)
+        XCTAssertFalse(inserted)
+        XCTAssertTrue(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).isEmpty)
+        let current = try XCTUnwrap(viewModel.currentConversationId)
+        let linked = await viewModel.appendOrUpdateCrossDeviceCard(opaqueCard, targetConversationIdHex: current.toHexDashString())
+        XCTAssertTrue(linked)
         await viewModel.updateCrossDeviceCardStatus(cardId: opaqueCard.cardId, status: .failed,
                                                    targetConversationIdHex: opaqueID)
         XCTAssertEqual(viewModel.messages.compactMap(ChatCrossDeviceCardMetadata.card(for:)).last?.status, .failed)
@@ -1719,7 +1748,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         var coldStartCard = try XCTUnwrap(inboxCard)
         coldStartCard.cardId = "approval:android_apr_cold_start"
         coldStartCard.status = .pending
-        let coldInserted = await viewModel.appendOrUpdateCrossDeviceCard(coldStartCard, targetConversationIdHex: foreignAndroidConvId)
+        let coldInserted = await viewModel.appendOrUpdateCrossDeviceCard(coldStartCard, targetConversationIdHex: coldStartCardOwner.toHexDashString())
         XCTAssertTrue(coldInserted)
         let restartedViewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
         restartedViewModel.conversationStore = convStore

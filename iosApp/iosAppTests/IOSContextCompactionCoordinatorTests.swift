@@ -561,6 +561,83 @@ final class IOSContextCompactionCoordinatorTests: XCTestCase {
         XCTAssertTrue(texts.contains("…[truncated"))
     }
 
+    func testDisabledCompressionProviderUsesChatModel() async throws {
+        let suite = "DisabledCompression-\(UUID())"
+        let local = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { local.removePersistentDomain(forName: suite) }
+        let settings = IOSSharedSettingsStore(userDefaults: local)
+        let chat = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Chat", apiKey: "test", baseUrl: "https://chat.invalid/v1", modelName: "Chat", modelId: "gpt-5.4"))
+        let aux = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Aux", apiKey: "test", baseUrl: "https://aux.invalid/v1", modelName: "Aux", modelId: "gpt-4o"))
+        let chatModel = try XCTUnwrap(chat.models.first)
+        let auxModel = try XCTUnwrap(aux.models.first)
+        settings.selectChatModelAsDefault(chatModel.id.description())
+        settings.setCompressModelId(auxModel.id.description())
+        _ = settings.updateProviderBasics(providerId: aux.id.description(), name: "Aux", enabled: false)
+        let snapshot = settings.snapshot
+        XCTAssertEqual(snapshot.compressModelId, auxModel.id)
+        let chatLevels = TaskModelSlot.options(chatModel, chat)
+        XCTAssertTrue(chatLevels.contains(.high))
+        XCTAssertEqual(ModelDefaultsView.levels(for: snapshot.compressModelId, in: snapshot), chatLevels)
+        let recorder = SuccessfulCompactProvider()
+        let coordinator = IOSContextCompactionCoordinator(textProvider: recorder)
+        let conversation = KotlinUuid.companion.random()
+        defer { try? coordinator.removeCompacts(conversationIds: [conversation.description()]) }
+        let history = (0..<26).map { _ in UIMessage.companion.user(prompt: String(repeating: "x", count: 1_400)) }
+        let smallChat = Model(modelId: chatModel.modelId, displayName: "Chat", id: chatModel.id, type: .chat,
+            customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [], abilities: [],
+            tools: [], contextWindowTokens: KotlinInt(value: 10_000), providerOverwrite: nil)
+        let params = ChatViewModel.makeAuxiliaryTextGenerationParams(model: smallChat, assistantHeaders: [], assistantBodies: [])
+        _ = try await coordinator.prepareMessagesForRequest(uploadMessages: history, conversationId: conversation,
+            settings: snapshot, params: params, fallbackProvider: chat)
+        XCTAssertEqual(recorder.modelIDs, [chatModel.modelId])
+    }
+
+    func testTaskLevelsReachCompactionAndOCRWithoutAffectingTitleOrSuggestions() async throws {
+        let local = UserDefaults(suiteName: "TaskLevels-\(UUID())")!
+        let settings = IOSSharedSettingsStore(userDefaults: local)
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Tasks", apiKey: "test", baseUrl: "https://example.invalid/v1",
+            modelName: "Tasks", modelId: "gpt-5.4"
+        ))
+        let model = try XCTUnwrap(provider.models.first)
+        let id = model.id.description()
+        settings.selectChatModelAsDefault(id)
+        settings.updateCurrentAssistantReasoningLevel(.high)
+        settings.setCompressModelId(id)
+        settings.setOcrModelId(id)
+        settings.setSuggestionModelId(id)
+        settings.setTitleModelId(id)
+        let snapshot = settings.snapshot
+        for slot in [TaskModelSlot.vision, .compression] {
+            XCTAssertEqual(slot.level(settings: snapshot, model: model, provider: provider, defaults: local), .off)
+        }
+        local.set(TaskModelSlot.follow, forKey: TaskModelSlot.compression.key)
+        local.set("low", forKey: TaskModelSlot.vision.key)
+        let recorder = SuccessfulCompactProvider()
+        let coordinator = IOSContextCompactionCoordinator(textProvider: recorder, defaults: local)
+        let conversation = KotlinUuid.companion.random()
+        defer { try? coordinator.removeCompacts(conversationIds: [conversation.description()]) }
+        let history = (0..<26).map { _ in UIMessage.companion.user(prompt: String(repeating: "x", count: 1_400)) }
+        let small = Model(modelId: "small", displayName: "Small", id: KotlinUuid.companion.random(),
+            type: .chat, customHeaders: [], customBodies: [], inputModalities: [], outputModalities: [],
+            abilities: [], tools: [], contextWindowTokens: KotlinInt(value: 10_000), providerOverwrite: nil)
+        let params = ChatViewModel.makeAuxiliaryTextGenerationParams(model: small, assistantHeaders: [], assistantBodies: [])
+        _ = try await coordinator.prepareMessagesForRequest(uploadMessages: history, conversationId: conversation,
+            settings: snapshot, params: params, fallbackProvider: provider)
+        XCTAssertEqual(recorder.levels, [.high])
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: local), sharedSettings: settings,
+                               autoGenerateResponses: false, auxiliaryTextProvider: recorder)
+        _ = try await vm.performVisionRecognition(imageURLs: ["data:image/png;base64,AAAA"],
+                                                  settings: snapshot, conversationId: conversation).get()
+        for aux in [snapshot.titleModelId, snapshot.suggestionModelId] {
+            let selected = try XCTUnwrap(vm.resolveAuxModel(aux))
+            _ = await vm.runAuxModel(model: selected, prompt: "test", conversationId: conversation)
+        }
+        XCTAssertEqual(recorder.levels, [.high, .low, .off, .off])
+    }
+
     func testCompactionDoesNotRetriggerOnEveryTurnAndRespectsKeepRecentTurns() async throws {
         let provider = SuccessfulCompactProvider()
         let coordinator = IOSContextCompactionCoordinator(textProvider: provider)
@@ -741,8 +818,12 @@ private final class BlockingCompactProvider: @preconcurrency IOSAgentTextProvide
 @MainActor
 private final class SuccessfulCompactProvider: @preconcurrency IOSAgentTextProvider {
     var calls = 0
+    var modelIDs: [String] = []
+    var levels: [ReasoningLevel] = []
     func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
         calls += 1
+        modelIDs.append(params.model.modelId)
+        levels.append(params.reasoningLevel)
         let summary = ##"""
         {"schema_version":2,"timeline_summary":"The user is testing context compaction. Preserve the conversation history. Continue the current task. No external actions were performed.","handoff_markdown":"# Goal\nKeep testing context compaction with long filler history.\n# Progress\nTwenty-six filler user messages were sent.\n# Next Steps\nContinue the current task.","covered_compact_ids":[]}
         """##

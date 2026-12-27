@@ -319,6 +319,81 @@ final class IOSWorkspaceTerminalToolTests: IOSWebMountToolTestCase {
         }
     }
 
+    func testArtifactReadAndExportMaskCredentialsWithoutChangingOriginal() async throws {
+        let store = makeWorkspaceStore()
+        let content = "report\nBearer Hidden123"
+        let artifact = try store.saveArtifact(title: "api_key=Opaque", content: content, type: .note, sourceKind: "test")
+        let read = await store.executeTool(toolName: "workspace_artifact_read", input: IOSWorkspaceStore.json(["id": artifact.id]))
+        let fields = try jsonObject(read)
+        XCTAssertEqual(fields["content"] as? String, IOSCredentialRedactor.redactCredentials(content))
+        XCTAssertFalse(read.contains("Opaque"))
+        let exported = try await store.exportArtifact(id: artifact.id)
+        let path = try XCTUnwrap(try jsonObject(exported)["path"] as? String)
+        XCTAssertFalse(path.contains("Opaque"))
+        let file = try XCTUnwrap(store.fileRecord(idOrPath: path))
+        XCTAssertEqual(try String(contentsOf: store.fileURL(for: file), encoding: .utf8),
+                       IOSCredentialRedactor.redactCredentials(content))
+        XCTAssertEqual(try store.artifactContent(id: artifact.id), content)
+    }
+
+    func testMiniAppExportRequiresWorkspaceWriteAndReturnsOnlyReceipt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = IOSWorkspaceStore(baseDirectory: root)
+        let defaults = isolatedDefaults()
+        let runtime = ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: IOSSharedSettingsStore(userDefaults: defaults), localToolExecutor: makeExecutor(workspaceStore: store),
+            searchTransport: IOSURLSessionSearchHTTPTransport(), mcpManager: IOSMcpManager(serverProvider: { [] }), workspaceStore: store)
+        var pending = ChatPendingToolApproval(toolCall: runtime.toolCall(name: "data_manage", input: "{}"),
+            providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: ["data_manage"]), runId: "miniapp",
+            startedAt: 1, inputDigest: "", conversationId: nil, baseMessages: [])
+        let capability = try XCTUnwrap(IOSCapabilityRegistry.capability(forToolName: "workspace_file_write"))
+        pending.executionPolicy = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [capability.id: IOSAgentPermissionPolicy.disabled.rawValue],
+            globalAutoApproveEnabled: true, highRiskAutoApproveEnabled: true, execJavaScriptEnabled: false, webSearchEnabled: false)
+        let source = "<html><body>账本</body></html>"
+        let denied = try await runtime.exportMiniApp(source, pending)
+        XCTAssertEqual(denied["status"] as? String, "denied")
+        XCTAssertTrue(store.files.isEmpty)
+        pending.executionPolicy = nil
+        let exported = try await runtime.exportMiniApp(source, pending)
+        let path = try XCTUnwrap(exported["path"] as? String)
+        XCTAssertTrue(path.hasPrefix("/workspace/") && path.hasSuffix(".html"))
+        XCTAssertNil(exported["source"])
+        let file = try XCTUnwrap(store.fileRecord(idOrPath: path))
+        XCTAssertEqual(try String(contentsOf: store.fileURL(for: file), encoding: .utf8), source)
+    }
+
+    func testManagedArtifactRenameExportAndDeleteKeepWorkspaceCopy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = IOSWorkspaceStore(baseDirectory: root)
+        let artifact = try store.saveArtifact(title: "draft", content: "retained", type: .note, sourceKind: "test")
+        let defaults = isolatedDefaults()
+        let runtime = ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults),
+            sharedSettings: IOSSharedSettingsStore(userDefaults: defaults), localToolExecutor: makeExecutor(workspaceStore: store),
+            searchTransport: IOSURLSessionSearchHTTPTransport(), mcpManager: IOSMcpManager(serverProvider: { [] }), workspaceStore: store)
+        let pending = ChatPendingToolApproval(toolCall: runtime.toolCall(name: "data_manage", input: "{}"),
+            providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: ["data_manage"]), runId: "artifact",
+            startedAt: 1, inputDigest: "", conversationId: nil, baseMessages: [])
+        let args = ["id": artifact.id]
+        _ = try await runtime.manageArtifact("rename", ["id": artifact.id, "values": ["name": "report"]], pending)
+        XCTAssertEqual(IOSWorkspaceStore(baseDirectory: root).artifacts.first?.title, "report")
+        let blocked = try await runtime.manageArtifact("export", ["id": artifact.id, "values": ["path": "../outside"]], pending)
+        XCTAssertEqual(blocked["status"] as? String, "unsupported")
+        XCTAssertTrue(store.files.isEmpty)
+        let exported = try await runtime.manageArtifact("export", args, pending)
+        let path = try XCTUnwrap(exported["path"] as? String)
+        XCTAssertTrue(path.hasPrefix("/workspace/"))
+        let copy = try XCTUnwrap(store.fileRecord(idOrPath: path))
+        _ = try await runtime.manageArtifact("delete", args, pending)
+        let reloaded = IOSWorkspaceStore(baseDirectory: root)
+        XCTAssertTrue(reloaded.artifacts.isEmpty)
+        XCTAssertEqual(try String(contentsOf: reloaded.fileURL(for: copy), encoding: .utf8), "retained")
+    }
+
     func testWorkspaceArtifactReadAndDeleteUseApproval() async throws {
         let workspaceStore = makeWorkspaceStore()
         let artifact = try workspaceStore.saveArtifact(

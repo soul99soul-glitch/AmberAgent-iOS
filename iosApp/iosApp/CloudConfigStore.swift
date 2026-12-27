@@ -48,6 +48,22 @@ extension MacGatewayStore {
 
     // MARK: - Refresh
 
+    func configurationForTool() throws -> IOSCloudConfigSnapshot {
+        if let issue = cloudConfigError { throw MacGatewayError.server(issue) }
+        guard let cloudConfig, cloudConfig.gatewayId == connection?.gatewayId, !cloudConfigLoading else {
+            throw MacGatewayError.server("云端配置不可用，请重新读取")
+        }
+        return cloudConfig
+    }
+
+    func refreshForTool() async throws -> IOSCloudConfigSnapshot {
+        let source = client
+        await refreshCloudConfig()
+        try Task.checkCancellation()
+        guard source === client else { throw MacGatewayError.server("云端已切换，请重新确认") }
+        return try configurationForTool()
+    }
+
     /// Fetches the cloud's non-secret config view; a 404 is not an empty configuration.
     func refreshCloudConfig() async {
         #if DEBUG
@@ -68,6 +84,9 @@ extension MacGatewayStore {
             cloudConfig = snapshot
             cloudConfigReadIssue = nil
         } catch is CancellationError {
+            if self.client === client, cloudConfigReadIssue == nil {
+                cloudConfigReadIssue = .failed(localized("云端配置读取已取消"))
+            }
         } catch {
             guard self.client === client else { return }
             if forgetIfRevoked(error, for: client) { return }

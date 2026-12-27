@@ -188,7 +188,7 @@ struct AmberDuetWorkspaceDrawerSheet: View {
     // MARK: - Compact Specialist Bots Section (Single-line rows, zero preview/instructions clutter)
 
     private var specialistBotsSection: some View {
-        let bots = specialistBotStore.bots
+        let bots = specialistBotStore.list()
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(IOSAppLocalization.string("专职 Bot", defaultValue: "专职 Bot"))
@@ -282,9 +282,8 @@ struct AmberDuetWorkspaceDrawerSheet: View {
         } label: {
             HStack(spacing: 10) {
                 ZStack(alignment: .bottomTrailing) {
-                    Text(bot.avatarEmoji)
-                        .font(.system(size: 16))
-                        .frame(width: 32, height: 32)
+                    SpecialistBotAvatarView(url: SpecialistBotStore.shared.avatarURL(bot.avatarFileName),
+                                            emoji: bot.avatarEmoji, diameter: 32)
                         .background(AmberTheme.background, in: Circle())
                         .overlay {
                             Circle()

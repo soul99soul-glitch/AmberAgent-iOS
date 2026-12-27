@@ -252,7 +252,7 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertFalse(audioEngine.started)
     }
 
-    private func startLiveCall() async throws -> (
+    private func startLiveCall(store: IOSConversationStore? = nil) async throws -> (
         VoiceCallSession, ChatViewModel, MockGeminiLiveSocket, MockGeminiLiveAudioEngine, MockGeminiDelegationExecutor
     ) {
         let settings = makeIsolatedSettingsStore()
@@ -261,6 +261,10 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         preferences.callEngineMode = .geminiLive
         settings.voiceSettings = preferences
         let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        if let store {
+            vm.conversationStore = store
+            vm.reloadFromStore()
+        }
         let socket = MockGeminiLiveSocket()
         socket.acknowledgeSetupImmediately = true
         let audio = MockGeminiLiveAudioEngine()
@@ -275,6 +279,35 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         await session.startCall(viewModel: vm, sharedSettings: settings)
         XCTAssertEqual(session.phase, .listening)
         return (session, vm, socket, audio, executor)
+    }
+
+    func testToolHangupWaitsForQuietQueuedGeminiAudio() async throws {
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        let (session, vm, socket, audio, _) = try await startLiveCall(store: store)
+        defer { session.endCall() }
+        let id = try XCTUnwrap(vm.currentConversationId?.toHexDashString())
+        let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+        socket.emitJSON(["serverContent": ["outputTranscription": ["text": "晚安。", "finished": true]]])
+        _ = session.endFromTool(conversationID: id, expectedEpoch: epoch, immediate: false)
+        try await Task.sleep(for: .milliseconds(1_150))
+        XCTAssertTrue(session.isActive, "Caption completion is not turn completion")
+        socket.emitJSON(["serverContent": ["modelTurn": ["parts": [
+            ["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": "AQI="]]
+        ]]]])
+        XCTAssertEqual(audio.enqueuedPCM.count, 1)
+        audio.onOutputLevelChanged?(0.002)
+        audio.onPlaybackProgress?(0, 120_000)
+        socket.emitJSON(["serverContent": ["turnComplete": true]])
+        try await Task.sleep(for: .milliseconds(4_100))
+        XCTAssertTrue(session.isActive)
+        audio.onPlaybackProgress?(120_000, 0)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(session.isActive)
+        for _ in 0..<30 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
     }
 
     func testInvalidCompanionDurationIsAnErrorInGeminiToolResponse() async throws {
@@ -755,6 +788,7 @@ final class MockGeminiLiveSocket: GeminiLiveWebSocketTransporting {
 
 @MainActor
 final class MockGeminiLiveAudioEngine: GeminiLiveAudioEngine {
+    var onPlaybackProgress: ((Int, Int) -> Void)?
     var onRecoveryFailed: (() -> Void)?
     var onMicPCM16kChunk: ((Data, Float) -> Void)?
     var onOutputLevelChanged: ((Float) -> Void)?

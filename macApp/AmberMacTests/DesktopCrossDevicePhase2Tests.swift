@@ -229,13 +229,15 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             messages: [CrossDeviceHandoffMessage(role: "assistant", text: "合同风险清单如下")],
             pendingTask: nil
         )
-        let req = DesktopPhase2HandoffCreateRequest(
+        var req = DesktopPhase2HandoffCreateRequest(
             from: base,
             kind: .returnResult,
             targetConversationId: "ios-orig-conv-9"
         )
+        req.phase = "cancelled"
         let encoded = try JSONEncoder().encode(req)
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(obj["phase"] as? String, "cancelled")
         XCTAssertEqual(obj["kind"] as? String, "return_result")
         XCTAssertEqual(obj["targetDeviceId"] as? String, "ios-1")
         XCTAssertEqual(obj["targetConversationId"] as? String, "ios-orig-conv-9")
@@ -492,7 +494,7 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let decisionTask = Task { await tasks.awaitDecision(runID: runId, toolID: "tc-l3") }
 
         let canonicalId = DesktopCloudMacBridge.canonicalApprovalId(runID: runId, toolCallId: "tc-l3")
-        await bridge.uploadApproval(DesktopMacApprovalReportRequest(
+        let report = DesktopMacApprovalReportRequest(
             id: canonicalId,
             kind: "tool_approval",
             conversationId: convId.uuidString.lowercased(),
@@ -503,7 +505,14 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             riskLevel: "L3",
             highRisk: true,
             requiresLocalApproval: true
-        ))
+        )
+        let expired = DesktopCloudClient.responseError(status: 404, data: Data(#"{"error":"task_not_found"}"#.utf8))
+        XCTAssertEqual(expired, .taskNotFound)
+        await transport.expireTaskOnce()
+        let missed = await bridge.uploadApproval(report)
+        XCTAssertFalse(missed)
+        XCTAssertTrue(availability.macApprovalsSupported)
+        await bridge.uploadApproval(report)
         let reported = await transport.reportedApprovals
         XCTAssertEqual(reported.count, 1)
         XCTAssertEqual(reported.first?.id, canonicalId)
@@ -576,6 +585,8 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
 
         // 5) 404 silent degradation flips availability flags without throwing
         await transport.setReturn404(true)
+        await bridge.uploadApproval(report)
+        XCTAssertFalse(availability.macApprovalsSupported)
         let snap404 = await bridge.pushTasksSnapshotNow()
         XCTAssertFalse(snap404)
         XCTAssertFalse(availability.tasksSnapshotSupported)
@@ -687,6 +698,36 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let frame = await DesktopLanAccelClient.fetchScreenFrame(ticket: unreachableTicket, timeoutSeconds: 1.5)
         XCTAssertNil(frame)
         XCTAssertLessThan(Date().timeIntervalSince(t0), 2.5)
+    }
+
+    func testRemoteBlockCancellationProgressAndDeduplication() async throws {
+        let suite = "block.cancel.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let consent = DesktopDeviceToolConsentStore(defaults: defaults)
+        consent.macRunTask = true
+        let executor = DesktopDeviceToolExecutor(consentStore: consent)
+        executor.runBlock = { _, _, _ in throw CancellationError() }
+        let loop = DesktopCloudDeviceToolLoop(executor: executor)
+        let mailbox = MockDeviceToolLoopTransport()
+        let reports = MockMacReportingTransport()
+        let bridge = DesktopCloudMacBridge(transportProvider: { reports }, deviceIdProvider: { "mac" })
+        loop.reportingBridge = bridge
+        loop.attach(transport: mailbox)
+        loop.setSSEConnected(true)
+        defer { loop.detach() }
+        let call = DesktopDeviceCallItem(callId: "block-test", tool: "block_run",
+            args: ["name": .string("recipe__check"), "inputs": .object([:])],
+            deadlineAt: Int64(Date().timeIntervalSince1970 * 1000) + 30_000, requesterDeviceId: "phone")
+        loop.enqueueFromSSE(call)
+        loop.enqueueFromSSE(call)
+        try await Task.sleep(for: .milliseconds(150))
+        let snapshots = await reports.snapshots
+        XCTAssertEqual(snapshots.map(\.1.phase), ["running", "cancelled"])
+        XCTAssertEqual(snapshots.last?.0, .call(call.callId))
+        XCTAssertNotNil(snapshots.last?.1.finishedAtMs)
+        let ids = await mailbox.submittedCallIds
+        XCTAssertEqual(ids, [call.callId])
     }
 
     func testSSEConnectedPausesLongPollAndDispatchesQueuedDeviceCall() async throws {
@@ -1110,7 +1151,186 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(capturedVideo?.videoRef, "rly_remote_video")
     }
 
+    func testCallResponseDecodesSharedSnapshotAndLegacyResponse() throws {
+        let wire = """
+        {"callId":"c1","status":"pending","phase":"waiting_approval","revision":7,"approvalId":"a1",
+         "statusLine":"正在等你确认","serverTimeMs":1000,"conversationId":"home",
+         "steps":[{"stepId":"s1","title":"检查文件","status":"waiting_approval"}]}
+        """
+        let response = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: Data(wire.utf8))
+        let snapshot = try XCTUnwrap(response.progress)
+        XCTAssertEqual(snapshot.taskId, "c1")
+        XCTAssertEqual(snapshot.conversationId, "home")
+        XCTAssertEqual(snapshot.phase, .waitingApproval)
+        XCTAssertEqual(snapshot.statusLine, "正在等你确认")
+        XCTAssertEqual(snapshot.serverTimeMs, 1000)
+        XCTAssertEqual(snapshot.steps?.first?.status, "waiting_approval")
+        let legacy = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: Data(#"{"callId":"old","status":"pending"}"#.utf8))
+        XCTAssertNil(legacy.progress)
+    }
+
+    func testCompletedTaskFinishesRunningStepOnly() async throws {
+        let transport = MockMacReportingTransport()
+        let bridge = DesktopCloudMacBridge(transportProvider: { transport }, deviceIdProvider: { "mac" })
+        let route = DesktopTaskRoute.call("steps")
+        bridge.start(route, origin: "home")
+        let run = DesktopAgentTask(id: UUID(), conversationID: UUID(), title: "整理", status: .running,
+            createdAt: Date(), updatedAt: Date(), route: route, recipeSteps: [
+                .init(stepId: "1", title: "检查", status: "failed"),
+                .init(stepId: "2", title: "整理", status: "running"),
+                .init(stepId: "3", title: "归档", status: "pending")
+            ])
+        bridge.reportExecution(run)
+        bridge.finish(route, phase: "completed")
+        for _ in 0..<100 {
+            if await transport.snapshots.last?.1.phase == "completed" { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let final = await transport.snapshots.last?.1
+        XCTAssertEqual(final?.phase, "completed")
+        XCTAssertEqual(final?.steps.map(\.status), ["failed", "done", "skipped"])
+    }
+
+    func testPolledCloudClosureDeniesAndStopsPollingWithoutAcceptingStatusEcho() async throws {
+        let suite = "approval.closed.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        let transport = MockMacReportingTransport()
+        let bridge = DesktopCloudMacBridge(tasks: tasks, transportProvider: { transport }, deviceIdProvider: { "mac" })
+        tasks.reportingBridge = bridge
+        for status in ["expired", "cancelled"] {
+            let route = DesktopTaskRoute.call(status)
+            bridge.start(route, origin: "home")
+            let run = try await tasks.begin(conversationID: UUID(), title: "检查", route: route, cancel: {})
+            let id = DesktopCloudMacBridge.canonicalApprovalId(runID: run, toolCallId: "tc")
+            try await tasks.requestApproval(runID: run, approval: .init(id: "tc", name: "terminal_exec", arguments: "{}", reason: "确认"))
+            var decision = DesktopSSEApprovalResolvedPayload(runId: run.uuidString, ownerDeviceId: "mac",
+                id: id, status: "approved", toolCallId: "tc", statusOnly: true, origin: "status_only")
+            await transport.setDecision(decision)
+            await bridge.reconcile()
+            XCTAssertNil(tasks.decision(runID: run, toolID: "tc"))
+            decision.status = status
+            let appliedBySSE = await bridge.applyCloudApprovalResolution(decision)
+            XCTAssertFalse(appliedBySSE)
+            await transport.setDecision(decision)
+            await bridge.reconcile()
+            let saved = try await tasks.journal.value(run)
+            XCTAssertNil(saved.approval)
+            XCTAssertEqual(tasks.decision(runID: run, toolID: "tc"), false)
+            let count = await transport.fetchCount
+            await bridge.reconcile()
+            let after = await transport.fetchCount
+            XCTAssertEqual(after, count)
+            await tasks.finish(run, status: .cancelled)
+        }
+    }
+
     // MARK: - H-03 Mac Self-Echo & Legacy Missing-Source L3 Guard
+
+    func testMacApprovalRetryPollingAndLocalEchoAreBoundToExactRun() async throws {
+        let suite = "approval.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tasks = DesktopAgentTasks(directory: root, defaults: defaults)
+        let transport = MockMacReportingTransport()
+        let bridge = DesktopCloudMacBridge(tasks: tasks, transportProvider: { transport }, deviceIdProvider: { "mac-self" })
+        tasks.reportingBridge = bridge
+        let store = DesktopCloudSelfStore(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: MemoryCloudTokens())
+        store.macCloudBridge = bridge
+        let owner = UUID()
+        let first = DesktopTaskRoute.call("call-test")
+        let second = DesktopTaskRoute.roundtrip("rt-test")
+        bridge.start(first, origin: "source-1", workItemId: "work:mac-x")
+        bridge.start(second, origin: "source-2")
+        let a = try await tasks.begin(conversationID: owner, title: "检查目录", route: first, cancel: {})
+        let b = try await tasks.begin(conversationID: owner, title: "回复 iPhone", route: second, cancel: {})
+        let approval = DesktopToolApproval(id: "same", name: "terminal_exec", arguments: "{}", reason: "核对")
+        let id = DesktopCloudMacBridge.canonicalApprovalId(runID: a, toolCallId: approval.id)
+        let other = DesktopCloudMacBridge.canonicalApprovalId(runID: b, toolCallId: approval.id)
+        await transport.failOnce()
+        try await tasks.requestApproval(runID: a, approval: approval)
+        try await tasks.requestApproval(runID: b, approval: approval)
+        try await Task.sleep(for: .milliseconds(50))
+        let item = DesktopPendingApprovalItem(id: other, kind: "tool_approval", toolCallId: approval.id,
+            toolName: approval.name, detail: "核对", highRisk: true, riskLevel: "L3", requiresLocalApproval: true,
+            sourceDeviceId: "mac-self", createdAtMs: 123)
+        let frame = DesktopCloudSSEFrame(id: "1", event: "approval.created",
+            data: String(decoding: try JSONEncoder().encode(item), as: UTF8.self))
+        await store.handleSSEFrame(frame)
+        XCTAssertTrue(store.pendingCrossDeviceApprovals.isEmpty)
+        let waiter = Task { await tasks.awaitDecision(runID: b, toolID: approval.id) }
+        defer { waiter.cancel() }
+        let applied = await store.resolveCrossDeviceApproval(item: item, decision: "approve")
+        XCTAssertTrue(applied)
+        let saved = try await tasks.journal.value(b)
+        XCTAssertEqual(saved.status, .running)
+        let awakened = await waiter.value
+        XCTAssertTrue(awakened)
+        XCTAssertNil(tasks.decision(runID: a, toolID: approval.id))
+        let resolved = DesktopSSEApprovalResolvedPayload(id: id, status: "approved", actorDeviceId: "phone", toolCallId: approval.id)
+        await transport.setDecision(resolved)
+        await bridge.reconcile()
+        await bridge.reconcile()
+        XCTAssertEqual(tasks.decision(runID: a, toolID: approval.id), true)
+        let duplicate = await bridge.applyCloudApprovalResolution(resolved)
+        XCTAssertFalse(duplicate)
+        bridge.finish(first, phase: "completed")
+        bridge.finish(second, phase: "cancelled")
+        try await Task.sleep(for: .milliseconds(60))
+        let reports = await transport.reportedApprovals
+        let request = try XCTUnwrap(reports.first { $0.id == id })
+        XCTAssertEqual(request.workItemId, "work:mac-x")
+        XCTAssertEqual(request.runId, a.uuidString.lowercased())
+        XCTAssertEqual(request.callId, "call-test")
+        XCTAssertEqual(request.originConversationId, "source-1")
+        XCTAssertEqual(reports.first { $0.id == other }?.roundtripId, "rt-test")
+        let synced = await transport.resolvedApprovals
+        XCTAssertEqual(synced.map(\.id), [other])
+        let frames = await transport.snapshots.filter { $0.0 == first }.map(\.1)
+        XCTAssertEqual(frames.map(\.phase), ["running", "waiting_approval", "running", "completed"])
+        XCTAssertEqual(frames.map(\.revision), [1, 2, 3, 4])
+        XCTAssertNotNil(frames.last?.finishedAtMs)
+        let resumed = try XCTUnwrap(frames.first { $0.revision == 3 })
+        let raw = try JSONEncoder().encode(resumed)
+        XCTAssertTrue(String(decoding: raw, as: UTF8.self).contains(#""approvalId":null"#))
+        XCTAssertEqual(first.path, "/v2/devices/calls/call%2Dtest/progress")
+        XCTAssertEqual(second.path, "/v2/handoffs/rt%2Dtest/progress")
+    }
+
+    func testFailedApprovalWriteKeepsCursorAndLocalPrompt() async throws {
+        let suite = "approval-write.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("journal")
+        let tasks = DesktopAgentTasks(directory: directory, defaults: defaults)
+        let store = DesktopCloudSelfStore(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: MemoryCloudTokens())
+        store.macCloudBridge = DesktopCloudMacBridge(tasks: tasks, deviceIdProvider: { "mac" })
+        let run = try await tasks.begin(conversationID: UUID(), title: "处理文件", cancel: {})
+        try await tasks.requestApproval(runID: run, approval: .init(id: "t", name: "terminal_exec", arguments: "{}", reason: ""))
+        let id = DesktopCloudMacBridge.canonicalApprovalId(runID: run, toolCallId: "t")
+        let frame = DesktopCloudSSEFrame(id: "8", event: "approval.resolved",
+            data: #"{"id":"\#(id)","status":"approved","actorDeviceId":"phone","toolCallId":"t"}"#)
+        let held = root.appendingPathComponent("held")
+        try FileManager.default.moveItem(at: directory, to: held)
+        try Data().write(to: directory)
+        let consumed = await store.handleSSEFrame(frame)
+        XCTAssertFalse(consumed)
+        XCTAssertEqual(tasks.records.first?.approval?.id, "t")
+        XCTAssertNotNil(tasks.errorMessage)
+        XCTAssertNil(tasks.decision(runID: run, toolID: "t"))
+        try FileManager.default.removeItem(at: directory)
+        try FileManager.default.moveItem(at: held, to: directory)
+        let retry = await store.handleSSEFrame(frame)
+        XCTAssertTrue(retry)
+        XCTAssertEqual(tasks.decision(runID: run, toolID: "t"), true)
+    }
 
     func testH03MacSelfEchoStatusOnlyAndLegacyL3EventsNeverResumeWaitingL3() async throws {
         let suite = "test.h03.mac.\(UUID().uuidString)"
@@ -1684,16 +1904,35 @@ private final class NoopScheduleActivity: DesktopScheduleActivity {
 }
 
 private actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
+    var snapshots: [(DesktopTaskRoute, DesktopTaskProgress)] = []
+    var decision: DesktopSSEApprovalResolvedPayload?
+    var failNextReport = false
+
+    func failOnce() { failNextReport = true }
+    func setDecision(_ payload: DesktopSSEApprovalResolvedPayload) { decision = payload }
+    func reportProgress(_ progress: DesktopTaskProgress, route: DesktopTaskRoute) async throws {
+        snapshots.append((route, progress))
+    }
+    var fetchCount = 0
+    func fetchDecision(id: String) async throws -> DesktopSSEApprovalResolvedPayload {
+        fetchCount += 1
+        guard let decision, decision.id == id else { throw DesktopCloudError.notFound }
+        return decision
+    }
     var reportedApprovals: [DesktopMacApprovalReportRequest] = []
     var resolvedApprovals: [(id: String, request: DesktopApprovalResolveRequest)] = []
     var lastTasksSnapshot: DesktopMacTasksSnapshotRequest?
     var lastExternalSessions: DesktopMacExternalSessionsRequest?
     var return404 = false
+    var taskExpired = false
+    func expireTaskOnce() { taskExpired = true }
 
     func setReturn404(_ value: Bool) { return404 = value }
 
     func reportDeviceApproval(_ request: DesktopMacApprovalReportRequest) async throws -> DesktopMacApprovalReportResponse {
         if return404 { throw DesktopCloudError.notFound }
+        if taskExpired { taskExpired = false; throw DesktopCloudError.taskNotFound }
+        if failNextReport { failNextReport = false; throw DesktopCloudError.unreachable }
         reportedApprovals.append(request)
         return DesktopMacApprovalReportResponse(id: request.id, status: "pending", createdAtMs: 1000)
     }
@@ -1829,6 +2068,7 @@ private actor MockDeviceToolLoopTransport: DesktopCloudDeviceToolTransport {
         let saved = try await storage.load(local.id)
         XCTAssertEqual(saved?.messages.map(\.text), ["early\n[图片]", "later"])
         let item = try XCTUnwrap(saved?.messages.first)
+        XCTAssertNil(workspace.bubbleArrivals[.local(local.id, item.id)])
         XCTAssertEqual(item.chatContextMessage.text, "[来自 手机] early\n[图片]")
         XCTAssertNil(DesktopChatSyncMessage.upload(item, botID: nil, name: "Mac"))
         cloud.setChatSync(false)
@@ -2088,6 +2328,37 @@ final class DesktopCloudStorylineTests: XCTestCase {
         XCTAssertTrue((1...60).contains(clip.seconds))
     }
 
+    func testSSEVoiceGapMarksOnlyLiveVoiceDuringInitialRefresh() async throws {
+        let session = DesktopCloudDialogueSession(client: client, connection: connection)
+        let suite = "amber.voice.gap.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { session.invalidate(); defaults.removePersistentDomain(forName: suite); ApprovalStubURLProtocol.setHandler(nil) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(),
+                                       voiceSecrets: DesktopMemoryVoiceSecretStore())
+        settings.automaticSpeech = true
+        session.voiceSettings = settings
+        let page = Data(#"""
+        {"items":[
+          {"id":"old","kind":"assistant_reply","text":"","seq":1,"voiceMessage":{"version":"voice-msg-v1","transcript":"旧","estimatedDurationSeconds":1,"maxDurationSeconds":60,"audioAttachmentId":"old"}},
+          {"id":"live","kind":"assistant_reply","text":"","seq":2,"voiceMessage":{"version":"voice-msg-v1","transcript":"新","estimatedDurationSeconds":1,"maxDurationSeconds":60,"audioAttachmentId":"live"}}
+        ],"nextCursor":2}
+        """#.utf8)
+        ApprovalStubURLProtocol.setHandler { request in
+            request.url?.path.contains("/relay/") == true ? (404, Data()) : (200, page)
+        }
+        session.select(DesktopCloudDialogueProjection.primaryConversationID)
+        let event = try JSONDecoder().decode(DesktopCloudDialoguePage.self, from: page).items[1]
+        session.applySSEDialogueEvent(event)
+        XCTAssertEqual(session.liveVoiceIDs, ["live"])
+        settings.automaticSpeech = false
+        let deadline = Date().addingTimeInterval(3)
+        while session.liveVoiceIDs.contains("live") && Date() < deadline { await Task.yield() }
+        XCTAssertEqual(session.projection.cursor, 2)
+        XCTAssertTrue(session.liveVoiceIDs.isEmpty)
+        XCTAssertNil(session.voiceClips["old"])
+        XCTAssertFalse(session.failedVoice.contains("old"))
+    }
+
     func testSSEGapPullsMissingHeartbeatBeforeAdvancingCursorAndDeduplicates() async throws {
         let session = DesktopCloudDialogueSession(client: client, connection: connection)
         defer { session.invalidate(); ApprovalStubURLProtocol.setHandler(nil) }
@@ -2117,6 +2388,12 @@ final class DesktopCloudStorylineTests: XCTestCase {
         XCTAssertEqual(session.projection.cursor, 3)
         XCTAssertEqual(proactiveArrivals, 1)
         XCTAssertEqual(session.projection.messages.map(\.id), ["first", "heartbeat", "reply"])
+        let historical = try XCTUnwrap(session.projection.messages[1].origin)
+        let live = try XCTUnwrap(session.projection.messages[2].origin)
+        XCTAssertNil(session.bubbleArrivals[.cloud(historical)])
+        XCTAssertTrue(try XCTUnwrap(session.bubbleArrivals[.cloud(live)]).claim(.row))
+        session.applySSEDialogueEvent(reply)
+        XCTAssertFalse(try XCTUnwrap(session.bubbleArrivals[.cloud(live)]).claim(.row))
         XCTAssertEqual(requests.withLock { $0 }, ["1", "2"])
     }
 
@@ -2192,6 +2469,26 @@ final class DesktopCloudStorylineTests: XCTestCase {
         XCTAssertEqual(ordinary.displayName("赵匡胤"), "赵匡胤·云端")
     }
 
+    func testStorylinePrivacyAndParameters() throws {
+        func make(_ text: String, mode: String = "explicit", time: Int64? = nil) throws -> DesktopCloudStorylineRequest {
+            try DesktopCloudStorylineRequest(subject: text, facet: "发布时间", knownFact: "",
+                deviceID: "mac", conversationID: UUID(), anchor: DesktopMessage(role: .user, text: text),
+                mode: mode, nextMilestoneAtMs: time)
+        }
+        XCTAssertThrowsError(try make("R1"))
+        let valid = try DesktopCloudStorylineRequest(subject: "R1", facet: "发布时间", knownFact: "",
+            deviceID: "mac", conversationID: UUID(), anchor: DesktopMessage(role: .user, text: "帮我关注 R1 的发布时间"))
+        XCTAssertEqual(valid.mode, "explicit")
+        XCTAssertThrowsError(try make("123456789012"))
+        XCTAssertThrowsError(try make("R1", mode: "invalid"))
+        XCTAssertThrowsError(try make("R1", time: 0))
+        XCTAssertThrowsError(try make("sk-abcdefghijklmnop"))
+        XCTAssertFalse(DesktopSubagentToolPolicy.toolNames(for: nil).contains(DesktopStorylineTool.name))
+        let running = DesktopToolCall(id: "watch", name: DesktopStorylineTool.name,
+                                      input: #"{"action":"watch"}"#, status: .running)
+        XCTAssertEqual(DesktopHumanStatusPhrase.livePhrase(for: running, hidesDetails: true), "在交给云端持续盯着")
+    }
+
     func testStorylineTransportWallLocalQuoteAndTransientFacts() async throws {
         let suite = "amber.story.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
@@ -2203,11 +2500,19 @@ final class DesktopCloudStorylineTests: XCTestCase {
         let store = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
                                           defaults: defaults, tokens: tokens)
         store.client = client
-        let user = DesktopMessage(role: .user, text: "用户原话留本机")
+        let user = DesktopMessage(role: .user, text: "这条用户原话只能留在我的本机")
         let owner = DesktopConversation(messages: [user])
         let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
                                           provider: DesktopKMPProvider())
+        func context(_ roundtrip: String? = nil) -> DesktopRunContext {
+            workspace.toolRunContext(conversationID: owner.id, toolsEnabled: true, subagentsEnabled: false,
+                                     roundtripId: roundtrip, storylineAnchor: user)
+        }
+        XCTAssertNil(context().storylineTool)
         workspace.cloudSelf = store
+        XCTAssertNil(context("incoming").storylineTool)
+        let tool = try XCTUnwrap(context().storylineTool)
+        XCTAssertFalse(DesktopStorylineTool.declaration.needsApproval)
         let request = try DesktopCloudStorylineRequest(subject: "公开主题", facet: "进度", knownFact: "尚未发布",
             deviceID: connection.deviceId, conversationID: owner.id, anchor: user)
         let encoded = try JSONEncoder().encode(request)
@@ -2221,6 +2526,7 @@ final class DesktopCloudStorylineTests: XCTestCase {
             deviceID: connection.deviceId, conversationID: owner.id, anchor: user))
         let line = #"{"id":"line","subjectKey":"公开主题","facet":"进度","state":"在路上","canManage":true}"#
         let note = #"{"signalId":"note","topicKey":"t","title":"消息","summary":"便签","recordedAtEpochMs":1}"#
+        let posted = OSAllocatedUnfairLock(initialState: Data())
         let paths = OSAllocatedUnfairLock(initialState: [String]())
         ApprovalStubURLProtocol.setHandler { request in
             let path = "\(request.httpMethod!) \(request.url!.path)"
@@ -2229,22 +2535,55 @@ final class DesktopCloudStorylineTests: XCTestCase {
             switch path {
             case "GET /v2/proactive/summary":
                 body = #"{"activeStorylinesCount":1,"storylines":[\#(line)],"silentNotes":[\#(note),{"signalId":"private","topicKey":"t","title":"私密","summary":"隐私","recordedAtEpochMs":2,"isPrivate":true}]}"#
-            case "POST /v2/proactive/storylines": body = #"{"storyline":\#(line)}"#
+            case "POST /v2/proactive/storylines":
+                var data = request.httpBody ?? Data()
+                if let stream = request.httpBodyStream, data.isEmpty {
+                    stream.open()
+                    defer { stream.close() }
+                    var bytes = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&bytes, maxLength: bytes.count)
+                        guard count > 0 else { break }
+                        data.append(bytes, count: count)
+                    }
+                }
+                posted.withLock { [data] in $0 = data }
+                body = #"{"storyline":\#(line)}"#
             case "GET /v2/proactive/storylines":
                 body = #"{"storylines":[\#(line)],"silentNotes":[\#(note)],"deliveredFacts":[{"storylineId":"line","subjectKey":"公开主题","facet":"进度","eventId":"e","summary":"新进展已送达","sourceLabel":"发布方","fetchedAtMs":1}]}"#
+            case "PATCH /v2/proactive/storylines/line": body = #"{"ok":true,"item":{"id":"line","revision":7,"status":"active"}}"#
             case "POST /v2/proactive/storylines/line/mute": body = #"{"id":"line","muted":true}"#
             case "DELETE /v2/proactive/storylines/line": body = #"{"id":"line","deleted":true}"#
             default: return (404, Data())
             }
             return (200, Data(body.utf8))
         }
-        try await store.createStoryline(request, source: connection)
+        _ = try await tool.execute(#"{"action":"watch","subject":"公开主题","angle":"进度","known_fact":"尚未发布","mode":"probe","next_milestone_ms":1900000000000,"localDeviceId":"forged"}"#)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: posted.withLock { $0 }) as? [String: Any])
+        XCTAssertEqual(body["mode"] as? String, "probe")
+        XCTAssertEqual(body["nextMilestoneAtMs"] as? Int64, 1_900_000_000_000)
+        XCTAssertEqual(body["localDeviceId"] as? String, connection.deviceId)
+        XCTAssertEqual(body["localConversationId"] as? String, owner.id.uuidString.lowercased())
+        XCTAssertEqual(body["localAnchorMessageId"] as? String, user.id.uuidString.lowercased())
+        XCTAssertEqual(body["knownFacts"] as? [String], ["尚未发布"])
+        XCTAssertFalse(String(decoding: posted.withLock { $0 }, as: UTF8.self).contains(user.text))
+        let listing = try await tool.execute(#"{"action":"list"}"#)
+        let result = try DesktopJSON.decode([String: [[String: String]]].self, from: listing)
+        XCTAssertEqual(result["storylines"]?.first?["storyline_id"], "line")
+        XCTAssertFalse(listing.contains("silentNotes"))
         XCTAssertEqual(store.proactiveSummary?.activeStorylinesCount, 1)
         XCTAssertEqual(store.proactiveSummary?.silentNotes.count, 2)
         XCTAssertEqual(store.proactiveCards.map(\.signalId), ["note"])
         XCTAssertEqual(workspace.notesWallUnreadCount, 1)
         let saved = try XCTUnwrap(store.storylines.first)
         XCTAssertEqual(saved.currentState, "在路上")
+        let rejected = try await workspace.manageExtendedData(domain: "storyline", action: "resume",
+            arguments: ["id": "line", "values": ["searchQuery": "公开主题"]])
+        XCTAssertEqual(rejected["ok"] as? Bool, false)
+        let update = try await workspace.manageExtendedData(domain: "storyline", action: "update",
+            arguments: ["id": "line", "values": ["searchQuery": "公开主题 新进度"]])
+        XCTAssertEqual(update["revision"] as? Int64, 7)
+        XCTAssertTrue(paths.withLock { $0.contains("PATCH /v2/proactive/storylines/line") })
         let shelf = DesktopStorylineShelf(store: store).frame(width: 420).padding()
         let image = try XCTUnwrap(ImageRenderer(content: shelf).nsImage)
         XCTAssertGreaterThan(image.size.height, 0)
@@ -2267,12 +2606,21 @@ final class DesktopCloudStorylineTests: XCTestCase {
         XCTAssertTrue(messages.contains { $0.role == .user && $0.text.contains("新进展已送达") })
         XCTAssertFalse(messages.contains { $0.role == .system && $0.text.contains("新进展已送达") })
         XCTAssertEqual(owner.messages.first?.text, user.text)
-        try await store.stopStoryline(saved, delete: false)
+        _ = try await tool.execute(#"{"action":"mute","storyline_id":"line"}"#)
         XCTAssertTrue(store.storylines.isEmpty)
         XCTAssertTrue(store.storylinePage?.deliveredFacts.isEmpty == true)
         await store.refreshProactiveSummary()
-        try await store.stopStoryline(saved, delete: true)
+        _ = try await tool.execute(#"{"action":"stop","storyline_id":"line"}"#)
+        XCTAssertTrue(store.storylines.isEmpty)
         XCTAssertTrue(paths.withLock { $0.contains("POST /v2/proactive/storylines/line/mute") })
         XCTAssertEqual(paths.withLock { $0.last }, "DELETE /v2/proactive/storylines/line")
+        XCTAssertTrue(store.forgetIfRevoked(DesktopCloudError.unauthorized))
+        XCTAssertNil(context().storylineTool)
+        do {
+            _ = try await tool.execute(#"{"action":"list"}"#)
+            XCTFail("已撤销配对的旧工具必须失效")
+        } catch let error as DesktopCloudError {
+            XCTAssertEqual(error, .server("云端配对已变更。"))
+        }
     }
 }

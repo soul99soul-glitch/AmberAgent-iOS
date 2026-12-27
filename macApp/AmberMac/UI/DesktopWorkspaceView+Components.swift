@@ -203,3 +203,68 @@ struct DesktopToolbarSubframeProbe: NSViewRepresentable {
         nsView.toolTip = toolTip
     }
 }
+
+/// External correspondence lives in the local dialogue journal, separate from the chat timeline.
+struct DesktopExternalInboxView: View {
+    @Bindable var workspace: DesktopWorkspace
+    @State private var error: String?
+
+    var body: some View {
+        let letters = workspace.externalLetters
+        let groups = Dictionary(grouping: letters, by: \.senderID)
+        let senders = letters.map(\.senderID).reduce(into: [String]()) { names, sender in
+            if !names.contains(sender) { names.append(sender) }
+        }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                if letters.isEmpty {
+                    ContentUnavailableView("还没有外部来信", systemImage: "tray")
+                }
+                ForEach(senders, id: \.self) { sender in
+                    Section {
+                        ForEach(groups[sender] ?? []) { letter in
+                            card(letter)
+                        }
+                    } header: {
+                        Label(groups[sender]?.first?.sender ?? "外部 CLI", systemImage: "tray").font(.headline).foregroundStyle(DesktopTheme.ink)
+                    }
+                }
+            }
+            .frame(maxWidth: DesktopTheme.contentWidth, alignment: .leading)
+            .frame(maxWidth: .infinity).padding(24)
+        }
+        .alert("无法放行", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("好") { error = nil }
+        } message: { Text(error ?? "") }
+    }
+
+    private func card(_ letter: DesktopExternalLetter) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("外部来信 · CLI", systemImage: "arrow.down.left")
+                    .foregroundStyle(DesktopTheme.accent)
+                Spacer()
+                if let date = letter.date { Text(date, style: .relative).foregroundStyle(.secondary) }
+            }.font(.caption)
+            Text(verbatim: letter.text).textSelection(.enabled)
+            if letter.pending {
+                HStack {
+                    Text("已暂停自动回复").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("允许回复一次") {
+                        do { try workspace.macDialogue?.releaseExternalLetter(letter.id) }
+                        catch { self.error = "来信未能保存，请稍后再试。" }
+                    }
+                }
+            } else if let reply = letter.reply {
+                Divider()
+                Text("Amber").font(.caption.bold()).foregroundStyle(.secondary)
+                Text(verbatim: reply).textSelection(.enabled)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DesktopTheme.card, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(DesktopTheme.hairline))
+    }
+}

@@ -356,6 +356,32 @@ final class IOSMiniAppRepositoryTests: XCTestCase {
         XCTAssertTrue(MiniAppRunnerView.initialHtml(appId: "missing", repository: repo).contains("小应用未找到"))
     }
 
+    func testManagedRollbackRequiresEditAndPreservesAppData() throws {
+        let root = tempRoot()
+        let repo = IOSMiniAppRepository(baseDirectory: root, seedOnMissingStore: false)
+        let bots = SpecialistBotStore(storageURL: nil)
+        let bot = try bots.create(name: "记账", instructions: "维护账本")
+        let id = try repo.saveGenerated(output(title: "账簿", permissions: ["storage"], html: html("v1"))).id
+        _ = try repo.saveNewVersion(appId: id, htmlContent: html("v2"))
+        try repo.storageSet(appId: id, key: "entries", value: .array([.number(12)]))
+        try repo.bind(id, botId: bot.id, access: "data")
+        @MainActor func rollback(base: Int) throws -> [String: Any] {
+            let input = IOSWorkspaceStore.json(["appId": id, "version": 1, "expectedBaseVersion": base])
+            let result = repo.performTool("miniapp_rollback", input: input, owner: bot.conversationId,
+                                          policy: .init(), bots: bots)
+            return try XCTUnwrap(ChatToolCallParsing.jsonObject(result))
+        }
+        XCTAssertEqual(try rollback(base: 2)["error"] as? String, "denied")
+        try repo.bind(id, botId: bot.id, access: "edit")
+        XCTAssertEqual(try rollback(base: 1)["error"] as? String, "conflict")
+        XCTAssertEqual(try rollback(base: 2)["version"] as? Int, 3)
+        XCTAssertEqual(try rollback(base: 2)["error"] as? String, "conflict")
+        let reloaded = IOSMiniAppRepository(baseDirectory: root, seedOnMissingStore: false)
+        XCTAssertEqual(reloaded.list().map(\.id), [id])
+        XCTAssertEqual(reloaded.get(id)?.htmlContent, html("v1"))
+        XCTAssertEqual(try reloaded.storageGet(appId: id, key: "entries"), .array([.number(12)]))
+    }
+
     func testLegacyBindingAndRevisionUseOriginalKeys() throws {
         let repo = IOSMiniAppRepository(baseDirectory: tempRoot())
         let bots = SpecialistBotStore(storageURL: nil)
@@ -390,6 +416,64 @@ final class IOSMiniAppRepositoryTests: XCTestCase {
         XCTAssertEqual(tool("miniapp_read", read, target: id)["error"] as? String, "denied")
         try bots.delete(id: bot.id)
         XCTAssertEqual(tool("miniapp_read", read)["error"] as? String, "denied")
+    }
+
+    func testToolRedactsStorageAndSourceBeforeChunkingWithoutChangingPageData() throws {
+        let repo = IOSMiniAppRepository(baseDirectory: tempRoot(), seedOnMissingStore: false)
+        let bots = SpecialistBotStore(storageURL: nil)
+        let text = "Bearer " + String(repeating: "Hidden123", count: 600) + " 普通文字"
+        let id = try repo.saveGenerated(output(permissions: ["storage"], html: html(text))).id
+        func read(_ args: [String: Any]) throws -> [String: Any] {
+            let input = IOSWorkspaceStore.json(args.merging(["appId": id]) { _, new in new })
+            let raw = repo.performTool("miniapp_read", input: input, owner: "main", policy: .init(), bots: bots)
+            return try XCTUnwrap(ChatToolCallParsing.jsonObject(raw))
+        }
+        for key in ["apiKey", "access_token", "clientSecret", "password", "authorization", "privateKey"] {
+            try repo.storageSet(appId: id, key: key, value: .object(["raw": .string("Opaque")]))
+            let value = try read(["store": "storage", "view": "data", "key": key])
+            XCTAssertEqual(value["value"] as? String, IOSCredentialRedactor.redactionMask)
+        }
+        let original: IOSMiniAppJSONValue = .array([.object(["token": .string("Opaque"), "note": .string(text)])])
+        try repo.storageSet(appId: id, key: "entries", value: original)
+        let page = try repo.queryData(id: id, stores: ["storage"], keysOnly: false,
+                                      args: ["key": .string("entries")], forPage: true)
+        XCTAssertEqual(page["value"], original)
+        let entry = try read(["store": "storage", "view": "data", "key": "entries", "offset": 0])
+        XCTAssertEqual(entry["etag"] as? String, page["etag"]?.stringValue)
+        let chunk = try XCTUnwrap(entry["chunk"] as? String)
+        XCTAssertFalse(chunk.contains("Opaque"))
+        XCTAssertFalse(chunk.contains("Hidden123"))
+        XCTAssertTrue(chunk.contains("普通文字"))
+        let source = try read(["view": "source"])
+        XCTAssertEqual(source["chunk"] as? String, IOSCredentialRedactor.redactCredentials(html(text)))
+        let exported = repo.performTool("miniapp_export", input: IOSWorkspaceStore.json(["appId": id]),
+                                         owner: "main", policy: .init(), bots: bots)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(exported)?["source"] as? String,
+                       IOSCredentialRedactor.redactCredentials(html(text)))
+        XCTAssertEqual(repo.get(id)?.htmlContent, html(text))
+    }
+
+    func testManagedMiniAppRenameAndDeleteRequireEditAndExistingID() throws {
+        let repo = IOSMiniAppRepository(baseDirectory: tempRoot(), seedOnMissingStore: false)
+        let bots = SpecialistBotStore(storageURL: nil)
+        let bot = try bots.create(name: "助手", instructions: "维护")
+        let id = try repo.saveGenerated(output(title: "原名")).id
+        func perform(_ action: String, owner: String = "main") throws -> [String: Any] {
+            let input = IOSWorkspaceStore.json(["appId": id, "name": "新名"])
+            return try XCTUnwrap(ChatToolCallParsing.jsonObject(repo.performTool(
+                "miniapp_" + action, input: input, owner: owner, policy: .init(), bots: bots)))
+        }
+        try repo.bind(id, botId: bot.id, access: "data")
+        for action in ["rename", "export", "delete"] {
+            XCTAssertEqual(try perform(action, owner: bot.conversationId)["error"] as? String, "denied")
+        }
+        XCTAssertEqual(repo.get(id)?.title, "原名")
+        XCTAssertEqual(try perform("rename")["ok"] as? Bool, true)
+        XCTAssertEqual(repo.get(id)?.title, "新名")
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("data_manage", ["domain": "miniapp", "action": "delete"]))
+        XCTAssertEqual(try perform("delete")["ok"] as? Bool, true)
+        XCTAssertNil(repo.get(id))
+        XCTAssertEqual(try perform("delete")["error"] as? String, "not_found")
     }
 
     private func tempRoot() -> URL {

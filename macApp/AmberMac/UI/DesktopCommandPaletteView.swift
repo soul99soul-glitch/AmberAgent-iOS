@@ -6,8 +6,13 @@ struct DesktopCommandPaletteView: View {
     @Bindable var workspace: DesktopWorkspace
     var onDismiss: () -> Void
     var onFocusComposer: () -> Void = {}
-    var onOpenAgentSoul: () -> Void = {}
-    var onCreateSpecialistBot: () -> Void = {}
+    var onOpenPanel: (Panel) -> Void = { _ in }
+    var pinnedViews: Binding<Set<String>> = .constant([])
+
+    enum Panel: String {
+        case agentSoul, newBot, files, taskHistory, knowledge, collaboration, recipes, imageGeneration
+        case searchSettings, backup
+    }
 
     struct PaletteItem: Identifiable {
         let id: String
@@ -16,6 +21,8 @@ struct DesktopCommandPaletteView: View {
         let subtitle: String
         let badge: String?
         let symbol: String
+        var bot: DesktopSpecialistBot? = nil
+        var pluginViewID: String? = nil
         let action: () -> Void
     }
 
@@ -25,6 +32,33 @@ struct DesktopCommandPaletteView: View {
 
     private var items: [PaletteItem] {
         var all: [PaletteItem] = []
+
+        func panel(_ panel: Panel, _ title: String, symbol: String, category: String) {
+            all.append(PaletteItem(id: "panel.\(panel.rawValue)", category: category, title: title,
+                                   subtitle: "", badge: nil, symbol: symbol) {
+                onOpenPanel(panel)
+                onDismiss()
+            })
+        }
+
+        if workspace.selectedID != nil {
+            panel(.files, "会话文件", symbol: "folder", category: "当前会话")
+            if !workspace.selectedConversationUnavailable {
+                if workspace.plugins.isCoreEnabled(.collaborations) {
+                    panel(.collaboration, "多模型协作", symbol: "person.3", category: "当前会话")
+                }
+                if workspace.plugins.isCoreEnabled(.imageGeneration) {
+                    panel(.imageGeneration, "图片生成", symbol: "photo.badge.plus", category: "当前会话")
+                }
+            }
+        }
+        if workspace.plugins.isCoreEnabled(.knowledge) {
+            panel(.knowledge, "知识与偏好", symbol: "brain", category: "工作台")
+        }
+        if workspace.plugins.isCoreEnabled(.recipes) {
+            panel(.recipes, "Recipe 自动流程", symbol: "list.number", category: "工作台")
+        }
+        panel(.taskHistory, "工具任务记录", symbol: "terminal", category: "工作台")
 
         for cmd in workspace.plugins.activeSlashCommands {
             all.append(PaletteItem(
@@ -50,7 +84,8 @@ struct DesktopCommandPaletteView: View {
                 title: "打开\(view.title)视图",
                 subtitle: view.subtitle,
                 badge: view.badgeCount > 0 ? "\(view.badgeCount) 项" : nil,
-                symbol: view.symbol
+                symbol: view.symbol,
+                pluginViewID: view.id
             ) {
                 workspace.openPluginView(pluginID: view.pluginID, viewID: view.viewID)
                 onDismiss()
@@ -70,6 +105,19 @@ struct DesktopCommandPaletteView: View {
                 onDismiss()
             })
         }
+
+        let unread = workspace.externalUnreadCount
+        all.append(PaletteItem(
+            id: "nav.external_inbox",
+            category: "工作区视图",
+            title: "打开外部收件箱",
+            subtitle: "查看来自 CLI 和其他 Agent 的消息",
+            badge: unread > 0 ? "\(unread) 未读" : nil,
+            symbol: "tray"
+        ) {
+            workspace.openExternalInbox()
+            onDismiss()
+        })
 
         let taskBadge = workspace.personalTasksBadgeCount
         all.append(PaletteItem(
@@ -111,38 +159,20 @@ struct DesktopCommandPaletteView: View {
             })
         }
 
-        all.append(PaletteItem(
-            id: "act.agent_soul",
-            category: "智能体设定",
-            title: "形象人设",
-            subtitle: workspace.agentSoul.isDefault ? "默认 Amber · 查看或自定义全端共享人设" : "当前：\(workspace.agentSoul.displayName) · v\(workspace.agentSoul.revision)",
-            badge: nil,
-            symbol: "person.crop.circle.badge.sparkles"
-        ) {
-            onDismiss()
-            onOpenAgentSoul()
-        })
+        panel(.agentSoul, "形象人设", symbol: "person.crop.circle.badge.sparkles", category: "智能体设定")
+        panel(.newBot, "新建专职 Bot", symbol: "sparkles.rectangle.stack", category: "智能体设定")
+        panel(.searchSettings, "联网搜索设置", symbol: "globe", category: "设置")
+        panel(.backup, "备份与恢复", symbol: "externaldrive", category: "设置")
 
-        all.append(PaletteItem(
-            id: "act.create_specialist_bot",
-            category: "智能体设定",
-            title: "新建专职 Bot",
-            subtitle: "创建带独立会话与职责提示词的本机专职小 Bot",
-            badge: nil,
-            symbol: "sparkles.rectangle.stack"
-        ) {
-            onDismiss()
-            onCreateSpecialistBot()
-        })
-
-        for bot in workspace.specialistBots.bots {
+        for bot in workspace.specialistBots.list() {
             all.append(PaletteItem(
                 id: "bot.\(bot.id)",
                 category: "专职 Bot",
-                title: "\(bot.avatarEmoji) \(bot.name)",
+                title: bot.name,
                 subtitle: "切换到专职 Bot 独立会话",
                 badge: bot.unreadCount > 0 ? "\(bot.unreadCount) 未读" : nil,
-                symbol: "bubble.left.and.text.bubble.right"
+                symbol: "bubble.left.and.text.bubble.right",
+                bot: bot
             ) {
                 workspace.selectSpecialistBot(bot.id)
                 onDismiss()
@@ -179,7 +209,7 @@ struct DesktopCommandPaletteView: View {
                 Image(systemName: "command")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DesktopTheme.accent)
-                TextField("输入插件命令、斜杠指令（如 /feishu-today）或视图名称…", text: $query)
+                TextField("搜索操作、专职 Bot、插件或斜杠指令…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .foregroundStyle(DesktopTheme.ink)
@@ -210,68 +240,27 @@ struct DesktopCommandPaletteView: View {
 
             Rectangle().fill(DesktopTheme.hairline).frame(height: 1)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    let list = items
-                    if list.isEmpty {
-                        Text("没有匹配的插件命令或视图")
-                            .font(.system(size: 13))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 36)
-                    } else {
-                        ForEach(Array(list.enumerated()), id: \.element.id) { index, item in
-                            Button {
-                                item.action()
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: item.symbol)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(index == selectedIndex ? DesktopTheme.accent : DesktopTheme.inkSecondary)
-                                        .frame(width: 22)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(item.title)
-                                                .font(.system(size: 13, weight: .medium))
-                                                .foregroundStyle(DesktopTheme.ink)
-                                            Text(item.category)
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(DesktopTheme.inkTertiary)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background(DesktopTheme.paperDeep, in: Capsule())
-                                        }
-                                        if !item.subtitle.isEmpty {
-                                            Text(item.subtitle)
-                                                .font(.system(size: 11.5))
-                                                .foregroundStyle(DesktopTheme.inkTertiary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if let badge = item.badge {
-                                        Text(badge)
-                                            .font(.system(size: 11.5, design: .monospaced).weight(.medium))
-                                            .foregroundStyle(DesktopTheme.accent)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(DesktopTheme.honeySoft, in: RoundedRectangle(cornerRadius: 5))
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background {
-                                    if index == selectedIndex {
-                                        DesktopTheme.glow(RoundedRectangle(cornerRadius: 8))
-                                    }
-                                }
-                                .contentShape(RoundedRectangle(cornerRadius: 8))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        let list = items
+                        if list.isEmpty {
+                            Text("没有匹配的操作")
+                                .font(.system(size: 13))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 36)
+                        } else {
+                            ForEach(Array(list.enumerated()), id: \.element.id) { index, item in
+                                paletteRow(item, selected: index == selectedIndex)
+                                    .id(index)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
+                    .padding(10)
                 }
-                .padding(10)
+                .onChange(of: selectedIndex) { _, index in proxy.scrollTo(index) }
+                .onChange(of: query) { _, _ in proxy.scrollTo(0) }
             }
             Rectangle().fill(DesktopTheme.hairline).frame(height: 1)
             HStack(spacing: 14) {
@@ -292,8 +281,7 @@ struct DesktopCommandPaletteView: View {
                     Text("执行指令或切换视图")
                 }
                 Spacer()
-                Text("Amber Command Palette")
-                    .font(.system(size: 11, design: .monospaced))
+                Text("⌘K")
             }
             .font(.system(size: 11.5))
             .foregroundStyle(DesktopTheme.inkTertiary)
@@ -326,6 +314,60 @@ struct DesktopCommandPaletteView: View {
         .onKeyPress(.escape) {
             onDismiss()
             return .handled
+        }
+    }
+
+    private func paletteRow(_ item: PaletteItem, selected: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button(action: item.action) {
+                HStack(spacing: 10) {
+                    if let bot = item.bot {
+                        DesktopBotAvatar(bot: bot, size: 22)
+                    } else {
+                        Image(systemName: item.symbol)
+                            .font(.system(size: 13))
+                            .foregroundStyle(selected ? DesktopTheme.accent : DesktopTheme.inkSecondary)
+                            .frame(width: 22)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(DesktopTheme.ink)
+                        if !item.subtitle.isEmpty {
+                            Text(item.subtitle).font(.system(size: 11.5)).foregroundStyle(DesktopTheme.inkTertiary)
+                        }
+                    }
+                    Spacer()
+                    if let badge = item.badge {
+                        Text(badge).font(.callout).foregroundStyle(DesktopTheme.accent)
+                    }
+                    Text(item.category).font(.caption).foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .lineLimit(1)
+                .padding(.vertical, 8)
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if let id = item.pluginViewID {
+                let pinned = pinnedViews.wrappedValue.contains(id)
+                let pinTitle = pinned ? "取消固定" : "固定到左侧栏"
+                Button {
+                    if pinned { pinnedViews.wrappedValue.remove(id) }
+                    else { pinnedViews.wrappedValue.insert(id) }
+                } label: {
+                    Image(systemName: pinned ? "pin.fill" : "pin")
+                        .foregroundStyle(pinned ? DesktopTheme.accent : DesktopTheme.inkTertiary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(DesktopQuietButtonStyle())
+                .help(pinTitle)
+                .accessibilityLabel("\(item.title)，\(pinTitle)")
+            }
+        }
+        .padding(.horizontal, 12)
+        .background {
+            if selected { DesktopTheme.glow(RoundedRectangle(cornerRadius: 8)) }
         }
     }
 }

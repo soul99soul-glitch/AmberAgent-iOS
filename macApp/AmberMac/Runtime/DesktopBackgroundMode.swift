@@ -8,6 +8,7 @@ import ServiceManagement
     /// nil = follow the default: on while any scheduled task is enabled.
     private(set) var keepRunningPreference: Bool?
     private(set) var launchAtLogin = false
+    private(set) var loginRequiresApproval = false
     private(set) var loginItemMessage: String?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let hasScheduledWork: @MainActor () -> Bool
@@ -53,7 +54,8 @@ import ServiceManagement
     func refreshLoginItem() {
         let status = SMAppService.mainApp.status
         launchAtLogin = status == .enabled
-        loginItemMessage = status == .requiresApproval ? "需要在「系统设置 › 通用 › 登录项」中允许 Amber。" : nil
+        loginRequiresApproval = status == .requiresApproval
+        loginItemMessage = loginRequiresApproval ? "需要在「系统设置 › 通用 › 登录项」中允许 Amber。" : nil
     }
 
     func setLaunchAtLogin(_ value: Bool) {

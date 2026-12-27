@@ -1151,9 +1151,13 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
         inputMuted && isSetupComplete && !isStopped && !isSilentHandoffInProgress && webSocket != nil
     }
 
-    func appendRingAudio(_ pcm: Data) -> Bool {
-        guard acceptsRingAudio, !pcm.isEmpty, outgoingAudio.count < 100 else { return false }
+    func beginRingAudio() {
+        // Own output from key-down, including the gap before the first BLE sample.
         ringStreaming = true
+    }
+
+    func appendRingAudio(_ pcm: Data) -> Bool {
+        guard ringStreaming, acceptsRingAudio, !pcm.isEmpty, outgoingAudio.count < 100 else { return false }
         outgoingAudio.append(.pcm(pcm))
         drainOutgoingAudio()
         return true
@@ -1466,7 +1470,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 scheduleSmoothGoAwayReconnect(timeLeftSeconds: timeLeftSeconds)
 
             case .audioChunk(let pcm24k):
-                guard socket === webSocket, !playbackInterrupted else { continue }
+                guard socket === webSocket, !playbackInterrupted, !ringStreaming else { continue }
                 if !isAssistantSpeaking {
                     isAssistantSpeaking = true
                     finalizePendingUserTranscriptIfNeeded()
@@ -1475,7 +1479,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 audioEngine.enqueuePCM24k(pcm24k)
 
             case .outputText(let text):
-                guard socket === webSocket, !playbackInterrupted else { continue }
+                guard socket === webSocket, !playbackInterrupted, !ringStreaming else { continue }
                 appendAssistantTranscriptDelta(text)
 
             case .inputTranscription(let text, let finished):
@@ -1496,7 +1500,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 }
 
             case .outputTranscription(let text, let finished):
-                guard socket === webSocket, !playbackInterrupted else { continue }
+                guard socket === webSocket, !playbackInterrupted, !ringStreaming else { continue }
                 finalizePendingUserTranscriptIfNeeded()
                 appendAssistantTranscriptDelta(text)
                 if finished {
@@ -1509,7 +1513,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 audioEngine.flushPlayback()
                 isAssistantSpeaking = false
                 finalizePendingAssistantTranscriptIfNeeded()
-                callbacks?.onRealtimePhaseChanged?(.listening)
+                if !ringStreaming { callbacks?.onRealtimePhaseChanged?(.listening) }
 
             case .turnComplete:
                 guard socket === webSocket else { continue }
@@ -1518,7 +1522,7 @@ final class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableV
                 finalizePendingUserTranscriptIfNeeded()
                 finalizePendingAssistantTranscriptIfNeeded()
                 callbacks?.onAssistantTurnCompleted()
-                callbacks?.onRealtimePhaseChanged?(hasActiveDelegation ? .acting : .listening)
+                if !ringStreaming { callbacks?.onRealtimePhaseChanged?(hasActiveDelegation ? .acting : .listening) }
 
             case .toolCall(let calls):
                 guard socket === webSocket else { continue }

@@ -25,7 +25,7 @@ extension ChatViewModel {
     /// - Parameter startsGenerationAfterInsertion: composer 发送传 true：生成在用户消息
     ///   入场动画落位后才启动（见 `DeferredGenerationStart`）。其他调用方需要同步拿到 run。
     @discardableResult
-    func sendMessage(startsGenerationAfterInsertion: Bool = false) -> Bool {
+    func sendMessage(startsGenerationAfterInsertion: Bool = false, fromRing: Bool = false) -> Bool {
         // 两处 composer 发送入口（ChatView.swift）都经过这里，且是同一事件帧内的
         // 第一行代码，用它做 tap-to-send 起点比按 startsGenerationAfterInsertion
         // 二次分支更简单，覆盖的非 composer 调用方（AppShell 全局发送）本就极少。
@@ -36,7 +36,8 @@ extension ChatViewModel {
             configurationError = "正在恢复会话，请等待完成后再发送。"
             return false
         }
-        let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let submission = composerPayload(inputText)
+        let text = submission.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let continuation: IOSIntelligentUISubmission?
         do { continuation = try intelligentUIContinuation(for: text) }
         catch {
@@ -52,7 +53,7 @@ extension ChatViewModel {
         }
         let hasImages = !pendingImages.isEmpty
         let hasMedia = !pendingMedia.isEmpty
-        if let blockReason = composerSendBlockReason(for: text) {
+        if let blockReason = composerSendBlockReason(for: inputText) {
             if case .configuration(let issue) = blockReason {
                 configurationError = issue.message
             }
@@ -72,7 +73,11 @@ extension ChatViewModel {
                 selectedFileContextError = "一次最多发送 \(Self.maxImagesPerMessage) 张图片"
                 return false
             }
-            return sendLiveInterjection(text: prompt)
+            let previous = pendingSelectedFilePreview
+            pendingSelectedFilePreview = submission.file
+            if sendLiveInterjection(text: prompt) { return true }
+            pendingSelectedFilePreview = previous
+            return false
         }
         // 空闲发送：双层能力+协议门控 & 混合附件 AND 校验（合同 §2.2）：
         // ready→直接发；fallback→图片走视觉模型兜底（音视频已通过校验）；blocked→整条拦截、保留草稿与全部附件。
@@ -83,6 +88,7 @@ extension ChatViewModel {
                 return false
             case .fallback:
                 configurationError = nil
+                pendingSelectedFilePreview = submission.file
                 startVisionFallbackAndSend(text: prompt, images: pendingImages, media: pendingMedia, metadata: metadata)
                 return true
             case .ready, .none:
@@ -90,23 +96,24 @@ extension ChatViewModel {
             }
         }
         configurationError = nil
+        pendingSelectedFilePreview = submission.file
         sendUserMessage(
             text: prompt,
             images: pendingImages,
             media: pendingMedia,
             metadata: metadata,
-            startsGenerationAfterInsertion: startsGenerationAfterInsertion
+            startsGenerationAfterInsertion: startsGenerationAfterInsertion, voiceInput: fromRing
         )
         return true
     }
 
     /// Sends an explicit Action Inbox suggestion independently of the composer draft.
-    func sendInboxSuggestion(_ text: String) -> Bool {
+    func sendInboxSuggestion(_ text: String, fromRing: Bool = false) -> Bool {
         guard !rejectMessageMutationIfNeeded(),
               conversationStore?.isImportingConversationDocuments != true,
               !isGenerationActive, !isLoading,
               composerSendBlockReason(for: text) == nil else { return false }
-        sendUserMessage(text: text, images: [], consumesComposer: false)
+        sendUserMessage(text: text, images: [], voiceInput: fromRing, consumesComposer: false)
         return true
     }
 
@@ -150,7 +157,9 @@ extension ChatViewModel {
                 phoneControlUserInitiated: true,
                 anchorUserMessageId: messageId,
                 personaMessage: trimmed,
-                voiceCallId: delegationItemId == nil ? voiceCallId : nil
+                voiceCallId: delegationItemId == nil ? voiceCallId : nil,
+                // Typed in-call messages already have a visible user bubble.
+                voiceInput: delegationItemId == nil && visibleMessageID == nil
             )
         }
         return currentRun.orderedSlots.last { $0.anchorUserMessageId == messageId }
@@ -561,7 +570,7 @@ extension ChatViewModel {
                 guard let exists = try? await conversationStore?.conversationExistsOrThrow(id: target) else { return false }
                 if !exists { targetUUID = nil }
             }
-            guard !Task.isCancelled, let owner = existingOwner ?? targetUUID ?? original.conversationId else { return false }
+            guard !Task.isCancelled, let owner = existingOwner ?? targetUUID else { return false }
             pendingApprovalCardOwners[card.cardId] = owner
             targetUUID = owner
         }
@@ -2426,6 +2435,7 @@ extension ChatViewModel {
         media: [PendingChatMedia] = [],
         metadata: [String: Kotlinx_serialization_jsonJsonElement]? = nil,
         startsGenerationAfterInsertion: Bool = false,
+        voiceInput: Bool = false,
         consumesComposer: Bool = true
     ) {
         guard startsGenerationAfterInsertion, autoGenerateResponses else {
@@ -2438,7 +2448,7 @@ extension ChatViewModel {
                 conversationId: conversationId,
                 phoneControlUserInitiated: true,
                 anchorUserMessageId: messageId,
-                personaMessage: text
+                personaMessage: text, voiceInput: voiceInput
             )
             return
         }
@@ -2449,6 +2459,7 @@ extension ChatViewModel {
         deferredGenerationStart = DeferredGenerationStart(
             token: token,
             personaMessage: text,
+            voiceInput: voiceInput,
             run: currentRun,
             inputDigest: digest,
             conversationId: conversationId,
@@ -2485,7 +2496,7 @@ extension ChatViewModel {
             conversationId: pending.conversationId,
             phoneControlUserInitiated: true,
             anchorUserMessageId: pending.anchorUserMessageId,
-            personaMessage: pending.personaMessage
+            personaMessage: pending.personaMessage, voiceInput: pending.voiceInput
         )
     }
 

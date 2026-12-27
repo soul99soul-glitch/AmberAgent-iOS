@@ -86,7 +86,7 @@ struct DesktopSSEParser: Sendable {
     private(set) var lastEventSeq: Int64 = 0
     var deviceState: String = "active"
 
-    var onFrame: (@MainActor (DesktopCloudSSEFrame) async -> Void)?
+    var onFrame: (@MainActor (DesktopCloudSSEFrame) async -> Bool)?
     var onStateChange: (@MainActor (ConnectionState) -> Void)?
 
     private var connection: DesktopCloudConnection?
@@ -227,7 +227,7 @@ struct DesktopSSEParser: Sendable {
 
                 try await Self.consumeStream(bytes, session: session, timeout: watchdogSeconds) { [weak self] frame in
                     guard let self, generation == self.generation, !Task.isCancelled else { return false }
-                    await self.onFrame?(frame)
+                    if await self.onFrame?(frame) == false { return false }
                     guard generation == self.generation, !Task.isCancelled else { return false }
                     if let identifier = frame.id, let sequence = Int64(identifier) {
                         self.updateLastEventSeq(sequence)

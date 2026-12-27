@@ -135,7 +135,7 @@ final class IOSOrchestrationLaunchPolicy {
                         && !BotCollaborationToolCatalog.toolNames.contains($0)
                         && $0 != IOSMessageReactionToolCatalog.toolName && $0 != IOSQuoteReply.name
                         && !PersonalTodoToolCatalog.toolNames.contains($0)
-                        && $0 != LeaveNoteToolCatalog.toolName
+                        && $0 != LeaveNoteToolCatalog.toolName && $0 != CloudStorylineTool.name
                 }
         )
         let explicitPrompt = systemPromptPresent

@@ -1,4 +1,5 @@
 import Foundation
+#if os(iOS)
 @preconcurrency import Shared
 
 enum VoiceCompanionDelegationCommand: Equatable, Sendable {
@@ -160,6 +161,8 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     """
 }
 
+#endif
+
 /// One call owns the clock, including across transport reconnects. A quiet check-in
 /// does not count as a user response and must not keep an abandoned call alive.
 struct VoiceCallPacing {
@@ -251,6 +254,7 @@ struct VoiceCallPacing {
     }
 }
 
+#if os(iOS)
 /// Submission finishes on receipt. Its observer belongs to the call, never
 /// to a subsequent conversational turn or a realtime delegation continuation.
 @MainActor
@@ -314,3 +318,4 @@ final class VoiceCallWork {
         results.removeAll()
     }
 }
+#endif

@@ -2,15 +2,17 @@ import Foundation
 import Observation
 import Security
 
-/// Which key combination sends; the other plain/Shift Return inserts a newline.
 enum DesktopSendShortcut: String, Codable, CaseIterable, Identifiable, Sendable {
-    case commandReturn, returnKey, shiftReturn
+    case returnKey, commandReturn, shiftReturn
     var id: String { rawValue }
+
+    // Keep a previously selected Shift-Return working without offering it to new users.
+    var choices: [Self] { self == .shiftReturn ? Self.allCases : [.returnKey, .commandReturn] }
     var title: String {
         switch self {
-        case .commandReturn: "⌘Return 发送"
-        case .returnKey: "Return 发送"
-        case .shiftReturn: "⇧Return 发送"
+        case .returnKey: "回车发送"
+        case .commandReturn: "⌘ + 回车发送"
+        case .shiftReturn: "⇧ + 回车发送"
         }
     }
     var sendLabel: String {
@@ -227,6 +229,9 @@ final class DesktopSettings {
         }
     }
     var voiceCredentialRevision = 0
+    private var auxiliaryThinking: [String: String]
+    var automaticSpeech = false { didSet { if !isInitializing { persist() } } }
+    var speakerPrivacy = true { didSet { if !isInitializing { persist() } } }
     private(set) var auxiliaryModelIDs: [String: UUID]
     private(set) var settingsRecoveryMessage: String?
     private(set) var hasSettingsRecoveryCopy: Bool
@@ -245,6 +250,9 @@ final class DesktopSettings {
         var selectedProviderID: UUID?
         var systemPrompt: String
         var appearance: String
+        var auxiliaryThinking: [String: String]?
+        var automaticSpeech: Bool?
+        var speakerPrivacy: Bool?
         var auxiliaryModelIDs: [String: UUID]?
         var messageFontFamily: DesktopMessageFontFamily?
         var messageFontSize: Double?
@@ -315,7 +323,7 @@ final class DesktopSettings {
         genUIToolDirectBindingEnabled = record?.genUIToolDirectBindingEnabled ?? true
         genUILiveWidgetsEnabled = record?.genUILiveWidgetsEnabled ?? true
         injectCurrentTimePerTurn = record?.injectCurrentTimePerTurn ?? true
-        sendShortcut = record?.sendShortcut ?? .commandReturn
+        sendShortcut = record?.sendShortcut ?? .returnKey
         storedAgentToolRoundLimit = DesktopAgentRunLimits.clampedRounds(record?.agentToolRoundLimit ?? DesktopAgentRunLimits.defaultRounds)
         storedAgentRunMinutes = DesktopAgentRunLimits.clampedMinutes(record?.agentRunMinutes ?? DesktopAgentRunLimits.defaultMinutes)
         notificationsEnabled = record?.notificationsEnabled ?? false
@@ -327,8 +335,12 @@ final class DesktopSettings {
         } else {
             storedVoiceSettings = DesktopVoiceSettings()
         }
+        auxiliaryThinking = record?.auxiliaryThinking ?? [:]
+        automaticSpeech = record?.automaticSpeech ?? false
+        speakerPrivacy = record?.speakerPrivacy ?? true
         auxiliaryModelIDs = record?.auxiliaryModelIDs ?? [:]
         repairSelection()
+        removeUnavailableAuxiliaryModels()
         isInitializing = false
         // Also commits the one-time legacy single-model -> stable model UUID migration.
         if record != nil || persistedData == nil { persist() }
@@ -411,7 +423,38 @@ final class DesktopSettings {
     }
 
     func configuration(for task: DesktopAuxiliaryModelTask) -> DesktopProviderConfiguration? {
-        configuredAuxiliaryModel(for: task) ?? selectedProvider
+        guard var provider = configuredAuxiliaryModel(for: task) ?? selectedProvider else { return nil }
+        let levels = thinkingLevels(for: task)
+        if !levels.isEmpty, let id = provider.selectedModel?.id,
+           let index = provider.models.firstIndex(where: { $0.id == id }) {
+            let level = auxiliaryLevel(for: task) ?? selectedModelReasoning
+            provider.models[index].reasoning = DesktopThinkingPolicy.coercedLevel(level, supported: levels)
+        }
+        return provider
+    }
+
+    func thinkingLevels(for task: DesktopAuxiliaryModelTask) -> [DesktopReasoningLevel] {
+        thinkingLevels(for: task, auxiliary: configuredAuxiliaryModel(for: task), fallback: selectedProvider)
+    }
+
+    func thinkingLevels(for task: DesktopAuxiliaryModelTask, auxiliary: DesktopProviderConfiguration?,
+                        fallback: DesktopProviderConfiguration?) -> [DesktopReasoningLevel] {
+        guard task == .voice || task == .compaction || task == .vision else { return [] }
+        let provider = auxiliary ?? (task == .vision ? nil : fallback)
+        let levels = DesktopThinkingPolicy.supportedLevels(for: provider?.selectedModel, provider: provider)
+        return levels.contains(where: \.isEnabled) ? levels : []
+    }
+
+    // nil follows the chat model. Keep that choice distinct from the model's own automatic effort.
+    func auxiliaryLevel(for task: DesktopAuxiliaryModelTask) -> DesktopReasoningLevel? {
+        let raw = auxiliaryThinking[task.rawValue] ?? (task == .voice ? "chat" : "off")
+        guard let level = DesktopReasoningLevel(rawValue: raw) else { return nil }
+        return DesktopThinkingPolicy.coercedLevel(level, supported: thinkingLevels(for: task))
+    }
+
+    func setAuxiliaryLevel(_ level: DesktopReasoningLevel?, for task: DesktopAuxiliaryModelTask) {
+        auxiliaryThinking[task.rawValue] = level?.rawValue ?? "chat"
+        persist()
     }
 
     func configuredAuxiliaryModel(for task: DesktopAuxiliaryModelTask) -> DesktopProviderConfiguration? {
@@ -564,7 +607,9 @@ final class DesktopSettings {
 
     private func persist() {
         let record = Record(providers: providers, selectedProviderID: selectedProviderID,
-            systemPrompt: systemPrompt, appearance: appearance, auxiliaryModelIDs: auxiliaryModelIDs,
+            systemPrompt: systemPrompt, appearance: appearance,
+            auxiliaryThinking: auxiliaryThinking, automaticSpeech: automaticSpeech, speakerPrivacy: speakerPrivacy,
+            auxiliaryModelIDs: auxiliaryModelIDs,
             messageFontFamily: messageFontFamily, messageFontSize: messageFontSize,
             assistantName: assistantName, userNickname: userNickname,
             reasoningExpandedByDefault: reasoningExpandedByDefault, autoExpandThinking: autoExpandThinking,
@@ -605,5 +650,368 @@ final class DesktopSettings {
             $0.enabled && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.map(\.id))
         auxiliaryModelIDs = auxiliaryModelIDs.filter { available.contains($0.value) }
+    }
+}
+
+// MARK: - app_config. Typed bindings share the exact objects edited by Settings.
+
+@MainActor struct DesktopConfigFields {
+    typealias Write = @MainActor () throws -> Void
+    enum WriteError: Error { case requiresUserAction }
+    var values: [String: Any] = [:]
+    var writers: [String: @MainActor (Any) throws -> Write] = [:]
+
+    mutating func bind<T: Codable & Sendable>(_ key: String, _ current: T, valid: @escaping @MainActor (T) -> Bool = { _ in true },
+                                   write: @escaping @MainActor (T) throws -> Void) {
+        // Retain the validation predicate until the entire submitted patch has been validated.
+        guard let data = try? JSONEncoder().encode(current),
+              let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) else { return }
+        values[key] = json
+        writers[key] = { raw in
+            let bytes = try JSONSerialization.data(withJSONObject: raw, options: .fragmentsAllowed)
+            let parsed = try JSONDecoder().decode(T.self, from: bytes)
+            guard valid(parsed) else { throw DesktopRuntimeError.message("设置值无效") }
+            return { try write(parsed) }
+        }
+    }
+
+    mutating func bind<Owner: AnyObject, T: Codable & Sendable>(_ key: String, _ owner: Owner,
+            _ path: ReferenceWritableKeyPath<Owner, T>, valid: @escaping @MainActor (T) -> Bool = { _ in true }) {
+        bind(key, owner[keyPath: path], valid: valid) { owner[keyPath: path] = $0 }
+    }
+}
+
+@MainActor extension DesktopWorkspace {
+    private static let configDomains = ["settings", "models", "providers", "search", "memory", "voice_tts",
+        "sync", "proactive", "notifications", "execution", "permissions", "extensions", "persona_bots", "cloud"]
+
+    func manageAppConfig(domain: String, action: String, arguments: [String: Any]) async throws -> [String: Any] {
+        if action == "list_domains" { return ["ok": true, "domains": Self.configDomains] }
+        let failure: (String) -> [String: Any] = { ["ok": false, "status": $0] }
+        guard Self.configDomains.contains(domain), ["get", "set", "upsert", "delete"].contains(action)
+        else { return failure("unsupported") }
+        let id = arguments["id"] as? String
+        let key = arguments["key"] as? String
+        if domain == "proactive", let cloud = cloudSelf, cloud.connection != nil, cloud.proactiveSummary == nil {
+            await cloud.refreshProactiveSummary()
+        }
+        let current = appConfigFields(domain, id: id)
+        if action == "get" {
+            guard !current.values.isEmpty else { return failure("unsupported") }
+            let writable = current.values["writable"] as? [String] ?? current.writers.keys.sorted()
+            if let key {
+                guard let value = current.values[key] else { return failure("unsupported") }
+                return ["ok": true, "domain": domain, "key": key, "value": value, "writable": writable.contains(key)]
+            }
+            return ["ok": true, "domain": domain, "values": current.values, "writable": writable]
+        }
+        var patch: [String: Any] = [:]
+        if let key, let value = arguments["value"], arguments["values"] == nil {
+            patch[key] = value
+        } else if let dictionary = arguments["values"] as? [String: Any], key == nil, arguments["value"] == nil {
+            patch = dictionary
+        } else if action != "delete" { return failure("invalid_request") }
+        guard !patch.isEmpty || action == "delete" else { return failure("invalid_request") }
+        if domain == "providers" {
+            do { return try settings.manageProvider(action: action, id: id, patch: patch) }
+            catch { return failure("failed") }
+        }
+        guard action != "delete" else { return failure("unsupported") }
+        if domain == "permissions", patch.keys.contains(where: Self.systemPermissionFields.contains) {
+            return failure("requires_user_action")
+        }
+        if patch["theme"] != nil && patch["appearance"] != nil { return failure("invalid_request") }
+        // Validate the complete patch against the requested selection before mutating either slot.
+        let target = domain == "models" ? appConfigFields(domain, id: id, modelPatch: patch) : current
+        guard patch.keys.allSatisfy({ target.writers[$0] != nil }) else { return failure("unsupported") }
+        let before = current.values.filter { patch[$0.key] != nil }
+        let writes: [DesktopConfigFields.Write]
+        // Resolve the system login item before applying other preferences in a mixed patch.
+        var keys = patch.keys.sorted { lhs, rhs in
+            if lhs.hasSuffix("Thinking") == rhs.hasSuffix("Thinking") { return lhs < rhs }
+            return !lhs.hasSuffix("Thinking")
+        }
+        if let index = keys.firstIndex(of: "launchAtLogin") {
+            keys.remove(at: index)
+            keys.insert("launchAtLogin", at: 0)
+        }
+        do { writes = try keys.map { try target.writers[$0]!(patch[$0]!) } }
+        catch { return failure("invalid_value") }
+        if domain == "notifications", patch["enabled"] as? Bool == true, !(await notifications.hasAuthorization()) {
+            return failure("requires_user_action")
+        }
+        do {
+            switch domain {
+            case "search": try searchSettings.applyAgentPatch(patch)
+            case "persona_bots":
+                if !NSDictionary(dictionary: before).isEqual(to: patch) {
+                    _ = try agentSoul.update(displayName: patch["displayName"] as? String, tagline: patch["tagline"] as? String,
+                        userAddressing: patch["userAddressing"] as? String, source: "macos_agent")
+                }
+            case "proactive":
+                guard let cloud = cloudSelf, !cloud.isUpdatingHeartbeat, cloud.client != nil else { return failure("unavailable") }
+                await cloud.updateHeartbeat(intervalMinutes: patch["heartbeatIntervalMinutes"] as? Int,
+                    maxDigsPerDay: patch["heartbeatMaxDigsPerDay"] as? Int,
+                    maxTokensPerDay: patch["heartbeatMaxTokensPerDay"] as? Int,
+                    maxDeliveriesPerDay: patch["heartbeatMaxDeliveriesPerDay"] as? Int,
+                    autoReactionsEnabled: patch["autoReactionsEnabled"] as? Bool)
+                guard cloud.heartbeatError == nil else { return failure("failed") }
+            default: for apply in writes { try apply() }
+            }
+        } catch DesktopConfigFields.WriteError.requiresUserAction { return failure("requires_user_action") }
+        catch { return failure("failed") }
+        let after = appConfigFields(domain, id: id).values.filter { patch[$0.key] != nil }
+        let effective: String
+        if domain == "settings", patch["silentLaunch"] != nil { effective = "next_launch" }
+        else if domain == "settings", patch["launchAtLogin"] != nil { effective = "next_login" }
+        else if domain == "settings", patch["keepRunningOnClose"] != nil { effective = "next_window_close" }
+        else if domain == "voice_tts", patch.keys.contains(where: {
+            ["callEngineMode", "callInterruptMode", "showLiveTranscriptInCall", "codexRealtimeVoice", "asrMode", "customVocabulary"].contains($0)
+        }) { effective = "next_call" }
+        else if ["models", "execution", "persona_bots", "search", "memory", "extensions"].contains(domain) {
+            effective = "next_turn"
+        } else { effective = "immediate" }
+        let matches = NSDictionary(dictionary: after).isEqual(to: patch)
+        return ["ok": matches, "status": matches ? "ok" : "readback_mismatch", "domain": domain,
+                "before": before, "after": after, "effective": effective]
+    }
+
+    private static let systemPermissionFields: Set<String> = ["mailRead", "mailWatch", "calendar", "reminders",
+        "screenSnapshot", "screenRecord", "microphone", "accessibility"]
+
+    private func appConfigFields(_ domain: String, id: String?, modelPatch: [String: Any] = [:]) -> DesktopConfigFields {
+        let s = settings
+        var f = DesktopConfigFields()
+        switch domain {
+        case "settings":
+            for key in ["theme", "appearance"] {
+                f.bind(key, s, \.appearance, valid: { ["system", "light", "dark"].contains($0) })
+            }
+            f.bind("sendShortcut", s, \.sendShortcut, valid: { s.sendShortcut.choices.contains($0) })
+            f.bind("messageFontFamily", s, \.messageFontFamily)
+            f.bind("messageFontSize", s, \.messageFontSize, valid: { (12...22).contains($0) })
+            f.bind("assistantName", DesktopHistoryRedaction.redact(s.assistantName),
+                   valid: { DesktopHistoryRedaction.redact($0) == $0 }) { s.assistantName = $0 }
+            f.bind("userNickname", DesktopHistoryRedaction.redact(s.userNickname),
+                   valid: { DesktopHistoryRedaction.redact($0) == $0 }) { s.userNickname = $0 }
+            f.bind("replyDeliveryMode", s, \.replyDeliveryMode)
+            f.bind("thinkingDisplayMode", s, \.thinkingDisplayMode)
+            f.bind("autoExpandThinking", s, \.autoExpandThinking)
+            f.bind("automaticallyFollowGeneration", s, \.automaticallyFollowGeneration)
+            f.bind("hidesToolCalls", s, \.hidesToolCalls)
+            f.bind("intelligentUIEnabled", s, \.intelligentUIEnabled)
+            f.bind("injectCurrentTimePerTurn", s, \.injectCurrentTimePerTurn)
+            if let mode = gatewayControl?.backgroundMode {
+                mode.refreshLoginItem()
+                f.bind("keepRunningOnClose", mode.keepRunningOnClose) { mode.setKeepsRunning($0) }
+                f.bind("silentLaunch", mode.silentLaunch) { mode.setSilentLaunch($0) }
+                f.bind("launchAtLogin", mode.launchAtLogin) { enabled in
+                    if mode.loginRequiresApproval && enabled { throw DesktopConfigFields.WriteError.requiresUserAction }
+                    guard mode.launchAtLogin != enabled || mode.loginRequiresApproval else { return }
+                    mode.setLaunchAtLogin(enabled)
+                    if mode.loginRequiresApproval { throw DesktopConfigFields.WriteError.requiresUserAction }
+                    guard mode.launchAtLogin == enabled else { throw DesktopRuntimeError.message("登录项未更新") }
+                }
+            }
+        case "execution":
+            f.bind("agentToolRoundLimit", s, \.agentToolRoundLimit, valid: { (64...8192).contains($0) })
+            f.bind("agentRunMinutes", s, \.agentRunMinutes, valid: { (30...720).contains($0) })
+        case "notifications":
+            f.bind("enabled", s, \.notificationsEnabled)
+        case "voice_tts":
+            f.bind("autoReadout", s, \.automaticSpeech)
+            f.bind("speakerPrivacy", s, \.speakerPrivacy)
+            f.bind("speechRate", s, \.speechRate, valid: { (0.2...0.6).contains($0) })
+            f.bind("callEngineMode", s, \.voiceSettings.callEngineMode, valid: { $0 == .codexRealtime || $0 == .cascaded })
+            f.bind("showLiveTranscriptInCall", s, \.voiceSettings.showLiveTranscriptInCall)
+            f.bind("callInterruptMode", s, \.voiceSettings.callInterruptMode)
+            f.bind("codexRealtimeVoice", s, \.voiceSettings.codexRealtimeVoice)
+            f.bind("customVocabulary", s.voiceSettings.customVocabulary.map(DesktopHistoryRedaction.redact), valid: {
+                $0.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && DesktopHistoryRedaction.redact($0) == $0 }
+            }) { s.voiceSettings.customVocabulary = $0 }
+            f.bind("asrMode", s, \.voiceSettings.asrMode, valid: {
+                IOSVoiceASRMode.selectableCases(current: s.voiceSettings.asrMode).contains($0)
+            })
+            let profiles = [TtsEngineProfile.systemProfileId] + s.voiceSettings.profiles.map(\.id)
+            f.values["profileIds"] = profiles
+            f.bind("activeTtsProfileId", s.voiceSettings.activeTtsProfileId, valid: profiles.contains) { s.selectActiveTtsProfile(id: $0) }
+        case "models":
+            let ids = Set(s.modelSelections.map(\.id))
+            f.values["available"] = s.modelSelections.map {
+                ["id": $0.id.uuidString, "providerId": $0.providerID.uuidString, "model": DesktopHistoryRedaction.redact($0.modelID)]
+            }
+            f.bind("default", s.selectedModelID, valid: { $0.map(ids.contains) ?? false }) {
+                if let id = $0 { s.selectModel(id) }
+            }
+            func selection(_ key: String, current: DesktopProviderConfiguration?) -> DesktopProviderConfiguration? {
+                guard let raw = modelPatch[key] else { return current }
+                return (raw as? String).flatMap(UUID.init(uuidString:)).flatMap(s.configuration(forModelID:))
+            }
+            let primary = selection("default", current: s.selectedProvider)
+            let primaryLevels = DesktopThinkingPolicy.supportedLevels(for: primary?.selectedModel, provider: primary)
+            if !primaryLevels.isEmpty {
+                f.bind("defaultThinking", s.selectedModelReasoning, valid: primaryLevels.contains) {
+                    s.setSelectedModelReasoning($0)
+                }
+            }
+            for task in DesktopAuxiliaryModelTask.allCases {
+                f.bind(task.rawValue, s.auxiliaryModelIDs[task.rawValue], valid: { $0.map(ids.contains) ?? true }) {
+                    s.setAuxiliaryModel($0, for: task)
+                }
+                let auxiliary = selection(task.rawValue, current: s.configuredAuxiliaryModel(for: task))
+                let levels = s.thinkingLevels(for: task, auxiliary: auxiliary, fallback: primary)
+                if !levels.isEmpty {
+                    f.bind(task.rawValue + "Thinking", s.auxiliaryLevel(for: task), valid: { $0.map(levels.contains) ?? true }) {
+                        s.setAuxiliaryLevel($0, for: task)
+                    }
+                }
+            }
+        case "providers":
+            f.values = s.agentProviders(id: id)
+        case "search":
+            let search = searchSettings
+            f.bind("resultCount", search.resultCount, valid: { (1...DesktopSearchSettings.resultLimit).contains($0) }) { _ in }
+            f.bind("executionMode", search.executionMode) { _ in }
+            f.bind("enabledServices", search.enabledServices, valid: { Set($0).count == $0.count }) { _ in }
+            f.bind("serviceOrder", search.serviceOrder, valid: { Set($0) == Set(DesktopSearchService.allCases) && $0.count == DesktopSearchService.allCases.count }) { _ in }
+            f.values["configured"] = Dictionary(uniqueKeysWithValues: DesktopSearchService.allCases.map {
+                ($0.rawValue, !$0.requiresAPIKey || search.hasAPIKey(for: $0))
+            })
+        case "memory":
+            let plugins = self.plugins
+            f.bind("enabled", plugins.isCoreEnabled(.knowledge)) { plugins.setCoreEnabled(.knowledge, enabled: $0) }
+        case "persona_bots":
+            f.bind("displayName", DesktopHistoryRedaction.redact(agentSoul.displayName)) { _ in }
+            f.bind("tagline", DesktopHistoryRedaction.redact(agentSoul.tagline)) { _ in }
+            f.bind("userAddressing", DesktopHistoryRedaction.redact(agentSoul.userAddressing)) { _ in }
+        case "permissions":
+            f.bind("toolsEnabled", agentTasks, \.toolsEnabled)
+            f.bind("subagentsEnabled", agentTasks, \.subagentsEnabled)
+            f.bind("trustProfile", agentTasks, \.trustProfile)
+            if let consent = cloudSelf?.deviceToolConsent {
+                f.bind("deviceStatus", consent, \.deviceStatus)
+                f.bind("clipboard", consent, \.clipboard)
+                f.bind("history", consent, \.history)
+                f.bind("memory", consent, \.memory)
+                f.bind("macRunTask", consent, \.macRunTask)
+                f.bind("macOpenUrl", consent, \.macOpenUrl)
+                f.values["requires_user_action"] = Self.systemPermissionFields.sorted()
+            }
+        case "extensions":
+            let plugins = self.plugins, mcp = self.mcp
+            if let id {
+                if let plugin = DesktopCorePlugin(rawValue: id) {
+                    f.bind("enabled", plugins.isCoreEnabled(plugin)) { plugins.setCoreEnabled(plugin, enabled: $0) }
+                } else if let plugin = plugins.plugins.first(where: { $0.id == id }) {
+                    f.bind("enabled", plugin.enabled) { try plugins.setPluginEnabled(id, enabled: $0) }
+                } else if let uuid = UUID(uuidString: id), let server = mcp.store.servers.first(where: { $0.id == uuid }) {
+                    f.bind("enabled", server.enabled) {
+                        try mcp.store.setEnabled(id: uuid, enabled: $0)
+                        if !$0 { mcp.disconnect(id: uuid) }
+                    }
+                }
+            } else {
+                f.values["core"] = DesktopCorePlugin.allCases.map(\.rawValue)
+                f.values["plugins"] = plugins.plugins.map(\.id)
+                f.values["mcp"] = mcp.store.servers.map { $0.id.uuidString }
+            }
+            bindExtensionConfig(&f, id: id)
+        case "sync":
+            if let cloud = cloudSelf, cloud.connection != nil {
+                f.bind("chatSyncEnabled", cloud.cloudChatSyncEnabled) { cloud.setChatSync($0) }
+                f.bind("memorySyncEnabled", cloud.isMemorySyncEnabled) { cloud.setMemorySyncEnabled($0) }
+                f.bind("fullMemorySyncEnabled", cloud.cloudFullMemorySyncEnabled) { cloud.setFullMemorySync($0) }
+            }
+        case "cloud":
+            if let cloud = cloudSelf, cloud.connection != nil {
+                f.bind("shareLiveDevicePresenceEnabled", cloud.shareLiveDevicePresenceEnabled) {
+                    cloud.setShareLiveDevicePresence($0)
+                }
+            }
+            f.values["paired"] = cloudSelf?.connection != nil
+            f.values["reachable"] = cloudSelf?.isReachable
+        case "proactive":
+            if let r = cloudSelf?.proactiveSummary?.restraint {
+                f.bind("heartbeatIntervalMinutes", r.heartbeatIntervalMinutes, valid: { $0 == 0 || (15...1440).contains($0) }) { _ in }
+                f.bind("heartbeatMaxDigsPerDay", r.heartbeatMaxDigsPerDay, valid: { (0...48).contains($0) }) { _ in }
+                f.bind("heartbeatMaxTokensPerDay", r.heartbeatMaxTokensPerDay, valid: { (0...500_000).contains($0) }) { _ in }
+                f.bind("heartbeatMaxDeliveriesPerDay", r.heartbeatMaxDeliveriesPerDay, valid: { (0...5).contains($0) }) { _ in }
+                f.bind("autoReactionsEnabled", r.autoReactionsEnabled) { _ in }
+            }
+        default: break
+        }
+        return f
+    }
+}
+
+private extension DesktopSettings {
+    func agentProviders(id: String?) -> [String: Any] {
+        let items: [[String: Any]] = providers.compactMap { p in
+            if let id, p.id != UUID(uuidString: id) { return nil }
+            let reference = p.id.uuidString.lowercased()
+            var item: [String: Any] = ["id": p.id.uuidString, "kind": p.kind.rawValue,
+                "name": DesktopHistoryRedaction.redact(p.name), "authMode": p.authMode.rawValue,
+                "promptCaching": p.promptCaching, "writable": p.kind == .claude ? ["name", "promptCaching"] : ["name"],
+                "credentialWritable": false, "credentialRef": reference]
+            switch p.authMode {
+            case .codexOAuth: item["configured"] = loadCodexTokens(reference) != nil
+            case .chatgptSiwc: item["configured"] = loadSIWCCredentials(reference) != nil
+            case .grokOAuth, .antigravityOAuth: item["configured"] = NSNull()
+            default: item["configured"] = try? !apiKey(for: p.id).isEmpty
+            }
+            return item
+        }
+        return id == nil ? ["providers": items, "writable": ["name", "kind", "baseURL", "modelID"]] : items.first ?? [:]
+    }
+
+    func manageProvider(action: String, id: String?, patch: [String: Any]) throws -> [String: Any] {
+        let unsupported: [String: Any] = ["ok": false, "status": "unsupported"]
+        let existing = providers.first { $0.id == id.flatMap(UUID.init(uuidString:)) }
+        var target = existing?.id
+        let before = existing.map { agentProviders(id: $0.id.uuidString) } ?? [:]
+        if action == "delete" {
+            guard let target, patch.isEmpty, let existing else { return unsupported }
+            switch existing.authMode {
+            case .codexOAuth, .chatgptSiwc, .grokOAuth, .antigravityOAuth:
+                return ["ok": false, "status": "requires_user_action"]
+            default: try deleteProvider(target)
+            }
+        } else if var provider = existing {
+            guard Set(patch.keys).isSubset(of: ["name", "promptCaching"]) else { return unsupported }
+            if let value = patch["name"] {
+                guard let name = value as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      name.count <= 128, name == DesktopHistoryRedaction.redact(name) else { return unsupported }
+                provider.name = name
+            }
+            if let value = patch["promptCaching"] {
+                guard provider.kind == .claude, let flag = value as? NSNumber,
+                      CFGetTypeID(flag) == CFBooleanGetTypeID() else { return unsupported }
+                provider.promptCaching = flag.boolValue
+            }
+            guard let index = providers.firstIndex(where: { $0.id == provider.id }), provider.usesMagpie == existing?.usesMagpie
+            else { return unsupported }
+            providers[index] = provider
+            persist()
+        } else {
+            guard id == nil, action == "upsert", Set(patch.keys) == ["name", "kind", "baseURL", "modelID"],
+                  let name = patch["name"] as? String, name == DesktopHistoryRedaction.redact(name),
+                  let raw = patch["kind"] as? String, let kind = DesktopProviderKind(rawValue: raw),
+                  let url = patch["baseURL"] as? String, let model = patch["modelID"] as? String,
+                  !model.isEmpty, model == DesktopHistoryRedaction.redact(model) else { return unsupported }
+            let p = DesktopProviderConfiguration(name: name, kind: kind, baseURL: url, modelID: model)
+            try saveProvider(p, apiKey: "")
+            target = p.id
+        }
+        let after = target.map { agentProviders(id: $0.uuidString) } ?? [:]
+        return ["ok": action == "delete" ? after.isEmpty : !after.isEmpty, "before": before, "after": after, "effective": "next_turn"]
+    }
+}
+
+private extension DesktopSearchSettings {
+    func applyAgentPatch(_ patch: [String: Any]) throws {
+        let enabled = (patch["enabledServices"] as? [String])?.compactMap(DesktopSearchService.init(rawValue:)) ?? enabledServices
+        let order = (patch["serviceOrder"] as? [String])?.compactMap(DesktopSearchService.init(rawValue:)) ?? serviceOrder
+        let mode = (patch["executionMode"] as? String).flatMap(DesktopSearchExecutionMode.init(rawValue:))
+        try saveConfiguration(enabledServices: enabled, serviceOrder: order, executionMode: mode, resultCount: patch["resultCount"] as? Int)
     }
 }

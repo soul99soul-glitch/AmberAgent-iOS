@@ -192,6 +192,7 @@ final class DesktopCloudMemoryCoordinator {
         self.knowledgeStore = knowledgeStore
         self.defaults = defaults
         self.isMemorySyncEnabled = defaults.object(forKey: Self.globalEnabledKey) as? Bool ?? true
+        knowledgeStore.memorySyncCoordinator = self
         knowledgeStore.onLocalMemoryMutation = { [weak self] in
             self?.scheduleDebouncedSync()
         }
@@ -209,6 +210,10 @@ final class DesktopCloudMemoryCoordinator {
 
     private(set) var fullSyncEnabled = false
     var syncEnabled: Bool { fullSyncEnabled || isMemorySyncEnabled }
+
+    func canUpload(_ record: DesktopMemoryRecord) -> Bool {
+        syncEnabled && sync != nil && gatewayId != nil && (fullSyncEnabled || record.agentId == "global")
+    }
 
     private func scoped(_ key: String) -> String { "\(key).\(gatewayId ?? "").\(deviceId)" }
 

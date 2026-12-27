@@ -1,8 +1,37 @@
 import Foundation
 @preconcurrency import Shared
 
+extension IOSEditableTool {
+    @MainActor
+    static func allowed(in conversationId: String?, isOrchestratedChild: Bool,
+                        bots: SpecialistBotStore = .shared) -> Bool {
+        !isOrchestratedChild && IOSMemoryToolExecutor.allowedAgentId(for: conversationId, bots: bots) == "global"
+    }
+}
+
 @MainActor
 extension ChatToolRuntime {
+    // A frozen policy can restrict this run but must not undo a later revocation.
+    func isToolCapabilityEnabledNow(_ name: String, policy: IOSExecutionPolicySnapshot? = nil) -> Bool {
+        guard let capability = IOSCapabilityRegistry.capability(forToolName: name) else { return false }
+        return policy?.policy(for: capability) != .disabled && isCapabilityPolicyEnabled(capability.id)
+            && localToolExecutor?.permissionPolicy(capabilityId: capability.id) != .disabled
+    }
+
+    func allowsEditableTool(_ name: String, conversationId: KotlinUuid?, isOrchestratedChild: Bool? = nil) async -> Bool {
+        let child: Bool
+        if let isOrchestratedChild {
+            child = isOrchestratedChild
+        } else if let conversationId {
+            child = await orchestrationToolService?.isOrchestratedChild(conversationId: conversationId) == true
+        } else {
+            child = false
+        }
+        return IOSEditableTool.allowed(in: conversationId?.toHexDashString(), isOrchestratedChild: child)
+            && isAdvancedToolEnabled(name)
+            && localToolExecutor?.permissionPolicy(capabilityId: IOSEditableTool.capability(name)) != .disabled
+    }
+
     func executeAdvancedToolCall(
         _ pending: ChatPendingToolApproval,
         nestedTools: IOSJsSandboxTools? = nil,
@@ -95,12 +124,34 @@ final class ChatDynamicToolLifecycle {
             return .completed(runtime.messagesByFinishingToolCall(call, outputText: output,
                 in: pending.baseMessages, conversationId: pending.conversationId))
         }
-        if IOSEditableTool.names.contains(toolName) {
+        let dataArgs = toolName == "data_manage" ? ChatToolCallParsing.jsonObject(input) : nil
+        let recipeUpdate = dataArgs?["domain"] as? String == "recipe" && dataArgs?["action"] as? String == "update"
+        if IOSEditableTool.names.contains(toolName),
+           await !runtime.allowsEditableTool(toolName, conversationId: pending.conversationId, isOrchestratedChild: isOrchestratedChild) {
+            return .completed(runtime.messagesByFinishingToolCall(pending.toolCall,
+                outputText: IOSWorkspaceStore.json(["ok": false, "status": "denied", "error": "当前会话无权使用此工具或对应能力已停用"]),
+                in: pending.baseMessages, conversationId: pending.conversationId))
+        }
+        if IOSEditableTool.names.contains(toolName), !recipeUpdate {
             let call = pending.toolCall
-            let args = ChatToolCallParsing.jsonObject(input) ?? [:]
-            if !runtime.effectiveHighRiskAutoApproveEnabled, IOSEditableTool.needsApproval(toolName, args) {
-                sshArguments.stage(runId: pending.runId, toolCallId: call.toolCallId, arguments: input, retainForApproval: true)
-                let preview = IOSEditableTool.preview(toolName, args)
+            let args = dataArgs ?? ChatToolCallParsing.jsonObject(input) ?? [:]
+            if IOSEditableTool.requiresConfirmation(toolName, args) ||
+                (!runtime.effectiveHighRiskAutoApproveEnabled && IOSEditableTool.needsApproval(toolName, args)) {
+                var reviewedCloud: IOSCloudConfigSnapshot?
+                var preview = IOSEditableTool.preview(toolName, args)
+                if toolName == "app_config", args["domain"] as? String == "cloud" {
+                    do {
+                        let snapshot = try await MacGatewayStore.shared.slot(for: .cloud).refreshForTool()
+                        reviewedCloud = snapshot
+                        preview += "\n\(snapshot.gatewayId) · 版本 \(snapshot.revision)"
+                    } catch {
+                        return .completed(runtime.messagesByFinishingToolCall(call,
+                            outputText: IOSWorkspaceStore.json(["ok": false, "error": IOSCredentialRedactor.redactCredentials(error.localizedDescription)]),
+                            in: pending.baseMessages, conversationId: pending.conversationId))
+                    }
+                }
+                sshArguments.stage(runId: pending.runId, toolCallId: call.toolCallId, arguments: input,
+                                   retainForApproval: true, reviewedCloud: reviewedCloud)
                 return .waitingForApproval(.mcp(McpToolApprovalRequest(
                     id: ChatToolCallParsing.requestId(for: call), serverName: "Amber", toolName: toolName,
                     argumentsPreview: preview, reason: IOSEditableTool.reason(toolName, args))))
@@ -436,7 +487,8 @@ final class ChatDynamicToolLifecycle {
 
         // Provider 配置写入：高风险自动批准开启时沿用同一安全写入服务并跳过逐次审批。
         if IOSProviderConfigToolCatalog.highRiskToolNames.contains(toolName) {
-            if runtime.effectiveHighRiskAutoApproveEnabled {
+            let fields = ChatToolCallParsing.jsonObject(input) ?? [:]
+            if runtime.effectiveHighRiskAutoApproveEnabled, fields["api_key"] == nil, fields["base_url"] == nil {
                 let resultText = await runtime.providerConfigToolService.execute(
                     toolName: toolName,
                     argumentsJSON: pending.toolCall.input
@@ -465,7 +517,10 @@ final class ChatDynamicToolLifecycle {
         // SSH profile/key writes share one high-risk gate and one pending-secret lifetime.
         let isSSHKeyWrite = IOSSSHKeyToolCatalog.highRiskToolNames.contains(toolName)
         if isSSHKeyWrite || IOSSSHProfileToolCatalog.highRiskToolNames.contains(toolName) {
-            if runtime.effectiveHighRiskAutoApproveEnabled {
+            let fields = ChatToolCallParsing.jsonObject(input) ?? [:]
+            let credentialChange = isSSHKeyWrite || toolName == "ssh_profile_delete" ||
+                !Set(fields.keys).isDisjoint(with: ["password", "private_key", "passphrase", "key_id", "host", "clear_credential"])
+            if runtime.effectiveHighRiskAutoApproveEnabled && !credentialChange {
                 let resultText = isSSHKeyWrite
                     ? IOSSSHKeyToolExecutor.execute(toolName: toolName, argumentsJSON: input, settingsStore: runtime.settingsStore)
                     : IOSSSHProfileToolExecutor.execute(toolName: toolName, argumentsJSON: input, settingsStore: runtime.settingsStore)
@@ -578,17 +633,20 @@ final class ChatDynamicToolLifecycle {
             }
         }
 
-        if toolName == "recipe_import" {
+        if toolName == "recipe_import" || recipeUpdate {
             runtime.recipeExecution.discardPreparedImport(toolCallId: pending.toolCall.toolCallId)
             do {
-                let prepared = try runtime.recipeToolService.prepareRecipeImport(
-                    arguments: pending.toolCall.input
-                )
+                let prepared: IOSPreparedRecipeImport
+                if let dataArgs {
+                    prepared = try runtime.recipeToolService.prepareRecipeUpdate(dataArgs)
+                } else {
+                    prepared = try runtime.recipeToolService.prepareRecipeImport(arguments: pending.toolCall.input)
+                }
                 let request = RecipeToolApprovalRequestBuilder.importRequest(
                     for: pending.toolCall,
                     prepared: prepared
                 )
-                if runtime.effectiveHighRiskAutoApproveEnabled {
+                if !recipeUpdate && runtime.effectiveHighRiskAutoApproveEnabled {
                     let resultText = try await runtime.recipeToolService.applyPreparedRecipeImport(prepared)
                     return .completed(runtime.messagesByFinishingToolCall(
                         pending.toolCall,

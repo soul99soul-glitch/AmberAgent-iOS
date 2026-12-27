@@ -16,6 +16,58 @@ import XCTest
         return store
     }
 
+    func testControlExportsMaskSecretsAndReturnSafeRecipeAndScheduleDetails() async throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "test.export.\(UUID())"))
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        let secret = "这是报告 https://example.org/?token=privateValue918"
+        let message = DesktopMessage(role: .assistant, text: secret)
+        let chat = DesktopConversation(title: "当前", messages: [message])
+        let store = try installed(root, json: fixture.replacingOccurrences(of: "列目录并写入工作区", with: secret))
+        let workspace = DesktopWorkspace(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            storage: DesktopMemoryConversationStorage([chat]), provider: DesktopKMPProvider(), initialConversations: [chat],
+            files: DesktopWorkspaceFiles(directory: root), agentTasks: tasks, recipes: DesktopRecipeRuns(store: store, tasks: tasks))
+        let recipe = try await workspace.manageExtendedData(domain: "recipe", action: "read", arguments: ["id": "digest_save"])
+        XCTAssertEqual(recipe["version"] as? String, "1.0.0")
+        XCTAssertNil(recipe["json"])
+        workspace.artifactShelf.pin(messageID: message.id, kind: .message, text: secret, in: chat.id)
+        let pin = try XCTUnwrap(workspace.artifactShelf.pins(for: chat.id).first)
+        for (domain, id) in [("conversation", chat.id), ("artifact", pin.id)] {
+            let receipt = try await workspace.manageExtendedData(domain: domain, action: "export",
+                arguments: ["id": id.uuidString, "_owner": chat.id.uuidString])
+            let path = try XCTUnwrap(receipt["path"] as? String)
+            let data = try await workspace.files.read(conversationID: chat.id, path: path)
+            let exported = String(decoding: data, as: UTF8.self)
+            XCTAssertTrue(exported.contains("这是报告"))
+            XCTAssertFalse(exported.contains("privateValue918"))
+        }
+        let scheduler = DesktopScheduler(store: DesktopScheduleStore(directory: nil), defaults: defaults,
+            runner: { _, slot in DesktopScheduleRunRecord(scheduledFor: slot, startedAt: Date(), finishedAt: Date(), status: .completed) },
+            timerEnabled: false)
+        await scheduler.waitUntilLoaded()
+        workspace.scheduler = scheduler
+        let task = DesktopScheduledTask(name: "早报", prompt: secret, schedule: .daily(hour: 9, minute: 0), createdAt: Date())
+        _ = await scheduler.save(task: task)
+        let schedule = try await workspace.manageExtendedData(domain: "schedule", action: "read", arguments: ["id": task.id.uuidString])
+        XCTAssertEqual(schedule["name"] as? String, "早报")
+        XCTAssertFalse(try XCTUnwrap(schedule["prompt"] as? String).contains("privateValue918"))
+    }
+
+    func testRecipeUpdateRollbackAndValidation() throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try installed(root)
+        try store.saveRecipe(name: "digest_save", json: fixture.replacingOccurrences(of: "1.0.0", with: "1.1.0"))
+        XCTAssertEqual(store.recipes.first?.manifest.version, "1.1.0")
+        XCTAssertThrowsError(try store.saveRecipe(name: "digest_save", json: "{}"))
+        try store.reload()
+        try store.rollbackRecipe(name: "digest_save")
+        try store.reload()
+        XCTAssertEqual(store.recipes.first?.manifest.version, "1.0.0")
+        XCTAssertFalse(try XCTUnwrap(store.recipes.first).enabled)
+    }
+
     func testIOSWireRecipeBindsInputsAndPreviousOutputAndWritesActualFile() async throws {
         let root = temporary()
         defer { try? FileManager.default.removeItem(at: root) }

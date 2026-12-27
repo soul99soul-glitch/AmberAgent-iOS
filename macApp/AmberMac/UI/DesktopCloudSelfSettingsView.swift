@@ -45,8 +45,8 @@ struct DesktopCloudSelfSettingsView: View {
                 }
             }
         }
-        .onAppear { store.startPolling() }
-        .onDisappear { store.stopPolling() }
+        .onAppear { if !embeddedInAdvanced { store.startPolling() } }
+        .onDisappear { if !embeddedInAdvanced { store.stopPolling() } }
         .onChange(of: store.issuedPairingTicket != nil) { _, hasTicket in
             if hasTicket { pairingSheetPresented = true }
         }
@@ -99,22 +99,6 @@ struct DesktopCloudSelfSettingsView: View {
     private var advancedInnerContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             remoteConfigCard
-            if store.connection != nil {
-                card {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("云端全量同步").font(.system(size: 13, weight: .semibold))
-                        Toggle("跨端对话文字同步", isOn: Binding(get: { store.cloudChatSyncEnabled }, set: store.setChatSync))
-                        Text("首次同步最近 7 天内最多 200 条主对话和专职 Bot 消息。附件仅显示占位，关闭后保留本机消息。")
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                        Divider()
-                        Toggle("全量记忆同步与分身对账", isOn: Binding(get: { store.cloudFullMemorySyncEnabled }, set: store.setFullMemorySync))
-                        Text("对账各设备可同步的记忆，专职 Bot 单独保存。关闭后保留原有增量同步设置。")
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                        if let error = store.lastMemorySyncError { Text(error).foregroundStyle(DesktopTheme.danger) }
-                    }.font(.system(size: 12)).toggleStyle(.switch).controlSize(.small)
-                }
-            }
-            unifiedSyncCard
             heartbeatCard
             importCard
             proceduralRulesCard
@@ -292,45 +276,6 @@ struct DesktopCloudSelfSettingsView: View {
         case "matched_delivered": "已命中交付"
         case "armed", "ok": "正常观察中"
         default: raw
-        }
-    }
-
-    private var unifiedSyncCard: some View {
-        card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("跨端数据与活跃状态")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.ink)
-                        Text(store.lastUnifiedSyncSummary ?? "待办、记忆、规则与人设与云端保持四端同步")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                    }
-                    Spacer()
-                    Button(store.isSyncingUnifiedData ? "同步中…" : "立即同步") {
-                        Task { await store.syncAllCrossDeviceData() }
-                    }
-                    .controlSize(.small)
-                    .disabled(store.isSyncingUnifiedData)
-                }
-                Divider()
-                Toggle(isOn: Binding(
-                    get: { store.shareLiveDevicePresenceEnabled },
-                    set: { store.setShareLiveDevicePresence($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("同步这台 Mac 的在线与活跃状态")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(DesktopTheme.ink)
-                        Text("仅上报前后台状态、电源与网络类型，让云端智能推给正在使用的设备，不含隐私原文")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                    }
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            }
         }
     }
 

@@ -308,6 +308,43 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         super.tearDown()
     }
 
+    func testRealtimeToolHangupWaitsForNewFarewellAfterCompletedTurn() async throws {
+        for mode in [IOSVoiceCallEngineMode.geminiLive, .codexRealtime] {
+            let settings = makeIsolatedSettingsStore()
+            let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+            let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let store = IOSConversationStore(baseDirectory: dir)
+            await store.bootstrap()
+            vm.conversationStore = store
+            vm.reloadFromStore()
+            let transport = StubVoiceCallTransport()
+            transport.handlesFullDuplexAudio = true
+            let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+                audioPipeline: StubVoiceAudioPipeline(), transportFactory: { transport }, postCallDigestEnabled: false)
+            await session.startCall(viewModel: vm, sharedSettings: settings)
+            defer { session.endCall() }
+            session.callEngineMode = mode
+            let events = try XCTUnwrap(transport.callbacks)
+            let id = try XCTUnwrap(vm.currentConversationId?.toHexDashString())
+            let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+            events.onAssistantTurnCompleted()
+            _ = session.endFromTool(conversationID: id, expectedEpoch: epoch, immediate: false)
+            try await Task.sleep(for: .milliseconds(1_150))
+            XCTAssertTrue(session.isActive, "Previous completion must not end \(mode)")
+            events.onAssistantTextDelta("晚安")
+            if mode == .geminiLive { events.onPlaybackProgress?(10, 100) }
+            else { events.onAudioLevelsChanged?(0, 0.3) }
+            events.onAssistantTurnCompleted()
+            try await Task.sleep(for: .milliseconds(1_150))
+            XCTAssertTrue(session.isActive, "Wait for the last audio in \(mode)")
+            if mode == .geminiLive { events.onPlaybackProgress?(110, 0) }
+            else { events.onAudioLevelsChanged?(0, 0) }
+            for _ in 0..<35 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertFalse(session.isActive)
+        }
+    }
+
     func testRealtimeHangupWaitsForOutputAndClearsOldTimer() async throws {
         let hangup = VoiceCallGracefulHangup()
         var ended = 0
@@ -1865,6 +1902,116 @@ final class IOSVoiceCallSessionTests: XCTestCase {
         XCTAssertEqual(session.reading.state, .completed)
         XCTAssertTrue(session.sendCallText("别念了"))
         XCTAssertEqual(session.reading.state, .idle)
+    }
+
+    func testCascadedRingCaptureOwnsSpeechWhileDelegationCompletes() async throws {
+        let settings = makeIsolatedSettingsStore()
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        var emit: ((String, Bool) -> Void)?
+        let ring = IdeaRingDictation(defaults: settings.defaults) {
+            let asr = AppleStreamingASRService()
+            asr.recognizeForTesting = { emit = $0 }
+            return asr
+        }
+        ring.linkReady = { true }
+        ring.setConnected(true)
+        let transport = StubVoiceCallTransport()
+        let session = VoiceCallSession(ideaRing: ring,
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), asrFactory: { _ in StubVoiceASRService() },
+            transportFactory: { transport })
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        for acting in [false, true] {
+            transport.hasActiveDelegation = true
+            session.phase = acting ? .acting : .thinking
+            ring.receive(.start)
+            ring.receive(.audio(1, [UInt8](repeating: 0x11, count: 220)))
+            ring.receive(.release)
+            for _ in 0..<100 where ring.phase != .transcribing { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(ring.phase, .transcribing)
+            XCTAssertEqual(transport.cancelCount, 0)
+            transport.hasActiveDelegation = false
+            transport.callbacks?.onAssistantTextDelta("前一轮结束。")
+            transport.callbacks?.onAssistantTurnCompleted()
+            XCTAssertEqual(session.phase, .hearing)
+            let count = transport.submittedUtterances.count
+            emit?("换到明天下午", true)
+            for _ in 0..<30 where transport.submittedUtterances.count == count { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(transport.submittedUtterances.count, count + 1)
+            XCTAssertEqual(transport.submittedUtterances.last, "换到明天下午")
+        }
+    }
+
+    func testToolHangupWaitsForLateCascadedSpeechAndTail() async throws {
+        let settings = makeIsolatedSettingsStore()
+        settings.upsertTtsProfile(TtsEngineProfile(id: "bye", name: "Bye", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "tts", voiceId: "coral", speed: 1, instructions: "", streaming: true), apiKey: "test-only", activate: true)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = IOSConversationStore(baseDirectory: dir)
+        await store.bootstrap()
+        vm.conversationStore = store
+        vm.reloadFromStore()
+        let backend = StubCallAudioBackend()
+        let transport = StubVoiceCallTransport()
+        let session = VoiceCallSession(permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), ttsPlayer: IOSTTSPlayer(cloudSynthesizer: StubCallCloudTTS(), playbackBackend: backend),
+            asrFactory: { _ in StubVoiceASRService() }, transportFactory: { transport }, postCallDigestEnabled: false)
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        let id = try XCTUnwrap(vm.currentConversationId?.toHexDashString())
+        let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+        _ = session.endFromTool(conversationID: id, expectedEpoch: epoch, immediate: false)
+        transport.callbacks?.onAssistantTextDelta("晚安，明天见。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        for _ in 0..<100 where backend.playedCount == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(backend.playedCount, 1)
+        // Hold the backend past both the idle grace and the former ten-second hard stop.
+        try await Task.sleep(for: .milliseconds(10_150))
+        XCTAssertTrue(session.isActive)
+        backend.finishCurrent()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(session.isActive)
+        for _ in 0..<30 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
+    }
+
+    func testRingPausesCascadedReadingDuringChunkGap() async throws {
+        let settings = makeIsolatedSettingsStore()
+        settings.upsertTtsProfile(TtsEngineProfile(id: "read", name: "Read", provider: .openaiCompatible,
+            baseUrl: "https://example.test/v1", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "tts", voiceId: "coral", speed: 1, instructions: "", streaming: true), apiKey: "test-only", activate: true)
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let ring = IdeaRingDictation(defaults: settings.defaults)
+        ring.linkReady = { true }
+        ring.setConnected(true)
+        let backend = StubCallAudioBackend()
+        let session = VoiceCallSession(ideaRing: ring,
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubVoiceAudioPipeline(), ttsPlayer: IOSTTSPlayer(cloudSynthesizer: StubCallCloudTTS(), playbackBackend: backend),
+            asrFactory: { _ in StubVoiceASRService() }, transportFactory: { StubVoiceCallTransport() })
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        XCTAssertTrue(session.sendCallText("朗读：\n" + String(repeating: "花开", count: 210) + "。\n\n第二段。"))
+        var finished = 0
+        for _ in 0..<150 {
+            if backend.playedCount > finished { finished += 1; backend.finishCurrent() }
+            if finished > 0 && session.phase == .listening { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(finished, 0)
+        XCTAssertEqual(session.reading.state, .reading)
+        XCTAssertEqual(session.phase, .listening)
+        ring.receive(.start)
+        XCTAssertEqual(session.reading.state, .pausedForChat)
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertEqual(session.phase, .hearing)
+        XCTAssertEqual(session.reading.currentIndex, 0)
+        XCTAssertEqual(backend.playedCount, finished)
+        ring.receive(.cancel)
     }
 
     func testReadingCascadedWaitsForAudioAndStopsAtLastChunk() async throws {

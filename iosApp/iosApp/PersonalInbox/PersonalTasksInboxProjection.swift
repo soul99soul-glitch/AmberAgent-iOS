@@ -207,7 +207,7 @@ enum PersonalTasksInboxBuilder {
         var activeTodoFingerprints = Set<String>()
 
         // 1. Personal todos, proactive suggestions, and recorded recap items.
-        for item in todoState.items {
+        for item in todoState.items where !item.archived {
             guard !isPlaceholderTaskTitle(item.title) else { continue }
             let validConvId = validConversationId(item.conversationId)
             let resolvedSource = resolveReadableConversationSource(
@@ -519,7 +519,7 @@ enum PersonalTasksInboxBuilder {
             excludingExternalIds: excludedExternal,
             includeScheduled: false
         )
-        let activePersonalTodos = todoStore.state.items.filter {
+        let activePersonalTodos = todoStore.list().filter {
             !$0.isDoneBucket && $0.kind == .todo && !isPlaceholderTaskTitle($0.title)
         }.count
         counts.active += activePersonalTodos

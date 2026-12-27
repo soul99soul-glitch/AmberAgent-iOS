@@ -17,6 +17,22 @@ import XCTest
     逐条核对笔记与原始来源。
     """
 
+    func testImportRejectsReservedManualNameIgnoringCase() throws {
+        let root = temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("SKILL.md")
+        let store = DesktopKnowledgeStore(directory: root)
+        for name in ["Amber-Manual", "amber-manual"] {
+            try Data(skillMarkdown.replacingOccurrences(of: "review-notes", with: name).utf8).write(to: source)
+            XCTAssertThrowsError(try store.importSkill(from: source)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("内置手册"))
+            }
+        }
+        XCTAssertTrue(store.skills.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("skills/amber-manual").path))
+    }
+
     func testSkillImportEditEnableDeleteSurvivesRestart() throws {
         let root = temporary()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -138,6 +154,179 @@ import XCTest
         XCTAssertEqual(try Data(contentsOf: url), corrupt)
     }
 
+    func testMemoryToolBatchLifecycleAndOwnerIsolation() throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        let bots = DesktopSpecialistBotStore()
+        store.specialistBots = bots
+        let bot = try bots.create(name: "助手", rolePrompt: "整理")
+        let first = try store.saveMemory(.init(content: "第一条"))
+        let declaration = try XCTUnwrap(DesktopToolRegistry.knowledgeDeclarations.first { $0.name == "memory_tool" })
+        let schema = try DesktopPluginJSONSchema.decode(jsonString: declaration.parametersJSON)
+        XCTAssertTrue(schema.inputSchemaIssues.isEmpty)
+        @discardableResult
+        func run(_ args: [String: Any], owner: UUID? = nil) throws -> [String: Any] {
+            let data = try JSONSerialization.data(withJSONObject: args)
+            let result = try store.executeTool(name: "memory_tool", argumentsJSON: String(decoding: data, as: UTF8.self),
+                                               owner: owner, isSpecialistBot: owner != nil)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        }
+        let edit: [String: Any] = ["action": "edit", "scope": "core", "id": first.id, "pinned": true,
+                                   "confidence": 0.8, "archived": false, "expiresAt": 1, "supersedesIds": []]
+        XCTAssertTrue(schema.validateJSONData(try JSONSerialization.data(withJSONObject: edit)).isEmpty)
+        try run(edit)
+        for i in 1..<30 {
+            var row = DesktopMemoryRecord(content: "条目 \(i)")
+            row.expiresAt = 4_102_444_800_000
+            try store.saveMemory(row)
+        }
+        let synced = try XCTUnwrap(store.memories.first)
+        try store.applySyncBatchResults([.init(opId: "ack", uid: synced.uid, status: "applied", rev: 7)],
+                                        sentByOpId: ["ack": synced])
+        let original = store.memories
+        let items = original.map { ["id": $0.id] }
+        let archive: [String: Any] = ["action": "archive", "items": items]
+        XCTAssertTrue(schema.validateJSONData(try JSONSerialization.data(withJSONObject: archive)).isEmpty)
+        XCTAssertThrowsError(try run(["action": "archive", "items": []]))
+        XCTAssertThrowsError(try run(["action": "archive", "items": (1...51).map { ["id": $0] }]))
+        XCTAssertThrowsError(try run(["action": "archive", "items": items, "id": first.id]))
+        XCTAssertThrowsError(try run(["action": "archive", "items": [["id": first.id, "ignored": 1]]]))
+        try run(["action": "archive", "items": items, "dry_run": true])
+        try run(archive, owner: bot.conversationID)
+        XCTAssertEqual(store.memories, original)
+        let receipts = try XCTUnwrap(run(archive)["results"] as? [[String: Any]])
+        XCTAssertEqual(receipts.count, 30)
+        XCTAssertTrue(receipts.allSatisfy { $0["archived"] as? Bool == true && $0["status"] as? String == "updated" })
+        XCTAssertTrue(store.tombstones.isEmpty)
+        XCTAssertTrue(store.recall(query: "").isEmpty)
+        XCTAssertEqual(try run(["action": "search", "state": "archived", "query": "条目"])["total"] as? Int, 29)
+        XCTAssertEqual(try run(["action": "list"])["total"] as? Int, 0)
+        let archived = store.memories
+        let repeated = try XCTUnwrap(run(archive)["results"] as? [[String: Any]])
+        XCTAssertTrue(repeated.allSatisfy { $0["status"] as? String == "unchanged" })
+        XCTAssertEqual(store.memories, archived)
+        let conflict = try run(["action": "unarchive", "id": first.id, "revision": first.updatedAt])
+        XCTAssertEqual((conflict["results"] as? [[String: Any]])?.first?["status"] as? String, "conflict")
+        XCTAssertEqual(store.memories, archived)
+        try run(["action": "unarchive", "items": items])
+        let reopened = DesktopKnowledgeStore(directory: directory)
+        XCTAssertEqual(reopened.memories.map(\.uid), original.map(\.uid))
+        XCTAssertEqual(reopened.memories.map(\.id), original.map(\.id))
+        XCTAssertNil(reopened.memories.first?.expiresAt)
+        XCTAssertEqual(reopened.memories.last?.expiresAt, 4_102_444_800_000)
+        XCTAssertEqual(reopened.memories.first?.syncedRev, 7)
+        XCTAssertEqual(reopened.memories.first?.scope, .core)
+        XCTAssertTrue(reopened.memories.first?.pinned == true)
+        XCTAssertTrue(reopened.tombstones.isEmpty)
+        try run(["action": "delete", "id": first.id])
+        let missing = try run(["action": "unarchive", "id": first.id])
+        XCTAssertEqual((missing["results"] as? [[String: Any]])?.first?["status"] as? String, "not_found")
+        XCTAssertFalse(store.memories.contains { $0.uid == first.uid })
+    }
+
+    func testMemoryToolLocalOnlyAndTagsSurviveReload() throws {
+        let dir = temporary()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DesktopKnowledgeStore(directory: dir)
+        @discardableResult func run(_ args: String) throws -> String {
+            try store.executeTool(name: "memory_tool", argumentsJSON: args)
+        }
+        try run(#"{"action":"create","content":"手写速记","local_only":true,"tags":[" 本机 ","随笔"]}"#)
+        let item = try XCTUnwrap(store.memories.first)
+        XCTAssertTrue(item.localOnly)
+        XCTAssertFalse(item.dirty)
+        XCTAssertEqual(item.tags, ["本机", "随笔"])
+        XCTAssertTrue(try run(#"{"action":"search","query":"随笔"}"#).contains("手写速记"))
+        let id = item.id
+        XCTAssertTrue(try run(#"{"action":"edit","id":\#(id),"local_only":true}"#).contains("unchanged"))
+        XCTAssertThrowsError(try run(#"{"action":"edit","id":\#(id),"tags":[" ","重复"]}"#))
+        XCTAssertThrowsError(try run(#"{"action":"archive","id":\#(id),"local_only":false}"#))
+        let persisted = try XCTUnwrap(DesktopKnowledgeStore(directory: dir).memories.first)
+        XCTAssertEqual(persisted.tags, item.tags)
+        XCTAssertEqual(persisted.updatedAt, item.updatedAt)
+        XCTAssertTrue(persisted.localOnly)
+        let publicRow = try store.saveMemory(.init(content: "公开摘要"))
+        XCTAssertThrowsError(try run(#"{"action":"merge","items":[{"id":\#(publicRow.id)},{"id":\#(id)}],"content":"合并"}"#))
+        XCTAssertFalse(store.memories.contains(where: \.archived))
+        let publish = #"{"action":"edit","id":\#(id),"local_only":false}"#
+        XCTAssertTrue(try run(publish).contains("approval_required"))
+        _ = try store.executeTool(name: "memory_tool", argumentsJSON: publish, controlConfirmed: true)
+        let edited = try XCTUnwrap(store.memories.first { $0.id == id })
+        XCTAssertTrue(edited.dirty)
+        XCTAssertFalse(edited.localOnly)
+    }
+
+    func testShortTermPromotionAndMaskedSearch() throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        let short = try store.saveMemory(.init(content: "草稿", scope: .shortTerm))
+        for scope in ["core", "long_term"] {
+            let input = #"{"action":"edit","id":\#(short.id),"scope":"\#(scope)"}"#
+            XCTAssertTrue(DesktopToolRegistry.requiresControlConfirmation("memory_tool", arguments: input))
+            XCTAssertTrue(DesktopToolRegistry.approvalMetadata(for: "memory_tool", arguments: input).requiresLocalApproval)
+            XCTAssertTrue(try store.executeTool(name: "memory_tool", argumentsJSON: input).contains("approval_required"))
+            XCTAssertEqual(store.memories.first?.scope, .shortTerm)
+            XCTAssertFalse(try XCTUnwrap(store.memories.first).dirty)
+        }
+        let local = #"{"action":"edit","id":\#(short.id),"scope":"core","local_only":true}"#
+        XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("memory_tool", arguments: local))
+        _ = try store.executeTool(name: "memory_tool", argumentsJSON: local)
+        XCTAssertTrue(try XCTUnwrap(store.memories.first).localOnly)
+        let other = try store.saveMemory(.init(content: "公开草稿", scope: .shortTerm))
+        _ = try store.executeTool(name: "memory_tool", argumentsJSON:
+            #"{"action":"edit","id":\#(other.id),"scope":"long_term"}"#, controlConfirmed: true)
+        XCTAssertTrue(try XCTUnwrap(store.memories.first { $0.id == other.id }).dirty)
+        _ = try store.saveMemory(.init(content: "链接 https://example.org/?token=needle9348"))
+        for action in ["search", "wiki_search"] {
+            let out = try store.executeTool(name: "memory_tool", argumentsJSON: #"{"action":"\#(action)","query":"needle9348"}"#)
+            XCTAssertTrue(out.contains(#""total":0"#), out)
+        }
+    }
+
+    func testMemoryToolMergeAndWikiHistory() throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DesktopKnowledgeStore(directory: directory)
+        let a = try store.saveMemory(.init(content: "首条"))
+        let b = try store.saveMemory(.init(content: "旧正文"))
+        @discardableResult
+        func run(_ input: String) throws -> String {
+            try store.executeTool(name: "memory_tool", argumentsJSON: input)
+        }
+        XCTAssertThrowsError(try run(#"{"action":"wiki_edit","content":"token=[REDACTED]"}"#))
+        try run(#"{"action":"wiki_edit","content":"手写备注"}"#)
+        let folder = directory.appendingPathComponent("memory-wiki")
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
+        try run(#"{"action":"wiki_edit","content":"新备注","revision":1}"#)
+        try run(#"{"action":"merge","items":[{"id":\#(a.id)},{"id":\#(b.id)}],"content":"合并摘要","tags":["精简"],"confidence":0.7,"kind":"project","scope":"core","pinned":true,"expiresAt":1999999999999}"#)
+        XCTAssertEqual(store.memories.first?.scope, .core)
+        XCTAssertEqual(store.memories.first?.assistantId, DesktopMemoryScope.core.assistantID)
+        XCTAssertEqual(store.memories.first?.expiresAt, 1_999_999_999_999)
+        XCTAssertEqual(store.memories.first?.pinned, true)
+        XCTAssertEqual(store.memories.first?.supersedesIds, [b.id])
+        XCTAssertEqual(store.memories.first?.tags, ["精简"])
+        XCTAssertEqual(store.memories.first?.confidence, 0.7)
+        XCTAssertEqual(store.memories.first?.kind, .project)
+        XCTAssertEqual(store.memories.first?.uid, a.uid)
+        XCTAssertTrue(store.memories.last?.archived == true)
+        XCTAssertTrue(store.tombstones.isEmpty)
+        try run(#"{"action":"wiki_revert","target_revision":1,"revision":2}"#)
+        let page = try run(#"{"action":"wiki_read"}"#)
+        XCTAssertTrue(page.contains("手写备注"))
+        XCTAssertTrue(page.contains("合并摘要"))
+        XCTAssertFalse(page.contains("旧正文"))
+        XCTAssertTrue(try run(#"{"action":"wiki_history"}"#).contains("新备注"))
+        XCTAssertTrue(try run(#"{"action":"wiki_edit","content":"冲突","revision":1}"#).contains("conflict"))
+        try run(#"{"action":"unpin","id":\#(a.id)}"#)
+        try run(#"{"action":"pin","id":\#(a.id)}"#)
+        XCTAssertTrue(store.memories.last?.pinned == true)
+        try run(#"{"action":"unpin","id":\#(a.id)}"#)
+        XCTAssertTrue(store.memories.last?.pinned == false)
+    }
+
     func testMemoryToolActuallyCreatesEditsSearchesAndDeletes() throws {
         let directory = temporary()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -222,6 +411,30 @@ import XCTest
         let again = DesktopKnowledgeStore(directory: directory)
         let restoredIDs = try again.mergeRestoredMemories([removed], conversationIDs: [:]).created
         XCTAssertGreaterThan(try XCTUnwrap(restoredIDs.first), next.id)
+    }
+
+    func testManualLoadsBundledChaptersAndIgnoresOldCopy() throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stale = directory.appendingPathComponent("skills/amber-manual")
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try "stale".write(to: stale.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        let store = DesktopKnowledgeStore(directory: directory)
+        let catalog = try store.stableContext()
+        XCTAssertTrue(catalog.contains("plugin-development"))
+        XCTAssertTrue(catalog.contains("amber-manual"))
+        XCTAssertFalse(catalog.contains("references/01-voice"))
+        XCTAssertTrue(try store.executeTool(name: "use_skill", argumentsJSON: #"{"name":"amber-manual"}"#)
+            .contains("09-troubleshooting.md"))
+        XCTAssertTrue(try store.executeTool(name: "use_skill",
+            argumentsJSON: #"{"name":"amber-manual","path":"references/01-voice-and-tts.md"}"#).contains("语音"))
+        for path in ["../SKILL.md", "/SKILL.md", "references/../SKILL.md", "references/%2e%2e.md", "mcp.json"] {
+            XCTAssertThrowsError(try store.executeTool(name: "use_skill",
+                argumentsJSON: #"{"name":"amber-manual","path":"\#(path)"}"#))
+        }
+        try store.setSkillEnabled("amber-manual", enabled: false)
+        XCTAssertFalse(try store.stableContext().contains("amber-manual"))
+        XCTAssertThrowsError(try store.executeTool(name: "use_skill", argumentsJSON: #"{"name":"amber-manual"}"#))
     }
 
     func testBuiltInPluginDevelopmentSkillListsLoadsAndToggles() throws {

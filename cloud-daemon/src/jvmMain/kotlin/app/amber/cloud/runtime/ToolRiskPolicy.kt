@@ -152,11 +152,30 @@ object ToolRiskPolicy {
     fun isBlockCall(toolName: String, args: JsonObject): Boolean =
         toolName == "device_call" && (args["tool"] as? JsonPrimitive)?.content?.trim() in setOf(BLOCK_RUN, MINIAPP_WRITE)
 
+    val controlTools = setOf("memory_tool", "app_config", "data_manage")
+
+    private fun controlRisk(name: String, args: JsonObject): ToolRiskLevel {
+        val domain = args.text("domain")?.trim()?.lowercase()
+        val action = args.text("action")?.trim()?.lowercase()
+        if (action in setOf("get", "list", "list_domains", "read", "search", "status", "sync_status",
+                "wiki_read", "wiki_search", "wiki_history")) return ToolRiskLevel.L1
+        if (action in setOf("delete", "remove", "clear", "purge", "logout", "unlink", "unpair", "unbind", "revoke", "clear_completed", "export"))
+            return ToolRiskLevel.L3
+        if (name == "app_config" && domain in setOf("permissions", "sync", "cloud", "providers", "proactive",
+                "memory", "notifications", "extensions", "ssh_hosts", "rules_automation", "execution"))
+            return ToolRiskLevel.L3
+        if (name == "data_manage" && (domain == "schedule" ||
+                (domain == "storyline" && action in setOf("resume", "unmute")) ||
+                (domain == "recipe" && action in setOf("update", "enable", "rollback")))) return ToolRiskLevel.L3
+        return ToolRiskLevel.L2
+    }
+
     fun classify(
         toolName: String,
         definition: CloudToolDefinition? = null,
         args: JsonObject = JsonObject(emptyMap()),
     ): ToolRiskLevel {
+        if (toolName in controlTools) return controlRisk(toolName, args)
         if (toolName == BLOCK_RUN || isBlockCall(toolName, args)) return ToolRiskLevel.L3
         if (definition?.highRisk == true || toolName in L3_IRREVERSIBLE_OR_EXTERNAL_TOOLS) return ToolRiskLevel.L3
         val declaredRead = definition?.effect == ToolEffect.PURE || definition?.effect == ToolEffect.NETWORK_READ

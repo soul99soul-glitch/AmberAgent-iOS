@@ -72,7 +72,7 @@ struct IOSCapabilityRegistry {
             title: "应用设置", summary: "查看和调整本机设置与认证信息",
             domain: .identityAndAuthentication, status: .supported, risk: .high,
             requestKind: .foregroundSession, requestEntryPoint: "Chat settings approval",
-            modelToolNames: ["app_config"], defaultEnabled: true, gate: freshHighRiskGate
+            modelToolNames: ["app_config", "data_manage"], defaultEnabled: true, gate: freshHighRiskGate
         ),
         capability(
             id: "ios.chat.composer",

@@ -359,6 +359,7 @@ struct CloudMessageReactionPillsView: View {
 }
 
 private struct AgentReactionMiniAvatarView: View {
+    @Environment(\.chatBotAvatarURL) private var botAvatarURL
     let size: CGFloat
     var specialistBotEmoji: String? = nil
 
@@ -367,9 +368,7 @@ private struct AgentReactionMiniAvatarView: View {
             Circle()
                 .fill(AmberTheme.accentTint)
             if let emoji = specialistBotEmoji?.trimmingCharacters(in: .whitespacesAndNewlines), !emoji.isEmpty {
-                Text(verbatim: emoji)
-                    .font(.system(size: max(9, size * 0.62)))
-                    .lineLimit(1)
+                SpecialistBotAvatarView(url: botAvatarURL, emoji: emoji, diameter: size)
             } else if AmberPersonaStore.shared.preset == .customPortrait,
                       let uiImage = AmberPersonaStore.shared.customAvatarImage {
                 Image(uiImage: uiImage)

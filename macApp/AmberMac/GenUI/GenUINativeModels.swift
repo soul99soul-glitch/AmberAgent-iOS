@@ -792,21 +792,21 @@ final class GenUINativeHost: Equatable {
         let convLower = conversationID.lowercased()
         var next = submittedReceipts.filter { $0.key.conversationID != convLower }
         var nextAsks = completedAskEventIDs
-        var messageOrder: [String: (index: Int, branchNodeID: String)] = [:]
+        var messageOrder: [String: Int] = [:]
         for (idx, msg) in activeBranchMessages.enumerated() {
-            messageOrder[msg.messageID.lowercased()] = (idx, msg.branchNodeID.lowercased())
+            messageOrder[msg.messageID.lowercased()] = idx
         }
         for (userIdx, msg) in activeBranchMessages.enumerated() where msg.roleIsUser {
             for receipt in msg.eventReceipts {
                 let sourceIDLower = receipt.sourceMessageId.lowercased()
-                guard let sourceInfo = messageOrder[sourceIDLower],
-                      sourceInfo.index < userIdx else {
+                guard let sourceIndex = messageOrder[sourceIDLower],
+                      sourceIndex < userIdx else {
                     continue
                 }
                 if receipt.action == "submit" {
                     let key = GenUINativeReceiptKey(
                         conversationID: convLower,
-                        branchNodeID: sourceInfo.branchNodeID,
+                        branchNodeID: activeBranchMessages[sourceIndex].branchNodeID.lowercased(),
                         messageID: sourceIDLower,
                         surfaceID: receipt.surfaceId,
                         revision: receipt.revision

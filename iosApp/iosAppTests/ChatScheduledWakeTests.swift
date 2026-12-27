@@ -1172,3 +1172,32 @@ extension ChatScheduledWakeTests {
         }
     }
 }
+
+extension ChatScheduledWakeTests {
+    func testAttachmentPreflightUsesSpecialistModelInsteadOfGlobalModel() async throws {
+        let bot = try SpecialistBotStore.shared.create(name: "附件-\(UUID())", instructions: "整理图片")
+        defer { _ = try? SpecialistBotStore.shared.delete(id: bot.id) }
+        let id = try XCTUnwrap(IOSOrchestrationLaunchPolicy.parseKotlinUuid(bot.conversationId))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory)
+        await store.bootstrap()
+        await store.ensureAndSelectConversation(id: id)
+        let vm = makeViewModel(store: store, provider: Provider())
+        let settings = vm.sharedSettings
+        let text = try XCTUnwrap(settings.snapshot.getCurrentChatModel())
+        let provider = try XCTUnwrap(ChatProviderConfiguration.provider(for: text, providers: settings.snapshot.providers))
+        let updated = try XCTUnwrap(settings.upsertProviderChatModel(
+            providerId: provider.id.description(), modelUuid: nil, modelId: "vision-fixture",
+            displayName: "图片", contextWindowTokens: nil, modelType: .chat,
+            inputModalities: [.text, .image], headers: []))
+        let vision = try XCTUnwrap(updated.models.first { $0.modelId == "vision-fixture" })
+        _ = try SpecialistBotStore.shared.setState(id: bot.id, modelID: vision.id.description())
+        XCTAssertEqual(vm.imageAttachmentState(forImageCount: 1), .ready)
+        settings.setCurrentChatModelId(vision.id.description())
+        _ = try SpecialistBotStore.shared.setState(id: bot.id, modelID: text.id.description())
+        XCTAssertNotEqual(vm.imageAttachmentState(forImageCount: 1), .ready)
+        _ = try SpecialistBotStore.shared.setState(id: bot.id, modelID: "")
+        XCTAssertEqual(vm.imageAttachmentState(forImageCount: 1), .ready)
+    }
+}

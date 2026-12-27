@@ -249,10 +249,25 @@ struct IOSCrossDeviceLanAccelerator: Sendable {
 
 // MARK: - MacGatewayStore LAN Acceleration & Cloud-Routed Mac Helpers
 
+extension IOSPairedDeviceCapabilitiesSnapshot {
+    var supportsMacTask: Bool {
+        platform.lowercased() == "macos" && live && tools.contains("mac_run_task")
+    }
+}
+
 extension MacGatewayStore {
+    var macTaskUnavailableReason: String {
+        if !hasCloudConnection { return "尚未连接 Amber 云端" }
+        if !cloudFeatureAvailability.deviceCallsSupported { return "当前云端版本不支持向 Mac 派发任务" }
+        if pairedDevicesCapabilities.contains(where: { $0.platform.lowercased() == "macos" && $0.live }) {
+            return "在线 Mac 尚未开放任务执行能力"
+        }
+        return anyCloudMacDevice == nil ? "尚未配对 Mac" : "Mac 当前不在线"
+    }
+
     /// An online macOS device connected to the paired Amber Cloud (Phase 2 C).
     var onlineCloudMacDevice: IOSPairedDeviceCapabilitiesSnapshot? {
-        pairedDevicesCapabilities.first { $0.platform.lowercased() == "macos" && $0.live }
+        pairedDevicesCapabilities.first(where: \.supportsMacTask)
     }
 
     /// Any macOS device visible under the paired Amber Cloud (online or recently seen).
@@ -276,7 +291,9 @@ extension MacGatewayStore {
 
     /// Whether the composer & delegation surfaces can target Mac (either via Cloud Mac device or legacy direct Mac slot).
     var hasEffectiveMacTarget: Bool {
-        hasMacConnection || shouldRouteMacThroughCloud
+        // Keep the selected destination explicit if a Mac revokes task access between typing and sending.
+        hasMacConnection || shouldRouteMacThroughCloud ||
+            (hasCloudConnection && composerExecutionTarget == .mac && anyCloudMacDevice != nil)
     }
 
     /// Attempts a fast (1.5s cap) LAN direct screen peek before falling back to Cloud `/v2/devices/screen-peek`.

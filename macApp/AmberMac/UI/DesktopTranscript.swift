@@ -24,42 +24,121 @@ enum DesktopFinalBubbles {
 }
 
 @MainActor
-private final class DesktopTranscriptScrollBox {
+final class DesktopTranscriptScrollBox {
     var followsBottom = true
     var userScrolling = false
     var visibleRect = CGRect.zero
     var geometry: DesktopScrollFollower.Geometry?
+    var lastScroll: ContinuousClock.Instant?
     var loadingOlderInFlight = false
-    var suppressNextBottomFollow = false
-}
+    let follower = DesktopScrollFollower()
 
-@MainActor
-private final class DesktopTranscriptScrollPositionController {
-    var scrollToY: ((CGFloat) -> Void)?
+    func pause() {
+        followsBottom = false
+        follower.stop()
+    }
 
-    func scroll(toY y: CGFloat) {
-        scrollToY?(y)
+    func phaseChanged(_ phase: ScrollPhase, enabled: Bool) {
+        switch phase {
+        case .tracking, .interacting, .decelerating:
+            userScrolling = true
+            pause()
+        case .idle:
+            guard userScrolling else { return }
+            userScrolling = false
+            // A small upward drag is still an explicit request to read history.
+            if let geometry, geometry.bottom - geometry.offset <= 2, !loadingOlderInFlight {
+                followsBottom = enabled
+            }
+        default: break
+        }
+    }
+
+    func showsReturnButton(previous: Bool) -> Bool {
+        guard !followsBottom, let geometry else { return false }
+        return geometry.bottom - geometry.offset > (previous ? 32 : 80)
     }
 }
 
-private struct DesktopTranscriptScrollPositionModifier: ViewModifier {
-    let controller: DesktopTranscriptScrollPositionController
+/// Keep position writes and per-frame geometry outside the transcript body.
+struct DesktopTranscriptScrollPositionModifier: ViewModifier {
+    let box: DesktopTranscriptScrollBox
+    let enabled: Bool
+    var onUserScroll: (Bool) -> Void = { _ in }
+    var onApproachTop: () -> Void = {}
+    @Environment(\.desktopWindowVisible) private var windowVisible
+    @Environment(\.desktopWindowRefreshRate) private var refreshRate
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var position = ScrollPosition(edge: .bottom)
+    @State private var showsReturn = false
+
+    private func update() {
+        let show = box.showsReturnButton(previous: showsReturn)
+        if showsReturn != show { showsReturn = show }
+        guard let geometry = box.geometry else { return }
+        box.follower.update(target: geometry.bottom, actual: geometry.offset,
+            following: enabled && windowVisible && box.followsBottom && !box.userScrolling,
+            reduceMotion: reduceMotion, refreshRate: refreshRate) { [position = $position] y in
+                withTransaction(Transaction(animation: nil)) { position.wrappedValue.scrollTo(y: y) }
+            }
+    }
 
     func body(content: Content) -> some View {
         content
             .scrollPosition($position)
-            .onAppear {
-                controller.scrollToY = { y in
-                    var tx = Transaction()
-                    tx.animation = nil
-                    withTransaction(tx) {
-                        position.scrollTo(y: y)
-                    }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.top, for: .sizeChanges)
+            .onScrollGeometryChange(for: DesktopScrollFollower.Geometry.self) { geometry in
+                .init(offset: geometry.contentOffset.y, bottom: max(0, geometry.contentSize.height - geometry.containerSize.height))
+            } action: { previous, value in
+                if previous.offset != value.offset { box.lastScroll = .now }
+                box.geometry = value
+                update()
+                if value.offset < 120, value.bottom > 80, box.userScrolling, !box.loadingOlderInFlight {
+                    onApproachTop()
                 }
             }
+            .onScrollPhaseChange { _, phase in
+                let wasScrolling = box.userScrolling
+                box.phaseChanged(phase, enabled: enabled)
+                guard wasScrolling != box.userScrolling else { return }
+                onUserScroll(box.userScrolling)
+                update()
+            }
+            .onChange(of: enabled) { _, enabled in
+                box.followsBottom = enabled && !box.userScrolling && (box.geometry.map { $0.bottom - $0.offset <= 2 } ?? true)
+                update()
+            }
+            .onChange(of: windowVisible) { update() }
+            .onChange(of: reduceMotion) { update() }
             .onDisappear {
-                controller.scrollToY = nil
+                box.follower.stop()
+                box.userScrolling = false
+                onUserScroll(false)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if showsReturn {
+                    Button {
+                        box.follower.stop()
+                        box.followsBottom = enabled
+                        showsReturn = false
+                        if enabled { update() }
+                        else { position.scrollTo(edge: .bottom) }
+                    } label: {
+                        Image(systemName: "arrow.down").font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(DesktopTheme.inkSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(DesktopTheme.card.opacity(0.94), in: Circle())
+                            .overlay(Circle().strokeBorder(DesktopTheme.hairlineStrong))
+                            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                    }
+                    .buttonStyle(DesktopPressButtonStyle())
+                    .help("回到最新消息")
+                    .accessibilityLabel("回到最新消息")
+                    .padding(.trailing, 20)
+                    .padding(.bottom, 14)
+                    .transition(.opacity)
+                }
             }
     }
 }
@@ -147,8 +226,7 @@ struct DesktopTranscript: View {
     var showsTopFade = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.desktopWindowVisible) private var windowVisible
-    @Environment(\.desktopWindowRefreshRate) private var refreshRate
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editingMessage: MessageEditDraft?
     @State private var findPresented = false
     @State private var findQuery = ""
@@ -210,14 +288,9 @@ struct DesktopTranscript: View {
             switch self { case .regenerate(let id, _, _), .delete(let id, _, _): id }
         }
     }
-    @State private var nearBottom = true
     /// Non-observable scroll bookkeeping so per-pixel scroll events and 120Hz follower ticks never re-evaluate body.
     @State private var scrollBox = DesktopTranscriptScrollBox()
-    /// Isolated ScrollPosition writer (iOS「仲裁者」): avoids invalidating DesktopTranscript.body at 120Hz.
-    @State private var scrollPositionController = DesktopTranscriptScrollPositionController()
-    @State private var follower = DesktopScrollFollower()
-    /// Rows far outside the viewport render as fixed-height placeholders using their last exact measurement, so a
-    /// streaming snapshot only lays out the rows near the reader (lazy-stack estimates would make the bottom jump).
+    /// GenUI still invalidates measured heights. The live transcript uses LazyVStack.
     @State private var rowHeights = DesktopRowHeights()
     @State private var reasoningExpansion = DesktopReasoningExpansion()
     @State private var liveRows: DesktopLiveRows?
@@ -250,7 +323,7 @@ struct DesktopTranscript: View {
                     ForEach(rows, id: \.element.rowIdentity) { row in
                         let index = row.offset
                         let message = row.element
-                        let following = conversation.messages.count - index - 1
+                        let arrival = workspace.bubbleArrivals[.local(conversation.id, message.rowIdentity)]
                         let highlighted = (findPresented && find.currentMessageID == message.id)
                             || quoteHighlightedMessageID == message.id
                         VStack(alignment: .leading, spacing: 12) {
@@ -273,6 +346,7 @@ struct DesktopTranscript: View {
                                     && workspace.cloudSelf?.cloudFeatureAvailability.screenPeekSupported == true
                             )
                             .equatable()
+                            .modifier(DesktopBubbleEntrance(arrival))
                         } else if let orchestrationCard = message.orchestrationCard {
                             DesktopOrchestrationCardView(
                                 card: orchestrationCard,
@@ -280,6 +354,7 @@ struct DesktopTranscript: View {
                                 highlighted: highlighted
                             )
                             .equatable()
+                            .modifier(DesktopBubbleEntrance(arrival))
                         } else if let voiceCallSummary = message.voiceCallSummary {
                             DesktopVoiceCallSummaryCard(
                                 summary: voiceCallSummary,
@@ -308,8 +383,9 @@ struct DesktopTranscript: View {
                         let turnPrompt = resolvedTurnUserPrompt(for: message, at: index)
                         DesktopMessageRow(message: message, conversationID: conversation.id, settings: workspace.settings,
                             speech: workspace.speech, shelf: workspace.artifactShelf, reasoningExpansion: reasoningExpansion,
+                            scrollBox: scrollBox,
                             layoutWidth: CGFloat(max(240, layoutWidth)),
-                            mutationsDisabled: isMutationsDisabled, highlighted: highlighted, followingCount: following,
+                            mutationsDisabled: isMutationsDisabled, highlighted: highlighted, arrival: arrival,
                             activeTaskToken: taskToken,
                             personaPhrase: headerStatus,
                             activeTools: activeTools,
@@ -318,21 +394,21 @@ struct DesktopTranscript: View {
                             isSupplementTarget: isSupplementSelected,
                             isTaskStopping: taskStopping,
                             assistantDisplayName: resolvedAssistantName,
-                            specialistEmoji: specialistBot?.avatarEmoji,
+                            specialistEmoji: specialistBot?.avatarEmoji, specialistAvatar: specialistBot?.avatarAsset,
                             collaborations: workspace.collaborations,
                             animatedReactionSequences: workspace.animatedReactionSequences[
                                 message.resolvedOrigin(in: conversation.id).canonicalKey
                             ] ?? [:],
                             onToggleSupplement: { if let taskToken { workspace.toggleSupplementTarget(taskToken) } },
                             onStopTask: { if let taskToken { workspace.stopTask(taskToken) } else { workspace.stop(message.id) } },
-                            watchStore: specialistBot == nil && message.role == .user && !message.text.isEmpty ? workspace.cloudSelf : nil,
                             onReply: { workspace.startReply(to: message, in: conversation.id) },
                             onToggleReaction: { emoji in workspace.toggleUserReaction(emoji: emoji, on: message.id, in: conversation.id) },
                             onTapQuote: { replyTo in
                                 if let target = conversation.messages.first(where: {
                                     $0.resolvedOrigin(in: conversation.id) == replyTo.originRef
                                 }) {
-                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                    scrollBox.pause()
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                                         proxy.scrollTo(target.rowIdentity, anchor: .center)
                                     }
                                     quoteHighlightTask?.cancel()
@@ -348,11 +424,10 @@ struct DesktopTranscript: View {
                                 if let targetUUID = UUID(uuidString: replyTo.eventId),
                                    workspace.hasOlderMessages(for: conversation.id) {
                                     let ownerID = conversation.id
-                                    scrollBox.followsBottom = false
-                                    scrollBox.suppressNextBottomFollow = true
+                                    scrollBox.pause()
                                     Task { @MainActor in
-                                        if await workspace.ensureMessageLoaded(targetUUID, in: ownerID) {
-                                            withAnimation(.easeInOut(duration: 0.22)) {
+                                        if await workspace.ensureMessageLoaded(targetUUID, in: ownerID), workspace.selectedID == ownerID {
+                                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                                                 proxy.scrollTo(rowID(for: targetUUID), anchor: .center)
                                             }
                                             quoteHighlightTask?.cancel()
@@ -370,15 +445,19 @@ struct DesktopTranscript: View {
                                 return false
                             },
                             onExport: { DesktopFileActions.exportMessage(workspace, messageID: message.id) },
-                            onEdit: { editingMessage = MessageEditDraft(id: message.id, ownerID: conversation.id,
-                                text: message.textForEditing, followingCount: following) },
-                            onRegenerate: { requestRegeneration(message, followingCount: following) },
+                            onEdit: {
+                                guard let following = currentFollowingCount(message.id) else { return }
+                                editingMessage = MessageEditDraft(id: message.id, ownerID: conversation.id,
+                                    text: message.textForEditing, followingCount: following)
+                            },
+                            onRegenerate: {
+                                guard let following = currentFollowingCount(message.id) else { return }
+                                requestRegeneration(message, followingCount: following)
+                            },
                             onDelete: { confirmation = .delete(message.id, ownerID: conversation.id, variants: message.variantCount) },
                             onSelectVariant: { workspace.selectVariant(message.id, index: $0) })
                             // Each snapshot rebuilds these closures; without this every history row re-renders per chunk.
                             .equatable()
-                            .modifier(DesktopRiseIn(enabled: message.id == conversation.messages.last?.id
-                                && message.state == .streaming && message.text.isEmpty))
                             .modifier(DesktopStreamingEdge(active: message.state == .streaming))
                             .environment(\.genUIStreamingBlocks, previewBlocks(message, tools: activeTools, task: matchedTask))
                             .environment(\.genUIInvalidateRow, GenUIRowInvalidation(heights: rowHeights, id: message.rowIdentity))
@@ -386,7 +465,6 @@ struct DesktopTranscript: View {
                         }
                         }
                         .padding(.top, row.timestampLabel == nil && row.turnChanged ? 6 : 0)
-                        .id(message.rowIdentity)
                     }
                     if !isMutationsDisabled, let last = conversation.messages.last, last.role == .assistant,
                        last.state == .cancelled || last.state == .failed {
@@ -418,28 +496,11 @@ struct DesktopTranscript: View {
                 .environment(\.genUILiveWidgetsEnabled, workspace.settings.genUILiveWidgetsEnabled)
                 .environment(\.desktopGenerativeWidgetActionHandler, workspace.generativeWidgetActionHandler)
             }
-            .modifier(DesktopTranscriptScrollPositionModifier(controller: scrollPositionController))
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            // Growth never moves what the reader sees; the follower alone glides the view down.
-            .defaultScrollAnchor(.top, for: .sizeChanges)
-            .onScrollGeometryChange(for: DesktopScrollFollower.Geometry.self) { geometry in
-                .init(offset: geometry.contentOffset.y, bottom: max(0, geometry.contentSize.height - geometry.containerSize.height))
-            } action: { _, value in
-                let nextNearBottom = value.bottom - value.offset < 80
-                if nearBottom != nextNearBottom { nearBottom = nextNearBottom }
-                if scrollBox.userScrolling { scrollBox.followsBottom = nextNearBottom && workspace.settings.automaticallyFollowGeneration }
-                scrollBox.geometry = value
-                updateFollower(value)
-                if value.offset < 120, value.bottom > 80, !scrollBox.loadingOlderInFlight,
-                   (scrollBox.userScrolling || !nextNearBottom),
-                   workspace.hasOlderMessages(for: conversation.id) {
-                    triggerLoadOlder(anchorID: rows.first?.element.rowIdentity, proxy: proxy)
-                }
-            }
-            .onChange(of: windowVisible) { _, visible in
-                if !visible { follower.stop() }
-                else if let geometry = scrollBox.geometry { updateFollower(geometry) }
-            }
+            .modifier(DesktopTranscriptScrollPositionModifier(
+                box: scrollBox, enabled: workspace.settings.automaticallyFollowGeneration,
+                onUserScroll: { workspace.transcriptIsUserScrolling = $0 },
+                onApproachTop: { triggerLoadOlder(anchorID: rows.first?.element.rowIdentity, proxy: proxy) }
+            ))
             .onScrollGeometryChange(for: Int.self) { geometry in
                 DesktopLiveRows.contentWidth(
                     forContainerWidth: geometry.containerSize.width,
@@ -450,48 +511,14 @@ struct DesktopTranscript: View {
                     layoutWidth = width
                 }
             }
-            .onScrollPhaseChange { _, phase in
-                let isScrolling = phase == .interacting || phase == .decelerating
-                scrollBox.userScrolling = isScrolling
-                if workspace.transcriptIsUserScrolling != isScrolling {
-                    workspace.transcriptIsUserScrolling = isScrolling
-                }
-                if phase == .interacting { scrollBox.followsBottom = false; follower.stop() }
-                if phase == .idle, nearBottom { scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration }
-            }
-            .onChange(of: conversation.messages.count) {
-                // Row indices shifted: the window must be re-picked now, not on the next scroll.
-                repickLiveRows()
-                if scrollBox.suppressNextBottomFollow {
-                    scrollBox.suppressNextBottomFollow = false
-                    return
-                }
-                if scrollBox.followsBottom, workspace.settings.automaticallyFollowGeneration {
-                    follower.stop()
-                    if workspace.isSelectedConversationGenerating || conversation.messages.last?.state == .streaming {
-                        var tx = Transaction()
-                        tx.animation = nil
-                        withTransaction(tx) {
-                            proxy.scrollTo("conversation-bottom", anchor: .bottom)
-                        }
-                    } else {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            proxy.scrollTo("conversation-bottom", anchor: .bottom)
-                        }
-                    }
-                }
-            }
             .onChange(of: conversation.id, initial: true) {
                 rowHeights = DesktopRowHeights()
                 liveRows = nil
                 scrollBox.loadingOlderInFlight = false
-                scrollBox.suppressNextBottomFollow = false
                 if let focusRequest, focusRequest.conversationID == conversation.id {
-                    scrollBox.followsBottom = false
                     reveal(focusRequest.messageID, proxy: proxy)
                 } else {
                     scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration
-                    proxy.scrollTo("conversation-bottom", anchor: .bottom)
                 }
             }
             .onChange(of: focusRequest) { _, request in
@@ -501,35 +528,9 @@ struct DesktopTranscript: View {
             .onChange(of: find.currentMessageID) { _, id in
                 if findPresented, let id { reveal(id, proxy: proxy) }
             }
-            .onChange(of: workspace.settings.automaticallyFollowGeneration) { _, enabled in
-                scrollBox.followsBottom = enabled && nearBottom
-            }
             .overlay(alignment: .top) {
                 if showsTopFade && !findPresented {
                     topFade
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !nearBottom && (!scrollBox.followsBottom || scrollBox.userScrolling || !workspace.isSelectedConversationGenerating) {
-                    Button {
-                        scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration
-                        // Render everything for the jump: a placeholder streaming reply would end the scroll mid-reply.
-                        liveRows = nil
-                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("conversation-bottom", anchor: .bottom) }
-                    } label: {
-                        Image(systemName: "arrow.down").font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(DesktopTheme.inkSecondary)
-                            .frame(width: 32, height: 32)
-                            .background(DesktopTheme.card.opacity(0.94), in: Circle())
-                            .overlay(Circle().strokeBorder(DesktopTheme.hairlineStrong))
-                            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
-                    }
-                    .buttonStyle(DesktopPressButtonStyle())
-                    .help("回到最新消息")
-                    .accessibilityLabel("回到最新消息")
-                    .padding(.trailing, 20)
-                    .padding(.bottom, 14)
-                    .transition(.scale(scale: 0.7).combined(with: .opacity))
                 }
             }
             }
@@ -538,7 +539,6 @@ struct DesktopTranscript: View {
             findPresented = true
             findFocused = true
         }
-        .onDisappear { workspace.transcriptIsUserScrolling = false; follower.stop() }
         .accessibilityIdentifier("conversation-transcript")
         .sheet(item: $selectedVoiceCallSheet) { item in
             DesktopVoiceCallDetailSheet(
@@ -643,14 +643,6 @@ struct DesktopTranscript: View {
         )
     }
 
-    private func updateFollower(_ geometry: DesktopScrollFollower.Geometry) {
-        follower.update(target: geometry.bottom, actual: geometry.offset,
-            following: windowVisible && scrollBox.followsBottom && workspace.settings.automaticallyFollowGeneration && !scrollBox.userScrolling,
-            streaming: workspace.isSelectedConversationGenerating, refreshRate: refreshRate) {
-                scrollPositionController.scroll(toY: $0)
-            }
-    }
-
     /// Re-picks the live rows only once the viewport nears the edge of the current window, so scrolling within it
     /// never re-evaluates the transcript.
     private func updateLiveRows(_ visible: CGRect) {
@@ -735,14 +727,11 @@ struct DesktopTranscript: View {
         guard !scrollBox.loadingOlderInFlight, workspace.hasOlderMessages(for: conversation.id) else { return }
         let ownerID = conversation.id
         scrollBox.loadingOlderInFlight = true
-        scrollBox.followsBottom = false
-        scrollBox.suppressNextBottomFollow = true
+        scrollBox.pause()
         Task { @MainActor in
             let added = await workspace.loadOlderMessages(for: ownerID)
-            if added > 0, let anchorID {
+            if added > 0, workspace.selectedID == ownerID, let anchorID {
                 proxy.scrollTo(anchorID, anchor: .top)
-            } else {
-                scrollBox.suppressNextBottomFollow = false
             }
             scrollBox.loadingOlderInFlight = false
         }
@@ -818,23 +807,26 @@ struct DesktopTranscript: View {
     }
 
     private func reveal(_ messageID: UUID, proxy: ScrollViewProxy) {
-        scrollBox.followsBottom = false
+        scrollBox.pause()
         if conversation.messages.contains(where: { $0.id == messageID }) {
-            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(rowID(for: messageID), anchor: .center) }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo(rowID(for: messageID), anchor: .center) }
             return
         }
         guard workspace.hasOlderMessages(for: conversation.id) else { return }
         let ownerID = conversation.id
-        scrollBox.suppressNextBottomFollow = true
         Task { @MainActor in
             let found = await workspace.ensureMessageLoaded(messageID, in: ownerID)
             if found, workspace.selectedID == ownerID,
                let target = workspace.selectedConversation?.messages.first(where: { $0.id == messageID }) {
-                withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(target.rowIdentity, anchor: .center) }
-            } else {
-                scrollBox.suppressNextBottomFollow = false
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo(target.rowIdentity, anchor: .center) }
             }
         }
+    }
+
+    private func currentFollowingCount(_ id: UUID) -> Int? {
+        guard let current = workspace.selectedConversation, current.id == conversation.id,
+              let index = current.messages.firstIndex(where: { $0.id == id }) else { return nil }
+        return current.messages.count - index - 1
     }
 
     private func requestRegeneration(_ message: DesktopMessage, followingCount count: Int) {
@@ -861,6 +853,103 @@ struct DesktopTranscript: View {
     }
 }
 
+/// Only the label ticks. A past reasoning block or completed tool is not live activity.
+private struct DesktopReplyStatusLabel: View {
+    let placement: DesktopHumanStatusPhrase.Placement
+    let stopping: Bool
+    let text: String
+    let reasoning: String
+    @State private var lastActivity = ProcessInfo.processInfo.systemUptime
+    @State private var thinking = false
+    @State private var writingTitle = InlineReplyStatus.writing(elapsed: 0)
+
+    private var title: String {
+        if case .header(let phrase) = placement { return phrase }
+        return writingTitle
+    }
+
+    var body: some View {
+        DesktopPacedInlineStatusText(active: !stopping, rawStatus: title, inactiveText: "正在停止…")
+            .onChange(of: reasoning) { _, _ in
+                lastActivity = ProcessInfo.processInfo.systemUptime
+                if !thinking && !reasoning.isEmpty {
+                    thinking = true
+                    writingTitle = InlineReplyStatus.writing(elapsed: 0, thinking: true)
+                }
+            }
+            .onChange(of: text) { _, _ in
+                if thinking {
+                    thinking = false
+                    writingTitle = InlineReplyStatus.writing(elapsed: 0)
+                }
+                lastActivity = ProcessInfo.processInfo.systemUptime
+            }
+            .task(id: placement == .writing) {
+                guard placement == .writing else { return }
+                let start = ProcessInfo.processInfo.systemUptime
+                lastActivity = start
+                thinking = false
+                writingTitle = InlineReplyStatus.writing(elapsed: 0)
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(DESKTOP_INLINE_STATUS_MIN_UPDATE_INTERVAL_SECONDS))
+                    guard !Task.isCancelled else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let next = InlineReplyStatus.writing(elapsed: now - start, silence: now - lastActivity, thinking: thinking)
+                    if next != writingTitle { writingTitle = next }
+                }
+            }
+    }
+}
+
+// Moving the pointer across the transcript only invalidates the action slot, not the Markdown body.
+@MainActor @Observable private final class DesktopRowHover {
+    var active = false
+    @ObservationIgnored private var pending: Task<Void, Never>?
+
+    func update(_ inside: Bool, scrollBox: DesktopTranscriptScrollBox) {
+        pending?.cancel()
+        pending = nil
+        // Don't construct a menu for every message passing under a stationary pointer.
+        // Deliberate pointer movement over a stationary transcript stays immediate.
+        let settle = Duration.milliseconds(75)
+        guard inside, let last = scrollBox.lastScroll, last + settle > .now else {
+            active = inside
+            return
+        }
+        pending = Task { [weak self] in
+            while let last = scrollBox.lastScroll, last + settle > .now {
+                do { try await Task.sleep(until: last + settle, clock: .continuous) }
+                catch { return }
+            }
+            self?.active = true
+        }
+    }
+}
+
+private struct DesktopRowActions<Content: View>: View {
+    let hover: DesktopRowHover
+    let keepVisible: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if keepVisible || hover.active { content() }
+    }
+}
+
+/// Reserve the controls even while hidden, so hovering never reflows the last block.
+struct DesktopUserBubbleRow<Actions: View, Bubble: View>: View {
+    @ViewBuilder let actions: () -> Actions
+    @ViewBuilder let bubble: () -> Bubble
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Color.clear.frame(width: 50, height: 24)
+                .overlay(alignment: .trailing) { actions() }
+            bubble()
+        }
+    }
+}
+
 /// Equatable over the values the row renders and its actions read; the closures are rebuilt from the same values,
 /// so a row whose inputs are unchanged keeps its previous closures. Observable settings/shelf/speech track themselves.
 private struct DesktopMessageRow: View, Equatable {
@@ -870,10 +959,11 @@ private struct DesktopMessageRow: View, Equatable {
     let speech: DesktopSpeechPlayer
     let shelf: DesktopArtifactShelf
     let reasoningExpansion: DesktopReasoningExpansion
+    let scrollBox: DesktopTranscriptScrollBox
     let layoutWidth: CGFloat
     let mutationsDisabled: Bool
     let highlighted: Bool
-    let followingCount: Int
+    let arrival: DesktopBubbleArrivals.Ticket?
     let activeTaskToken: UUID?
     let personaPhrase: String?
     let activeTools: [DesktopToolCall]
@@ -883,12 +973,11 @@ private struct DesktopMessageRow: View, Equatable {
     let isTaskStopping: Bool
     let assistantDisplayName: String
     let specialistEmoji: String?
+    let specialistAvatar: DesktopAvatarAsset?
     let collaborations: DesktopCollaborations?
     let animatedReactionSequences: [String: Int64]
     let onToggleSupplement: () -> Void
     let onStopTask: () -> Void
-    let watchStore: DesktopCloudSelfStore?
-    @State private var watchSource: DesktopCloudConnection?
     let onReply: () -> Void
     let onToggleReaction: (String) -> Void
     let onTapQuote: (DesktopReplyTo) -> Bool
@@ -899,27 +988,24 @@ private struct DesktopMessageRow: View, Equatable {
     let onSelectVariant: (Int) -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovering = false
+    @State private var hover = DesktopRowHover()
     @State private var menuOpen = false
     @State private var copied = false
     @State private var speechError: String?
     @State private var shareAnchor = DesktopShareAnchor()
     @State private var quotePreviewExpanded = false
-    @State private var segmentedEntranceSettling = false
-    @State private var segmentedSettleTask: Task<Void, Never>?
 
     init(message: DesktopMessage, conversationID: UUID, settings: DesktopSettings, speech: DesktopSpeechPlayer,
-         shelf: DesktopArtifactShelf, reasoningExpansion: DesktopReasoningExpansion,
+         shelf: DesktopArtifactShelf, reasoningExpansion: DesktopReasoningExpansion, scrollBox: DesktopTranscriptScrollBox,
          layoutWidth: CGFloat = 680,
-         mutationsDisabled: Bool, highlighted: Bool, followingCount: Int,
+         mutationsDisabled: Bool, highlighted: Bool, arrival: DesktopBubbleArrivals.Ticket?,
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil,
          activeTools: [DesktopToolCall] = [], hasAnyToolActivity: Bool = false,
          turnUserPrompt: String? = nil,
          isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
-         assistantDisplayName: String? = nil, specialistEmoji: String? = nil,
+         assistantDisplayName: String? = nil, specialistEmoji: String? = nil, specialistAvatar: DesktopAvatarAsset? = nil,
          collaborations: DesktopCollaborations? = nil, animatedReactionSequences: [String: Int64] = [:],
          onToggleSupplement: @escaping () -> Void = {}, onStopTask: @escaping () -> Void = {},
-         watchStore: DesktopCloudSelfStore? = nil,
          onReply: @escaping () -> Void = {},
          onToggleReaction: @escaping (String) -> Void = { _ in },
          onTapQuote: @escaping (DesktopReplyTo) -> Bool = { _ in false },
@@ -928,9 +1014,10 @@ private struct DesktopMessageRow: View, Equatable {
          onDelete: @escaping () -> Void, onSelectVariant: @escaping (Int) -> Void) {
         self.message = message; self.conversationID = conversationID; self.settings = settings; self.speech = speech
         self.shelf = shelf; self.reasoningExpansion = reasoningExpansion
+        self.scrollBox = scrollBox
         self.layoutWidth = layoutWidth
         self.mutationsDisabled = mutationsDisabled; self.highlighted = highlighted
-        self.followingCount = followingCount
+        self.arrival = arrival
         self.personaPhrase = personaPhrase
         self.activeTools = activeTools
         self.hasAnyToolActivity = hasAnyToolActivity
@@ -940,11 +1027,11 @@ private struct DesktopMessageRow: View, Equatable {
         self.isTaskStopping = isTaskStopping
         self.assistantDisplayName = assistantDisplayName ?? settings.assistantDisplayName
         self.specialistEmoji = specialistEmoji
+        self.specialistAvatar = specialistAvatar
         self.collaborations = collaborations
         self.animatedReactionSequences = animatedReactionSequences
         self.onToggleSupplement = onToggleSupplement
         self.onStopTask = onStopTask
-        self.watchStore = watchStore
         self.onReply = onReply
         self.onToggleReaction = onToggleReaction
         self.onTapQuote = onTapQuote
@@ -956,9 +1043,9 @@ private struct DesktopMessageRow: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         MainActor.assumeIsolated {
             lhs.message == rhs.message && lhs.conversationID == rhs.conversationID
-                && lhs.layoutWidth == rhs.layoutWidth
+                && lhs.layoutWidth == rhs.layoutWidth && lhs.scrollBox === rhs.scrollBox
                 && lhs.mutationsDisabled == rhs.mutationsDisabled && lhs.highlighted == rhs.highlighted
-                && lhs.followingCount == rhs.followingCount
+                && lhs.arrival === rhs.arrival
                 && lhs.personaPhrase == rhs.personaPhrase
                 && lhs.activeTools == rhs.activeTools
                 && lhs.hasAnyToolActivity == rhs.hasAnyToolActivity
@@ -968,7 +1055,7 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.isTaskStopping == rhs.isTaskStopping
                 && lhs.assistantDisplayName == rhs.assistantDisplayName
                 && lhs.specialistEmoji == rhs.specialistEmoji
-                && lhs.watchStore === rhs.watchStore
+                && lhs.specialistAvatar == rhs.specialistAvatar
                 && lhs.collaborations === rhs.collaborations
                 && lhs.animatedReactionSequences == rhs.animatedReactionSequences
                 && lhs.settings === rhs.settings && lhs.speech === rhs.speech && lhs.shelf === rhs.shelf
@@ -998,10 +1085,6 @@ private struct DesktopMessageRow: View, Equatable {
         message.role == .assistant && settings.replyDeliveryMode == .segmentedBlocks
     }
 
-    private var isSegmentedEntranceActive: Bool {
-        isSegmentedMode && (message.state == .streaming || segmentedEntranceSettling)
-    }
-
     private var hasActiveToolCall: Bool {
         activeTools.contains { $0.status == .running || $0.status == .pending }
             || message.tools.contains { $0.status == .running || $0.status == .pending }
@@ -1029,6 +1112,7 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     private var inlineStatusPlacement: DesktopHumanStatusPhrase.Placement {
+        guard message.state == .streaming else { return .none }
         let bufferingFirstSegment = isSegmentedMode
             && !hasVisibleAssistantText
             && !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1042,14 +1126,19 @@ private struct DesktopMessageRow: View, Equatable {
             personaPhrase: personaPhrase,
             hasReasoning: !message.reasoning.isEmpty,
             hasVisibleReplyText: hasVisibleAssistantText,
-            isBufferingFirstSegment: bufferingFirstSegment
+            isBufferingFirstSegment: bufferingFirstSegment,
+            isSegmented: isSegmentedMode
         )
     }
 
     var body: some View {
+        let blocks = orderedBlocks
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 10) {
             if message.role != .user {
                 HStack(alignment: .center, spacing: 8) {
+                    if message.role == .assistant, let specialistEmoji {
+                        DesktopBotAvatar(emoji: specialistEmoji, asset: specialistAvatar, size: 21)
+                    }
                     Text(roleTitle)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(DesktopTheme.inkSecondary)
@@ -1063,7 +1152,7 @@ private struct DesktopMessageRow: View, Equatable {
                     }
                     Spacer(minLength: 4)
                     let isReadingThisMessage = speech.isSpeaking && speech.currentMessageID == message.id
-                    if hovering || menuOpen || isReadingThisMessage {
+                    DesktopRowActions(hover: hover, keepVisible: menuOpen || isReadingThisMessage) {
                         actionButtons
                     }
                 }
@@ -1074,7 +1163,7 @@ private struct DesktopMessageRow: View, Equatable {
                 Button {
                     guard !isUnavailable else { return }
                     if !onTapQuote(replyTo) {
-                        withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                             quotePreviewExpanded.toggle()
                         }
                     }
@@ -1105,22 +1194,25 @@ private struct DesktopMessageRow: View, Equatable {
                     .padding(.trailing, 4)
                     .accessibilityIdentifier("incoming-remote-source-\(message.id.uuidString)")
                 }
-                if !orderedBlocks.isEmpty {
-                    HStack(alignment: .bottom, spacing: 8) {
-                        Spacer(minLength: 40)
-                        let isReadingThisMessage = speech.isSpeaking && speech.currentMessageID == message.id
-                    if hovering || menuOpen || isReadingThisMessage {
-                        actionButtons
-                    }
-                        VStack(alignment: .trailing, spacing: 10) {
-                            ForEach(Array(orderedBlocks.enumerated()), id: \.offset) { _, block in
+                if !blocks.isEmpty {
+                    VStack(alignment: .trailing, spacing: 10) {
+                        ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                            if index == blocks.count - 1 {
+                                DesktopUserBubbleRow {
+                                    DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
+                                } bubble: {
+                                    userBlockView(block)
+                                }
+                            } else {
                                 userBlockView(block)
                             }
                         }
-                        .frame(maxWidth: min(520, max(300, layoutWidth * 0.74)), alignment: .trailing)
                     }
+                    .frame(maxWidth: min(500, max(300, layoutWidth * 0.74)) + 58, alignment: .trailing)
+                    .modifier(DesktopBubbleEntrance(arrival))
                 }
             } else {
+                let placement = inlineStatusPlacement
                 if !settings.hidesToolCalls,
                    let progress = DesktopTurnToolProgress(
                        tools: message.tools,
@@ -1129,6 +1221,7 @@ private struct DesktopMessageRow: View, Equatable {
                    ) {
                     DesktopTurnToolProgressBar(
                         progress: progress,
+                        historyOnly: progress.showsHistoryOnly(placement: placement),
                         conversationID: conversationID, messageID: message.id, collaborations: collaborations,
                         queryContext: DesktopSearchImageCurator.extractQueryContext(
                             from: progress.tools,
@@ -1146,20 +1239,21 @@ private struct DesktopMessageRow: View, Equatable {
                     )
                     .equatable()
                 }
-                ForEach(Array(orderedBlocks.enumerated()), id: \.offset) { blockIndex, block in
-                    assistantBlockView(block, blockIndex: blockIndex, totalBlockCount: orderedBlocks.count)
+                ForEach(Array(blocks.enumerated()), id: \.offset) { blockIndex, block in
+                    if case .text = block {
+                        assistantBlockView(block, blockIndex: blockIndex, blocks: blocks)
+                    } else {
+                        assistantBlockView(block, blockIndex: blockIndex, blocks: blocks)
+                            .modifier(DesktopBubbleEntrance(arrival, part: .media(blockIndex)))
+                    }
                 }
-                if case .header(let statusText) = inlineStatusPlacement {
+                if placement != .none && placement != .toolBar {
                     HStack(alignment: .center, spacing: 8) {
                         if !isTaskStopping {
                             DesktopPulse()
                         }
-                        DesktopPacedInlineStatusText(
-                            active: !isTaskStopping,
-                            rawStatus: statusText,
-                            fallbackStatus: statusText,
-                            inactiveText: "正在停止…"
-                        )
+                        DesktopReplyStatusLabel(placement: placement, stopping: isTaskStopping,
+                                                text: message.text, reasoning: message.reasoning)
                         .font(.system(size: max(14, settings.messageFontSize - 0.5), weight: .regular))
                         .foregroundStyle(DesktopTheme.inkSecondary)
                         .lineLimit(1)
@@ -1167,19 +1261,20 @@ private struct DesktopMessageRow: View, Equatable {
                         .modifier(DesktopSoftShimmer(active: !isTaskStopping))
                     }
                     .padding(.top, hasVisibleAssistantText ? 2 : 0)
+                    .modifier(DesktopBubbleEntrance(arrival, part: .status))
                 }
             }
             if !message.reactions.isEmpty {
                 DesktopReactionPillRow(
                     reactions: message.reactions,
                     isUserBubble: message.role == .user,
-                    overlappingBubble: message.role == .user && !orderedBlocks.isEmpty,
+                    overlappingBubble: message.role == .user && !blocks.isEmpty,
                     agentDisplayName: assistantDisplayName,
-                    agentAvatarEmoji: specialistEmoji,
+                    agentAvatarEmoji: specialistEmoji, agentAvatar: specialistAvatar,
                     animatedReactionSequences: animatedReactionSequences,
                     onToggleUserReaction: onToggleReaction
                 )
-                .padding(.top, message.role == .user && !orderedBlocks.isEmpty ? -20 : -4)
+                .padding(.top, message.role == .user && !blocks.isEmpty ? -20 : -4)
                 .zIndex(2)
             }
             if message.unsupportedPartCount > 0 {
@@ -1224,32 +1319,10 @@ private struct DesktopMessageRow: View, Equatable {
             in: RoundedRectangle(cornerRadius: 10).inset(by: -10))
         .animation(.easeOut(duration: 0.18), value: highlighted)
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        .onHover { hover.update($0, scrollBox: scrollBox) }
         .onChange(of: message.text) { copied = false }
-        .onChange(of: message.state) { oldState, newState in
-            if oldState == .streaming, newState != .streaming, isSegmentedMode {
-                segmentedEntranceSettling = true
-                segmentedSettleTask?.cancel()
-                segmentedSettleTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(reduceMotion ? 160 : 360))
-                    guard !Task.isCancelled else { return }
-                    segmentedEntranceSettling = false
-                }
-            } else if newState == .streaming {
-                segmentedSettleTask?.cancel()
-                segmentedEntranceSettling = false
-            }
-        }
-        .onDisappear {
-            segmentedSettleTask?.cancel()
-            segmentedSettleTask = nil
-        }
+        .onDisappear { hover.update(false, scrollBox: scrollBox) }
         .contextMenu { messageActions }
-        .sheet(isPresented: Binding(get: { watchSource != nil }, set: { if !$0 { watchSource = nil } })) {
-            if let watchStore, let source = watchSource {
-                DesktopWatchPublicTopicSheet(store: watchStore, connection: source, owner: conversationID, anchor: message)
-            }
-        }
         .alert("无法朗读", isPresented: Binding(get: { speechError != nil }, set: { if !$0 { speechError = nil } })) {
             Button("好", role: .cancel) { speechError = nil }
         } message: { Text(speechError ?? "") }
@@ -1273,7 +1346,6 @@ private struct DesktopMessageRow: View, Equatable {
                 }
                 .overlay(shape.strokeBorder(highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong.opacity(0.72), lineWidth: 0.75))
                 .shadow(color: .black.opacity(scheme == .dark ? 0.2 : 0.028), radius: 8, y: 2)
-                .frame(maxWidth: 500, alignment: .trailing)
                 .fixedSize(horizontal: false, vertical: true)
         case .images(let images):
             if images.count == 1, let first = images.first {
@@ -1300,10 +1372,11 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     @ViewBuilder
-    private func assistantBlockView(_ block: DesktopMessageDisplayBlock, blockIndex: Int = 0, totalBlockCount: Int = 1) -> some View {
+    private func assistantBlockView(_ block: DesktopMessageDisplayBlock, blockIndex: Int, blocks: [DesktopMessageDisplayBlock]) -> some View {
         switch block {
         case .text(let segment):
-            let textPartIndex = orderedBlocks.prefix(blockIndex).reduce(into: 0) { count, item in
+            let totalBlockCount = blocks.count
+            let textPartIndex = blocks.prefix(blockIndex).reduce(into: 0) { count, item in
                 if case .text = item { count += 1 }
             }
             let isTrailingBlock = blockIndex + 1 >= totalBlockCount && !hasActiveToolCall
@@ -1312,17 +1385,15 @@ private struct DesktopMessageRow: View, Equatable {
                 : splitExplicitAssistantBubbles(text: segment,
                     stripIncompleteStreamingTail: message.state == .streaming && isTrailingBlock)
             if !bubbles.isEmpty {
-                let verticalPadding: CGFloat = bubbles.count > 1 ? 12 : 13
                 VStack(alignment: .leading, spacing: 9) {
                     ForEach(Array(bubbles.enumerated()), id: \.offset) { bubbleIndex, bubbleText in
                         assistantTextBubble(
                             bubbleText,
                             streaming: !isSegmentedMode && message.state == .streaming && isTrailingBlock
                                 && bubbleIndex == bubbles.count - 1,
-                            segmentedEntrance: isSegmentedEntranceActive,
-                            textPartIndex: textPartIndex,
-                            verticalPadding: verticalPadding
+                            textPartIndex: textPartIndex
                         )
+                        .modifier(DesktopBubbleEntrance(arrival, part: .text(textPartIndex, bubbleIndex)))
                     }
                 }
             }
@@ -1346,8 +1417,7 @@ private struct DesktopMessageRow: View, Equatable {
         case .audio(let audio):
             if message.role == .assistant, let clip = audio.voice {
                 DesktopVoiceBubble(clip: clip) {
-                    assistantTextBubble(clip.transcript, streaming: false, segmentedEntrance: false,
-                                        textPartIndex: blockIndex, verticalPadding: 13)
+                    assistantTextBubble(clip.transcript, streaming: false, textPartIndex: blockIndex)
                 }
             } else {
                 DesktopAudioCard(audio: audio, maxWidth: min(420, max(240, layoutWidth * 0.65)))
@@ -1367,9 +1437,7 @@ private struct DesktopMessageRow: View, Equatable {
                 assistantTextBubble(
                     fallback,
                     streaming: false,
-                    segmentedEntrance: false,
-                    textPartIndex: 0,
-                    verticalPadding: 13
+                    textPartIndex: 0
                 )
             }
         }
@@ -1378,23 +1446,20 @@ private struct DesktopMessageRow: View, Equatable {
     private func assistantTextBubble(
         _ text: String,
         streaming: Bool,
-        segmentedEntrance: Bool,
-        textPartIndex: Int,
-        verticalPadding: CGFloat
+        textPartIndex: Int
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return DesktopMarkdown(
             text: text, fontFamily: settings.messageFontFamily, fontSize: settings.messageFontSize,
-            streaming: streaming, segmentedEntrance: segmentedEntrance, maxWidth: max(248, layoutWidth - 36),
+            streaming: streaming, maxWidth: max(248, layoutWidth - 36),
             messageID: message.id.uuidString, textPartIndex: textPartIndex, isMessageComplete: message.state == .complete
         )
         .environment(\.desktopCodePinning, codePinning)
-        .padding(.horizontal, 18).padding(.vertical, verticalPadding)
+        .padding(.horizontal, 18).padding(.vertical, 13)
         .frame(maxWidth: max(280, layoutWidth), alignment: .leading)
         .background(DesktopTheme.card.opacity(scheme == .dark ? 0.88 : 0.96), in: shape)
         .overlay(shape.strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
         .shadow(color: .black.opacity(scheme == .dark ? 0.16 : 0.025), radius: 8, y: 2)
-        .modifier(DesktopSegmentedBlockEntrance(enabled: segmentedEntrance))
     }
 
     private var actionButtons: some View {
@@ -1474,9 +1539,6 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     @ViewBuilder private var messageActions: some View {
-        if let source = watchStore?.connection {
-            Button("跟进公开动态…", systemImage: "binoculars") { watchSource = source }
-        }
         DesktopMessageActionItems(message: message, speech: speech, mutationsDisabled: mutationsDisabled,
             isPinned: pinnedMessage != nil,
             onTogglePin: {
@@ -1509,9 +1571,6 @@ extension DesktopMessage {
         !tools.isEmpty && text.isEmpty && reasoning.isEmpty && images.isEmpty && videos.isEmpty && audios.isEmpty && unsupportedPartCount == 0
     }
 
-    /// A regenerated reply is a new message ID but the same slot (same variant group): keep its row, so the
-    /// version switcher and surrounding layout never get torn down and re-inserted mid-stream.
-    var rowIdentity: UUID { variantIDs.first ?? id }
 }
 
 /// Per-message thinking-card choice (nil = follow settings), kept outside the row so placeholders don't reset it.
@@ -1688,6 +1747,7 @@ struct DesktopReactionPillRow: View {
     let overlappingBubble: Bool
     var agentDisplayName: String = DesktopAgentSoulStore.defaultDisplayName
     var agentAvatarEmoji: String? = nil
+    var agentAvatar: DesktopAvatarAsset? = nil
     var animatedReactionSequences: [String: Int64] = [:]
     let onToggleUserReaction: (String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1709,7 +1769,11 @@ struct DesktopReactionPillRow: View {
                             Text(group.emoji)
                                 .font(.system(size: 12.5))
                             if group.hasAgent {
-                                DesktopAgentReactionMiniAvatar(size: 16, displayName: agentDisplayName, emoji: agentAvatarEmoji)
+                                if let agentAvatarEmoji {
+                                    DesktopBotAvatar(emoji: agentAvatarEmoji, asset: agentAvatar, size: 16)
+                                } else {
+                                    DesktopAgentReactionMiniAvatar(size: 16, displayName: agentDisplayName)
+                                }
                             }
                             if group.count > 1 {
                                 Text("\(group.count)")

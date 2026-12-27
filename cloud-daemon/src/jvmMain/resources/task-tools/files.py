@@ -43,6 +43,29 @@ def write(path,data):
             stream.truncate(0);stream.write(data)
     finally: os.close(fd)
     return meta(path,data)
+def manage_artifact(path, new_name=None):
+    if any(not part or part.startswith('.') for part in path.split('/')):
+        raise ValueError('visible artifact path required')
+    fd,name=parent(path)
+    try:
+        if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+            raise ValueError('not a regular artifact')
+        if new_name is None:
+            os.unlink(name, dir_fd=fd)
+            return dict(path=path, deleted=True)
+        if not new_name or new_name.startswith('.') or '/' in new_name:
+            raise ValueError('one visible filename required')
+        if new_name == name:
+            return dict(path=path, changed=False)
+        # A same-directory hard link fails if the new name exists, even during concurrent requests.
+        try:
+            os.link(name, new_name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+        except FileExistsError:
+            return dict(path=path, conflict=True)
+        os.unlink(name, dir_fd=fd)
+        return dict(path=os.path.join(os.path.dirname(path),new_name), changed=True)
+    finally:
+        os.close(fd)
 def files():
     out=[]
     def walk(fd,prefix,depth):
@@ -64,6 +87,8 @@ try:
     elif op=='write':result=write(p,r['content'].encode('utf-8'))
     elif op=='write_bytes':result=write(p,base64.b64decode(r['data'],validate=True))
     elif op=='artifact':result=meta(p)
+    elif op=='artifact_rename':result=manage_artifact(p,r['name'])
+    elif op=='artifact_delete':result=manage_artifact(p)
     elif op=='edit':
         data=read(p).decode('utf-8');old=r['old']
         if not old or data.count(old)!=1: raise ValueError('old_text must match exactly once')

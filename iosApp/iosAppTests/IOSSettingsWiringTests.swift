@@ -5,6 +5,104 @@ import SwiftUI
 
 final class IOSSettingsWiringTests: XCTestCase {
     @MainActor
+    func testAgentConfigurationP1ReadbackAndIsolation() async throws {
+        let suite = "P1Settings-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gateway = MacGatewayStore(defaults: defaults)
+        let settings = IOSSharedSettingsStore(userDefaults: defaults)
+        let rt = ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults), sharedSettings: settings,
+                                 localToolExecutor: nil, searchTransport: IOSURLSessionSearchHTTPTransport(),
+                                 mcpManager: IOSMcpManager(serverProvider: { [] }))
+        let call = UIMessagePart.Tool(toolCallId: UUID().uuidString, toolName: "app_config", input: "{}",
+                                      output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let pending = ChatPendingToolApproval(toolCall: call, providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: ["app_config"]), runId: "fixture", startedAt: 1,
+            inputDigest: "", conversationId: nil, baseMessages: [IOSChatForegroundFixtures.assistantMessage(parts: [call])])
+        @MainActor func set(_ domain: String, _ values: [String: Any]) async throws -> [String: Any] {
+            try await rt.appConfig("set", ["domain": domain, "values": values], pending, gateway: gateway)
+        }
+        let display = try await set("settings", ["replyDeliveryMode": "segmented", "followGeneration": false,
+                                                 "completionHaptic": false, "fontScale": 1.1])
+        XCTAssertEqual(display["ok"] as? Bool, true)
+        XCTAssertEqual((display["after"] as? [String: Any])?["autoExpandThinking"] as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: IOSDisplayPreferenceKeys.followGeneration) as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: IOSDisplayPreferenceKeys.completionHaptic) as? Bool, false)
+
+        let memory = try await set("memory", ["maxItems": 12, "maxPromptChars": 2400, "dreamMaxDailyRuns": 3, "runOnlyOnIdle": true])
+        XCTAssertEqual(memory["ok"] as? Bool, true)
+        XCTAssertEqual(memory["effective"] as? String, "next_turn")
+        let restored = IOSSharedSettingsStore(userDefaults: defaults)
+        XCTAssertEqual(restored.agentRuntime.memoryRecall.maxItems, 12)
+        XCTAssertEqual(restored.agentRuntime.memoryRecall.maxPromptChars, 2400)
+        XCTAssertEqual(restored.agentRuntime.memoryWorker.dreamMaxDailyRuns, 3)
+        do {
+            _ = try await set("memory", ["maxPromptChars": 32, "maxItems": 30])
+            XCTFail("超出召回预算时不得部分保存")
+        } catch {
+            XCTAssertEqual(settings.agentRuntime.memoryRecall.maxItems, 12)
+        }
+
+        let voice = try await set("voice_tts", ["callInterruptMode": "push_to_talk", "showLiveTranscriptInCall": false,
+                                               "customVocabulary": ["Amber", "琥珀"]])
+        XCTAssertEqual(voice["ok"] as? Bool, true)
+        XCTAssertEqual(voice["effective"] as? String, "next_call")
+        XCTAssertEqual(settings.voiceSettings.callInterruptMode, .pushToTalk)
+        XCTAssertFalse(settings.voiceSettings.showLiveTranscriptInCall)
+        XCTAssertEqual(settings.voiceSettings.customVocabulary, ["Amber", "琥珀"])
+
+        let execution = try await set("execution", ["chatMaxToolResumeCount": 512, "liveActivity": false,
+                                                   "subAgentTimeoutMinutes": 15, "subAgentMaxConcurrentRuns": 3])
+        XCTAssertEqual(execution["ok"] as? Bool, true)
+        XCTAssertEqual(SettingsStore(userDefaults: defaults).chatMaxToolResumeCount, 512)
+        XCTAssertEqual(settings.subAgentTimeoutMinutes, 15)
+        XCTAssertEqual(settings.subAgentMaxConcurrentRuns, 3)
+
+        let enable: [String: Any] = ["action": "set", "domain": "sync", "values": ["clipboard": true]]
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", enable))
+        let sync = try await rt.appConfig("set", enable, pending, gateway: gateway)
+        XCTAssertEqual(sync["ok"] as? Bool, true)
+        XCTAssertTrue(IOSDeviceToolConsentStore(defaults: defaults).clipboard)
+        for (domain, field) in [("sync","lanDirect"),("proactive","minBattery"),("voice_tts","silentHangupSeconds")] {
+            let result = try await set(domain, [field: true])
+            XCTAssertEqual(result["status"] as? String, "unsupported")
+        }
+    }
+
+    @MainActor
+    func testAutomaticReadoutTogglesPreserveLegacyModesAndGateAllAutomaticAudio() throws {
+        typealias Policy = RingSpeechPolicy
+        let suite = "Readout-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func loadMode() -> AppStorage<Policy.Mode> {
+            AppStorage(wrappedValue: Policy.Mode.full, Policy.modeKey, store: defaults)
+        }
+        XCTAssertEqual(loadMode().wrappedValue, .full)
+        for privacy in [false, true] {
+            let legacy = privacy ? "隐私模式" : "完整播报"
+            defaults.set(legacy, forKey: "ideaRing.readout")
+            let mode = loadMode()
+            XCTAssertEqual(mode.wrappedValue, privacy ? .privacy : .full)
+            mode.wrappedValue = .init(enabled: false, privacy: privacy)
+            XCTAssertEqual(defaults.string(forKey: "ideaRing.readout"), "关闭")
+            XCTAssertEqual(loadMode().wrappedValue, .off)
+            for voice in [true, false] {
+                XCTAssertEqual(Policy.output(mode.wrappedValue, headphones: true, background: true, voiceReply: voice), .silent)
+                XCTAssertEqual(Policy.output(mode.wrappedValue, headphones: false, background: false, voiceReply: voice), .silent)
+            }
+            mode.wrappedValue = .init(enabled: true, privacy: privacy)
+            XCTAssertEqual(defaults.string(forKey: "ideaRing.readout"), legacy)
+            XCTAssertEqual(loadMode().wrappedValue, privacy ? .privacy : .full)
+            XCTAssertEqual(Policy.output(mode.wrappedValue, headphones: false, background: false), .silent)
+            XCTAssertEqual(Policy.output(mode.wrappedValue, headphones: false, background: false, voiceReply: true),
+                           privacy ? .notice : .full)
+            XCTAssertEqual(Policy.output(mode.wrappedValue, headphones: false, background: true), privacy ? .notice : .full)
+            XCTAssertEqual(Policy.output(mode.wrappedValue, headphones: true, background: false, voiceReply: true), .full)
+        }
+    }
+
+    @MainActor
     func testAutoExpandThinkingSettingIsPersistedAndReadByRenderPreferences() throws {
         let suite = "AutoExpandThinking-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -261,11 +359,11 @@ final class IOSSettingsWiringTests: XCTestCase {
     func testChatComposerSendAndStopReachTheCurrentConversationRun() throws {
         let chat = try source("iosApp/Chat/Composer/ChatViewComposer.swift")
         let viewModel = try source("iosApp/Chat/Session/ChatConversationMutations.swift")
-        let sendStart = try XCTUnwrap(chat.range(of: "private func sendComposerMessage()"))
+        let sendStart = try XCTUnwrap(chat.range(of: "func sendComposerMessage()"))
         let sendEnd = try XCTUnwrap(chat.range(of: "private func delegateToMacFromUnifiedTimeline", range: sendStart.upperBound..<chat.endIndex))
         let send = chat[sendStart.lowerBound..<sendEnd.lowerBound]
-        let gate = try XCTUnwrap(send.range(of: "guard sendEnabled(for: committedText) else { return }"))
-        let dispatch = try XCTUnwrap(send.range(of: "if viewModel.sendMessage(startsGenerationAfterInsertion: true) {"))
+        let gate = try XCTUnwrap(send.range(of: "guard sendEnabled(for: committedText) else {"))
+        let dispatch = try XCTUnwrap(send.range(of: "if viewModel.sendMessage(startsGenerationAfterInsertion: true, fromRing: fromRing) {"))
         let cancelStart = try XCTUnwrap(viewModel.range(of: "func cancelGeneration()"))
         let cancelEnd = try XCTUnwrap(viewModel.range(of: "func cancelGeneration(runId:", range: cancelStart.upperBound..<viewModel.endIndex))
         let cancel = viewModel[cancelStart.lowerBound..<cancelEnd.lowerBound]
@@ -280,7 +378,7 @@ final class IOSSettingsWiringTests: XCTestCase {
         let dismiss = try XCTUnwrap(send.range(of: "dismissKeyboard()"))
         XCTAssertLessThan(dispatch.lowerBound, dismiss.lowerBound)
         // Dismissal is the last statement inside the successful send branch, including quoted replies.
-        XCTAssertTrue(send[dismiss.upperBound...].drop(while: { $0.isWhitespace }).hasPrefix("}\n    }"))
+        XCTAssertTrue(send[dismiss.upperBound...].drop(while: { $0.isWhitespace }).hasPrefix("} else if fromRing {"))
         let cloud = try XCTUnwrap(chat.range(of: #"ChatUserSendEntranceGate.arm("\(scopedDraft == nil ? "cloud" : "unified")-user:\(submission.requestId)")"#))
         XCTAssertTrue(chat[cloud.upperBound...].drop(while: { $0.isWhitespace }).hasPrefix("dismissKeyboard()"))
         XCTAssertTrue(chat.contains("return viewModel.composerSendBlockReason(for: text) == nil"))

@@ -397,13 +397,20 @@ extension ChatToolRuntime {
         guard AmberHubStore.shared.allowsGlobalMemory(conversationId: conversationId?.toHexDashString()) else {
             return .denied("Global memory is unavailable in an isolated Hub.")
         }
-        return localToolExecutor?.memoryToolWritePolicy(
+        let policy = localToolExecutor?.memoryToolWritePolicy(
             input: input,
             isUserInitiated: isUserInitiated,
             executionPolicy: IOSExecutionPolicyContext.snapshot
         ) ?? (IOSMemoryToolExecutor.requiresWriteApproval(input: input)
             ? .needsUserAction("Memory writes require foreground approval.")
             : .allow)
+        if IOSMemoryToolExecutor.requiresPrivacyConfirmation(input: input) {
+            switch policy {
+            case .denied, .deniedByUser: return policy
+            case .allow, .needsUserAction: return .needsUserAction("修改后这条记忆可能会同步到云端。")
+            }
+        }
+        return policy
     }
 
     func dispatchImageToolCall(

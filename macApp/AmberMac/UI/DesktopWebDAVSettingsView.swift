@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DesktopWebDAVSettingsView: View {
     @Bindable var workspace: DesktopWorkspace
+    var onOpenBackup: (() -> Void)? = nil
     @State private var draft = DesktopWebDAVConfiguration()
     @State private var password = ""
     @State private var savedPassword = ""
@@ -34,9 +35,29 @@ struct DesktopWebDAVSettingsView: View {
 
     var body: some View {
         Form {
+            if let cloud = workspace.cloudSelf, cloud.connection != nil {
+                Section {
+                    Toggle("跨端对话文字同步", isOn: Binding(get: { cloud.cloudChatSyncEnabled }, set: cloud.setChatSync))
+                    Toggle("全量记忆同步与分身对账", isOn: Binding(get: { cloud.cloudFullMemorySyncEnabled }, set: cloud.setFullMemorySync))
+                    if let error = cloud.lastMemorySyncError { Text(error).foregroundStyle(DesktopTheme.danger) }
+                    LabeledContent("待办、记忆、规则与人设") {
+                        Button(cloud.isSyncingUnifiedData ? "同步中…" : "立即同步") {
+                            Task { await cloud.syncAllCrossDeviceData() }
+                        }.disabled(cloud.isSyncingUnifiedData)
+                    }
+                    if let summary = cloud.lastUnifiedSyncSummary { Text(summary).font(.caption).foregroundStyle(.secondary) }
+                } header: { Text("Amber Cloud 同步") } footer: {
+                    Text("首次同步最近 7 天内最多 200 条消息，附件仅显示占位。关闭后保留本机数据。")
+                }
+            }
+            if let onOpenBackup {
+                Section("本机数据") { Button("备份与恢复…", action: onOpenBackup) }
+            }
             configuration
-            operations
-            snapshots
+            if !manager.configuration.baseURL.isEmpty {
+                operations
+                snapshots
+            }
             if let failure = failure ?? manager.error {
                 Section { Label(failure, systemImage: "exclamationmark.circle").foregroundStyle(DesktopTheme.accent).fixedSize(horizontal: false, vertical: true) }
             }
@@ -73,12 +94,11 @@ struct DesktopWebDAVSettingsView: View {
 
     private var configuration: some View {
         Section("WebDAV 位置") {
-            LabeledContent("服务地址", value: manager.configuration.baseURL.isEmpty ? "尚未配置" : manager.configuration.baseURL)
-            LabeledContent("目录", value: manager.configuration.path)
-            LabeledContent("用户名", value: manager.configuration.username.isEmpty ? "未填写" : manager.configuration.username)
-            Text("账号密码单独保存在本机钥匙串。带认证的连接必须使用 HTTPS；只有点击操作时才会联网。")
-                .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).fixedSize(horizontal: false, vertical: true)
-            Button("编辑同步位置…") { loadConfiguration(); editingConfiguration = true }.disabled(busy)
+            DesktopSettingsRow("备份位置", icon: "externaldrive",
+                value: manager.configuration.baseURL.isEmpty ? "未配置" : manager.configuration.baseURL) {
+                loadConfiguration()
+                editingConfiguration = true
+            }.disabled(busy)
         }
     }
 

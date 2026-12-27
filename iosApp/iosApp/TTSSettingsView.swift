@@ -56,6 +56,7 @@ struct TTSSettingsView: View {
 
                 ScrollView {
                     VStack(spacing: 0) {
+                        AutomaticReadoutSection()
                         voiceCallSection
                         readingVoiceSection
                         callPreferencesSection
@@ -1381,8 +1382,40 @@ private struct TTSSettingsNote: View {
     }
 }
 
-private struct IdeaRingSettingsSection: View {
+private struct AutomaticReadoutSection: View {
     @AppStorage(RingSpeechPolicy.modeKey) private var readout = RingSpeechPolicy.Mode.full
+    @AppStorage("ideaRing.readout.previousPrivacy") private var previousPrivacy = false
+
+    var body: some View {
+        AmberFormGroup {
+            Toggle("自动播报", isOn: Binding(
+                get: { readout != .off },
+                set: { enabled in
+                    if !enabled { previousPrivacy = readout == .privacy }
+                    readout = .init(enabled: enabled, privacy: previousPrivacy)
+                }
+            ))
+            .frame(minHeight: 56)
+            .padding(.horizontal, 16)
+
+            if readout != .off {
+                TTSSettingsDivider()
+                Toggle("外放隐私模式", isOn: Binding(
+                    get: { readout == .privacy },
+                    set: { readout = .init(enabled: true, privacy: $0) }
+                ))
+                .frame(minHeight: 52)
+                .padding(.horizontal, 16)
+            }
+        }
+        .foregroundStyle(AmberTheme.foreground)
+        .tint(AmberTheme.accent)
+        .padding(.top, 12)
+        .onChange(of: readout) { _, _ in RingReadout.shared.newPress() }
+    }
+}
+
+private struct IdeaRingSettingsSection: View {
     @AppStorage(RingSpeechPolicy.personaKey) private var persona = RingSpeechPolicy.Persona.headphones
     private let session = IdeaRingSession.shared
 
@@ -1419,7 +1452,21 @@ private struct IdeaRingSettingsSection: View {
             AmberFormGroup {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("IdeaRing 语音戒指")
+                        HStack(spacing: 6) {
+                            Text("IdeaRing 语音戒指")
+                            if let percent = session.batteryPercent {
+                                let color = percent <= 20 ? AmberTheme.accent : AmberTheme.muted
+                                Text(verbatim: "\(percent)%")
+                                    .font(.caption.weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(color)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(color.opacity(0.09), in: Capsule())
+                                    .fixedSize()
+                                    .accessibilityLabel("剩余电量 \(percent)%")
+                            }
+                        }
                         Text(verbatim: status + (session.savedID.map { " · " + $0.uuidString.suffix(4) } ?? ""))
                             .font(.caption)
                             .foregroundStyle(AmberTheme.muted)
@@ -1437,11 +1484,14 @@ private struct IdeaRingSettingsSection: View {
                         }
                     case .scanning, .authorizing, .connecting, .services, .characteristics, .subscribing:
                         action("取消", perform: session.disconnect)
-                    case .ready: action("断开", perform: session.disconnect)
+                    case .ready:
+                        action("断开", perform: session.disconnect)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
+                .onAppear { session.refreshBatteryIfNeeded() }
                 ForEach(session.devices, id: \.identifier) { device in
                     TTSSettingsDivider()
                     Button { session.connect(device) } label: {
@@ -1468,13 +1518,6 @@ private struct IdeaRingSettingsSection: View {
                 }
                 .frame(minHeight: 56)
                 .padding(.horizontal, 16)
-                TTSSettingsDivider()
-                TTSMenuRow(title: "自动播报", value: readout.rawValue) {
-                    Picker("自动播报", selection: $readout) {
-                        ForEach(RingSpeechPolicy.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                }
-                .onChange(of: readout) { _, _ in RingReadout.shared.newPress() }
                 TTSSettingsDivider()
                 TTSMenuRow(title: "外放人设", value: persona.rawValue) {
                     Picker("外放人设", selection: $persona) {

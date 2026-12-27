@@ -159,6 +159,19 @@ import XCTest
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.pairing.path))
     }
 
+    func testGatewayRevokeThroughDataManage() async throws {
+        let (gateway, paths) = try make()
+        try DeviceStore(url: paths.devices).update { $0 = [self.device("a", "iPhone"), self.device("b", "iPad")] }
+        let workspace = DesktopWorkspace.uiFixture()
+        workspace.gateway = gateway
+        let list = try await workspace.manageCoreData(domain: "device", action: "list", arguments: ["source": "gateway"])
+        XCTAssertEqual(list["total"] as? Int, 2)
+        let result = try await workspace.manageCoreData(domain: "device", action: "revoke",
+                                                       arguments: ["source": "gateway", "id": "a"])
+        XCTAssertEqual(result["status"] as? String, "revoked")
+        XCTAssertEqual(try gateway.pairedDevices().map(\.id), ["b"])
+    }
+
     func testRevokeRemovesOnlyThatDeviceAndAudits() throws {
         let (gateway, paths) = try make()
         try DeviceStore(url: paths.devices).update { $0 = [self.device("a", "iPhone"), self.device("b", "iPad")] }

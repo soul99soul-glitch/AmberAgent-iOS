@@ -35,6 +35,124 @@ final class BackgroundAudioKeepAliveTests: XCTestCase {
         MainActor.assumeIsolated { completion() }
     }
 
+    func testRingWaitSharesGenerationAndHandsOffWithoutDeactivatingPlayback() {
+        let player = PlayerSpy()
+        var deactivations = 0
+        let keepAlive = BackgroundAudioKeepAlive(playerFactory: { player }, activateSessionOverride: { _ in },
+            deactivateSessionOverride: { deactivations += 1 }, blockingAudioWorkRunner: Self.synchronousBlockingAudioWorkRunner)
+        keepAlive.setRingWaiting(true)
+        keepAlive.start()
+        keepAlive.stop()
+        XCTAssertTrue(player.isPlaying)
+        keepAlive.suspend(for: "readout", keepingSession: true)
+        keepAlive.setRingWaiting(false)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(deactivations, 0)
+        keepAlive.resume(for: "readout")
+        XCTAssertFalse(keepAlive.isStartingOrActive)
+        keepAlive.start()
+        keepAlive.setRingWaiting(true)
+        keepAlive.setRingWaiting(false)
+        XCTAssertTrue(player.isPlaying)
+        keepAlive.stop()
+        XCTAssertEqual(deactivations, 1)
+    }
+
+    func testRingTakeoverSurvivesQueuedRecoveryCleanup() async {
+        let recorder = SessionEventRecorder()
+        let factory = PlayerFactorySpy()
+        let keepAlive = BackgroundAudioKeepAlive(
+            playerFactory: { factory.makePlayer() },
+            activateSessionOverride: { _ in recorder.recordActivate() },
+            deactivateSessionOverride: { recorder.recordDeactivate() }
+        )
+        // Queue the recovery on the real serial audio queue, but do not yield the
+        // main actor until the readout has taken ownership of the session.
+        BackgroundAudioKeepAlive.recordMediaSessionActivation()
+        keepAlive.setRingWaiting(true)
+        keepAlive.suspend(for: "readout", keepingSession: true)
+        keepAlive.setRingWaiting(false)
+        // The first barrier drains activation, the second drains its stale cleanup.
+        for _ in 0..<2 {
+            await withCheckedContinuation { done in
+                BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({}, { done.resume() })
+            }
+        }
+        XCTAssertEqual(recorder.events, [.activate])
+        XCTAssertEqual(factory.createdPlayers.count, 1)
+        XCTAssertFalse(factory.createdPlayers.first?.isPlaying ?? true)
+        keepAlive.resume(for: "readout")
+    }
+
+    func testBackgroundRingStartsMixableOnFirstAttempt() {
+        var choices: [Bool] = []
+        let keepAlive = BackgroundAudioKeepAlive(playerFactory: { PlayerSpy() }, activateSessionOverride: { exclusive in
+            choices.append(exclusive)
+            if exclusive { throw NSError(domain: NSOSStatusErrorDomain, code: Int(AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue)) }
+        }, blockingAudioWorkRunner: Self.synchronousBlockingAudioWorkRunner)
+        keepAlive.isBackground = { true }
+        keepAlive.setRingWaiting(true)
+        XCTAssertEqual(choices, [false])
+        XCTAssertTrue(keepAlive.isActive)
+        keepAlive.setRingWaiting(false)
+    }
+
+    func testBackgroundReadoutReturnsRunningEngineToGenerationCategory() {
+        let player = PlayerSpy()
+        var choices: [Bool] = []
+        let keepAlive = BackgroundAudioKeepAlive(playerFactory: { player }, activateSessionOverride: { choices.append($0) },
+            blockingAudioWorkRunner: Self.synchronousBlockingAudioWorkRunner)
+        keepAlive.isBackground = { true }
+        keepAlive.setRingWaiting(true)
+        keepAlive.start()
+        keepAlive.suspend(for: "readout", keepingSession: true)
+        keepAlive.setRingWaiting(false)
+        XCTAssertTrue(keepAlive.resume(for: "readout", returningSession: true))
+        XCTAssertEqual(choices, [false, true])
+        XCTAssertEqual(player.playCount, 1)
+        keepAlive.stop()
+    }
+
+    func testRingReadoutReturnsToGenerationWithoutDelay() {
+        let player = PlayerSpy()
+        var deactivations = 0
+        let keepAlive = BackgroundAudioKeepAlive(playerFactory: { player }, activateSessionOverride: { _ in },
+            deactivateSessionOverride: { deactivations += 1 }, blockingAudioWorkRunner: Self.synchronousBlockingAudioWorkRunner)
+        keepAlive.setRingWaiting(true)
+        keepAlive.start()
+        keepAlive.suspend(for: "readout", keepingSession: true)
+        keepAlive.setRingWaiting(false)
+        XCTAssertTrue(keepAlive.resume(for: "readout", returningSession: true))
+        XCTAssertTrue(keepAlive.isActive)
+        XCTAssertEqual(player.playCount, 1, "Keep the running generation engine across speech")
+        XCTAssertEqual(deactivations, 0)
+        keepAlive.stop()
+        XCTAssertEqual(deactivations, 1)
+    }
+
+    func testGenerationJoiningReadoutStartsOnHandoffWithoutRetryTimer() async {
+        let recorder = SessionEventRecorder()
+        let factory = PlayerFactorySpy()
+        let keepAlive = BackgroundAudioKeepAlive(playerFactory: { factory.makePlayer() },
+            activateSessionOverride: { _ in recorder.recordActivate() },
+            deactivateSessionOverride: { recorder.recordDeactivate() })
+        keepAlive.suspend(for: "readout", keepingSession: true)
+        keepAlive.start()
+        XCTAssertFalse(keepAlive.isStartingOrActive)
+        XCTAssertTrue(keepAlive.resume(for: "readout", returningSession: true))
+        XCTAssertTrue(keepAlive.isStartingOrActive)
+        await withCheckedContinuation { done in
+            BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({}, { done.resume() })
+        }
+        XCTAssertTrue(keepAlive.isActive)
+        XCTAssertEqual(recorder.events, [.activate])
+        keepAlive.stop()
+        await withCheckedContinuation { done in
+            BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({}, { done.resume() })
+        }
+        XCTAssertEqual(recorder.events, [.activate, .deactivate])
+    }
+
     func testForegroundPrewarmMixesAndYieldsToMediaUntilStopped() {
         let player = PlayerSpy()
         var exclusive: [Bool] = []

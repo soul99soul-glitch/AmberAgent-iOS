@@ -737,3 +737,115 @@ final class ChatSessionReadTool {
     /// 回答"我有什么能力/现在什么状态"——Jev 模式、凭据存在性（绝不回传
     /// Key 本体）、门控与目录计数；不触发任何 Jev 判断，不改设置/缓存/指标。
 }
+
+@MainActor
+extension ChatToolRuntime {
+    func manageConversation(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval) async throws -> Fields {
+        let unsupported: Fields = ["ok": false, "status": "unsupported"]
+        // iOS conversation summaries have a pin, but no archive state. Never substitute a delete.
+        guard ["list", "rename", "pin", "unpin", "export", "delete"].contains(action),
+              let store = conversationStoreProvider?() else { return unsupported }
+        let values = args["values"] as? Fields ?? [:]
+        let fields: Set<String> = action == "rename" ? ["title"] : action == "export" ? ["format"] : []
+        guard Set(values.keys).isSubset(of: fields), args["values"] == nil || args["values"] is Fields,
+              args["state"] as? String != "archived" else { return unsupported }
+        await store.awaitFullSummariesLoadedIfNeeded()
+        guard store.didLoadSummaries, !store.isImportingConversationDocuments else {
+            throw InvalidEdit("会话列表暂不可用")
+        }
+        func summaryRow(_ summary: ConversationSummary) -> Fields {
+            ["id": summary.id.toHexDashString(), "title": IOSContextCompactionFidelity.redactCredentials(summary.title),
+             "pinned": summary.isPinned, "messageCount": Int(summary.messageCount)]
+        }
+        @MainActor func accessible(_ summary: ConversationSummary) -> Bool {
+            IOSMemoryToolExecutor.allowedAgentId(for: summary.id.toHexDashString()) == "global"
+        }
+        if action == "list" {
+            let items = store.summaries.filter { accessible($0) }.map(summaryRow)
+            return ["ok": true, "items": items, "count": items.count]
+        }
+        guard let raw = args["id"] as? String, let id = IOSOrchestrationLaunchPolicy.parseKotlinUuid(raw),
+              let summary = store.summaries.first(where: { $0.id == id }), accessible(summary) else {
+            return ["ok": false, "status": "not_found"]
+        }
+        switch action {
+        case "rename":
+            guard let title = (values["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { throw InvalidEdit("需要非空 values.title") }
+            if title != summary.title {
+                guard await store.renameConversation(id: id, title: title, ifCurrentTitleMatches: summary.title) else {
+                    throw InvalidEdit("会话标题已变更或保存失败，请重新读取")
+                }
+            }
+        case "pin", "unpin":
+            let requested = action == "pin"
+            if summary.isPinned != requested { await store.togglePin(id: id) }
+            guard store.summaries.first(where: { $0.id == id })?.isPinned == requested else {
+                throw InvalidEdit("会话置顶状态未保存")
+            }
+        case "export":
+            guard isToolCapabilityEnabledNow("workspace_file_write", policy: pending.executionPolicy) else {
+                return ["ok": false, "status": "denied", "error": "工作区写入能力已停用"]
+            }
+            guard let format = IOSConversationExportFormat(rawValue: values["format"] as? String ?? "markdown") else {
+                return unsupported
+            }
+            guard let messages = try await store.messagesForExport(for: id) else { return ["ok": false, "status": "not_found"] }
+            let url = try await IOSConversationExporter.export(format: format, title: summary.title, messages: messages, redactCredentials: true)
+            defer { try? FileManager.default.removeItem(at: url) }
+            await workspaceStore.hydrateAsyncIfNeeded()
+            let file = try await workspaceStore.importFile(url: url, source: "conversation_export")
+            return ["ok": true, "id": raw, "format": format.rawValue, "file_id": file.id,
+                    "path": "/workspace/" + file.workspacePath, "sizeBytes": file.sizeBytes]
+        case "delete":
+            let model = store.chatSyncGateway?.chatSync.model
+            guard id != pending.conversationId, id != store.currentConversationID,
+                  model?.isBusyForChatSync(id) != true, !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: id)
+            else { return ["ok": false, "status": "busy", "error": "当前会话或运行中的会话不可删除"] }
+            let deleted = await store.deleteConversation(id: id, onlyIfInactiveLeaf: true) { ids in
+                for deletedID in ids { model?.prepareForConversationDeletion(deletedID) }
+            }
+            guard deleted else { throw InvalidEdit("会话删除失败，请检查关联子任务和会话状态") }
+            return ["ok": true, "deleted": raw]
+        default: return unsupported
+        }
+        guard let updated = store.summaries.first(where: { $0.id == id }) else { return ["ok": false, "status": "not_found"] }
+        return ["ok": true, "item": summaryRow(updated)]
+    }
+
+    func manageInbox(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval,
+                     inbox: AmberIntentInboxStore = .shared) async throws -> Fields {
+        // Intent candidates are suggestions. Reading or dismissing one must never call accept(),
+        // dispatch a task, submit a user turn or resolve a pending approval.
+        let unsupported: Fields = ["ok": false, "status": "unsupported", "source": "intent"]
+        guard ["list", "read", "archive"].contains(action),
+              args["source"] == nil || args["source"] as? String == "intent",
+              args["values"] == nil || (args["values"] as? Fields)?.isEmpty == true,
+              let owner = pending.conversationId?.toHexDashString() else { return unsupported }
+        let candidates = inbox.candidates.filter { $0.conversationId?.caseInsensitiveCompare(owner) == .orderedSame }
+        func candidateRow(_ item: AmberIntentCandidate) -> Fields {
+            ["id": item.id, "source": "intent", "title": IOSContextCompactionFidelity.redactCredentials(item.title),
+             "status": item.status.rawValue, "kind": item.suggestedKind.rawValue, "risk": item.riskLevel.rawValue]
+        }
+        if action == "list" {
+            let state = args["state"] as? String ?? "active"
+            guard ["active", "archived", "all"].contains(state) else { return unsupported }
+            let items = candidates.filter {
+                state == "all" || $0.status == (state == "archived" ? .dismissed : .pending)
+            }.map(candidateRow)
+            return ["ok": true, "source": "intent", "items": items, "count": items.count]
+        }
+        guard let id = args["id"] as? String, let candidate = candidates.first(where: { $0.id == id }) else {
+            return ["ok": false, "status": "not_found"]
+        }
+        if action == "read" {
+            var row = candidateRow(candidate)
+            row["quote"] = IOSContextCompactionFidelity.redactCredentials(candidate.sourceQuote)
+            return ["ok": true, "item": row]
+        }
+        guard candidate.status != .accepted else { return unsupported }
+        if candidate.status == .pending, !inbox.dismiss(id: id) { throw InvalidEdit("候选意图未能保存") }
+        return ["ok": true, "source": "intent", "id": id, "effect": "dismiss", "suppressionDays": 30,
+                "status": candidate.status == .dismissed ? "unchanged" : "dismissed"]
+    }
+}

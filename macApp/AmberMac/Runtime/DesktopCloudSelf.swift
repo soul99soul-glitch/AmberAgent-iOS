@@ -168,6 +168,7 @@ enum DesktopCloudError: LocalizedError, Equatable {
     /// The import public key changed versus the kid pinned for this gateway; re-pair to re-trust.
     case importKeyChanged
     case notFound
+    case taskNotFound
     case server(String)
     case invalidResponse
 
@@ -187,6 +188,8 @@ enum DesktopCloudError: LocalizedError, Equatable {
             "配置信封已过期，请重试"
         case .importKeyChanged:
             "云端导入公钥与配对时固定的不一致，请取消配对后重新配对再继续"
+        case .taskNotFound:
+            "该跨端任务已结束或不存在"
         case .notFound:
             "当前云端版本暂不支持此功能"
         case .server(let message):
@@ -483,7 +486,9 @@ actor DesktopCloudClient {
                 tool: tool,
                 args: rawArgs.mapValues(AnySendableValue.from(jsonObject:)),
                 deadlineAt: deadlineAt,
-                requesterDeviceId: entry["requesterDeviceId"] as? String
+                requesterDeviceId: entry["requesterDeviceId"] as? String,
+                originConversationId: (entry["originConversationId"] ?? entry["conversationId"]) as? String,
+                workItemId: entry["workItemId"] as? String
             )
         }
     }
@@ -579,8 +584,9 @@ actor DesktopCloudClient {
 
     static let maxDeviceNameLength = 64
 
-    func fetchDeviceCapabilities() async throws -> [PairedDeviceCapabilitiesSnapshot] {
-        try decode(await send("GET", "/v2/devices/capabilities"))
+    func fetchDeviceCapabilities(fullRoster: Bool = false) async throws -> [PairedDeviceCapabilitiesSnapshot] {
+        let path = "/v2/devices/capabilities" + (fullRoster ? "?peerDirect=1" : "")
+        return try decode(await send("GET", path))
     }
 
     func renameDevice(deviceId: String, name: String) async throws -> DeviceRenameResponse {
@@ -617,6 +623,15 @@ actor DesktopCloudClient {
         if (200..<300).contains(status) { return try decode(data) }
         if let err = Self.responseError(status: status, data: data) { throw err }
         throw DesktopCloudError.invalidResponse
+    }
+
+    func reportProgress(_ progress: DesktopTaskProgress, route: DesktopTaskRoute) async throws {
+        try await send("POST", route.path, rawBody: JSONEncoder().encode(progress))
+    }
+
+    func fetchDecision(id: String) async throws -> DesktopSSEApprovalResolvedPayload {
+        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { throw DesktopCloudError.invalidResponse }
+        return try decode(await send("GET", "/v2/approvals/\(encoded)"))
     }
 
     func reportDeviceApproval(_ request: DesktopMacApprovalReportRequest) async throws -> DesktopMacApprovalReportResponse {
@@ -774,6 +789,13 @@ actor DesktopCloudClient {
         case 403:
             let code = (json?["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let requiresLocal = json?["requiresLocalApproval"] as? Bool == true
+            switch code {
+            case "native_app_required": return .server("请在已配对的原生 App 内批准。")
+            case "approval_actor_mismatch": return .server("审批设备与当前配对不一致。")
+            case "foreground_required": return .server("请回到 App 前台批准。")
+            case "biometric_required": return .server("请先通过生物识别验证。")
+            default: break
+            }
             if requiresLocal
                 || code == "remote_l3_approval_suspended"
                 || code == "requires_local_approval"
@@ -781,7 +803,7 @@ actor DesktopCloudClient {
                 return .remoteHighRiskApprovalSuspended
             }
             return .server(message ?? "云端服务暂时不可用，请稍后重试")
-        case 404: return .notFound
+        case 404: return message == "task_not_found" ? .taskNotFound : .notFound
         case 409: return .conflict(message ?? "云端配置已被其它来源更新，请重新读取后再保存")
         case 410: return .envelopeExpired
         default: return .server(message ?? "云端服务暂时不可用，请稍后重试")

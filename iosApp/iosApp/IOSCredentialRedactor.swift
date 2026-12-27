@@ -88,6 +88,22 @@ enum IOSCredentialRedactor {
         return output
     }
 
+    /// Filter strings before JSON encoding so redaction never consumes a closing
+    /// quote or a sibling field (in particular for unterminated private keys).
+    static func redactToolPayload(_ fields: [String: Any]) -> [String: Any] {
+        func redact(_ value: Any) -> Any {
+            if let text = value as? String { return redactCredentials(text) }
+            if let rows = value as? [Any] { return rows.map(redact) }
+            if let object = value as? [String: Any] { return redactToolPayload(object) }
+            return value
+        }
+        var output: [String: Any] = [:]
+        for (key, value) in fields {
+            output[key] = isSensitiveKey(key) ? redactionMask : redact(value)
+        }
+        return output
+    }
+
     static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
         CredentialRegexCache.shared.regex(pattern)
     }

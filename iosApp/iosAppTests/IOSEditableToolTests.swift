@@ -4,19 +4,20 @@ import XCTest
 
 @MainActor
 final class IOSEditableToolTests: XCTestCase {
-    private func runtime(wake: IOSWakeScheduler? = nil) throws -> ChatToolRuntime {
+    private func runtime(wake: IOSWakeScheduler? = nil, root: URL? = nil, failKeychain: Bool = false) throws -> ChatToolRuntime {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "editable.\(UUID())"))
         var secrets: [String:String] = [:]
         let store = IOSMcpConfigStore(userDefaults: defaults, loadCredential: { secrets[$0] },
             storeCredential: { secrets[$0] = $1; return true }, deleteCredential: { secrets[$0] = nil; return true })
         let shared = IOSSharedSettingsStore(userDefaults: defaults, loadCredential: { secrets[$0] },
-            storeCredential: { secrets[$0] = $1; return true }, deleteCredential: { secrets[$0] = nil; return true })
+            storeCredential: { if failKeychain { return false }; secrets[$0] = $1; return true },
+            deleteCredential: { if failKeychain { return false }; secrets[$0] = nil; return true })
         let manager = IOSMcpManager(serverProvider: { store.servers },
             discoveredToolSink: { store.mergeDiscoveredTools(named: $0, tools: $1) },
             clientFactory: { _ in EditableClient() })
         return ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults), sharedSettings: shared,
             localToolExecutor: nil, searchTransport: IOSURLSessionSearchHTTPTransport(),
-            mcpManager: manager, mcpConfigStore: store, wakeScheduler: wake)
+            mcpManager: manager, mcpConfigStore: store, recipeStoreBaseDirectory: root, wakeScheduler: wake)
     }
 
     private func pending(_ name: String, _ args: [String:Any], managed: Bool = true) -> ChatPendingToolApproval {
@@ -50,6 +51,9 @@ final class IOSEditableToolTests: XCTestCase {
             let outcome = await execute(rt, restored)
             if index == 0 {
                 guard case .waitingForApproval = outcome else { return XCTFail("Expected settings card") }
+                _ = await rt.finishMcpApproval(pending: restored, allow: true)
+            } else {
+                guard case .waitingForApproval = outcome else { return XCTFail("Expected credential card") }
                 _ = await rt.finishMcpApproval(pending: restored, allow: true)
             }
         }
@@ -144,11 +148,11 @@ final class IOSEditableToolTests: XCTestCase {
     func testDiscoveryAndInputRedaction() throws {
         let rt = try runtime()
         let vm = ChatViewModel(settingsStore: rt.settingsStore, sharedSettings: rt.sharedSettings, autoGenerateResponses: false)
-        vm.currentRun.state.messages = [IOSChatForegroundFixtures.userMessage("修改 MCP URL、语音设置，填写输入框")]
+        vm.currentRun.state.messages = [IOSChatForegroundFixtures.userMessage("修改 MCP URL、语音设置，填写输入框，管理待办")]
         let params = vm.makeTextGenerationParams()
         XCTAssertTrue(IOSEditableTool.names.isSubset(of: Set(params.tools.map(\.name))))
         let names = ChatViewModel.firstRoundPassthroughToolNames(
-            for: [IOSChatForegroundFixtures.userMessage("改 MCP URL、语音设置，填写输入框")],
+            for: [IOSChatForegroundFixtures.userMessage("改 MCP URL、语音设置，填写输入框，管理待办")],
             availableToolNames: IOSEditableTool.names)
         XCTAssertEqual(Set(names), IOSEditableTool.names)
         for name in names { XCTAssertNotNil(IOSCapabilityRegistry.capability(forToolName: name)) }
@@ -163,7 +167,10 @@ final class IOSEditableToolTests: XCTestCase {
         guard case .waitingForApproval(.mcp) = await execute(rt, request) else { return XCTFail("missing card") }
         let key = "app.amber.ios.highRiskAutoApprove"
         XCTAssertFalse(rt.sharedSettings.defaults.bool(forKey: key))
-        guard case .completed = await execute(rt, pending("app_config", args)) else { return XCTFail("managed paused") }
+        let managed = pending("app_config", args)
+        guard case .waitingForApproval = await execute(rt, managed) else { return XCTFail("missing explicit confirmation") }
+        XCTAssertFalse(rt.sharedSettings.defaults.bool(forKey: key))
+        _ = await rt.finishMcpApproval(pending: managed, allow: true)
         XCTAssertTrue(rt.sharedSettings.defaults.bool(forKey: key))
         let read = pending("app_config", ["action":"get","domain":"permissions"], managed: false)
         guard case .completed = await execute(rt, read) else { return XCTFail("read paused") }
@@ -176,28 +183,32 @@ final class IOSEditableToolTests: XCTestCase {
         let secret = "unit-only-4567890-1234567"
         let create = pending("app_config", ["domain":"providers","action":"upsert",
             "values":["name":"Fixture","base_url":"https://model.example/v1","api_key":secret]])
-        guard case .completed = await execute(rt, create) else { return XCTFail("managed paused") }
+        guard case .waitingForApproval = await execute(rt, create) else { return XCTFail("missing credential confirmation") }
+        _ = await rt.finishMcpApproval(pending: create, allow: true)
         let id = try XCTUnwrap(rt.sharedSettings.snapshot.providers.first(where: { $0.name == "Fixture" })?.id.description())
         var args: [String:Any] = ["domain":"providers","action":"get","id":id]
         let masked = await rt.executeEditable(create, input: IOSWorkspaceStore.json(args))
         XCTAssertFalse(masked.contains(secret))
         args["include_secrets"] = true
-        guard case .waitingForApproval(.mcp) = await execute(rt, pending("app_config", args, managed: false)) else { return XCTFail("missing key approval") }
+        XCTAssertTrue(masked.contains("credentialRef"))
         guard case .completed = await execute(rt, pending("app_config", args)) else { return XCTFail("managed paused") }
         let raw = await rt.executeEditable(create, input: IOSWorkspaceStore.json(args))
-        XCTAssertTrue(raw.contains(secret))
+        XCTAssertFalse(raw.contains(secret))
         _ = await execute(rt, pending("app_config", ["action":"set","domain":"providers","id":id,"values":["name":"Updated"]]))
         XCTAssertTrue(rt.sharedSettings.snapshot.providers.contains { $0.name == "Updated" })
-        _ = await execute(rt, pending("app_config", ["action":"delete","domain":"providers","id":id]))
+        let delete = pending("app_config", ["action":"delete","domain":"providers","id":id])
+        guard case .waitingForApproval = await execute(rt, delete) else { return XCTFail("expected confirmation") }
+        _ = await rt.finishMcpApproval(pending: delete, allow: true)
         XCTAssertFalse(rt.sharedSettings.snapshot.providers.contains { $0.id.description() == id })
     }
 
-    func testSSHProfileOnlyReturnsSecretForExplicitRead() async throws {
+    func testSSHProfileNeverReturnsSecretEvenForExplicitRead() async throws {
         let rt = try runtime()
         let args: [String:Any] = ["domain":"ssh_hosts","action":"upsert",
             "values":["name":"fixture","username":"tester","host":"test.invalid","password":"fixture-secret"]]
         let create = pending("app_config", args)
-        _ = await execute(rt, create)
+        guard case .waitingForApproval = await execute(rt, create) else { return XCTFail("expected confirmation") }
+        _ = await rt.finishMcpApproval(pending: create, allow: true)
         let id = try XCTUnwrap(rt.settingsStore.sshProfiles.first?.id)
         defer { try? rt.settingsStore.deleteSSHProfile(id: id) }
         var read = pending("app_config", ["domain":"ssh_hosts","action":"get","id":id])
@@ -205,8 +216,10 @@ final class IOSEditableToolTests: XCTestCase {
         XCTAssertFalse(masked.contains("fixture-secret"))
         read = pending("app_config", ["domain":"ssh_hosts","action":"get","id":id,"include_secrets":true])
         let raw = await rt.executeEditable(read, input: read.toolCall.input)
-        XCTAssertTrue(raw.contains("fixture-secret"))
-        _ = await execute(rt, pending("app_config", ["domain":"ssh_hosts","action":"delete","id":id]))
+        XCTAssertFalse(raw.contains("fixture-secret"))
+        let delete = pending("app_config", ["domain":"ssh_hosts","action":"delete","id":id])
+        guard case .waitingForApproval = await execute(rt, delete) else { return XCTFail("expected confirmation") }
+        _ = await rt.finishMcpApproval(pending: delete, allow: true)
         XCTAssertTrue(rt.settingsStore.sshProfiles.isEmpty)
     }
 
@@ -217,6 +230,199 @@ final class IOSEditableToolTests: XCTestCase {
         XCTAssertEqual(rt.sharedSettings.defaults.double(forKey: IOSDisplayPreferenceKeys.fontScale), 1.1)
         _ = await execute(rt, pending("app_config", ["action":"set","domain":"voice_tts","values":["systemSpeechSpeed":1.2]]))
         XCTAssertEqual(rt.sharedSettings.voiceSettings.systemSpeechSpeed, 1.2)
+    }
+
+    func testReadoutMemorySearchModelsAndCompatibilityGates() async throws {
+        let rt = try runtime()
+        let defaults = rt.sharedSettings.defaults
+        func set(_ domain: String, _ values: [String: Any]) async throws -> [String: Any] {
+            let request = pending("app_config", ["action": "set", "domain": domain, "values": values])
+            let result = await rt.executeEditable(request, input: request.toolCall.input)
+            return try XCTUnwrap(ChatToolCallParsing.jsonObject(result))
+        }
+        let result = try await set("voice_tts", ["autoReadout": true, "speakerPrivacy": true])
+        XCTAssertEqual(result["effective"] as? String, "immediate")
+        XCTAssertEqual((result["after"] as? [String: Any])?["speakerPrivacy"] as? Bool, true)
+        let mode = try XCTUnwrap(RingSpeechPolicy.Mode(rawValue: defaults.string(forKey: RingSpeechPolicy.modeKey) ?? ""))
+        XCTAssertEqual(RingSpeechPolicy.output(mode, headphones: false, background: true), .notice)
+        _ = try await set("voice_tts", ["autoReadout": false])
+        XCTAssertEqual(defaults.string(forKey: RingSpeechPolicy.modeKey), RingSpeechPolicy.Mode.off.rawValue)
+        _ = try await set("voice_tts", ["autoReadout": true])
+        XCTAssertEqual(defaults.string(forKey: RingSpeechPolicy.modeKey), mode.rawValue)
+        let gate = try await set("settings", ["mcp": false, "fontScale": 1.23])
+        XCTAssertEqual(gate["status"] as? String, "unsupported")
+        XCTAssertNil(defaults.object(forKey: IOSDisplayPreferenceKeys.fontScale))
+        let search = try await set("search", ["enableWebSearch": true, "searchResultSize": 6])
+        XCTAssertEqual(search["ok"] as? Bool, true)
+        XCTAssertEqual(rt.sharedSettings.searchResultSize, 6)
+        let memory = try await set("memory", ["core": false, "longTerm": true])
+        XCTAssertEqual(memory["ok"] as? Bool, true)
+        XCTAssertFalse(rt.sharedSettings.agentRuntime.enableCoreMemory)
+        let provider = rt.sharedSettings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Reasoning", apiKey: "fixture", baseUrl: "https://example.invalid/v1", modelName: "Test", modelId: "gpt-5.4"))
+        let model = try XCTUnwrap(provider.models.first)
+        rt.sharedSettings.setCompressModelId(model.id.description())
+        let saved = try await set("models", ["reasoning": ["voice": "follow", "compression": "low"]])
+        XCTAssertEqual(saved["ok"] as? Bool, true)
+        XCTAssertEqual(TaskModelSlot.compression.level(settings: rt.sharedSettings.snapshot, model: model,
+            provider: provider, defaults: defaults), .low)
+        XCTAssertEqual(defaults.string(forKey: TaskModelSlot.compression.key), "low")
+        defaults.set("invalid", forKey: TaskModelSlot.voiceModelKey)
+        let follow = try await set("models", ["slot":"voice","model_id":""])
+        XCTAssertEqual(follow["ok"] as? Bool, true)
+        XCTAssertNil(defaults.object(forKey: TaskModelSlot.voiceModelKey))
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", ["action":"set","domain":"sync","values":["memory":true]]))
+        XCTAssertFalse(IOSEditableTool.declarations.contains { $0.parametersJsonSchema()?.contains("include_secrets") == true })
+    }
+
+    func testDataLifecycleAndArchivedTodoWireRoundTrip() async throws {
+        let rt = try runtime()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let todos = PersonalTodoStore(storageFileURL: root.appendingPathComponent("todos"))
+        let notes = AgentNotesStore(storageFileURL: root.appendingPathComponent("notes"))
+        let bots = SpecialistBotStore(storageURL: root.appendingPathComponent("bots"), userDefaults: rt.sharedSettings.defaults)
+        let gateway = MacGatewayStore(defaults: rt.sharedSettings.defaults)
+        func manage(_ domain: String, _ action: String, _ id: String, _ values: [String: Any] = [:]) async throws {
+            let args: [String: Any] = ["action": action, "domain": domain, "id": id, "values": values]
+            let result = try await rt.manageData(action, args, pending("data_manage", args),
+                                                 todos: todos, notes: notes, bots: bots, gateway: gateway)
+            XCTAssertEqual(result["ok"] as? Bool, true, String(describing: result))
+        }
+        let todo = try todos.add(title: "first")
+        try await manage("todo","update",todo.id,["title":"edited"])
+        try await manage("todo","pin",todo.id)
+        try await manage("todo","archive",todo.id)
+        XCTAssertTrue(todos.list().isEmpty)
+        let peer = PersonalTodoStore(storageFileURL: nil)
+        try peer.mergeSyncedItems(todos.exportSyncItems(deviceId: "one"))
+        let archived = try XCTUnwrap(peer.findById(todo.id))
+        XCTAssertTrue(archived.archived)
+        XCTAssertTrue(archived.pinned)
+        XCTAssertFalse(archived.isDoneBucket)
+        XCTAssertEqual(archived.title, "edited")
+        let wire = try XCTUnwrap(peer.exportSyncItems(deviceId: "two").first)
+        XCTAssertEqual(wire.status, "archived")
+        XCTAssertNil(wire.deletedAtMs)
+        try await manage("todo","unarchive",todo.id)
+        _ = todos.setCompleted(id: todo.id, completed: true)
+        try await manage("todo","reopen",todo.id)
+        XCTAssertEqual(todos.list().first?.isDoneBucket, false)
+        try await manage("todo","delete",todo.id)
+        XCTAssertNotNil(todos.exportSyncItems(deviceId: "one").first?.deletedAtMs)
+        let note = try notes.add(title: "hello", body: "fixture", authorName: "author")
+        try await manage("note","archive",note.id)
+        try await manage("note","unarchive",note.id)
+        XCTAssertTrue(notes.listActive().first?.read == true)
+        XCTAssertTrue(notes.state.archivedCloudSignalIds.isEmpty)
+        let bot = try bots.create(name: "fixture", instructions: "role")
+        try await manage("bot","rename",bot.id,["name":"assistant"])
+        try await manage("bot","archive",bot.id)
+        XCTAssertTrue(bots.list().isEmpty)
+        XCTAssertEqual(bots.memoryAgentId(for: bot.conversationId), "bot:" + bot.id)
+        try await manage("bot","unarchive",bot.id)
+        XCTAssertEqual(bots.list().first?.name, "assistant")
+        try await manage("device","sync_status","")
+        let clear = pending("data_manage", ["action":"clear","domain":"note"])
+        guard case .waitingForApproval = await execute(rt, clear) else { return XCTFail("clear must be confirmed") }
+        _ = await rt.finishMcpApproval(pending: clear, allow: false)
+    }
+
+    func testExtensionsUsePluginEventsAndLiveModelSettingsWithoutReadingKV() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rt = try runtime(root: root)
+        let store = rt.pluginToolService.pluginStore
+        let manifest = #"{"id":"pulse","name":"Pulse","triggers":[{"id":"tick","kind":"heartbeat","entry":"triggers/check.js"}]}"#
+        _ = try store.applyPlugin(files: ["plugin.json": Data(manifest.utf8), "triggers/check.js": Data("return null;".utf8)])
+        let kv = IOSPluginKVStore(baseDirectory: root, pluginId: "pulse")
+        XCTAssertNil(kv.set(key: "credential", valueJSON: #""fixture-no-return""#))
+        let council = IOSCouncilRoomSettingsStore(userDefaults: rt.sharedSettings.defaults)
+        let context = pending("app_config", [:])
+        let config: [String: Any] = ["dynamicSubAgents": true, "subAgentMaxConcurrentRuns": 3, "subAgentTimeoutMinutes": 7,
+                                     "dynamicSeatGeneration": false, "councilLimits": ["defaultRounds": 3]]
+        let result = try await rt.extensionConfig("set", ["values": config], context, council: council)
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertEqual(rt.sharedSettings.subAgentMaxConcurrentRuns, 3)
+        XCTAssertEqual(rt.sharedSettings.subAgentTimeoutMinutes, 7)
+        XCTAssertTrue(rt.sharedSettings.allowsDynamicSubAgents)
+        XCTAssertFalse(council.dynamicSeatGeneration)
+        XCTAssertEqual(IOSCouncilRoomSettingsStore(userDefaults: rt.sharedSettings.defaults).settings.limits.defaultRounds, 3)
+        let args: [String: Any] = ["domain":"extensions", "id":"pulse", "values":["pluginEvent":["trigger_id":"tick", "interval_minutes":10]]]
+        let changed = try await rt.appConfig("set", args, context)
+        XCTAssertEqual(changed["ok"] as? Bool, true)
+        XCTAssertEqual(try store.eventStates().first?.intervalMinutes, 10)
+        XCTAssertFalse(IOSWorkspaceStore.json(changed).contains("fixture-no-return"))
+        let absent = try await rt.appConfig("set", ["domain":"extensions","id":"pulse","values":["credentialSlots":["secret"]]], context)
+        XCTAssertEqual(absent["status"] as? String, "unsupported")
+        let disable: [String: Any] = ["domain":"extensions","id":"pulse","action":"set","values":["pluginEnabled":false]]
+        let request = pending("app_config", disable)
+        let output = await rt.executeEditable(request, input: request.toolCall.input)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(output)?["ok"] as? Bool, true, output)
+        XCTAssertFalse(store.isPluginEnabled(id: "pulse"))
+        XCTAssertFalse(output.contains("fixture-no-return"))
+    }
+
+    func testP1DataActionsRequireForegroundAndClearOnlyCompleted() async throws {
+        let rt = try runtime()
+        let todos = PersonalTodoStore(storageFileURL: nil)
+        let keep = try todos.add(title: "keep")
+        let done = try todos.add(title: "done", kind: .done)
+        let archived = try todos.add(title: "archived", kind: .done)
+        _ = try todos.update(id: archived.id, archived: true)
+        for (domain, action) in [("todo","clear_completed"), ("device","unpair"), ("device","revoke"),
+                                 ("conversation","delete"), ("recipe","rollback"), ("schedule","run_now")] {
+            let args = ["domain":domain, "action":action]
+            let request = pending("data_manage", args)
+            let direct = await rt.executeEditable(request, input: request.toolCall.input)
+            XCTAssertEqual(ChatToolCallParsing.jsonObject(direct)?["status"] as? String, "requires_user_action")
+            guard case .waitingForApproval(.mcp(let prompt)) = await execute(rt, request) else { return XCTFail(action) }
+            XCTAssertFalse(ChatRunApprovalSession.allowsRemoteApproval(.mcp(prompt)))
+            _ = await rt.finishMcpApproval(pending: request, allow: false)
+        }
+        let args = ["domain":"todo","action":"clear_completed"]
+        let result = try await rt.manageData("clear_completed", args, pending("data_manage", args), todos: todos)
+        XCTAssertEqual(result["cleared"] as? Int, 1)
+        XCTAssertNotNil(todos.findById(keep.id))
+        XCTAssertNotNil(todos.findById(archived.id))
+        XCTAssertNotNil(todos.state.deletedTimestamps[done.id])
+        XCTAssertNil(todos.state.deletedTimestamps[archived.id])
+    }
+
+    func testLocalRevocationAndUnpairAreScopedToMatchedSlot() async throws {
+        let rt = try runtime()
+        let gateway = MacGatewayStore(defaults: rt.sharedSettings.defaults, loadToken: { _ in nil },
+                                      saveToken: { _, _ in false }, deleteToken: { _ in })
+        gateway.deviceToolConsent.clipboard = true
+        gateway.deviceToolConsent.calendar = true
+        let context = pending("data_manage", [:])
+        let revoke: [String: Any] = ["domain":"device","id":"local","values":["scope":"clipboard"]]
+        let result = try await rt.manageData("revoke", revoke, context, gateway: gateway)
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertFalse(gateway.deviceToolConsent.clipboard)
+        XCTAssertTrue(gateway.deviceToolConsent.calendar)
+        gateway.setShareLiveDevicePresence(true)
+        let status: [String: Any] = ["domain":"device","id":"local","values":["scope":"deviceStatus"]]
+        let disabled = try await rt.manageData("revoke", status, context, gateway: gateway)
+        XCTAssertEqual(disabled["before"] as? Bool, true)
+        XCTAssertFalse(gateway.shareLiveDevicePresenceEnabled)
+        let connection = MacGatewayConnection(gatewayId: "fixture", name: "mac", addrs: ["localhost"],
+                                              port: 443, fingerprint: "fp", deviceId: "own")
+        let client = MacGatewayClient(addrs: ["localhost"], port: 443, fingerprint: "fp", token: "fixture",
+            transport: { request, _ in
+                XCTAssertEqual(request.url?.path, "/v1/unpair")
+                XCTAssertEqual(request.httpMethod, "POST")
+                return (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+        gateway.configureForTesting(role: .mac, connection: connection, client: client)
+        var unpair: [String: Any] = ["domain":"device","id":"other","values":["role":"mac"]]
+        let wrong = try await rt.manageData("unpair", unpair, context, gateway: gateway)
+        XCTAssertEqual(wrong["status"] as? String, "not_found")
+        XCTAssertTrue(gateway.hasMacConnection)
+        unpair["id"] = "own"
+        let removed = try await rt.manageData("unpair", unpair, context, gateway: gateway)
+        XCTAssertEqual(removed["ok"] as? Bool, true)
+        XCTAssertFalse(gateway.hasMacConnection)
     }
 
     func testDraftWaitsForOwningRunAndDoesNotSubmitEditedText() async throws {
@@ -259,4 +465,188 @@ private final class EditableClient: IOSMcpClienting {
     }
     func callTool(name: String, arguments: [String:Any]) async throws -> String { endpoint }
     func disconnect() {}
+}
+
+extension IOSEditableToolTests {
+    private func configure(_ runtime: ChatToolRuntime, _ domain: String, _ values: [String: Any],
+                           id: String? = nil) async throws -> [String: Any] {
+        var args: [String: Any] = ["action": "set", "domain": domain, "values": values]
+        args["id"] = id
+        let request = pending("app_config", args)
+        let json = await runtime.executeEditable(request, input: request.toolCall.input, confirmed: true)
+        return try XCTUnwrap(ChatToolCallParsing.jsonObject(json))
+    }
+
+    func testPersonalDataRedactsBeforeEncodingAndKeepsSource() async throws {
+        let rt = try runtime()
+        let todos = PersonalTodoStore(storageFileURL: nil)
+        let item = try todos.add(title: "token=sampleValue", note: "-----BEGIN RSA PRIVATE KEY-----\npartialKey")
+        let args = ["action":"list", "domain":"todo"]
+        let result = try await rt.manageData("list", args, pending("data_manage", args), todos: todos)
+        let text = IOSWorkspaceStore.json(result)
+        XCTAssertFalse(text.contains("sampleValue"))
+        XCTAssertFalse(text.contains("partialKey"))
+        XCTAssertEqual(result["count"] as? Int, 1)
+        XCTAssertEqual(todos.findById(item.id)?.title, item.title)
+        XCTAssertEqual(IOSCredentialRedactor.redactCredentials(item.note), IOSCredentialRedactor.redactionMask)
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("data_manage", ["action":"delete", "domain":"miniapp"]))
+    }
+
+    func testRestoringAgedSuggestionAtCapacityKeepsItAndNoTombstone() throws {
+        var now: Int64 = 1_800_000_000_000
+        let todos = PersonalTodoStore(storageFileURL: nil, clock: { now })
+        let old = try todos.add(title: "保留旧建议", kind: .suggested)
+        _ = try todos.update(id: old.id, archived: true)
+        now += 8 * 86_400_000
+        for i in 0..<20 { _ = try todos.add(title: "新建议 \(i)", kind: .suggested) }
+        let restored = try todos.update(id: old.id, archived: false)
+        XCTAssertEqual(restored?.archived, false)
+        XCTAssertEqual(todos.list().count, 21)
+        XCTAssertFalse(todos.exportSyncItems(deviceId: "a").contains { $0.deletedAtMs != nil })
+    }
+
+    func testNewerRemoteReminderClearAndEqualTimestampFallback() throws {
+        let store = PersonalTodoStore(storageFileURL: nil)
+        let todo = try store.add(title: "同步提醒", remindAtMs: 1_900_000_000_000)
+        func merge(_ time: Int64) throws {
+            try store.mergeSyncedItems([IOSSyncTodoItem(id: todo.id, title: todo.title, notes: nil, status: "open",
+                dueAtMs: nil, remindAtMs: nil, priority: nil, sourceDeviceId: "other", updatedAtMs: time, deletedAtMs: nil)])
+        }
+        try merge(todo.updatedAtMs)
+        XCTAssertEqual(store.findById(todo.id)?.remindAtMs, todo.remindAtMs)
+        try merge(todo.updatedAtMs + 1)
+        XCTAssertNil(store.findById(todo.id)?.remindAtMs)
+    }
+
+    func testVoiceEndpointCannotReusePreviousKey() async throws {
+        let rt = try runtime()
+        for key in ["provider", "linkedChatProviderId", "baseUrl"] {
+            XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", [
+                "domain":"voice_tts", "action":"set", "values":["profile":[key:"other"]]]))
+        }
+        var profile = TtsEngineProfile.systemDefault()
+        profile.id = "custom"
+        profile.provider = .openaiCompatible
+        profile.baseUrl = "https://a.invalid"
+        let stored = try XCTUnwrap(rt.sharedSettings.upsertTtsProfile(profile, apiKey: "fixture-old"))
+        let patch = ["baseUrl":"https://b.invalid"]
+        let result = try await configure(rt, "voice_tts", ["profile":patch], id: profile.id)
+        XCTAssertEqual(result["ok"] as? Bool, false)
+        XCTAssertEqual(rt.sharedSettings.voiceSettings.profiles.first, stored)
+        let changed = try await configure(rt, "voice_tts", ["profile":patch, "api_key":"fixture-new"], id: profile.id)
+        XCTAssertEqual(changed["ok"] as? Bool, true)
+        let updated = try XCTUnwrap(rt.sharedSettings.voiceSettings.profiles.first)
+        XCTAssertEqual(rt.sharedSettings.resolvedTtsApiKey(for: updated), "fixture-new")
+        XCTAssertFalse(IOSWorkspaceStore.json(changed).contains("fixture-new"))
+    }
+
+    func testInvalidVoiceSettingsAndKeychainFailureAreAtomic() async throws {
+        let rt = try runtime(failKeychain: true)
+        let before = rt.sharedSettings.voiceSettings
+        let invalid: [[String: Any]] = [["systemSpeechSpeed":2.1], ["activeTtsProfileId":"missing"],
+            ["cloudAsrLinkedProviderId":"missing"], ["systemSpeechSpeed":1.2, "cloudAsrApiKey":"fixture"]]
+        for values in invalid {
+            let result = try await configure(rt, "voice_tts", values)
+            XCTAssertEqual(result["ok"] as? Bool, false)
+            XCTAssertEqual(rt.sharedSettings.voiceSettings, before)
+        }
+    }
+
+    func testRejectsInvalidToolLimitUnavailableRuntimeAndReasoning() async throws {
+        let rt = try runtime()
+        let invalid = try await configure(rt, "settings", ["chatMaxToolResumeCount":12345])
+        XCTAssertEqual(invalid["ok"] as? Bool, false)
+        if !IOSTerminalBuildPolicy.experimentalRuntimesLinked {
+            let terminal = try await configure(rt, "settings", ["terminalExperimentalRuntimesEnabled": true])
+            XCTAssertEqual(terminal["ok"] as? Bool, false)
+        }
+        let provider = rt.sharedSettings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "NoReasoning", apiKey: "fixture", baseUrl: "https://example.invalid/v1",
+            modelName: "NoReasoning", modelId: "gpt-4o-mini"))
+        let model = try XCTUnwrap(provider.models.first)
+        rt.sharedSettings.defaults.set(model.id.description(), forKey: TaskModelSlot.voiceModelKey)
+        XCTAssertTrue(TaskModelSlot.options(model, provider).isEmpty)
+        let result = try await configure(rt, "models", ["reasoning":["voice":"max"]])
+        XCTAssertEqual(result["ok"] as? Bool, false)
+        XCTAssertNil(rt.sharedSettings.defaults.string(forKey: TaskModelSlot.voice.key))
+    }
+
+    func testCloudConfigUsesInjectedGatewayAndRejectsStaleReads() async throws {
+        let rt = try runtime()
+        let gateway = MacGatewayStore(defaults: rt.sharedSettings.defaults)
+        let connection = MacGatewayConnection(gatewayId:"fixture", name:"cloud", addrs:["example.invalid"],
+            port:443, fingerprint:"fp", deviceId:"d")
+        func connect(_ status: Int) {
+            let client = MacGatewayClient(addrs:["example.invalid"], port:443, fingerprint:"fp", token:"fixture",
+                transport: { request, _ in
+                    XCTAssertEqual(request.httpMethod, "GET")
+                    let body = #"{"gatewayId":"fixture","revision":17,"model":{"provider":"openai","modelId":"a","baseUrl":"https://a.invalid"},"search":{"sources":["bing"],"mode":"fallback"},"credentials":{"modelApiKey":{"configured":true},"exaApiKey":{"configured":false},"braveApiKey":{"configured":false}},"supportedModelProviders":["openai"],"supportedSearchSources":["bing"]}"#
+                    return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+                })
+            gateway.configureForTesting(connection: connection, client: client)
+        }
+        connect(200)
+        let args = ["domain":"cloud","action":"get"]
+        let request = pending("app_config", args)
+        let result = try await rt.appConfig("get", args, request, gateway: gateway)
+        XCTAssertEqual((result["values"] as? [String:Any])?["revision"] as? Int, 17)
+        let cached = try XCTUnwrap(gateway.cloudConfig)
+        let write: [String: Any] = ["domain":"cloud", "action":"set", "values":["api_key":"replacement"]]
+        for sameGateway in [true, false] {
+            var reviewed = cached
+            if sameGateway { reviewed.revision -= 1 } else { reviewed.gatewayId = "another" }
+            let pending = IOSPendingSSHArguments()
+            pending.stage(runId: "r", toolCallId: "c", arguments: IOSWorkspaceStore.json(write),
+                          retainForApproval: true, reviewedCloud: reviewed)
+            let staged = try XCTUnwrap(pending.takeEntry(runId: "r", toolCallId: "c"))
+            XCTAssertEqual(staged.reviewedCloud, reviewed)
+            XCTAssertNil(pending.takeEntry(runId: "r", toolCallId: "c"))
+            do {
+                _ = try await rt.appConfig("set", write, request, gateway: gateway, reviewedCloud: staged.reviewedCloud)
+                XCTFail("不能把旧批准用于不同网关或新版本")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("重新确认")) }
+        }
+        gateway.cloudConfigReadIssue = .savedAwaitingRefresh
+        XCTAssertThrowsError(try gateway.configurationForTool())
+        connect(503)
+        gateway.cloudConfig = cached
+        do {
+            _ = try await rt.appConfig("get", args, request, gateway: gateway)
+            XCTFail("刷新失败不能使用旧快照")
+        } catch { XCTAssertNotNil(gateway.cloudConfigReadIssue) }
+    }
+}
+
+extension IOSEditableToolTests {
+    func testLongTextDisplayDefaultsValidationAndReadback() async throws {
+        let rt = try runtime()
+        let args = ["action":"get", "domain":"display"]
+        func read() async throws -> [String:Any] {
+            let result = try await rt.appConfig("get", args, pending("app_config", args))
+            return try XCTUnwrap(result["values"] as? [String:Any])
+        }
+        let before = try await read()
+        XCTAssertEqual(before["pasteLongTextAsFile"] as? Bool, false)
+        XCTAssertEqual(before["pasteLongTextThreshold"] as? Int, 1_000)
+        for invalid in [0, 99, 150, 10_100] {
+            let rejected = try await configure(rt, "display", ["pasteLongTextAsFile":true,"pasteLongTextThreshold":invalid])
+            XCTAssertEqual(rejected["ok"] as? Bool, false)
+        }
+        let badType = try await configure(rt, "display", ["pasteLongTextAsFile":1])
+        XCTAssertEqual(badType["ok"] as? Bool, false)
+        let unchanged = try await read()
+        XCTAssertEqual(unchanged["pasteLongTextAsFile"] as? Bool, false)
+        XCTAssertEqual(unchanged["pasteLongTextThreshold"] as? Int, 1_000)
+        for count in [100, 10_000] {
+            let saved = try await configure(rt, "display", ["pasteLongTextAsFile":true,"pasteLongTextThreshold":count])
+            XCTAssertEqual(saved["ok"] as? Bool, true)
+            let after = try await read()
+            XCTAssertEqual(after["pasteLongTextAsFile"] as? Bool, true)
+            XCTAssertEqual(after["pasteLongTextThreshold"] as? Int, count)
+            IOSChatRenderPreferences.shared.syncFromDefaults(rt.sharedSettings.defaults)
+            XCTAssertTrue(IOSChatRenderPreferences.shared.pasteLongTextAsFile)
+            XCTAssertEqual(IOSChatRenderPreferences.shared.pasteLongTextThreshold, count)
+            IOSChatRenderPreferences.shared.syncFromDefaults()
+        }
+    }
 }

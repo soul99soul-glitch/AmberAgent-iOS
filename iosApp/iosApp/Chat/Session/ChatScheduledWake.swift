@@ -70,6 +70,9 @@ extension ChatViewModel {
             return .failed(error.localizedDescription)
         }
         let executionConversationID = resolvedLine.id
+        AmberHubStore.shared.bindWakeMemoryOwner(
+            parentConversationID.toHexDashString(), for: executionConversationID.toHexDashString()
+        )
         let storedMessages = resolvedLine.messages
         let baseline = store.writeBaseline(for: executionConversationID)
         let run = runRegistry.current(for: executionConversationID)
@@ -133,9 +136,6 @@ extension ChatViewModel {
             conversationId: executionConversationID,
             messages: priorMessages,
             isExecutionLine: executionConversationID != parentConversationID
-        )
-        AmberHubStore.shared.bindWakeMemoryOwner(
-            parentConversationID.toHexDashString(), for: executionConversationID.toHexDashString()
         )
         state.messages = snapshot
         if isCurrentConversation(executionConversationID) {

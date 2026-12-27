@@ -2,12 +2,45 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct DesktopBotAvatar: View {
+    let emoji: String
+    let asset: DesktopAvatarAsset?
+    let size: CGFloat
+
+    init(bot: DesktopSpecialistBot, size: CGFloat) {
+        self.init(emoji: bot.avatarEmoji, asset: bot.avatarAsset, size: size)
+    }
+
+    init(emoji: String, asset: DesktopAvatarAsset?, size: CGFloat) {
+        self.emoji = DesktopSpecialistBotStore.normalizeEmoji(emoji)
+        self.asset = asset
+        self.size = size
+    }
+
+    var body: some View {
+        Group {
+            if let asset {
+                DesktopDynamicAvatarView(asset: asset, slot: .idle, size: size, preview: true, fallbackEmoji: emoji)
+                    .id(asset.id)
+            } else {
+                Text(String(emoji.prefix(1))).font(.system(size: size * 0.54))
+            }
+        }
+        .frame(width: size, height: size)
+        .background(DesktopTheme.paperDeep, in: Circle())
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(DesktopTheme.hairline, lineWidth: 0.75))
+        .accessibilityHidden(true)
+    }
+}
+
 struct DesktopDynamicAvatarView: View {
     let asset: DesktopAvatarAsset
     let slot: DesktopAvatarSlot
     let size: CGFloat
     var preview = false
     var freeze = false
+    var fallbackEmoji: String? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var windowVisible = false
@@ -32,6 +65,8 @@ struct DesktopDynamicAvatarView: View {
                         .clipShape(Circle())
                         .id(rendered.id)
                         .transition(.opacity)
+                } else if let fallbackEmoji {
+                    Text(String(fallbackEmoji.prefix(1))).font(.system(size: size * 0.54))
                 }
             }
             .frame(width: size, height: size)
@@ -227,7 +262,6 @@ struct DesktopStabilizedAvatarBadge: View {
     let waitsForInput: Bool
     let blocked: Bool
     let size: CGFloat
-    let onTap: () -> Void
 
     private struct Signal: Equatable {
         let slot: DesktopAvatarSlot
@@ -251,16 +285,8 @@ struct DesktopStabilizedAvatarBadge: View {
 
         Group {
             if let asset = store.asset(for: slot) ?? ((waitsForInput || blocked) ? store.asset(for: .working) : nil) {
-                Button(action: onTap) {
-                    DesktopDynamicAvatarView(asset: asset, slot: slot, size: size, freeze: waitsForInput || blocked)
-                        .overlay {
-                            Circle().strokeBorder(blocked ? DesktopTheme.danger : waitsForInput ? DesktopTheme.accent : DesktopTheme.hairline)
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("形象人设")
-                .accessibilityValue(blocked ? "遇到问题" : waitsForInput ? "等待确认" : slot.title)
-                .help("形象人设")
+                DesktopDynamicAvatarView(asset: asset, slot: slot, size: size, freeze: waitsForInput || blocked)
+                    .accessibilityLabel(slot.title)
             }
         }
         .onChange(of: signal, initial: true) { _, next in

@@ -82,28 +82,32 @@ struct DesktopCloudStorylineRequest: Encodable, Sendable {
     let questionSummary: String
     let searchQuery: String
     let knownFacts: [String]
-    let mode = "explicit"
+    let mode: String
+    let nextMilestoneAtMs: Int64?
     let localDeviceId: String
     let localConversationId: String
     let localAnchorMessageId: String
 
     init(subject: String, facet: String, knownFact: String, deviceID: String,
-         conversationID: UUID, anchor: DesktopMessage) throws {
+         conversationID: UUID, anchor: DesktopMessage, mode: String = "explicit", nextMilestoneAtMs: Int64? = nil) throws {
         let subject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
         let angle = facet.trimmingCharacters(in: .whitespacesAndNewlines)
         let fact = knownFact.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !deviceID.isEmpty, anchor.role == .user, !subject.isEmpty, !angle.isEmpty else {
-            throw DesktopCloudError.server("请填写公开主题和关注角度。")
+            throw DesktopCloudError.server("需要公开主题和关注角度。")
         }
         let query = subject + " " + angle
         let original = anchor.text.filter { !$0.isWhitespace }
         guard !original.isEmpty, subject.count <= 80, angle.count <= 80, fact.count <= 150,
-              [query, fact].allSatisfy({ field in
+              ["observe", "probe", "active", "explicit"].contains(mode), (nextMilestoneAtMs ?? 1) > 0,
+              [subject, angle, fact, query, query + " " + fact].allSatisfy({ field in
                   !field.filter { !$0.isWhitespace }.contains(original) &&
                       DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(field)) == field
               }) else {
-            throw DesktopCloudError.server("请用简短的公开关键词，别填聊天原话或凭据。")
+            throw DesktopCloudError.server("请检查模式和时间，仅用简短公开关键词，勿传原话或凭据。")
         }
+        self.mode = mode
+        self.nextMilestoneAtMs = nextMilestoneAtMs
         subjectKey = subject
         self.facet = angle
         questionSummary = query
@@ -126,6 +130,27 @@ extension DesktopCloudClient {
             rawBody: JSONEncoder().encode(request)))
         guard !reply.storyline.id.isEmpty else { throw DesktopCloudError.invalidResponse }
         return reply.storyline
+    }
+
+    struct StoryEditReceipt: Decodable, Sendable {
+        struct Item: Decodable, Sendable {
+            let id: String
+            let status: String
+            let revision: Int64
+        }
+        let ok: Bool
+        let item: Item
+    }
+
+    func editStoryline(id: String, action: String, values: [String: String], revision: Int64?) async throws -> StoryEditReceipt.Item {
+        guard !id.isEmpty, id != ".", id != "..",
+              let segment = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        else { throw DesktopCloudError.invalidResponse }
+        var body: [String: Any] = ["action": action, "values": values]
+        if let revision { body["revision"] = revision }
+        let result: StoryEditReceipt = try decode(await send("PATCH", "/v2/proactive/storylines/" + segment, body: body))
+        guard result.ok, result.item.id == id else { throw DesktopCloudError.invalidResponse }
+        return result.item
     }
 
     func stopStoryline(id: String, delete: Bool) async throws {
@@ -160,5 +185,72 @@ extension DesktopWorkspace {
         let origin = message.resolvedOrigin(in: owner)
         return DesktopReplyTo(conversationId: origin.conversationId, originLedgerId: origin.originLedgerId,
                               eventId: origin.eventId, role: "user", preview: preview)
+    }
+}
+
+struct DesktopStorylineTool: Sendable {
+    static let name = "cloud_storyline_manage"
+    static let declaration = DesktopToolDeclaration(
+        name: name,
+        description: "用户关心公开事件后续或说「帮我盯着、有进展告诉我」时，可自主提炼公开关键词用 watch 交云端持续跟进，仅传公开摘要，绝不传私密细节或凭据。用 list 查看，不想追时用 stop 停追或 mute 静音。",
+        parametersJSON: #"""
+        {"type":"object","required":["action"],"additionalProperties":false,"properties":{
+          "action":{"type":"string","enum":["list","watch","stop","mute"]},
+          "subject":{"type":"string","description":"watch 必填，公开主题","maxLength":80},
+          "angle":{"type":"string","description":"watch 必填，关注角度","maxLength":80},
+          "known_fact":{"type":"string","description":"已知公开进展","maxLength":150},
+          "mode":{"type":"string","enum":["observe","probe","active","explicit"],"default":"explicit"},
+          "next_milestone_ms":{"type":"integer","minimum":1},
+          "storyline_id":{"type":"string","description":"stop 或 mute 必填，来自 list"}
+        }}
+        """#, needsApproval: false)
+
+    private struct Input: Decodable {
+        enum Action: String, Decodable { case list, watch, stop, mute }
+        let action: Action
+        let subject, angle, known_fact, mode, storyline_id: String?
+        let next_milestone_ms: Int64?
+    }
+
+    private let store: DesktopCloudSelfStore
+    private let source: DesktopCloudConnection
+    private let owner: UUID
+    private let anchor: DesktopMessage
+
+    @MainActor init?(store: DesktopCloudSelfStore?, owner: UUID, anchor: DesktopMessage?) {
+        guard let store, let source = store.connection, let anchor,
+              anchor.role == .user, !anchor.isHiddenFromTimeline else { return nil }
+        self.store = store
+        self.source = source
+        self.owner = owner
+        self.anchor = anchor
+    }
+
+    @MainActor func execute(_ json: String) async throws -> String {
+        guard store.connection == source else { throw DesktopCloudError.server("云端配对已变更。") }
+        guard let input = try? JSONDecoder().decode(Input.self, from: Data(json.utf8)) else {
+            throw DesktopCloudError.server("请检查跟进动作和参数。")
+        }
+        switch input.action {
+        case .list:
+            try await store.refreshStorylines()
+            let lines = store.storylines.map { line in
+                ["storyline_id": line.id, "subject": line.subjectKey ?? "", "angle": line.facet ?? "",
+                 "state": line.currentState, "mode": line.mode ?? "", "can_manage": String(line.canManage == true)]
+            }
+            return try DesktopJSON.encode(["storylines": lines])
+        case .watch:
+            let request = try DesktopCloudStorylineRequest(subject: input.subject ?? "", facet: input.angle ?? "",
+                knownFact: input.known_fact ?? "", deviceID: source.deviceId, conversationID: owner,
+                anchor: anchor, mode: input.mode ?? "explicit", nextMilestoneAtMs: input.next_milestone_ms)
+            try await store.createStoryline(request, source: source)
+        case .stop, .mute:
+            guard let id = input.storyline_id, !id.isEmpty,
+                  let line = store.storylines.first(where: { $0.id == id }) else {
+                throw DesktopCloudError.server("请先用 list 查询可管理的跟进。")
+            }
+            try await store.stopStoryline(line, delete: input.action == .stop)
+        }
+        return #"{"ok":true}"#
     }
 }

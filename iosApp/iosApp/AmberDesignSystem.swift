@@ -730,6 +730,8 @@ enum IOSAppearanceMode: String, CaseIterable, Identifiable {
 }
 
 enum IOSDisplayPreferenceKeys {
+    static let pasteLongTextAsFile = "app.amber.ios.display.pasteLongTextAsFile"
+    static let pasteLongTextThreshold = "app.amber.ios.display.pasteLongTextThreshold"
     static let fontScale = "app.amber.ios.display.fontScale"
     static let chatFont = "app.amber.ios.display.chatFont"
     static let agentName = "app.amber.ios.display.agentName"
@@ -770,6 +772,21 @@ enum IOSChatReplyDeliveryMode: String, CaseIterable, Identifiable {
 final class IOSChatRenderPreferences {
     nonisolated(unsafe) static let shared = IOSChatRenderPreferences()
 
+    static let defaultTextThreshold = 1_000
+    static let textThresholds = 100...10_000
+    static let textThresholdStep = 100
+
+    static func validTextThreshold(_ value: Int) -> Bool {
+        textThresholds.contains(value) && value.isMultiple(of: textThresholdStep)
+    }
+
+    static func textThreshold(in defaults: UserDefaults) -> Int {
+        let value = defaults.integer(forKey: IOSDisplayPreferenceKeys.pasteLongTextThreshold)
+        return validTextThreshold(value) ? value : defaultTextThreshold
+    }
+
+    private(set) var pasteLongTextAsFile: Bool
+    private(set) var pasteLongTextThreshold: Int
     private(set) var fontScale: Double
     private(set) var chatFont: String
     private(set) var agentName: Bool
@@ -812,6 +829,8 @@ final class IOSChatRenderPreferences {
     }
 
     private init(defaults: UserDefaults = .standard) {
+        self.pasteLongTextAsFile = defaults.bool(forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile)
+        self.pasteLongTextThreshold = Self.textThreshold(in: defaults)
         self.fontScale = Self.readDouble(from: defaults, key: IOSDisplayPreferenceKeys.fontScale, defaultValue: 1.0)
         self.chatFont = defaults.string(forKey: IOSDisplayPreferenceKeys.chatFont) ?? IOSChatFont.default.rawValue
         self.agentName = Self.readBool(from: defaults, key: IOSDisplayPreferenceKeys.agentName, defaultValue: true)
@@ -839,6 +858,10 @@ final class IOSChatRenderPreferences {
 
     @MainActor
     func syncFromDefaults(_ defaults: UserDefaults = .standard) {
+        let attach = defaults.bool(forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile)
+        if _pasteLongTextAsFile != attach { pasteLongTextAsFile = attach }
+        let threshold = Self.textThreshold(in: defaults)
+        if _pasteLongTextThreshold != threshold { pasteLongTextThreshold = threshold }
         let nextFontScale = Self.readDouble(from: defaults, key: IOSDisplayPreferenceKeys.fontScale, defaultValue: 1.0)
         if _fontScale != nextFontScale {
             fontScale = nextFontScale

@@ -224,12 +224,12 @@ struct ChatView: View {
     }
 
     private var specialistBotSlotCount: Int {
-        1 + SpecialistBotStore.shared.bots.count
+        1 + SpecialistBotStore.shared.list().count
     }
 
     private var activeSpecialistBotSlotIndex: Int {
         guard let active = activeSpecialistBot,
-              let idx = SpecialistBotStore.shared.bots.firstIndex(where: { $0.id == active.id }) else {
+              let idx = SpecialistBotStore.shared.list().firstIndex(where: { $0.id == active.id }) else {
             return 0
         }
         return idx + 1
@@ -508,7 +508,7 @@ struct ChatView: View {
 
     @MainActor
     func swipeSpecialistBotSlot(delta: Int) async {
-        let bots = SpecialistBotStore.shared.bots
+        let bots = SpecialistBotStore.shared.list()
         let slotCount = 1 + bots.count
         guard slotCount > 1 else { return }
         let currentIndex = activeSpecialistBotSlotIndex
@@ -1016,6 +1016,7 @@ struct ChatView: View {
             .environment(\.chatMessageInteractionStore, conversationStore.interactionStore)
             .environment(\.chatAgentDisplayNameOverride, activeSpecialistBot?.name)
             .environment(\.chatAgentReactionBotEmoji, activeSpecialistBot?.avatarEmoji)
+            .environment(\.chatBotAvatarURL, SpecialistBotStore.shared.avatarURL(activeSpecialistBot?.avatarFileName))
             .environment(\.intelligentUIHost, viewModel.intelligentUIHost)
             .environment(\.intelligentUIConversationID, currentConversationIdString)
             .environment(\.intelligentUIBusy, viewModel.isGenerationActive || viewModel.isLoading || viewModel.isIntelligentUISubmissionInFlight)

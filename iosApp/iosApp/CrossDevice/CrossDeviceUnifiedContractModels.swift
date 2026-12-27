@@ -139,11 +139,43 @@ struct CrossDeviceCallError: Codable, Equatable, Hashable, Sendable {
     var message: String
 }
 
+/// Shared wire format for call responses, progress events and active-task recovery.
+struct CrossDeviceTaskSnapshot: Decodable, Equatable, Sendable {
+    enum Phase: String, Decodable, Sendable {
+        case queued, running, waitingApproval = "waiting_approval", completed, failed, cancelled
+
+        var isTerminal: Bool { self == .completed || self == .failed || self == .cancelled }
+    }
+
+    var callId: String?
+    var roundtripId: String?
+    var conversationId: String?
+    var originDeviceId: String?
+    var targetDeviceId: String?
+    var targetDeviceName: String?
+    var workItemId: String?
+    var status: String?
+    var phase: Phase
+    var statusLine: String?
+    var startedAtMs: Int64?
+    var updatedAtMs: Int64?
+    var finishedAtMs: Int64?
+    var serverTimeMs: Int64?
+    var durationMs: Int64?
+    var revision: Int64
+    var approvalId: String?
+    var steps: [CrossDeviceOrchestrationStep]?
+
+    var taskId: String? { callId ?? roundtripId }
+}
+
 struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
     var callId: String
     var status: String
     var result: CrossDeviceJSONValue? = nil
     var error: CrossDeviceCallError? = nil
+
+    var progress: CrossDeviceTaskSnapshot? = nil
 
     // Set only from a committed receipt. Neither HTTP nor wire decoding can supply a local path.
     var localScreenshotPath: String? = nil
@@ -155,6 +187,17 @@ struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
         try container.encode(status, forKey: .status)
         try container.encode(result, forKey: .result)
         try container.encode(error, forKey: .error)
+    }
+}
+
+extension CrossDeviceCallResponse {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(callId: try fields.decode(String.self, forKey: .callId),
+                  status: try fields.decode(String.self, forKey: .status),
+                  result: try fields.decodeIfPresent(CrossDeviceJSONValue.self, forKey: .result),
+                  error: try fields.decodeIfPresent(CrossDeviceCallError.self, forKey: .error))
+        progress = try? CrossDeviceTaskSnapshot(from: decoder)
     }
 }
 
@@ -1773,7 +1816,7 @@ struct PendingDeviceReply: Codable {
         return true
     }
 
-    private static func load(_ defaults: UserDefaults) -> [String: Self] {
+    static func load(_ defaults: UserDefaults) -> [String: Self] {
         let pending = defaults.data(forKey: "crossDevice.expectedReplies")
             .flatMap { try? JSONDecoder().decode([String: Self].self, from: $0) } ?? [:]
         let now = Date()

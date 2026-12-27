@@ -169,6 +169,8 @@ extension DesktopScheduleRunRecord {
         self.settings = settings; self.delivery = delivery
     }
 
+    func hasAuthorization() async -> Bool { await delivery.isAuthorized() }
+
     // Permission is requested only by the explicit settings action.
     func setEnabled(_ enabled: Bool) async {
         guard !isRequestingAuthorization else { return }

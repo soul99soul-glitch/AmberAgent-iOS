@@ -242,6 +242,8 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
 
     final class StubSpeechBackend: DesktopSpeechBackend {
         var requests: [DesktopSpeechRequest] = []
+        var heldCompletion: (() -> Void)?
+        var holdPlayback = false
         var stopCount = 0
 
         func voices() async -> [DesktopSpeechVoice] {
@@ -253,6 +255,10 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
             completion: @escaping @MainActor @Sendable (UUID, DesktopSpeechCompletion) -> Void
         ) throws {
             requests.append(request)
+            if holdPlayback {
+                heldCompletion = { completion(request.id, .finished) }
+                return
+            }
             Task { @MainActor in
                 completion(request.id, .finished)
             }
@@ -367,6 +373,9 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         var handlesFullDuplexAudio = false
         var callbacks: VoiceCallTransportCallbacks?
         var submittedTexts: [String] = []
+        var proactive: [String] = []
+        var hasActiveDelegation = false
+        func sendProactive(_ text: String) async throws { proactive.append(text) }
         var cancelCount = 0
 
         func attach(callbacks: VoiceCallTransportCallbacks) { self.callbacks = callbacks }
@@ -1050,6 +1059,135 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         )
         XCTAssertEqual(afterMessages.first?.text, beforeMessages.first?.text)
         XCTAssertFalse(afterMessages.contains { $0.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) })
+    }
+
+    func testRealtimeToolHangupWaitsPastDelegationAndAcknowledgement() async throws {
+        let conversation = DesktopConversation()
+        let transport = StubCascadedTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), transportFactory: { transport })
+        let workspace = DesktopWorkspace(settings: makeSettings(), storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(), initialConversations: [conversation], voiceCall: session)
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        let callbacks = try XCTUnwrap(transport.callbacks)
+        callbacks.onAssistantTranscriptCompleted?("上一轮", false)
+        XCTAssertTrue(session.sendCallText("聊完就挂吧"))
+        let result = session.endFromTool(conversationID: conversation.id, expectedEpoch: nil, immediate: false)
+        XCTAssertEqual(VoiceCallTool.resultStatus(result), "ending")
+        try await Task.sleep(for: .milliseconds(1150))
+        XCTAssertTrue(session.isActive)
+        callbacks.onRealtimePhaseChanged?(.speaking)
+        callbacks.onRealtimePhaseChanged?(.acting)
+        callbacks.onAssistantTranscriptCompleted?("稍等一下", true)
+        try await Task.sleep(for: .milliseconds(1150))
+        XCTAssertTrue(session.isActive)
+        callbacks.onAssistantTranscriptCompleted?("明天见", false)
+        callbacks.onUserTranscriptDelta?("next", "还有一句")
+        try await Task.sleep(for: .milliseconds(1150))
+        XCTAssertTrue(session.isActive)
+        callbacks.onAssistantTranscriptCompleted?("晚安", false)
+        callbacks.onUserTurnCompleted?("noise", " \n")
+        for _ in 0..<32 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
+    }
+
+    func testVoiceToolHangupWaitsForSpeechAndTail() async throws {
+        let settings = makeSettings()
+        let conversation = DesktopConversation()
+        let backend = StubSpeechBackend()
+        backend.holdPlayback = true
+        let speech = DesktopSpeechPlayer(settings: settings, backend: backend)
+        let transport = StubCascadedTransport()
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), speechPlayer: speech,
+            asrFactory: { _ in StubASRService() }, transportFactory: { transport })
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([conversation]),
+            provider: StubTextProvider(), initialConversations: [conversation], voiceCall: session)
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        session.handleCommittedUserTranscript("聊到这里吧，挂电话吧")
+        let result = await workspace.voiceCallExecutor(for: conversation.id)(#"{"action":"end"}"#)
+        XCTAssertEqual(VoiceCallTool.resultStatus(result), "ending")
+        transport.callbacks?.onAssistantTextDelta("早点休息，明天再聊。")
+        transport.callbacks?.onAssistantTurnCompleted()
+        try await Task.sleep(for: .milliseconds(900))
+        XCTAssertTrue(session.isActive)
+        XCTAssertTrue(speech.isSpeaking)
+        while speech.isSpeaking {
+            let finish = try XCTUnwrap(backend.heldCompletion)
+            backend.heldCompletion = nil
+            finish()
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(session.isActive)
+        for _ in 0..<24 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
+    }
+
+    func testAutomaticSpeechPrivacyLengthAndVoiceReplay() throws {
+        let suite = "amber.voice.auto.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = makeSettings(defaults: defaults)
+        let backend = StubSpeechBackend()
+        let player = DesktopSpeechPlayer(settings: settings, backend: backend)
+        let text = DesktopMessage(role: .assistant, text: String(repeating: "好", count: 6100))
+        player.announce([text], route: .headphones)
+        XCTAssertTrue(backend.requests.isEmpty)
+        settings.automaticSpeech = true
+        XCTAssertTrue(makeSettings(defaults: defaults).automaticSpeech)
+        player.announce([text], route: .speaker)
+        XCTAssertTrue(backend.requests.isEmpty)
+        player.announce([text], route: .headphones)
+        XCTAssertEqual(backend.requests.last?.text.count, 6000)
+        player.stop()
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        let voice = DesktopAudioPlayerController.voice
+        defer {
+            voice.stopAndCleanup()
+            try? FileManager.default.removeItem(at: url)
+            UserDefaults.standard.removeObject(forKey: "voice.heard." + VoiceMessageTool.cacheName(url.absoluteString))
+        }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000))
+        buffer.frameLength = 16000
+        buffer.floatChannelData?[0].update(repeating: 0, count: 16000)
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+        var audio = DesktopAudioMedia(url: url.absoluteString, durationSeconds: 1)
+        audio.voiceTranscript = "晚安"
+        let reply = DesktopMessage(role: .assistant, text: "晚安", audios: [audio])
+        player.announce([reply], route: .speaker)
+        XCTAssertFalse(voice.isPlaying)
+        settings.speakerPrivacy = false
+        player.announce([reply], route: .speaker)
+        XCTAssertTrue(voice.isPlaying)
+        XCTAssertEqual(backend.requests.count, 1)
+        voice.stopAndCleanup()
+        settings.automaticSpeech = false
+        let owner = UUID()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent(owner.uuidString.lowercased() + ".blobs")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = String(repeating: "a", count: 64) + ".wav"
+        try FileManager.default.copyItem(at: url, to: directory.appendingPathComponent(file))
+        DesktopConversationBlobResolver.register(directory: root)
+        let blob = "amber-blob://\(owner.uuidString)/\(file)"
+        defer { UserDefaults.standard.removeObject(forKey: "voice.heard." + VoiceMessageTool.cacheName(blob)) }
+        let json = #"{"parts":[{"type":"audio","url":"\#(blob)","metadata":{"kind":"voice_message","transcript":"晚安","durationSeconds":1}}]}"#
+        let restored = DesktopMessage(role: .assistant, text: "", canonicalJSON: json)
+        let tools = DesktopReplyTools(settings: settings, owner: owner, history: [restored, text])
+        XCTAssertTrue(tools.replayVoice())
+        XCTAssertTrue(voice.isPlaying)
+        XCTAssertTrue(voice.owns(try XCTUnwrap(restored.replyVoice)))
+        tools.discard()
+        XCTAssertFalse(tools.replayVoice())
+        XCTAssertFalse(DesktopReplyTools(settings: settings, owner: UUID(), history: [text]).replayVoice())
     }
 
     func testVoiceToolHangupCannotEndRedialedCallOrAnotherConversation() async throws {

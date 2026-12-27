@@ -303,6 +303,22 @@ struct IOSRecipeToolService {
         return IOSPreparedRecipeImport(workspacePath: resolved, preview: preview)
     }
 
+    // A data_manage update must refer to an existing installation, never create one.
+    func prepareRecipeUpdate(_ args: [String: Any]) throws -> IOSPreparedRecipeImport {
+        guard let id = normalizedName(args["id"]), let values = args["values"] as? [String: Any],
+              Set(values.keys) == ["expected_hash", "candidate_hash", "workspace_path"],
+              let expected = normalizedString(values["expected_hash"]),
+              let candidate = normalizedString(values["candidate_hash"]) else {
+            throw IOSRecipeToolError.missingArgument("id, expected_hash, candidate_hash, workspace_path")
+        }
+        let prepared = try prepareRecipeImport(arguments: Self.json(values))
+        guard prepared.preview.name == id, prepared.preview.kind == .update,
+              prepared.preview.baseHash == expected, prepared.preview.candidateHash == candidate else {
+            throw IOSRecipeToolError.invalidRecipePackage(["安装版本或候选文件已变化，请重新读取并验证。"])
+        }
+        return prepared
+    }
+
     /// Applies a previously previewed candidate after re-checking both sides
     /// of the CAS contract AND re-validating the manifest against the catalog
     /// oracle. Any stale change fails closed with a structured error — zero
@@ -428,6 +444,7 @@ struct IOSRecipeToolService {
         return Self.json([
             "ok": true,
             "valid": validation.isValid,
+            "candidate_hash": try recipeStore.prepareRecipe(recipeJSON: data).candidate.hash,
             "name": manifest.name,
             "version": manifest.version,
             "permission_envelope": validation.permissionEnvelope?.rawValue as Any? ?? NSNull(),
@@ -1139,6 +1156,56 @@ private enum IOSRecipeToolError: LocalizedError {
             "Recipe 候选文件 \(path) 超过上限 \(limit) 字节。"
         case .invalidRecipePackage(let issues):
             issues.joined(separator: "；")
+        }
+    }
+}
+
+extension ChatToolRuntime {
+    func manageRecipe(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval) async throws -> Fields {
+        let unsupported: Fields = ["ok": false, "status": "unsupported"]
+        guard let id = args["id"] as? String, IOSRecipeNames.isValidRecipeName(id) else {
+            throw IOSRecipeFileStoreError.invalidRecipeName
+        }
+        let store = recipeToolService.recipeStore
+        let values = args["values"] as? Fields ?? [:]
+        switch action {
+        case "read":
+            guard values.isEmpty else { return unsupported }
+            let package = try store.readLiveRecipe(name: id)
+            let manifest = try IOSRecipeManifest.decode(package.canonicalJSON)
+            // Report bindings and step identities without exposing embedded credentials in literal arguments.
+            var result: Fields = [
+                "ok": true, "id": id, "hash": package.hash, "version": package.version,
+                "enabled": store.isRecipeEnabled(name: id), "allow_remote": manifest.allow_remote == true,
+                "description": IOSCredentialRedactor.redactCredentials(manifest.description),
+                "inputs": manifest.inputs.mapValues(\.rawValue), "outputs": manifest.outputs.keys.sorted(),
+                "steps": manifest.steps.map { ["id": $0.id, "tool": $0.tool] }
+            ]
+            if case .available(let previous) = try store.rollbackAvailability(name: id) {
+                result["rollback_hash"] = previous.baseHash ?? "remove"
+            }
+            return result
+        case "update":
+            // Only the dedicated recipe preview and its approval finisher may apply candidates.
+            return ["ok": false, "status": "requires_user_action", "error": "请在前台核对 Recipe 预览后批准。"]
+        case "enable", "disable":
+            guard Set(values.keys) == ["expected_hash"] else { return unsupported }
+            let input = IOSWorkspaceStore.json(["name": id, "expected_hash": values["expected_hash"] ?? ""])
+            let output = await recipeToolService.execute(toolName: "recipe_\(action)", arguments: input)
+            guard let receipt = ChatToolCallParsing.jsonObject(output) else { throw InvalidEdit("Recipe 回执无效") }
+            return receipt
+        case "rollback":
+            guard Set(values.keys) == ["expected_hash", "rollback_hash"] else { return unsupported }
+            guard case .available(let manifest) = try store.rollbackAvailability(name: id),
+                  values["expected_hash"] as? String == manifest.promotedHash,
+                  values["rollback_hash"] as? String == (manifest.baseHash ?? "remove") else {
+                return ["ok": false, "status": "conflict", "error": "请重新读取 Recipe 和可回退版本。"]
+            }
+            _ = try store.rollbackRecipe(name: id, expectedManifest: manifest)
+            let snapshot = await recipeToolService.refreshRegistry()
+            return ["ok": true, "id": id, "status": manifest.kind == .new ? "removed" : "restored",
+                    "hash": manifest.baseHash as Any? ?? NSNull(), "catalog_revision": snapshot?.revision as Any? ?? NSNull()]
+        default: return unsupported
         }
     }
 }

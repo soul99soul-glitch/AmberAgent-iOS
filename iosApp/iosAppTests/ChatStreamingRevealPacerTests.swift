@@ -404,7 +404,7 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
             plannedStages: [],
             stagePlanStartedUptime: nil,
             liveReasoningSummary: nil,
-            tracksTaskLiveness: false,
+            tracksTaskLiveness: true,
             showsThought: false
         )
         XCTAssertTrue(
@@ -497,10 +497,15 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
             "气泡就绪的同一帧必须已经持有首段已排版正文，不得经过空气泡再闪出文字"
         )
         XCTAssertFalse(initialEntry.isAwaitingSegmentedFirstBlock)
-        XCTAssertFalse(
-            activity.shouldDisplayBelow(initialEntry),
-            "首段正文与气泡同帧就绪后，单行进度行应立即退场"
-        )
+        XCTAssertTrue(activity.shouldDisplayBelow(initialEntry), "首段已显示，第二段仍在缓冲")
+        slot.lastUserVisibleProgressUptime = 100
+        slot.lastActivityUptime = 100
+        let firstStatus = activity.resolvedPresentation(at: 100).title
+        XCTAssertEqual(activity.resolvedPresentation(at: 102.9).title, firstStatus)
+        XCTAssertNotEqual(activity.resolvedPresentation(at: 106).title, firstStatus)
+        XCTAssertEqual(activity.resolvedPresentation(at: 130).title, "等待响应")
+        slot.lastActivityUptime = 131
+        XCTAssertNotEqual(activity.resolvedPresentation(at: 132).title, "等待响应")
 
         // 4. 后续块预热：第二个换气泡标记到达且解析挂起期间，第一段已显示正文持续保留，绝不闪空或退回未排版原文
         let secondGate = SegmentedGateBox()
@@ -523,6 +528,13 @@ final class ChatStreamingRevealPacerTests: XCTestCase {
         XCTAssertTrue(visible.hasPrefix(first))
         XCTAssertTrue(visible.hasSuffix(second))
         XCTAssertFalse(visible.contains("第三段半截"))
+        XCTAssertTrue(activity.shouldDisplayBelow(initialEntry, at: 132), "第三段缓冲时状态行仍在")
+        let box = ChatTimelineActivityBox()
+        box.update(activity)
+        XCTAssertEqual(box.anchorMessageID, messageID)
+        box.update(nil)
+        XCTAssertNil(box.structuralKey)
+        XCTAssertNil(box.activity)
     }
 
     func testLiveStreamingBubbleBottomEdgeStaysAnchoredDuringContinuousHeightGrowthRespectsUserScrollPauseAndSettlesCleanly() async throws {

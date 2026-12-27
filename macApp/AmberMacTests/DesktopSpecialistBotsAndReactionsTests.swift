@@ -50,6 +50,60 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
 
     // MARK: - 1. SpecialistBotStore: Atomic Persistence, Validation, Unread & Out-of-Order Guard
 
+    func testCoreDataBotAndNoteLifecycle() async throws {
+        let dir = try makeTempDirectory()
+        let workspace = try makeWorkspace(dir: dir)
+        let first = try workspace.createSpecialistBot(name: "一", rolePrompt: "测试", selectImmediately: false)
+        let second = try workspace.createSpecialistBot(name: "二", rolePrompt: "测试", selectImmediately: false)
+        func change(_ action: String, _ values: [String: String] = [:]) async throws {
+            let result = try await workspace.manageCoreData(domain: "bot", action: action,
+                arguments: ["id": second.id, "values": values])
+            XCTAssertEqual(result["ok"] as? Bool, true)
+        }
+        try await change("rename", ["name": "新名字"])
+        try await change("pin")
+        let model = try XCTUnwrap(workspace.settings.selectedModelID)
+        try await change("set_model", ["modelId": model.uuidString])
+        XCTAssertEqual(try workspace.requestConfiguration(conversationID: second.conversationID).0.selectedModel?.id, model)
+        XCTAssertEqual(workspace.specialistBots.list().first?.id, second.id)
+        try await change("archive")
+        XCTAssertEqual(workspace.specialistBots.list().map(\.id), [first.id])
+        XCTAssertTrue(workspace.specialistBotConversationIDs.contains(second.conversationID))
+        XCTAssertNil(workspace.specialistBots.find(idOrName: "新名字"))
+        let disk = DesktopSpecialistBotStore(storageFile: dir.appendingPathComponent("specialist_bots/specialist_bots.json"))
+        XCTAssertEqual(disk.find(id: second.id)?.modelID, model)
+        XCTAssertTrue(disk.find(id: second.id)?.archived == true)
+        try await change("unarchive")
+        XCTAssertEqual(workspace.specialistBots.list().first?.conversationID, second.conversationID)
+        let note = try workspace.agentNotes.add(title: "旧", body: "内容", authorName: "主助手")
+        _ = try await workspace.manageCoreData(domain: "note", action: "update",
+            arguments: ["id": note.id, "values": ["title": "改后"]])
+        _ = try await workspace.manageCoreData(domain: "note", action: "archive", arguments: ["id": note.id])
+        XCTAssertTrue(workspace.agentNotes.listActive().isEmpty)
+        _ = try await workspace.manageCoreData(domain: "note", action: "unarchive", arguments: ["id": note.id])
+        XCTAssertEqual(workspace.agentNotes.listActive().first?.title, "改后")
+        XCTAssertEqual(workspace.agentNotes.unreadCount(), 0)
+        let retained = try workspace.agentNotes.add(title: "留下", body: "未选中", authorName: "主助手")
+        for ids in [[], [note.id, note.id], [note.id, "missing"], (0...50).map { String($0) }] {
+            let bad = try await workspace.manageCoreData(domain: "note", action: "clear", arguments: ["ids": ids])
+            XCTAssertEqual(bad["ok"] as? Bool, false)
+            XCTAssertEqual(workspace.agentNotes.listActive().count, 2)
+        }
+        let selected = try await workspace.manageCoreData(domain: "note", action: "clear", arguments: ["ids": [note.id]])
+        XCTAssertEqual(selected["localCount"] as? Int, 1)
+        XCTAssertEqual(workspace.agentNotes.listActive().map(\.id), [retained.id])
+        let todo = try workspace.personalTodos.add(title: "复核")
+        let command = #"{"domain":"todo","action":"archive","id":"\#(todo.id)"}"#
+        let owner = try XCTUnwrap(workspace.resolvedMainConversationID)
+        let output = try await workspace.runControlTool("data_manage", input: command, owner: owner)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        XCTAssertEqual(decoded["ok"] as? Bool, true)
+        XCTAssertTrue(workspace.personalTodos.list().isEmpty)
+        _ = try await workspace.manageCoreData(domain: "todo", action: "unarchive", arguments: ["id": todo.id])
+        XCTAssertEqual(workspace.personalTodos.list().first?.id, todo.id)
+        await workspace.persistence?.value
+    }
+
     func testSpecialistBotStoreCRUDPersistenceAndValidation() throws {
         let dir = try makeTempDirectory()
         let file = dir.appendingPathComponent("specialist_bots/specialist_bots.json")
@@ -256,11 +310,56 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertNil(workspace.activeSpecialistBot)
     }
 
+    private func pngAvatar() throws -> DesktopAvatarImport {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+        return try DesktopAvatarImport(data: XCTUnwrap(Data(base64Encoded: png)))
+    }
+
+    func testBotAvatarToolCreateReplaceClearAndScope() async throws {
+        let main = DesktopConversation(title: "主对话")
+        let workspace = try makeWorkspace(dir: makeTempDirectory(), initialConversations: [main])
+        XCTAssertTrue(DesktopToolRegistry.declarations.contains { $0.name == "bot_set_avatar" })
+        XCTAssertTrue(DesktopSubagentToolPolicy.deniedToolNames.contains("bot_set_avatar"))
+        let image = try pngAvatar()
+        _ = try await workspace.files.write(conversationID: main.id, path: "avatar.png", data: image.data)
+        let created = try parseJSON(await workspace.botCollaboration.executeTool(
+            name: "bot_create", arguments: ["name": "整理", "instructions": "整理资料", "avatar_path": "avatar.png"],
+            senderConversationID: main.id))
+        XCTAssertEqual(created["ok"] as? Bool, true)
+        let bot = try XCTUnwrap(workspace.specialistBots.find(idOrName: "整理"))
+        let original = try XCTUnwrap(bot.avatarAsset)
+        XCTAssertEqual(try Data(contentsOf: original.url), image.data)
+
+        let blocked = try parseJSON(await workspace.botCollaboration.executeTool(
+            name: "bot_set_avatar", arguments: ["target": bot.id, "avatar_path": ""], senderConversationID: bot.conversationID))
+        XCTAssertEqual(blocked["error"] as? String, "main_session_only")
+        let failed = try parseJSON(await workspace.botCollaboration.executeTool(
+            name: "bot_set_avatar", arguments: ["target": bot.id, "avatar_path": "../outside"], senderConversationID: main.id))
+        XCTAssertEqual(failed["ok"] as? Bool, false)
+        XCTAssertEqual(workspace.specialistBots.find(id: bot.id)?.avatarAsset, original)
+        let changed = try parseJSON(await workspace.botCollaboration.executeTool(
+            name: "bot_set_avatar", arguments: ["target": bot.name, "avatar_path": "avatar.png"], senderConversationID: main.id))
+        XCTAssertEqual(changed["has_custom_avatar"] as? Bool, true)
+        let replacement = try XCTUnwrap(workspace.specialistBots.find(id: bot.id)?.avatarAsset)
+        XCTAssertNotEqual(original, replacement)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.url.path))
+        let cleared = try parseJSON(await workspace.botCollaboration.executeTool(
+            name: "bot_set_avatar", arguments: ["target": bot.id, "avatar_path": ""], senderConversationID: main.id))
+        XCTAssertEqual(cleared["has_custom_avatar"] as? Bool, false)
+        XCTAssertNil(workspace.specialistBots.find(id: bot.id)?.avatarAsset)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: replacement.url.path))
+        let source = try await workspace.files.read(conversationID: main.id, path: "avatar.png")
+        XCTAssertEqual(source, image.data)
+        try await workspace.files.removeConversation(main.id)
+    }
+
     func testConversationDeleteFailureKeepsBotIdentity() async throws {
         let workspace = try makeWorkspace(dir: makeTempDirectory(), storageOverride: BotTestFailingDeleteStorage())
-        let bot = try workspace.createSpecialistBot(name: "长期助手", rolePrompt: "负责整理")
+        let bot = try workspace.createSpecialistBot(name: "长期助手", rolePrompt: "负责整理", avatar: .replace(pngAvatar()))
         try workspace.deleteSpecialistBot(id: bot.id)
         _ = await workspace.flush()
+        let file = try XCTUnwrap(bot.avatarAsset?.url)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
 
         XCTAssertEqual(workspace.specialistBots.find(id: bot.id), bot)
         XCTAssertFalse(workspace.sidebarResults.contains { $0.conversationID == bot.conversationID })
@@ -270,9 +369,11 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
     func testCleanupFailureAfterConversationDeletionDoesNotRestoreDeletedBot() async throws {
         let storage = BotTestFailingDeleteStorage(error: DesktopConversationDeletionError.interactionCleanupFailed)
         let workspace = try makeWorkspace(dir: makeTempDirectory(), storageOverride: storage)
-        let bot = try workspace.createSpecialistBot(name: "临时助手", rolePrompt: "负责整理")
+        let bot = try workspace.createSpecialistBot(name: "临时助手", rolePrompt: "负责整理", avatar: .replace(pngAvatar()))
         try workspace.deleteSpecialistBot(id: bot.id)
         _ = await workspace.flush()
+        let file = try XCTUnwrap(bot.avatarAsset?.url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
 
         XCTAssertNil(workspace.specialistBots.find(id: bot.id))
         XCTAssertFalse(workspace.summaries.contains { $0.id == bot.conversationID })
@@ -380,12 +481,14 @@ final class DesktopSpecialistBotsAndReactionsTests: XCTestCase {
         XCTAssertEqual(hop2JSON["hop"] as? Int, 2)
         XCTAssertEqual(hop2JSON["reply_to_sender"] as? Bool, false)
 
+        _ = try workspace.specialistBots.update(id: researchBot.id, tagline: "https://example.org/?token=hidden123")
         // bot_list reports main + specialist bots
         let listRaw = await coordinator.executeTool(
             name: "bot_list",
             arguments: [:],
             senderConversationID: mainConv.id
         )
+        XCTAssertFalse(listRaw.contains("hidden123"))
         let listJSON = try parseJSON(listRaw)
         XCTAssertEqual(listJSON["ok"] as? Bool, true)
         XCTAssertEqual(listJSON["total_specialist_bots"] as? Int, 1)

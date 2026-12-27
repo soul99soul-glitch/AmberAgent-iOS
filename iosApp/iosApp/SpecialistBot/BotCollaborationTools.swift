@@ -37,6 +37,10 @@ enum BotCollaborationToolCatalog {
                       "type": "string",
                       "description": "Complete role instructions / system prompt written specifically for this bot: responsibilities, workflow, boundaries, and speaking tone."
                     },
+                    "avatar_path": {
+                      "type": "string",
+                      "description": "Optional image file in /workspace. To replace later, set persona_bots.avatarPath via app_config, or clear with an empty string."
+                    },
                     "avatar_emoji": {
                       "type": "string",
                       "description": "Optional single emoji avatar for the bot (e.g. 💰, 📅, 📚). Defaults to 🤖."
@@ -110,7 +114,7 @@ enum BotCollaborationToolCatalog {
         guard !isOrchestratedChild else { return false }
         let normalized = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !normalized.isEmpty else { return true }
-        return specialistBotStore.findByConversationId(normalized) == nil
+        return specialistBotStore.canSyncPrimary(normalized)
     }
 
     private nonisolated static func makeTool(name: String, description: String, schema: String) -> Tool {
@@ -268,17 +272,20 @@ final class BotCollaborationCoordinator {
     static let shared = BotCollaborationCoordinator()
 
     private let specialistBotStore: SpecialistBotStore
+    private let workspace: IOSWorkspaceStore
     private let agentSoulStore: AgentSoulStore
     private var mainConversationIdProvider: @MainActor () -> String?
     private var dispatcher: (any BotMessageDispatching)?
 
     init(
         specialistBotStore: SpecialistBotStore = .shared,
+        workspace: IOSWorkspaceStore = .shared,
         agentSoulStore: AgentSoulStore = .shared,
         mainConversationIdProvider: (@MainActor () -> String?)? = nil,
         dispatcher: (any BotMessageDispatching)? = nil
     ) {
         self.specialistBotStore = specialistBotStore
+        self.workspace = workspace
         self.agentSoulStore = agentSoulStore
         self.mainConversationIdProvider = mainConversationIdProvider ?? { [weak specialistBotStore] in
             specialistBotStore?.mainConversationId
@@ -335,7 +342,8 @@ final class BotCollaborationCoordinator {
         arguments: String,
         conversationId: String?,
         messages: [UIMessage] = [],
-        isOrchestratedChild: Bool = false
+        isOrchestratedChild: Bool = false,
+        canReadWorkspace: Bool = true
     ) async -> String {
         guard !isOrchestratedChild else {
             return Self.json([
@@ -351,6 +359,9 @@ final class BotCollaborationCoordinator {
 
         switch toolName {
         case BotCollaborationToolCatalog.createToolName:
+            if !canReadWorkspace, let path = args["avatar_path"] as? String, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return Self.json(["ok": false, "status": "denied", "error": "工作区读取能力已停用"])
+            }
             return await executeBotCreate(args: args, senderConversationId: senderConvId, currentHop: currentHop, creation: creation)
         case BotCollaborationToolCatalog.listToolName:
             return executeBotList()
@@ -541,11 +552,13 @@ final class BotCollaborationCoordinator {
 
         let created: SpecialistBot
         do {
-            created = try specialistBotStore.create(
+            let avatar = try await SpecialistBotAvatarChange.workspaceImage(args["avatar_path"], workspace: workspace)
+            created = try await specialistBotStore.create(
                 name: name,
                 instructions: instructions,
                 avatarEmoji: avatarEmoji.isEmpty ? SpecialistBotStore.defaultAvatarEmoji : avatarEmoji,
-                tagline: tagline
+                tagline: tagline,
+                avatar: avatar
             )
         } catch let error as SpecialistBotStoreError {
             switch error {
@@ -599,6 +612,7 @@ final class BotCollaborationCoordinator {
                 "id": created.id,
                 "name": created.name,
                 "avatar_emoji": created.avatarEmoji,
+                "has_custom_avatar": created.avatarFileName != nil,
                 "tagline": created.tagline,
                 "conversation_id": created.conversationId,
                 "created_at_ms": created.createdAtMs,
@@ -621,6 +635,7 @@ final class BotCollaborationCoordinator {
                 "name": bot.name,
                 "tagline": bot.tagline,
                 "avatar_emoji": bot.avatarEmoji,
+                "has_custom_avatar": bot.avatarFileName != nil,
                 "is_main": false,
                 "is_running": dispatcher?.isRunning(conversationId: bot.conversationId) == true,
                 "unread_count": bot.unreadCount,

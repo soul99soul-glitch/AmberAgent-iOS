@@ -1129,6 +1129,10 @@ final class IOSChatBackgroundGenerationCoordinator {
         let bridge: IosToolExposureBridge
         if !fullToolNames.isEmpty {
             var rebuilt = IOSPluginToolCatalog.backgroundDeclarations(names: fullToolNames)
+            if fullToolNames.contains("memory_tool") {
+                rebuilt.removeAll { $0.name == "memory_tool" }
+                rebuilt.append(IOSMemoryToolExecutor.declaration())
+            }
             // Restore declarations outside KMP iosToolDeclarations without widening the frozen catalog.
             let extra = IOSWakeToolCatalog.declarations
                 + IOSShortcutAuthoringToolCatalog.declarations
@@ -1139,9 +1143,9 @@ final class IOSChatBackgroundGenerationCoordinator {
                 + [IOSMessageReactionToolCatalog.declaration]
                 + IOSCurrentTimeToolCatalog.declarations
                 + PersonalTodoToolCatalog.declarations
-                + [LeaveNoteToolCatalog.declaration]
+                + [LeaveNoteToolCatalog.declaration, CloudStorylineTool.declaration]
                 + IOSRelayToolCatalog.declarations
-                + [VoiceCallSession.toolDeclaration, MediaPlaybackTool.declaration]
+                + [VoiceCallSession.toolDeclaration, VoiceMessageTool.declaration, MediaPlaybackTool.declaration]
                 + VoiceCallSession.activeCallToolDeclarations
             if !IOSMiniAppTools.names.isDisjoint(with: fullToolNames) {
                 rebuilt = rebuilt.map(IOSMiniAppTools.addTargetParameter)

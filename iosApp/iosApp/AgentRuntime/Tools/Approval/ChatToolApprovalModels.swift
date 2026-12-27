@@ -43,8 +43,16 @@ struct MemoryToolApprovalRequest: Identifiable, Equatable {
             "保存记忆"
         case "edit", "update":
             "更新记忆"
-        case "delete", "remove":
+        case "merge":
+            "合并记忆并归档来源"
+        case "delete", "remove", "archive":
             "归档记忆"
+        case "unarchive":
+            "恢复记忆"
+        case "pin":
+            "置顶记忆"
+        case "unpin":
+            "取消置顶记忆"
         default:
             "修改记忆"
         }
@@ -272,7 +280,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             switch toolName {
             case CrossDeviceToolNames.sendToDevice: "确认发消息给其他设备"
             case CrossDeviceToolNames.handoffToDevice: "确认对话接力"
-            case CrossDeviceToolNames.delegateTo: "确认交给云端处理"
+            case CrossDeviceToolNames.delegateTo: "确认委派任务"
             case CrossDeviceToolNames.deviceCall: "确认远程设备操作"
             case CrossDeviceToolNames.deviceScreenSnapshot: "确认查看对方屏幕"
             case CrossDeviceToolNames.deviceScreenRecord: "确认录制对方屏幕"
@@ -335,7 +343,8 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
     /// 与 `IOSSSHProfileToolCatalog.highRiskToolNames` 及破坏性 Apple 动作同源，
     /// 但用纯字符串集合表达，避免审批模型反向依赖工具目录类型。
     var isHighRiskLocalMutation: Bool {
-        ["lan_request", "lan_socket", "ble_write"].contains(toolName)
+        ["lan_request", "lan_socket", "ble_write", "data_manage"].contains(toolName)
+            || IOSProviderConfigToolCatalog.highRiskToolNames.contains(toolName)
             || toolName == "phone_add_app" || toolName == "phone_act"
             || toolName == IOSShortcutRunnerToolCatalog.toolName
             || (!isAppleCapability && IOSSecretArgumentRedaction.carriesCredential(toolName))
@@ -370,6 +379,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         let names = [
             "mcp_manage": "管理 MCP 配置",
             "app_config": "应用设置与认证",
+            "data_manage": "管理个人数据与设备",
             "composer_draft": "发送输入框草稿",
             "phone_add_app": "添加可控应用",
             IOSShortcutRunnerToolCatalog.toolName: "运行快捷指令",
@@ -412,7 +422,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             CrossDeviceToolNames.deviceScreenRecord: "录制对方屏幕",
             CrossDeviceToolNames.deviceSendFile: "发送文件到其他设备",
             CrossDeviceToolNames.handoffToDevice: "跨设备接力对话",
-            CrossDeviceToolNames.delegateTo: "交给云端处理",
+            CrossDeviceToolNames.delegateTo: "委派任务",
             CrossDeviceToolNames.relaySendToDevice: "发送到其他设备",
             CrossDeviceToolNames.relayListInbox: "查看跨端收件箱",
             CrossDeviceToolNames.relayReceiveItem: "接收跨端内容",

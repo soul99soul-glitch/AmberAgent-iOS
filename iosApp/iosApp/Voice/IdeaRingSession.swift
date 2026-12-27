@@ -96,6 +96,8 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
     private var reconnecting = false
     private var target: CBPeripheral?
     private var audio: CBCharacteristic?
+    private let battery = Battery()
+    var batteryPercent: Int? { state == .ready ? battery.percent : nil }
     private var timeoutToken: UInt64 = 0
     private var timeout: Task<Void, Never>?
 
@@ -135,8 +137,9 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
             IdeaRingDelivery.shared.useLiveHost()
             backoff.resetBackgroundAttempts()
         }
-        if state == .ready && !dictation.linkReady() && UIApplication.shared.applicationState == .active {
-            stop("语音通道中断", retry: true)
+        if state == .ready && UIApplication.shared.applicationState == .active {
+            guard dictation.linkReady() else { stop("语音通道中断", retry: true); return }
+            refreshBatteryIfNeeded()
             return
         }
         guard mayResume, state == .disconnected else { return }
@@ -192,6 +195,7 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
                 // GATT discovery or subscription failed. Reconnect from didDisconnect, not a timer.
                 dictation.setConnected(false, interrupted: true)
                 audio = nil
+                battery.clear()
                 enter(.connecting)
                 central.cancelPeripheralConnection(target)
                 return
@@ -230,6 +234,7 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
         target?.delegate = nil
         target = nil
         audio = nil
+        battery.clear()
         devices = []
     }
 
@@ -418,7 +423,13 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard peripheral === target, state == .services else { return }
+        guard peripheral === target else { return }
+        if state == .ready {
+            guard error == nil, let service = Battery.service(in: peripheral.services) else { return }
+            useBatteryLevel(in: service, on: peripheral, discoverIfMissing: true)
+            return
+        }
+        guard state == .services else { return }
         guard error == nil, let service = peripheral.services?.first(where: { $0.isPrimary && $0.uuid == Self.serviceID })
         else { stop("未找到语音服务", error: error, retry: true); return }
         enter(.characteristics)
@@ -435,7 +446,12 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard peripheral === target, state == .characteristics else { return }
+        guard peripheral === target else { return }
+        if service.uuid == Battery.serviceID {
+            if state == .ready && error == nil { useBatteryLevel(in: service, on: peripheral) }
+            return
+        }
+        guard state == .characteristics else { return }
         guard error == nil, let channel = Self.audioChannel(in: service) else {
             stop("未找到语音通道", error: error, retry: true)
             return
@@ -459,11 +475,85 @@ final class IdeaRingSession: NSObject, @preconcurrency CBCentralManagerDelegate,
         enter(.ready)
         reconnecting = true
         dictation.setConnected(dictation.linkReady())
+
+        // Battery discovery is optional, including when restoring an existing audio subscription.
+        if let service = Battery.service(in: peripheral.services) {
+            useBatteryLevel(in: service, on: peripheral, discoverIfMissing: true)
+        } else {
+            peripheral.discoverServices([Battery.serviceID])
+        }
+    }
+
+    private func useBatteryLevel(in service: CBService, on peripheral: CBPeripheral, discoverIfMissing: Bool = false) {
+        guard let level = battery.select(in: service) else {
+            if discoverIfMissing { peripheral.discoverCharacteristics([Battery.levelID], for: service) }
+            return
+        }
+        refreshBatteryIfNeeded()
+        if !level.isNotifying && !level.properties.intersection([.notify, .indicate]).isEmpty {
+            peripheral.setNotifyValue(true, for: level)
+        }
+    }
+
+    func refreshBatteryIfNeeded() {
+        guard state == .ready, let target, target.state == .connected,
+              let level = battery.channel, level.properties.contains(.read) else { return }
+        target.readValue(for: level)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard peripheral === target, characteristic === audio, state == .ready else { return }
+        guard peripheral === target, state == .ready else { return }
+        guard characteristic === audio else {
+            battery.update(from: characteristic, error: error)
+            return
+        }
         guard error == nil, let data = characteristic.value else { stop("连接中断", error: error, retry: true); return }
+        if battery.consumeRingLevel(data) { return }
         dictation.receive(IdeaRingFrame(data))
+    }
+
+    @MainActor @Observable final class Battery {
+        static let serviceID = CBUUID(string: "180F")
+        static let levelID = CBUUID(string: "2A19")
+        @ObservationIgnored private(set) var channel: CBCharacteristic?
+        private(set) var percent: Int?
+
+        static func service(in services: [CBService]?) -> CBService? {
+            services?.first { $0.uuid == serviceID }
+        }
+
+        static func parse(_ data: Data?) -> Int? {
+            guard let data, data.count == 1, let byte = data.first, byte <= 100 else { return nil }
+            return Int(byte)
+        }
+
+        // This firmware reports battery level on the same BAE80011 subscription as voice.
+        func consumeRingLevel(_ data: Data) -> Bool {
+            guard data.count == 5, data.starts(with: [0, 0x2A, 0x12, 0]),
+                  let byte = data.last, byte <= 100 else { return false }
+            let level = Int(byte)
+            if percent != level {
+                percent = level
+                IdeaRingSession.log.info("Battery level \(level)%")
+            }
+            return true
+        }
+
+        func select(in service: CBService) -> CBCharacteristic? {
+            guard service.uuid == Self.serviceID else { return nil }
+            channel = service.characteristics?.first { $0.uuid == Self.levelID }
+            return channel
+        }
+
+        func update(from characteristic: CBCharacteristic, error: Error?) {
+            guard characteristic === channel else { return }
+            let value = error == nil ? Self.parse(characteristic.value) : nil
+            if percent != value { percent = value }
+        }
+
+        func clear() {
+            if channel != nil { channel = nil }
+            if percent != nil { percent = nil }
+        }
     }
 }

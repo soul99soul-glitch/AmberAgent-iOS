@@ -78,41 +78,44 @@ struct DesktopAmberMark: View {
     }
 }
 
-/// Messages fade in gently once, the first time they appear (pure opacity — no vertical offset jump).
-struct DesktopRiseIn: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var shown = false
-    let enabled: Bool
+/// Only the bubble owns the fade. Layout sees the full final size from the first frame.
+struct DesktopBubbleEntrance: ViewModifier {
+    let ticket: DesktopBubbleArrivals.Ticket?
+    let part: DesktopBubbleArrivals.Part
+    init(_ ticket: DesktopBubbleArrivals.Ticket?, part: DesktopBubbleArrivals.Part = .row) {
+        self.ticket = ticket
+        self.part = part
+    }
+
     func body(content: Content) -> some View {
-        content
-            .opacity(shown || !enabled ? 1 : 0)
-            .onAppear {
-                guard enabled, !shown else { return }
-                withAnimation(.easeOut(duration: reduceMotion ? 0.1 : 0.22)) { shown = true }
-            }
+        if let ticket {
+            content.modifier(DesktopActiveBubbleEntrance(ticket: ticket, part: part))
+        } else {
+            content
+        }
     }
 }
 
-/// Restrained opacity-only entrance for newly committed blocks/bubbles in segmented delivery mode.
-/// No scale, bounce, or vertical offset so surrounding layout stays rock-solid.
-struct DesktopSegmentedBlockEntrance: ViewModifier {
+private struct DesktopActiveBubbleEntrance: ViewModifier {
+    let ticket: DesktopBubbleArrivals.Ticket
+    let part: DesktopBubbleArrivals.Part
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let enabled: Bool
     @State private var visible: Bool
 
-    init(enabled: Bool) {
-        self.enabled = enabled
-        _visible = State(initialValue: !enabled)
+    init(ticket: DesktopBubbleArrivals.Ticket, part: DesktopBubbleArrivals.Part) {
+        self.ticket = ticket
+        self.part = part
+        _visible = State(initialValue: !ticket.pending(part))
     }
 
     func body(content: Content) -> some View {
         content
             .opacity(visible ? 1 : 0)
+            .offset(y: !visible && !reduceMotion && ticket.localSend ? 5 : 0)
             .onAppear {
-                guard enabled, !visible else { return }
-                withAnimation(.easeOut(duration: reduceMotion ? 0.1 : 0.24)) {
-                    visible = true
-                }
+                guard !visible else { return }
+                guard ticket.claim(part) else { visible = true; return }
+                withAnimation(.easeOut(duration: reduceMotion ? 0.1 : 0.22)) { visible = true }
             }
     }
 }
@@ -125,24 +128,26 @@ struct DesktopStreamingEdge: ViewModifier {
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .leading) {
-            if active {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion || !windowVisible)) { context in
-                    let t = context.date.timeIntervalSinceReferenceDate
-                    let phase: CGFloat = reduceMotion ? 0.5 : CGFloat(0.5 * (1.0 - cos(t * .pi / 1.6)))
-                    GeometryReader { proxy in
-                        let barHeight = min(proxy.size.height, max(24, proxy.size.height * 0.35))
-                        Rectangle()
-                            .fill(LinearGradient(colors: [.clear, DesktopTheme.inkTertiary.opacity(0.38), .clear], startPoint: .top, endPoint: .bottom))
-                            .frame(width: 1.5, height: barHeight)
-                            .offset(y: phase * max(0, proxy.size.height - barHeight))
+            Group {
+                if active {
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion || !windowVisible)) { context in
+                        let t = context.date.timeIntervalSinceReferenceDate
+                        let phase: CGFloat = reduceMotion ? 0.5 : CGFloat(0.5 * (1.0 - cos(t * .pi / 1.6)))
+                        GeometryReader { proxy in
+                            let barHeight = min(proxy.size.height, max(24, proxy.size.height * 0.35))
+                            Rectangle()
+                                .fill(LinearGradient(colors: [.clear, DesktopTheme.inkTertiary.opacity(0.38), .clear], startPoint: .top, endPoint: .bottom))
+                                .frame(width: 1.5, height: barHeight)
+                                .offset(y: phase * max(0, proxy.size.height - barHeight))
+                        }
                     }
+                    .frame(width: 1.5)
+                    .offset(x: -16)
+                    .transition(.opacity)
                 }
-                .frame(width: 1.5)
-                .offset(x: -16)
-                .transition(.opacity)
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: active)
         }
-        .animation(.easeOut(duration: 0.35), value: active)
     }
 }
 
@@ -294,6 +299,7 @@ struct DesktopStreamingTextModifier: ViewModifier {
     let text: String
     let active: Bool
     let visibleCount: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shownVisibleCount = 0
     @State private var settled = 0
     @State private var progress = 1.0
@@ -316,7 +322,7 @@ struct DesktopStreamingTextModifier: ViewModifier {
             shown = new
             shownVisibleCount = visibleCount
             progress = 0
-            withAnimation(.easeOut(duration: 0.35)) { progress = 1 }
+            withAnimation(.easeOut(duration: reduceMotion ? 0.1 : 0.35)) { progress = 1 }
         }
     }
 }
@@ -357,6 +363,7 @@ struct DesktopSoftShimmer: ViewModifier {
 /// Thinking card: a fixed-height window while it streams (growth scrolls inside, never pushes the answer),
 /// softly folds when the answer begins, and toggles with an eased height change.
 struct DesktopReasoningCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let reasoning: String
     let thinking: Bool
     let streaming: Bool
@@ -373,7 +380,7 @@ struct DesktopReasoningCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.smooth(duration: 0.28)) { expanded = !isExpanded }
+                withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) { expanded = !isExpanded }
             } label: {
                 HStack(spacing: 6) {
                     DesktopReasoningGlyph(thinking: thinking)
@@ -433,9 +440,9 @@ struct DesktopReasoningCard: View {
             .clipped()
         }
         .onChange(of: thinking) { _, now in
-            // Answer started: fold softly (unless the user chose explicitly).
+            // Let the transcript reconcile the final height once.
             if !now, autoExpand, expanded == nil, !defaultExpanded {
-                withAnimation(.smooth(duration: 0.32)) { expanded = false }
+                expanded = false
             }
         }
     }
@@ -466,10 +473,10 @@ extension DesktopReasoningCard {
     private var velocity: CGFloat = 0
     private var timer: Timer?
     private var write: ((CGFloat) -> Void)?
-    private var lastTick = Date()
-    private var snapScheduled = false
+    private var lastTick = ContinuousClock.now
+    private var pendingSnap: UUID?
 
-    func update(target newTarget: CGFloat, actual: CGFloat, following: Bool, streaming: Bool, refreshRate: Int = 120, write: @escaping (CGFloat) -> Void) {
+    func update(target newTarget: CGFloat, actual: CGFloat, following: Bool, reduceMotion: Bool, refreshRate: Int, write: @escaping (CGFloat) -> Void) {
         guard following else { stop(); return }
         self.write = write
         let clampedTarget = max(0, newTarget)
@@ -484,7 +491,7 @@ extension DesktopReasoningCard {
 
         // Small single-line / incremental growth or height contraction: coalesce onto one async non-animated snap
         // so scrollPosition is never mutated re-entrantly inside onScrollGeometryChange.
-        if delta < 0 || delta <= 44 {
+        if reduceMotion || delta < 0 || (timer == nil && delta <= 44) {
             timer?.invalidate(); timer = nil
             virtual = clampedTarget
             velocity = 0
@@ -492,6 +499,11 @@ extension DesktopReasoningCard {
             return
         }
 
+        // A queued small correction must never inherit a later glide's destination.
+        if pendingSnap != nil {
+            pendingSnap = nil
+            virtual = nil
+        }
         if virtual == nil {
             virtual = actual
             velocity = 0
@@ -501,8 +513,8 @@ extension DesktopReasoningCard {
         }
 
         guard timer == nil, abs(target - (virtual ?? actual)) > 1.0 else { return }
-        lastTick = Date()
-        let tickHz = Double(min(60, max(1, refreshRate)))
+        lastTick = .now
+        let tickHz = Double(min(120, max(1, refreshRate)))
         let timer = Timer(timeInterval: 1.0 / tickHz, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -512,16 +524,17 @@ extension DesktopReasoningCard {
 
     func stop() {
         timer?.invalidate(); timer = nil
-        snapScheduled = false
+        pendingSnap = nil
         virtual = nil; velocity = 0; target = 0; write = nil
     }
 
     private func scheduleSnap() {
-        guard !snapScheduled else { return }
-        snapScheduled = true
+        guard pendingSnap == nil else { return }
+        let token = UUID()
+        pendingSnap = token
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.snapScheduled else { return }
-            self.snapScheduled = false
+            guard let self, self.pendingSnap == token else { return }
+            self.pendingSnap = nil
             guard let write = self.write else { return }
             let destination = self.target
             self.virtual = destination
@@ -530,10 +543,9 @@ extension DesktopReasoningCard {
         }
     }
 
-    private func tick() {
+    func tick(now: ContinuousClock.Instant = .now) {
         guard let current = virtual, let write else { stop(); return }
-        let now = Date()
-        let dt = min(1.0 / 30, max(1.0 / 120, now.timeIntervalSince(lastTick)))
+        let dt = min(1.0 / 30, max(1.0 / 120, (now - lastTick) / .seconds(1)))
         lastTick = now
         let distance = target - current
         if distance <= 1.0 {
@@ -544,13 +556,11 @@ extension DesktopReasoningCard {
         }
         // Critically damped glide: ω = 2/τ with τ ≈ 70ms — smooth for large segmented blocks, never overshoots.
         let omega: CGFloat = 2 / 0.07
-        let acceleration = omega * omega * distance - 2 * omega * velocity
-        velocity += acceleration * dt
-        var next = current + velocity * dt
-        if next >= target || (target - next) * distance < 0 {
-            next = target
-            velocity = 0
-        }
+        // Analytic step keeps the same decay at 60/120 Hz and after a delayed tick.
+        let decay = exp(-omega * dt)
+        let slope = omega * distance - velocity
+        let next = min(target, target - (distance + slope * dt) * decay)
+        velocity = (velocity + omega * slope * dt) * decay
         if abs(target - next) <= 1.0 {
             write(target)
             timer?.invalidate(); timer = nil

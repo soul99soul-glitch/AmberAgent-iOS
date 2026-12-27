@@ -274,7 +274,7 @@ extension ChatToolRuntime {
         }
         if toolName == CrossDeviceToolNames.delegateTo {
             let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard target == "cloud" else { return (nil, nil, nil) }
+            guard target == "cloud" || (target == "mac" && store.shouldRouteMacThroughCloud) else { return (nil, nil, nil) }
             let route = store.delegationTarget(target)
             return (route.id, route.name, nil)
         }
@@ -667,7 +667,8 @@ extension ChatToolRuntime {
                 arguments: toolCall.input,
                 conversationId: conversationId?.toHexDashString(),
                 messages: baseMessages,
-                isOrchestratedChild: resolvedIsOrchestratedChild
+                isOrchestratedChild: resolvedIsOrchestratedChild,
+                canReadWorkspace: isToolCapabilityEnabledNow("workspace_file_read")
             )
         case IOSQuoteReply.name:
             guard isOrchestratedChild == false, !Task.isCancelled, let quoteReply,

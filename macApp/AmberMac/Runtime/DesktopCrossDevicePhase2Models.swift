@@ -142,6 +142,10 @@ struct DesktopLanTicketIssuedEvent: Codable, Equatable, Sendable {
 
 struct DesktopMacApprovalReportRequest: Codable, Equatable, Sendable {
     var id: String
+    var runId: String? = nil
+    var callId: String? = nil
+    var roundtripId: String? = nil
+    var originConversationId: String? = nil
     var kind: String
     var conversationId: String? = nil
     var workItemId: String? = nil
@@ -232,6 +236,7 @@ enum DesktopHandoffKind: String, Codable, Equatable, Sendable {
 }
 
 struct DesktopPhase2HandoffCreateRequest: Codable, Equatable, Sendable {
+    var phase: String? = nil
     var kind: String? = "continue"
     var roundtripId: String? = nil
     var autoReturn: Bool = false
@@ -348,6 +353,7 @@ struct DesktopPendingRoundtripReply: Codable, Equatable, Sendable {
     var updatedAtMs: Int64? = nil
     /// Distinguishes failure/cancellation notices (which settle into `.failed` once sent) from normal replies (`.returned`).
     var isFailureNotice: Bool = false
+    var terminalPhase: String? = nil
     var continuity: DesktopContinuityContextRecord? = nil
 
     private static let storageKey = "desktop.crossDevice.pendingRoundtripReplies.v1"
@@ -817,6 +823,10 @@ struct DesktopCloudSSEEnvelopeHeader: Decodable, Equatable, Sendable {
 }
 
 struct DesktopSSEApprovalResolvedPayload: Codable, Equatable, Sendable {
+    var runId: String? = nil
+    var ownerDeviceId: String? = nil
+    var trustedForeground: Bool? = nil
+    var biometricVerified: Bool? = nil
     var id: String
     var status: String
     var actorDeviceId: String? = nil

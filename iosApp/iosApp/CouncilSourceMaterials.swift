@@ -287,12 +287,12 @@ struct CouncilVisionMaterialRecognizer {
         let prompt = OcrPromptKt.resolveVisionRecognitionPrompt(prompt: settings.ocrPrompt)
         let assistant = settings.getCurrentAssistant()
         let params = TextGenerationParams(
-            model: visionModel,
+            model: visionModel.resolvingTaskAbilities,
             temperature: nil,
             topP: nil,
             maxTokens: nil,
             tools: [],
-            reasoningLevel: ReasoningLevel.off,
+            reasoningLevel: TaskModelSlot.vision.level(settings: settings, model: visionModel, provider: providerSetting),
             customHeaders: assistant.customHeaders + visionModel.customHeaders,
             customBody: assistant.customBodies + visionModel.customBodies
         )

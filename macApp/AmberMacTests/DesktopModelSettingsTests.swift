@@ -616,3 +616,161 @@ import XCTest
         XCTAssertEqual(store.selectedModelSupportedReasoningLevels, [.off, .xhigh])
     }
 }
+
+extension DesktopModelSettingsTests {
+    func testAppConfigBackgroundAndLoginItemReadback() async throws {
+        let defaults = defaults()
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: tasks)
+        let mode = DesktopBackgroundMode(defaults: defaults, arguments: [], environment: [:]) { true }
+        let reporter = DesktopGatewayReporter(isEnabled: { false }, process: nil)
+        workspace.gatewayControl = DesktopGatewayControl(tasks: tasks, reporter: reporter, scheduler: nil)
+        workspace.gatewayControl?.backgroundMode = mode
+        let login = try await workspace.manageAppConfig(domain: "settings", action: "get", arguments: ["key": "launchAtLogin"])
+        XCTAssertEqual(login["value"] as? Bool, mode.launchAtLogin)
+        let invalid = try await workspace.manageAppConfig(domain: "settings", action: "set",
+            arguments: ["values": ["launchAtLogin": "yes", "silentLaunch": true]])
+        XCTAssertEqual(invalid["status"] as? String, "invalid_value")
+        XCTAssertFalse(mode.silentLaunch)
+
+        let close = try await workspace.manageAppConfig(domain: "settings", action: "set",
+            arguments: ["key": "keepRunningOnClose", "value": false])
+        XCTAssertEqual((close["before"] as? [String: Bool])?["keepRunningOnClose"], true)
+        XCTAssertEqual((close["after"] as? [String: Bool])?["keepRunningOnClose"], false)
+        XCTAssertFalse(mode.keepRunningOnClose)
+        let silent = try await workspace.manageAppConfig(domain: "settings", action: "set",
+            arguments: ["key": "silentLaunch", "value": true])
+        XCTAssertEqual(silent["effective"] as? String, "next_launch")
+        XCTAssertTrue(mode.silentLaunch)
+        XCTAssertFalse(mode.startsInBackground)
+        let relaunched = DesktopBackgroundMode(defaults: defaults, arguments: [], environment: [:]) { true }
+        XCTAssertTrue(relaunched.startsInBackground)
+        XCTAssertFalse(relaunched.keepRunningOnClose)
+    }
+
+    func testAppConfigDisplayAndCallPreferencesPersist() async throws {
+        let defaults = defaults(), credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        let display = try await workspace.manageAppConfig(domain: "settings", action: "set",
+            arguments: ["values": ["assistantName": "云舒", "userNickname": "小鹿", "thinkingDisplayMode": "hidden"]])
+        XCTAssertEqual(display["ok"] as? Bool, true)
+        let terms = ["琥珀", "沈砚"]
+        let show = !settings.voiceSettings.showLiveTranscriptInCall
+        let voice = try await workspace.manageAppConfig(domain: "voice_tts", action: "set",
+            arguments: ["values": ["customVocabulary": terms, "showLiveTranscriptInCall": show]])
+        XCTAssertEqual(voice["ok"] as? Bool, true)
+        XCTAssertEqual(voice["effective"] as? String, "next_call")
+        let invalid = try await workspace.manageAppConfig(domain: "voice_tts", action: "set",
+            arguments: ["key": "customVocabulary", "value": ["   "]])
+        XCTAssertEqual(invalid["status"] as? String, "invalid_value")
+        let loaded = DesktopSettings(defaults: defaults, credentials: credentials)
+        XCTAssertEqual(loaded.assistantName, "云舒")
+        XCTAssertEqual(loaded.userNickname, "小鹿")
+        XCTAssertFalse(loaded.showsThinking)
+        XCTAssertEqual(loaded.voiceSettings.customVocabulary, terms)
+        XCTAssertEqual(loaded.voiceSettings.showLiveTranscriptInCall, show)
+    }
+
+    func testAppConfigRoundTripAndRedaction() async throws {
+        let defaults = defaults(), credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        let previous = settings.appearance
+        let changed = try await workspace.manageAppConfig(domain: "settings", action: "set", arguments: [
+            "values": ["theme": "dark", "sendShortcut": "commandReturn", "messageFontSize": 18]
+        ])
+        XCTAssertEqual(changed["ok"] as? Bool, true)
+        XCTAssertEqual((changed["before"] as? [String: Any])?["theme"] as? String, previous)
+        XCTAssertEqual((changed["after"] as? [String: Any])?["theme"] as? String, "dark")
+        let voice = try await workspace.manageAppConfig(domain: "voice_tts", action: "set",
+            arguments: ["values": ["autoReadout": true, "speakerPrivacy": false]])
+        XCTAssertEqual(voice["ok"] as? Bool, true)
+        XCTAssertTrue(settings.automaticSpeech)
+        XCTAssertFalse(settings.speakerPrivacy)
+        let loaded = DesktopSettings(defaults: defaults, credentials: credentials)
+        XCTAssertEqual(loaded.appearance, "dark")
+        XCTAssertEqual(loaded.messageFontSize, 18)
+        XCTAssertEqual(loaded.sendShortcut, .commandReturn)
+        XCTAssertTrue(loaded.automaticSpeech)
+        XCTAssertFalse(loaded.speakerPrivacy)
+        for patch: [String: Any] in [[:], ["theme": "light", "sendShortcut": "unexpected"],
+                                    ["theme": "light", "apiKey": "not-a-real-key"], ["hidesToolCalls": 1]] {
+            let result = try await workspace.manageAppConfig(domain: "settings", action: "set", arguments: ["values": patch])
+            XCTAssertEqual(result["ok"] as? Bool, false)
+            XCTAssertEqual(settings.appearance, "dark")
+        }
+        let denied = try await workspace.manageAppConfig(domain: "permissions", action: "set",
+            arguments: ["key": "calendar", "value": true])
+        XCTAssertEqual(denied["status"] as? String, "requires_user_action")
+        let timing = try await workspace.manageAppConfig(domain: "voice_tts", action: "set",
+            arguments: ["key": "silenceTimeout", "value": 42])
+        XCTAssertEqual(timing["status"] as? String, "unsupported")
+    }
+
+    func testModelPatchValidatesAgainstDestinationBeforeSaving() async throws {
+        let defaults = defaults()
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        var basic = DesktopProviderConfiguration(name: "basic", kind: .openAI, baseURL: "https://example.org/v1", modelID: "basic")
+        var reasoning = DesktopProviderConfiguration(name: "reason", kind: .claude, baseURL: "https://example.org/v1", modelID: "reason")
+        basic.models[0].supportedReasoningLevels = []
+        reasoning.models[0].supportedReasoningLevels = [.low, .high]
+        try settings.saveProvider(basic, apiKey: "")
+        try settings.saveProvider(reasoning, apiKey: "")
+        let first = basic.models[0].id
+        let second = reasoning.models[0].id
+        settings.selectModel(first)
+        let get = try await workspace.manageAppConfig(domain: "providers", action: "get", arguments: ["id": reasoning.id.uuidString])
+        XCTAssertEqual(get["writable"] as? [String], ["name", "promptCaching"])
+        let read = try await workspace.manageAppConfig(domain: "providers", action: "get", arguments: ["id": basic.id.uuidString, "key": "promptCaching"])
+        XCTAssertEqual(read["writable"] as? Bool, false)
+        let ok = try await workspace.manageAppConfig(domain: "models", action: "set", arguments: ["values": [
+            "default": second.uuidString, "voice": second.uuidString, "defaultThinking": "high", "voiceThinking": "low"]])
+        XCTAssertEqual(ok["ok"] as? Bool, true, "\(ok)")
+        XCTAssertEqual(settings.selectedModelReasoning, .high)
+        XCTAssertEqual(settings.auxiliaryLevel(for: .voice), .low)
+        let bad = try await workspace.manageAppConfig(domain: "models", action: "set", arguments: ["values": [
+            "default": first.uuidString, "defaultThinking": "high"]])
+        XCTAssertEqual(bad["ok"] as? Bool, false)
+        XCTAssertEqual(settings.selectedModelID, second)
+    }
+
+    func testAppConfigModelsSearchAndProviderLifecycle() async throws {
+        let defaults = defaults(), credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        let initial = DesktopProviderConfiguration(name: "Models", kind: .openAI, baseURL: "https://example.com/v1", modelID: "chat")
+        try settings.saveProvider(initial, apiKey: "private-fixture-value")
+        let id = try XCTUnwrap(initial.selectedModel?.id)
+        let selected = try await workspace.manageAppConfig(domain: "models", action: "set",
+            arguments: ["values": ["default": id.uuidString, "voice": id.uuidString]])
+        XCTAssertEqual(selected["ok"] as? Bool, true)
+        XCTAssertEqual(settings.selectedModelID, id)
+        XCTAssertEqual(settings.configuredAuxiliaryModel(for: .voice)?.selectedModel?.id, id)
+        let renamed = try await workspace.manageAppConfig(domain: "providers", action: "upsert",
+            arguments: ["id": initial.id.uuidString, "key": "name", "value": "新名称"])
+        XCTAssertEqual(renamed["ok"] as? Bool, true)
+        XCTAssertFalse(String(decoding: try JSONSerialization.data(withJSONObject: renamed), as: UTF8.self).contains("private-fixture-value"))
+        XCTAssertEqual(try settings.apiKey(for: initial.id), "private-fixture-value")
+        let rejected = try await workspace.manageAppConfig(domain: "providers", action: "set",
+            arguments: ["id": initial.id.uuidString, "key": "apiKey", "value": "forbidden"])
+        XCTAssertEqual(rejected["status"] as? String, "unsupported")
+        XCTAssertEqual(try settings.apiKey(for: initial.id), "private-fixture-value")
+        let search = try await workspace.manageAppConfig(domain: "search", action: "set",
+            arguments: ["values": ["executionMode": "parallel", "resultCount": 8]])
+        XCTAssertEqual(search["ok"] as? Bool, true)
+        XCTAssertEqual(workspace.searchSettings.executionMode, .parallel)
+        XCTAssertEqual(workspace.searchSettings.resultCount, 8)
+        let removed = try await workspace.manageAppConfig(domain: "providers", action: "delete",
+            arguments: ["id": initial.id.uuidString])
+        XCTAssertEqual(removed["ok"] as? Bool, true)
+        XCTAssertNil(settings.providers.first { $0.id == initial.id })
+    }
+}

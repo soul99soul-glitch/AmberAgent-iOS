@@ -69,7 +69,7 @@ extension DesktopWorkspace {
     }
 
     var resolvedMainConversationID: UUID? {
-        let botIDs = specialistBotConversationIDs
+        let botIDs = specialistBotConversationIDs.union(externalConversationIDs).union(archivedConversationIDs)
         if let last = lastMainConversationID,
            !botIDs.contains(last),
            summaries.contains(where: { $0.id == last }) || conversations.contains(where: { $0.id == last }) {
@@ -124,6 +124,7 @@ extension DesktopWorkspace {
         rolePrompt: String,
         avatarEmoji: String = DesktopSpecialistBotStore.defaultAvatarEmoji,
         tagline: String = "",
+        avatar: DesktopBotAvatarChange = .unchanged,
         selectImmediately: Bool = true
     ) throws -> DesktopSpecialistBot {
         guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
@@ -131,7 +132,8 @@ extension DesktopWorkspace {
             name: name,
             rolePrompt: rolePrompt,
             avatarEmoji: avatarEmoji,
-            tagline: tagline
+            tagline: tagline,
+            avatar: avatar
         )
         ensureSpecialistBotConversation(bot)
         refreshSidebar()
@@ -147,7 +149,8 @@ extension DesktopWorkspace {
         name: String? = nil,
         avatarEmoji: String? = nil,
         tagline: String? = nil,
-        rolePrompt: String? = nil
+        rolePrompt: String? = nil,
+        avatar: DesktopBotAvatarChange = .unchanged
     ) throws -> DesktopSpecialistBot? {
         guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         let updated = try specialistBots.update(
@@ -155,7 +158,8 @@ extension DesktopWorkspace {
             name: name,
             avatarEmoji: avatarEmoji,
             tagline: tagline,
-            rolePrompt: rolePrompt
+            rolePrompt: rolePrompt,
+            avatar: avatar
         )
         if let updated {
             if let idx = conversations.firstIndex(where: { $0.id == updated.conversationID }),
@@ -173,7 +177,7 @@ extension DesktopWorkspace {
     }
 
     func selectSpecialistBot(_ botID: String) {
-        guard let bot = specialistBots.find(id: botID) else { return }
+        guard let bot = specialistBots.find(id: botID), !bot.archived else { return }
         select(ensureSpecialistBotConversation(bot))
     }
 
@@ -199,14 +203,17 @@ extension DesktopWorkspace {
         }
         let wasViewing = selectedID == convID
         let mainID = wasViewing ? resolvedMainConversationID : nil
-        _ = try specialistBots.delete(id: id)
+        let hasConversation = summaries.contains { $0.id == convID }
+        _ = try specialistBots.delete(id: id, deferAvatarCleanup: hasConversation)
 
         if wasViewing {
             showMainConversation(mainID)
         }
 
-        if summaries.contains(where: { $0.id == convID }) {
-            delete(convID, onStorageFailure: {
+        if hasConversation {
+            delete(convID, onStorageSuccess: {
+                self.specialistBots.removeUnusedAvatar(existing.avatarAsset)
+            }, onStorageFailure: {
                 try self.specialistBots.restore(existing)
             })
         }
@@ -222,6 +229,9 @@ extension DesktopWorkspace {
     ) async -> DesktopBotDispatchResult {
         guard !isStorageReadOnlyLegacyFallback else { return DesktopBotDispatchResult(dispatched: false, status: "error", error: Self.readOnlyMessage) }
         if let bot = specialistBots.find(conversationID: targetConversationID) {
+            guard !bot.archived else {
+                return DesktopBotDispatchResult(dispatched: false, status: "error", error: "专职 Bot 已归档。")
+            }
             ensureSpecialistBotConversation(bot)
         }
         await loadConversation(targetConversationID)?.value

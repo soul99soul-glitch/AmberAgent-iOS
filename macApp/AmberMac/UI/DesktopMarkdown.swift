@@ -17,7 +17,6 @@ struct DesktopCodePinning: Equatable {
 extension EnvironmentValues {
     @Entry var desktopCodePinning: DesktopCodePinning?
     @Entry var desktopStreamingMarkdown = false
-    @Entry var desktopSegmentedBlockEntrance = false
 }
 
 struct DesktopMarkdown: View {
@@ -26,8 +25,6 @@ struct DesktopMarkdown: View {
     var fontSize: Double = 15
     /// While true, newly arrived text fades in and growth glides instead of snapping.
     var streaming = false
-    /// While true (segmented reply delivery), each newly committed block fades in gently with opacity only.
-    var segmentedEntrance = false
     var maxWidth: CGFloat = 520
     var messageID: String? = nil
     var textPartIndex: Int = 0
@@ -38,7 +35,6 @@ struct DesktopMarkdown: View {
     var body: some View {
         content
             .environment(\.desktopStreamingMarkdown, streaming)
-            .environment(\.desktopSegmentedBlockEntrance, segmentedEntrance)
     }
 
     @ViewBuilder private var content: some View {
@@ -67,8 +63,7 @@ struct DesktopMarkdown: View {
                             blocks: DesktopMarkdownParser.parse(content, streaming: isTailStreaming),
                             fontFamily: fontFamily,
                             fontSize: fontSize,
-                            streaming: isTailStreaming && !segmentedEntrance,
-                            segmentedEntrance: segmentedEntrance,
+                            streaming: isTailStreaming,
                             maxWidth: maxWidth
                         )
                         .font(fontFamily.swiftUIFont(size: fontSize))
@@ -90,8 +85,7 @@ struct DesktopMarkdown: View {
                 blocks: blocks,
                 fontFamily: fontFamily,
                 fontSize: fontSize,
-                streaming: isTailStreaming && !segmentedEntrance,
-                segmentedEntrance: segmentedEntrance,
+                streaming: isTailStreaming,
                 maxWidth: maxWidth
             )
             .font(fontFamily.swiftUIFont(size: fontSize))
@@ -320,27 +314,35 @@ private struct DesktopMarkdownBlocks: View {
     let fontFamily: DesktopMessageFontFamily
     let fontSize: Double
     var streaming = false
-    var segmentedEntrance = false
     var maxWidth: CGFloat = 520
     var secondaryInk = false
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let groups = DesktopMarkdownRenderGroup.group(blocks)
+        // Keep the same list identity as new groups arrive during a live reply.
+        if !streaming, groups.count == 1, case .selectableProse(let prose) = groups[0] {
+            selectableProse(prose)
+        } else {
+            groupedContent(groups)
+        }
+    }
+
+    private func selectableProse(_ prose: [DesktopMarkdownBlock]) -> some View {
+        DesktopSelectableProseBlockView(
+            blocks: prose, fontFamily: fontFamily, fontSize: fontSize,
+            maxWidth: maxWidth, secondaryInk: secondaryInk
+        )
+        .equatable()
+    }
+
+    private func groupedContent(_ groups: [DesktopMarkdownRenderGroup]) -> some View {
         VStack(alignment: .leading, spacing: 20) {
             ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
                 let isTail = streaming && index == groups.count - 1
                 switch group {
                 case .selectableProse(let proseBlocks):
-                    DesktopSelectableProseBlockView(
-                        blocks: proseBlocks,
-                        fontFamily: fontFamily,
-                        fontSize: fontSize,
-                        maxWidth: maxWidth,
-                        secondaryInk: secondaryInk
-                    )
-                    .equatable()
-                    .modifier(DesktopSegmentedBlockEntrance(enabled: segmentedEntrance))
+                    selectableProse(proseBlocks)
                 case .single(let block):
                     // Settled blocks compare equal and keep their rendering while the reply grows; only the tail changes.
                     DesktopMarkdownBlockView(
@@ -351,7 +353,6 @@ private struct DesktopMarkdownBlocks: View {
                         maxWidth: maxWidth
                     )
                     .equatable()
-                    .modifier(DesktopSegmentedBlockEntrance(enabled: segmentedEntrance))
                 }
             }
         }
@@ -465,28 +466,31 @@ private struct DesktopSelectableRichTextView: NSViewRepresentable {
             isDark: isDark,
             secondaryInk: secondaryInk
         )
-        let linkColor = DesktopMarkdownAttributedBuilder.accentColor(isDark: isDark)
-        textView.linkTextAttributes = [
-            .foregroundColor: linkColor,
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-            .cursor: NSCursor.pointingHand
-        ]
         guard context.coordinator.lastKey != key else { return }
+        if context.coordinator.lastKey?.isDark != isDark {
+            textView.linkTextAttributes = [
+                .foregroundColor: DesktopMarkdownAttributedBuilder.accentColor(isDark: isDark),
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .cursor: NSCursor.pointingHand
+            ]
+        }
         context.coordinator.lastKey = key
         context.coordinator.lastMeasuredWidth = 0
 
         let previousRange = textView.selectedRange()
         let hadSelection = previousRange.length > 0 && textView.window?.firstResponder === textView
-        let attributed = DesktopMarkdownAttributedBuilder.build(
-            blocks: blocks,
-            fontFamily: fontFamily,
-            fontSize: fontSize,
-            isDark: isDark,
-            secondaryInk: secondaryInk
-        )
-        textView.textStorage?.setAttributedString(attributed)
+        autoreleasepool {
+            let attributed = DesktopMarkdownAttributedBuilder.build(
+                blocks: blocks,
+                fontFamily: fontFamily,
+                fontSize: fontSize,
+                isDark: isDark,
+                secondaryInk: secondaryInk
+            )
+            textView.textStorage?.setAttributedString(attributed)
+        }
         if hadSelection {
-            let maxLen = attributed.length
+            let maxLen = textView.textStorage?.length ?? 0
             let safeLoc = min(previousRange.location, maxLen)
             let safeLen = min(previousRange.length, max(0, maxLen - safeLoc))
             if safeLen > 0 {

@@ -1032,6 +1032,8 @@ final class DesktopCrossDeviceHandoffSmoothTests: XCTestCase {
         XCTAssertTrue(replyText.contains("暂时没能完成回复"))
         XCTAssertTrue(replyText.contains("模型连接超时"))
         let stored = try XCTUnwrap(DesktopPendingRoundtripReply.record(for: rtId, defaults: defaults))
+        XCTAssertEqual(body["phase"] as? String, "failed")
+        XCTAssertEqual(stored.terminalPhase, "failed")
         XCTAssertEqual(stored.state, .failed)
         XCTAssertEqual(stored.returnAttempts, 2)
     }

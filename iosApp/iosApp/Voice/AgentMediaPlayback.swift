@@ -47,26 +47,43 @@ final class AppAudioFocus {
     }
 
     // All AVPlayer starts wait for keep-alive teardown and session activation.
-    func activate(video: Bool, completion: @escaping @MainActor (Bool) -> Void) -> OSAllocatedUnfairLock<Bool> {
+    func activate(video: Bool, spoken: Bool = false, voiceReplay: Bool = false, completion: @escaping @MainActor (Bool) -> Void) -> OSAllocatedUnfairLock<Bool> {
+        let readout = owner.map { RingReadout.shared.owns($0) } == true
+        let background = !video && (readout ? RingReadout.shared.isBackground()
+            : voiceReplay && UIApplication.shared.applicationState != .active)
+        let handoff = background && readout && BackgroundAudioKeepAlive.shared.isActive
         let valid = OSAllocatedUnfairLock(initialState: true)
         let succeeded = OSAllocatedUnfairLock(initialState: false)
         BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
             guard valid.withLock({ $0 }) else { return }
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, mode: video ? .moviePlayback : .default)
-                try session.setActive(true)
+                // The ring wait engine already renders in this session. Switching to
+                // spokenAudio during background handoff can fail with !int.
+                let reuse = handoff && session.category == .playback && session.mode == .default
+                    && session.categoryOptions.contains(.mixWithOthers)
+                if !reuse {
+                    let mode: AVAudioSession.Mode = video ? .moviePlayback : (spoken && !background ? .spokenAudio : .default)
+                    let options: AVAudioSession.CategoryOptions = background ? [.mixWithOthers] : (spoken ? [.duckOthers] : [])
+                    try session.setCategory(.playback, mode: mode, options: options)
+                    try session.setActive(true)
+                }
                 BackgroundAudioKeepAlive.recordMediaSessionActivation()
                 succeeded.withLock { $0 = true }
             } catch { return }
         }, {
-            if valid.withLock({ $0 }) { completion(succeeded.withLock { $0 }) }
+            guard valid.withLock({ $0 }) else { return }
+            let ready = succeeded.withLock { $0 }
+            if readout && !ready { IdeaRingDictation.trace("readout: session rejected") }
+            completion(ready)
         })
         return valid
     }
 
-    func deactivate(_ player: AnyObject) {
-        guard release(player) else { return }
+    func deactivate(_ player: AnyObject, resuming audioOwner: String? = nil) {
+        let held = release(player)
+        if let audioOwner, BackgroundAudioKeepAlive.shared.resume(for: audioOwner, returningSession: held) { return }
+        guard held else { return }
         BackgroundAudioKeepAlive.defaultBlockingAudioWorkRunner({
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }, {})
@@ -128,11 +145,11 @@ final class AppAudioFocus {
 
 enum MediaPlaybackTool {
     static let name = "media_playback"
-    static let guidance = "用户想听歌、播客或看视频时，找到可播放来源后可直接调用 media_playback 播放、暂停、继续或停止。锁屏仅支持原生音频，网页视频需亮屏观看。以状态回执为准，加载中不等于已播放。"
+    static let guidance = "用户要听或重播刚发的语音条时，直接调用 media_playback(action=play, media_type=voice)，无需 URL，不要再发一条。用户想听歌、播客或看视频时，找到可播放来源后可直接调用 media_playback 播放、暂停、继续或停止。锁屏仅支持原生音频，网页视频需亮屏观看。以状态回执为准，加载中不等于已播放。"
     static var declaration: Tool {
         let tool = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(toolId: name, version: "1",
             description: guidance + " play 可用 http(s) 直链、YouTube 链接或沙盒音频文件，省略 url 时取最近的媒体卡片。",
-            inputsJson: #"{"type":"object","properties":{"action":{"type":"string","enum":["play","pause","resume","stop","status"]},"url":{"type":"string"},"title":{"type":"string"},"artist":{"type":"string"},"media_type":{"type":"string","enum":["audio","video","auto"]}},"required":["action"]}"#,
+            inputsJson: #"{"type":"object","properties":{"action":{"type":"string","enum":["play","pause","resume","stop","status"]},"url":{"type":"string"},"title":{"type":"string"},"artist":{"type":"string"},"media_type":{"type":"string","enum":["audio","video","voice","auto"]}},"required":["action"]}"#,
             effectClass: "sideEffect")
         return Tool(name: tool.name, description: tool.description_, parameters: tool.parameters,
                     systemPrompt: tool.systemPrompt, needsApproval: false, allowsAutoApproval: true,
@@ -151,6 +168,7 @@ enum MediaPlaybackTool {
         let id = UUID()
         let url: URL
         let video: Bool
+        let voiceReplay: Bool
         let youtube: ChatYouTubeVideo?
         let title: String
         let artist: String?
@@ -158,7 +176,7 @@ enum MediaPlaybackTool {
 
     static func source(_ raw: String, request: Request) -> Source? {
         let kind = request.media_type ?? "auto"
-        guard ["auto", "audio", "video"].contains(kind) else { return nil }
+        guard ["auto", "audio", "video", "voice"].contains(kind) else { return nil }
         let audio = ["mp3", "m4a", "aac", "flac", "wav", "aiff", "caf", "ogg", "opus"]
         let video = ["mp4", "mov", "m4v", "webm"]
         let raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -179,8 +197,8 @@ enum MediaPlaybackTool {
         }
         let youtube = ChatYouTubeVideo(raw)
         let isVideo = youtube != nil || video.contains(ext) || kind == "video"
-        return Source(url: resolved, video: isVideo, youtube: youtube,
-                      title: request.title ?? (isVideo ? "视频" : "音频"), artist: request.artist)
+        return Source(url: resolved, video: isVideo, voiceReplay: kind == "voice", youtube: youtube,
+                      title: request.title ?? (kind == "voice" ? "语音消息" : (isVideo ? "视频" : "音频")), artist: request.artist)
     }
 
     static func isUnsupportedPage(_ source: Source) -> Bool {
@@ -193,8 +211,16 @@ enum MediaPlaybackTool {
 
     static func recent(_ messages: [UIMessage], type: String?) -> String? {
         for message in messages.suffix(30).reversed() {
+            if type == "voice", message.role != .assistant { continue }
             for part in message.parts.reversed() {
                 for item in ((part as? UIMessagePart.Tool)?.output ?? [part]).reversed() {
+                    if let audio = item as? UIMessagePart.Audio, type != "video" {
+                        let voice = VoiceClip(audio) != nil
+                        if voice && message.role != .assistant { continue }
+                        if !voice && type == "voice" { continue }
+                        return IOSConversationBlobResolver.resolvedFileURL(from: audio.url)?.absoluteString ?? audio.url
+                    }
+                    if type == "voice" { continue }
                     if let video = item as? UIMessagePart.Video, type != "audio" { return video.url }
                     if let text = item as? UIMessagePart.Text, message.role == .assistant {
                         let plan = ChatMarkdownMediaParser.parse(text.text, completedUTF8Count: text.text.utf8.count)
@@ -205,9 +231,6 @@ enum MediaPlaybackTool {
                             default: continue
                             }
                         }
-                    }
-                    if let audio = item as? UIMessagePart.Audio, type != "video", VoiceClip(audio) == nil {
-                        return IOSConversationBlobResolver.resolvedFileURL(from: audio.url)?.absoluteString ?? audio.url
                     }
                 }
             }
@@ -254,6 +277,7 @@ final class AgentMediaPlayback {
             guard let source else { return result(error: "no_media") }
             if let issue = play(source) { return issue }
         case "play":
+            if request.media_type == "voice", request.url != nil { return result(error: "invalid_arguments") }
             guard let raw = request.url ?? MediaPlaybackTool.recent(messages, type: request.media_type) else {
                 return result(error: "missing_url")
             }
@@ -282,7 +306,7 @@ final class AgentMediaPlayback {
         if error == nil, let source {
             object["title"] = source.title
             object["artist"] = source.artist
-            object["media_type"] = source.video ? "video" : "audio"
+            object["media_type"] = source.voiceReplay ? "voice" : (source.video ? "video" : "audio")
             if let pos = player?.currentTime().seconds, pos.isFinite { object["position"] = pos }
             if let duration = player?.currentItem?.duration.seconds, duration.isFinite { object["duration"] = duration }
         }
@@ -321,18 +345,19 @@ final class AgentMediaPlayback {
         ended = false
         if !next.video { installControls(); updateNowPlaying() }
         AppAudioFocus.shared.started(self)
-        activate(native, video: next.video)
+        activate(native, source: next)
         return nil
     }
 
-    private func activate(_ native: AVPlayer, video: Bool) {
+    private func activate(_ native: AVPlayer, source: MediaPlaybackTool.Source) {
+        let video = source.video
         if audioOwner == nil {
             let owner = "media-" + UUID().uuidString
             audioOwner = owner
-            BackgroundAudioKeepAlive.shared.suspend(for: owner)
+            BackgroundAudioKeepAlive.shared.suspend(for: owner, keepingSession: source.voiceReplay && !foreground())
         }
         activation?.withLock { $0 = false }
-        activation = AppAudioFocus.shared.activate(video: video) { [weak self, weak native] activated in
+        activation = AppAudioFocus.shared.activate(video: video, voiceReplay: source.voiceReplay) { [weak self, weak native] activated in
             guard let self, let native, self.player === native else { return }
             self.activation = nil
             guard activated, !AppAudioFocus.shared.busy, !video || self.foreground() else {
@@ -348,10 +373,8 @@ final class AgentMediaPlayback {
     private func releaseSession() {
         activation?.withLock { $0 = false }
         activation = nil
-        if let audioOwner {
-            self.audioOwner = nil
-            BackgroundAudioKeepAlive.shared.resume(for: audioOwner)
-        }
+        if let player { AppAudioFocus.shared.deactivate(player, resuming: audioOwner) }
+        audioOwner = nil
     }
 
     private func observe(_ native: AVPlayer, source: MediaPlaybackTool.Source) {
@@ -406,10 +429,7 @@ final class AgentMediaPlayback {
     func pause() {
         guard source != nil else { return }
         paused = true
-        if let player {
-            player.pause()
-            AppAudioFocus.shared.deactivate(player)
-        }
+        player?.pause()
         releaseSession()
         web?.setAllMediaPlaybackSuspended(true)
         updateNowPlaying()
@@ -421,7 +441,6 @@ final class AgentMediaPlayback {
             player.pause()
             if let timeObserver { player.removeTimeObserver(timeObserver) }
             player.replaceCurrentItem(with: nil)
-            AppAudioFocus.shared.deactivate(player)
         }
         releaseSession()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }

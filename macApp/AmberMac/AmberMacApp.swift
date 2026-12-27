@@ -17,7 +17,10 @@ struct AmberMacApp: App {
     init() {
         let workspace: DesktopWorkspace
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("-amber-mac-ui-fixture") { workspace = DesktopWorkspace.uiFixture() }
+        if ProcessInfo.processInfo.arguments.contains("-amber-mac-ui-fixture") ||
+            ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            workspace = DesktopWorkspace.uiFixture()
+        }
         else { workspace = DesktopWorkspace() }
         #else
         workspace = DesktopWorkspace()
@@ -105,5 +108,7 @@ struct AmberMacApp: App {
                     DesktopStorageUsageView(sources: workspace.storageUsageSources, conversationCount: workspace.summaries.count)
                 }
         }
+        .defaultSize(width: 960, height: 720)
+        .windowResizability(.contentMinSize)
     }
 }

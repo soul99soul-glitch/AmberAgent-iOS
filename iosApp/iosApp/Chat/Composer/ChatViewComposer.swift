@@ -137,7 +137,7 @@ extension ChatView {
                             )
                         }
 
-                        if let preview = viewModel.pendingSelectedFilePreview {
+                        ForEach(Array((viewModel.pendingSelectedFilePreview?.composerFiles ?? []).enumerated()), id: \.offset) { index, preview in
                             ComposerPendingFileCard(
                                 fileName: preview.fileName,
                                 byteSummary: preview.byteSummary,
@@ -146,7 +146,7 @@ extension ChatView {
                                     "发送后，已解析文本会保存进此会话上下文。",
                                     defaultValue: "发送后，已解析文本会保存进此会话上下文。"
                                 ),
-                                onRemove: { viewModel.clearPendingSelectedFilePreview() }
+                                onRemove: { viewModel.removeComposerFile(at: index) }
                             )
                         }
 
@@ -973,7 +973,9 @@ extension ChatView {
 
     func sendComposerMessage() {
         IdeaRingSession.shared.dictation.cancelChat()
-        submitCommittedComposerMessage(composerInputController.committedText() ?? viewModel.inputText)
+        RingReadout.shared.withVoiceReply {
+            submitCommittedComposerMessage(composerInputController.committedText() ?? viewModel.inputText)
+        }
     }
 
     func submitCommittedComposerMessage(_ committedText: String, fromRing: Bool = false) {
@@ -1027,7 +1029,7 @@ extension ChatView {
             return
         }
         latestViewportState.value.followPaused = false
-        if viewModel.sendMessage(startsGenerationAfterInsertion: true) {
+        if viewModel.sendMessage(startsGenerationAfterInsertion: true, fromRing: fromRing) {
             if let pendingLocalReply,
                let convId = currentConversationIdString,
                let latestUser = viewModel.messages.last(where: { $0.role == MessageRole.user }) {
@@ -1075,6 +1077,10 @@ extension ChatView {
             return
         }
         let targetSlot = store.slot(for: targetRole)
+        if targetRole == .mac, targetSlot.client == nil, store.hasCloudConnection {
+            composerState.cloudDialogueErrorMessage = store.macTaskUnavailableReason + "，草稿已保留"
+            return
+        }
         guard let conversationId = currentConversationIdString, let targetClient = targetSlot.client else {
             if fromRing { IdeaRingDictation.trace("blocked: remote not connected") }
             composerState.cloudDialogueErrorMessage = macGatewayL("会话或 \(targetRole.displayName) 配对尚未就绪，草稿已保留")
@@ -1083,9 +1089,10 @@ extension ChatView {
         let pendingImages = viewModel.pendingImages
         let pendingMedia = viewModel.pendingMedia
         let pendingFile = viewModel.pendingSelectedFilePreview
-        let hasAttachments = !pendingImages.isEmpty || !pendingMedia.isEmpty || pendingFile != nil
+        let payload = viewModel.composerPayload(text)
+        let hasAttachments = !pendingImages.isEmpty || !pendingMedia.isEmpty || payload.file != nil
         let validationDraft = MacGatewayCloudDialogueInputRequest(
-            text: text,
+            text: payload.text,
             conversationId: conversationId,
             attachments: hasAttachments ? [MacGatewayDialogueAttachmentInput(mimeType: "application/octet-stream")] : nil
         )
@@ -1115,7 +1122,7 @@ extension ChatView {
             let preparedAttachments: [MacGatewayDialogueAttachmentInput]?
             do {
                 preparedAttachments = try await prepareRemoteDialogueAttachments(
-                    requestId: requestId, images: pendingImages, media: pendingMedia, file: pendingFile, slot: targetSlot, client: targetClient
+                    requestId: requestId, images: pendingImages, media: pendingMedia, file: payload.file, slot: targetSlot, client: targetClient
                 )
             } catch {
                 if currentConversationIdString == conversationId {
@@ -1127,13 +1134,13 @@ extension ChatView {
             guard targetSlot.client === targetClient, currentConversationIdString == conversationId,
                   activeUnifiedDelegationRole == targetRole else { return }
             let result = await targetSlot.delegateToMacInUnifiedTimeline(
-                text: text,
+                text: payload.text,
                 conversationId: conversationId,
                 requestId: requestId,
                 targetWorkItemId: workItemId,
                 attachments: preparedAttachments
             )
-            if fromRing { RingReadout.shared.track(result, on: targetSlot) }
+            RingReadout.shared.track(result, on: targetSlot)
             guard currentConversationIdString == conversationId,
                   composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
             var currentDraft = fromRing ? ringRemoteDraft(after: result) : (composerInputController.currentText() ?? viewModel.inputText)
@@ -1161,7 +1168,10 @@ extension ChatView {
         let imageIDs = viewModel.pendingImages.map { $0.id.uuidString }.joined(separator: ",")
         let mediaIDs = viewModel.pendingMedia.map { $0.id.uuidString }.joined(separator: ",")
         let file = viewModel.pendingSelectedFilePreview.map { String($0.hashValue) } ?? ""
-        return "\(ObjectIdentifier(client))|\(conversationId ?? "")|\(imageIDs)|\(mediaIDs)|\(file)"
+        let defaults = viewModel.sharedSettings.defaults
+        let threshold = defaults.bool(forKey: IOSDisplayPreferenceKeys.pasteLongTextAsFile)
+            ? IOSChatRenderPreferences.textThreshold(in: defaults) : 0
+        return "\(ObjectIdentifier(client))|\(conversationId ?? "")|\(imageIDs)|\(mediaIDs)|\(file)|\(threshold)"
     }
 
     private func prepareRemoteDialogueAttachments(
@@ -1207,6 +1217,7 @@ extension ChatView {
         let pendingImages = viewModel.pendingImages
         let pendingMedia = viewModel.pendingMedia
         let pendingFile = viewModel.pendingSelectedFilePreview
+        let payload = viewModel.composerPayload(text)
         composerState.isSubmittingCloudDialogue = true
         composerState.cloudDialogueErrorMessage = nil
         dismissKeyboard()
@@ -1222,7 +1233,7 @@ extension ChatView {
                 let prepared = try await IOSDialogueAttachmentUploader.prepareAttachments(
                     imageDataURLs: pendingImages.map(\.dataUrl),
                     mediaItems: pendingMedia,
-                    selectedFile: pendingFile,
+                    selectedFile: payload.file,
                     client: cloudClient,
                     targetDeviceId: macDevice.deviceId
                 )
@@ -1237,7 +1248,7 @@ extension ChatView {
             guard store.client === cloudClient, currentConversationIdString == conversationId else { return }
 
             var callArgs: [String: CrossDeviceJSONValue] = [
-                "task": .string(text),
+                "task": .string(payload.text.isEmpty && payload.file != nil ? "请处理随附的文件。" : payload.text),
                 "conversationId": .string(conversationId)
             ]
             if fromRing, let hint = RingReadout.submission?.hint { callArgs["turnContext"] = .string(hint) }
@@ -1248,7 +1259,7 @@ extension ChatView {
                 deviceId: macDevice.deviceId,
                 tool: "mac_run_task",
                 arguments: callArgs,
-                waitSeconds: 20,
+                waitSeconds: 0,
                 conversationId: conversationId
             )
             if fromRing { RingReadout.shared.trackRelay(result, on: store) }
@@ -1259,7 +1270,7 @@ extension ChatView {
                 guard response.status == "pending" || response.status == "completed" || response.status == "ok" else {
                     if isCurrent {
                         if fromRing { IdeaRingDictation.trace("blocked: Mac rejected request") }
-                        composerState.cloudDialogueErrorMessage = macGatewayL("Mac 暂时无法接手任务，草稿已保留")
+                        composerState.cloudDialogueErrorMessage = (response.error?.message ?? macGatewayL("Mac 暂时无法接手任务")) + "，草稿已保留"
                     }
                     return
                 }
@@ -1286,7 +1297,7 @@ extension ChatView {
                     cardId: "device-call:\(response.callId)",
                     sourceDeviceId: macDevice.deviceId,
                     sourceDeviceName: macDevice.deviceName,
-                    title: String(text.prefix(60)),
+                    title: String(payload.text.prefix(60)),
                     status: status,
                     createdAt: nowMs,
                     payload: CrossDeviceCardPayload(
@@ -1301,9 +1312,9 @@ extension ChatView {
                 if currentConversationIdString == conversationId {
                     composerState.cloudDialogueErrorMessage = macGatewayL("当前云端暂不支持交给 Mac，草稿已保留")
                 }
-            case .failure:
+            case .failure(let error):
                 if currentConversationIdString == conversationId {
-                    composerState.cloudDialogueErrorMessage = macGatewayL("暂时无法交给 Mac，草稿已保留，请重试")
+                    composerState.cloudDialogueErrorMessage = error.localizedDescription + "，草稿已保留"
                 }
             }
         }
@@ -1356,6 +1367,7 @@ extension ChatView {
         let pendingImages = viewModel.pendingImages
         let pendingMedia = viewModel.pendingMedia
         let pendingFile = viewModel.pendingSelectedFilePreview
+        let payload = viewModel.composerPayload(text)
         let resolvedTarget = scopedDraft == nil ? effectiveCloudDialogueTarget : nil
         let targetWorkItemId = resolvedTarget?.workItemId
         let wasAutoSelected = resolvedTarget?.isAutoSelected == true
@@ -1381,7 +1393,7 @@ extension ChatView {
             let preparedAttachments: [MacGatewayDialogueAttachmentInput]?
             do {
                 preparedAttachments = try await prepareRemoteDialogueAttachments(
-                    requestId: submission.requestId, images: pendingImages, media: pendingMedia, file: pendingFile, slot: store, client: submittedClient
+                    requestId: submission.requestId, images: pendingImages, media: pendingMedia, file: payload.file, slot: store, client: submittedClient
                 )
             } catch {
                 if currentConversationIdString == submittedConversationId {
@@ -1394,26 +1406,26 @@ extension ChatView {
             let result: Result<MacGatewayCloudDialogueReceipt, Error>
             if let scopedDraft {
                 guard composerState.scopedCloudReply == scopedDraft else { return }
-                result = await scopedDraft.send(text: text, requestId: submission.requestId, store: store,
+                result = await scopedDraft.send(text: payload.text, requestId: submission.requestId, store: store,
                     conversationId: submittedConversationId, target: activeUnifiedDelegationRole, attachments: preparedAttachments)
             } else if let targetWorkItemId {
                 result = await store.sendCloudWorkItemInput(
                     workItemId: targetWorkItemId,
-                    text: text,
+                    text: payload.text,
                     requestId: submission.requestId,
                     replyTo: pendingReply,
                     attachments: preparedAttachments
                 )
             } else {
                 result = await store.sendCloudDialogueMessage(
-                    text: text,
+                    text: payload.text,
                     requestId: submission.requestId,
                     conversationId: submittedCloudScope,
                     replyTo: pendingReply,
                     attachments: preparedAttachments
                 )
             }
-            if fromRing { RingReadout.shared.track(result, on: store) }
+            RingReadout.shared.track(result, on: store)
             guard currentConversationIdString == submittedConversationId,
                   composerState.cloudDialogueSubmitGeneration == submission.generation else { return }
             var currentDraft = fromRing ? ringRemoteDraft(after: result) : (composerInputController.currentText() ?? viewModel.inputText)
@@ -2171,6 +2183,11 @@ private struct ChatComposerInputDockRow: View {
                             && !collapsesComposerForDuetPanel,
                         sendOnEnter: sharedSettings.displaySetting.sendOnEnter,
                         controller: composerInputController,
+                        attachLongText: { text in
+                            guard viewModel.currentRun.state === runState,
+                                  runState.externalDraftRevision == externalDraftToken.revision else { return false }
+                            return viewModel.attachLongTextIfNeeded(text)
+                        },
                         onSubmit: onSendMessage
                     )
                     .frame(height: composerInputHeight)

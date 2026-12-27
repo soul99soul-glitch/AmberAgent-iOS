@@ -63,7 +63,9 @@ struct ChatTimelineActivityStructuralKey: Equatable, Hashable {
         if entry.hasSettledVoiceReply {
             return needsStatusAfterVoice || entry.assistantTurn?.progress?.hasPendingToolCall == true
         }
-        if !entry.hasVisibleBodyText || entry.isAwaitingSegmentedFirstBlock { return true }
+        // In segmented mode even a visible bubble has a hidden, unfinished tail.
+        // The activity owner removes this single slot when the turn settles.
+        if IOSChatRenderPreferences.shared.isSegmentedReplyDelivery || !entry.hasVisibleBodyText { return true }
         guard isGeneratingKind else { return true }
         return currentRoundAssistantMessageID.map { $0 != entry.messageId } ?? false
     }
@@ -186,6 +188,12 @@ struct ChatTimelineActivity: Equatable {
         }
         if let phrase = taskSlot?.personaStatus.phrase, showsThought || presentation.kind == .generating {
             return .activity(kind: .thinking, title: phrase, systemImage: presentation.systemImage, tint: presentation.tint)
+        }
+        if tracksTaskLiveness, hasAssistant, let taskSlot, IOSChatRenderPreferences.shared.isSegmentedReplyDelivery,
+           presentation.kind == .generating || (showsThought && plannedStages.isEmpty && taskSlot.emittedImmediateAckText != nil) {
+            let elapsed = uptime - taskSlot.lastUserVisibleProgressUptime
+            return .activity(kind: presentation.kind, title: InlineReplyStatus.writing(elapsed: elapsed, thinking: showsThought),
+                             systemImage: presentation.systemImage, tint: presentation.tint)
         }
         guard showsThought else { return presentation }
         return .activity(kind: presentation.kind,

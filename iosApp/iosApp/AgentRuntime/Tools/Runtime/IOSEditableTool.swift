@@ -8,7 +8,7 @@ enum IOSEditableTool {
         let errorDescription: String?
         init(_ message: String) { errorDescription = message }
     }
-    static let names: Set<String> = ["mcp_manage", "app_config", "composer_draft"]
+    static let names: Set<String> = ["mcp_manage", "app_config", "composer_draft", "data_manage"]
     static func capability(_ name: String) -> String {
         IOSCapabilityRegistry.capability(forToolName: name)?.id ?? name
     }
@@ -18,10 +18,25 @@ enum IOSEditableTool {
                 toolId: name, version: "1", description: description, inputsJson: schema, effectClass: "sideEffect")
         }
         return [
-            declaration("mcp_manage", "管理本机 MCP。按 name 局部修改 URL、认证头或启用状态，省略字段保留。自动重连并刷新工具。get 可用 include_secrets 读取指定服务认证。",
-                #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","add","update","delete","set_enabled","reconnect"]},"name":{"type":"string"},"url":{"type":"string"},"transport":{"type":"string","enum":["streamable_http","sse"]},"headers":{"type":"object","additionalProperties":{"type":"string"}},"enabled":{"type":"boolean"},"include_secrets":{"type":"boolean"}},"additionalProperties":false}"#),
-            declaration("app_config", "查看或修改 Amber 设置、权限、语音、SSH、云端、provider 和 API key。先 list_domains 或 get 查询字段，values 只填变更项。get 默认脱敏，include_secrets 读取指定项原值。",
-                #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"values":{"type":"object"},"include_secrets":{"type":"boolean"}},"additionalProperties":false}"#),
+            declaration("mcp_manage", "管理本机 MCP。按 name 局部修改 URL、认证头或启用状态，省略字段保留。自动重连并刷新工具。认证信息始终脱敏。",
+                #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","add","update","delete","set_enabled","reconnect"]},"name":{"type":"string"},"url":{"type":"string"},"transport":{"type":"string","enum":["streamable_http","sse"]},"headers":{"type":"object","additionalProperties":{"type":"string"}},"enabled":{"type":"boolean"}},"additionalProperties":false}"#),
+            declaration("app_config", "查看或修改 Amber 设置、权限、语音、SSH、云端、provider 和 API key。先 list_domains 或 get 查询字段，values 只填变更项。凭据只返回配置状态。",
+                #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"values":{"type":"object"}},"additionalProperties":false}"#),
+            declaration("data_manage", """
+                按 domain/action 管理个人数据。id 指定目标，values 只放变更项。list 可用 state=active/archived/all。
+                todo: list/update/reopen/pin/unpin/archive/unarchive/delete/clear_completed
+                note: list/read/update/mark_read/pin/unpin/archive/unarchive/clear，云端动态用 source=cloud
+                bot: list/update/rename/set_model/pin/unpin/archive/unarchive/delete，改名用 name，模型用 model_id
+                device: list/rename/sync_status/sync_now。unpair 用 sync_status 返回的本机设备 id 和 values.role=cloud/mac。
+                revoke 仅限 id=local，values.scope 取自 localConsent，撤销单项跨端授权。
+                conversation: rename(title)/pin/unpin/export(format=markdown|pdf)/delete
+                inbox: source=intent 当前会话意图候选 list/read/archive（忽略），不能批准或代发
+                storyline: update(known_fact/mode/next_milestone_ms)/unmute(topic_key 作 id)/resume
+                schedule: update(title/prompt/fire_at/interval_minutes/watch_condition/stop_when_triggered/requires_foreground)/enable/disable/run_now/delete
+                recipe: read/update/enable/disable/rollback，写入传 values.expected_hash，更新另传 workspace_path 和 candidate_hash，回滚另传 rollback_hash
+                artifact: list/read/rename(name)/export/delete。miniapp: list/read/rename(name)/export/delete/update/data_write/bind/rollback，原 appId 作 id，回滚传 version 和 expectedBaseVersion。
+                括号中的字段放在 values。unsupported 表示本机没有对应能力。
+                """, #"{"type":"object","required":["domain","action"],"properties":{"domain":{"type":"string","enum":["todo","note","bot","device","conversation","inbox","storyline","schedule","recipe","artifact","miniapp"]},"action":{"type":"string"},"id":{"type":"string"},"values":{"type":"object"},"source":{"type":"string","enum":["local","cloud","intent"]},"state":{"type":"string","enum":["active","archived","all"]}},"additionalProperties":false}"#),
             declaration("composer_draft", "读取、填写、追加或清空当前输入框草稿。focus 控制键盘，submit 默认 false，代发将在当前任务成功结束后提交。",
                 #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["get","set","append","clear"]},"text":{"type":"string"},"focus":{"type":"boolean"},"submit":{"type":"boolean","default":false}},"additionalProperties":false}"#)
         ]
@@ -29,12 +44,46 @@ enum IOSEditableTool {
 
     static func needsApproval(_ name: String, _ args: Object) -> Bool {
         if name == "composer_draft" { return args["submit"] as? Bool == true }
-        return args["include_secrets"] as? Bool == true ||
-            !["list_domains", "list", "get"].contains(args["action"] as? String ?? "")
+        if name == "data_manage", args["domain"] as? String == "artifact" { return true }
+        return !["list_domains", "list", "get", "read", "sync_status"].contains(args["action"] as? String ?? "")
     }
 
-    static func address(_ endpoint: String, raw: Bool = false) -> String {
-        if raw { return endpoint }
+    // These operations require a fresh human decision even in fully managed mode.
+    static func requiresConfirmation(_ name: String, _ args: Object) -> Bool {
+        guard needsApproval(name, args) else { return false }
+        let action = args["action"] as? String
+        let domain = args["domain"] as? String
+        if name == "data_manage" {
+            switch (domain, action) {
+            case ("note", "clear"), ("todo", "clear_completed"), ("device", "unpair"), ("device", "revoke"),
+                 ("bot", "delete"), ("conversation", "delete"), ("artifact", "delete"),
+                 ("schedule", "run_now"), ("schedule", "update"), ("schedule", "delete"), ("recipe", "update"), ("recipe", "rollback"),
+                 ("miniapp", "delete"), ("miniapp", "bind"), ("miniapp", "update"), ("miniapp", "rollback"):
+                return true
+            default: return false
+            }
+        }
+        if name == "mcp_manage" { return args["headers"] != nil || args["url"] != nil || action == "delete" }
+        guard name == "app_config" else { return false }
+        let values = args["values"] as? Object ?? [:]
+        if action == "delete" || domain == "permissions" || domain == "ssh_hosts" { return true }
+        if values["execJavaScriptEnabled"] as? Bool == true { return true }
+        if domain == "sync" { return values.values.contains { $0 as? Bool == true } }
+        if domain == "jev", values["modes"] != nil || values["apiStyle"] != nil { return true }
+        if domain == "extensions" {
+            return values["jev"] != nil || values["seatWebSearch"] as? Bool == true ||
+                values["pluginEnabled"] as? Bool == true || values["pluginEvent"] != nil
+        }
+        let sensitive = ["api_key","base_url","credentials","backgroundLookup","cloudAsrBaseUrl","cloudAsrApiKey",
+                         "cloudAsrLinkedProviderId","geminiLive","phoneApplications","miniAppHostWrite",
+                         "miniAppHostContext","miniAppSystemCapabilities","commitmentExtractionEnabled"]
+        if domain == "cloud", values["provider"] != nil { return true }
+        let profile = values["profile"] as? Object ?? [:]
+        return !Set(values.keys).isDisjoint(with: sensitive) ||
+            !Set(profile.keys).isDisjoint(with: ["baseUrl", "provider", "linkedChatProviderId"])
+    }
+
+    static func address(_ endpoint: String) -> String {
         var url = URLComponents(string: endpoint)
         url?.user = nil
         url?.password = nil
@@ -45,14 +94,36 @@ enum IOSEditableTool {
 
     static func preview(_ name: String, _ args: Object) -> String {
         if name == "composer_draft" { return args["text"] as? String ?? "当前输入框草稿" }
-        let keys = (args["values"] as? Object)?.keys.sorted() ?? args.keys.sorted()
+        let values = args["values"] as? Object
+        var keys = values?.keys.sorted() ?? args.keys.sorted()
+        if name == "data_manage", args["domain"] as? String == "device" {
+            keys = keys.map { key in
+                guard ["scope", "role"].contains(key), let value = values?[key] as? String else { return key }
+                return key + "=" + value
+            }
+        }
         return ["action", "name", "domain", "id", "url"].compactMap { key in (args[key] as? String).map { key == "url" ? address($0) : $0 } }
             .joined(separator: " · ") + "\n" + keys.joined(separator: "、")
     }
 
     static func reason(_ name: String, _ args: Object) -> String {
         if name == "composer_draft" { return "任务结束后会以你的身份发送草稿。" }
-        if args["include_secrets"] as? Bool == true { return "密钥原文会进入当前对话并发送给模型。" }
+        if name == "data_manage" {
+            switch args["action"] as? String {
+            case "clear": return "将清空本机全部便签，包括已归档的便签。此操作无法撤销。"
+            case "clear_completed": return "将删除未归档的已完成待办，并隐藏已完成的外部任务。删除会随待办同步。"
+            case "unpair": return "将断开这台 iPhone 的指定配对，移除本机保存的连接和对应缓存。"
+            case "revoke": return "将撤销这台 iPhone 的指定跨端工具授权。"
+            case "delete": return "将删除指定记录，请确认目标。"
+            case "run_now": return "将立即运行指定计划，可能触发通知或实际操作。"
+            case "rollback" where args["domain"] as? String == "recipe":
+                return (args["values"] as? Object)?["rollback_hash"] as? String == "remove"
+                    ? "将撤销首次安装并移除这份工作流。" : "将恢复该工作流的上一版本。"
+            default: return "将修改指定数据，请核对操作和范围。"
+            }
+        }
+        if args["domain"] as? String == "permissions" { return "将修改工具审批或风控策略，请核对变更。" }
+        if args["domain"] as? String == "sync" { return "将修改跨端同步范围，开启后会上传相应数据。" }
         return name == "mcp_manage" ? "将更新 MCP 连接。更换地址时，原认证头会随请求发往新地址。" : "将修改 Amber 设置。"
     }
 }
@@ -104,10 +175,14 @@ extension ChatToolRuntime {
     typealias Fields = IOSEditableTool.Object
     typealias InvalidEdit = IOSEditableTool.Invalid
 
-    func executeEditable(_ pending: ChatPendingToolApproval, input: String) async -> String {
+    func executeEditable(_ pending: ChatPendingToolApproval, input: String, confirmed: Bool = false,
+                         reviewedCloud: IOSCloudConfigSnapshot? = nil) async -> String {
         do {
             guard let args = ChatToolCallParsing.jsonObject(input), let action = args["action"] as? String else {
                 throw InvalidEdit("缺少 action")
+            }
+            if !confirmed && IOSEditableTool.requiresConfirmation(pending.toolCall.toolName, args) {
+                return IOSWorkspaceStore.json(["ok": false, "status": "requires_user_action", "error": "需要前台确认"])
             }
             let result: Fields
             switch pending.toolCall.toolName {
@@ -115,12 +190,17 @@ extension ChatToolRuntime {
                 guard let editComposer else { throw InvalidEdit("当前没有可编辑的输入框") }
                 result = try editComposer(args, pending.runId)
             case "mcp_manage": result = try await manageMcp(action, args)
-            case "app_config": result = try await appConfig(action, args, pending)
+            case "data_manage": result = try await manageData(action, args, pending)
+            case "app_config":
+                if confirmed, args["domain"] as? String == "cloud", reviewedCloud == nil {
+                    throw InvalidEdit("云端配置审批已过期，请重新确认")
+                }
+                result = try await appConfig(action, args, pending, reviewedCloud: reviewedCloud)
             default: throw InvalidEdit("未知操作")
             }
             return IOSWorkspaceStore.json(result)
         } catch {
-            return IOSWorkspaceStore.json(["ok": false, "error": error.localizedDescription])
+            return IOSWorkspaceStore.json(["ok": false, "error": IOSCredentialRedactor.redactCredentials(error.localizedDescription)])
         }
     }
 
@@ -136,10 +216,10 @@ extension ChatToolRuntime {
 
     private func manageMcp(_ action: String, _ args: Fields) async throws -> Fields {
         let name = (args["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        func summary(_ server: IOSMcpServerConfig, raw: Bool = false) -> Fields {
+        func summary(_ server: IOSMcpServerConfig) -> Fields {
             return ["name": server.name, "transport": server.transportKey, "enabled": server.enabled,
-                    "url": IOSEditableTool.address(server.url, raw: raw), "tools": server.tools.filter(\.enabled).map(\.name),
-                    "headers": raw ? server.headers : server.headers.mapValues { _ in "[redacted]" }]
+                    "url": IOSEditableTool.address(server.url), "tools": server.tools.filter(\.enabled).map(\.name),
+                    "headers": server.headers.mapValues { _ in "[redacted]" }]
         }
         if action == "list" { return ["ok": true, "servers": mcpConfigStore.servers.map { summary($0) }] }
         guard !name.isEmpty else { throw InvalidEdit("需要服务名称 name") }
@@ -148,7 +228,7 @@ extension ChatToolRuntime {
         switch action {
         case "get":
             guard let old else { throw InvalidEdit("服务不存在") }
-            return ["ok": true, "server": summary(old, raw: args["include_secrets"] as? Bool == true)]
+            return ["ok": true, "server": summary(old)]
         case "add", "update":
             guard let url = (args["url"] as? String) ?? old?.url, let endpoint = URL(string: url),
                   ["https", "http"].contains(endpoint.scheme?.lowercased()), endpoint.host != nil,
@@ -181,5 +261,144 @@ extension ChatToolRuntime {
                 "tools": mcpManager.tools.filter { $0.serverName == name && $0.tool.enabled }.map {
                     ToolKt.expandedMcpToolName(server: name, tool: $0.tool.name)
                 }]
+    }
+}
+
+extension IOSEditableTool {
+    static let extensionFields = ["dynamicSubAgents", "subAgentMaxConcurrentRuns", "subAgentTimeoutMinutes",
+                                  "subAgentModelPool", "dynamicSeatGeneration", "seatWebSearch", "councilLimits",
+                                  "councilSeats", "jev", "pluginEnabled", "pluginEvent"]
+}
+
+extension ChatToolRuntime {
+    func extensionConfig(_ action: String, _ args: Fields, _ pending: ChatPendingToolApproval,
+                         council: IOSCouncilRoomSettingsStore = .shared) async throws -> Fields {
+        let unsupported: Fields = ["ok": false, "status": "unsupported"]
+        let values = args["values"] as? Fields ?? [:]
+        let id = args["id"] as? String
+        let fields = IOSEditableTool.extensionFields
+        guard ["get", "set", "upsert"].contains(action), Set(values.keys).isSubset(of: fields) else { return unsupported }
+        let store = pluginToolService.pluginStore
+        @MainActor func pluginRows() throws -> [Fields] {
+            let events = try store.eventStates(includeDisabled: true)
+            let plugins = store.listInstalledPlugins().filter { id == nil || id == $0.package.manifest.id }
+            return try plugins.map { installed in
+                let manifest = installed.package.manifest
+                let schedule = try events.filter { $0.pluginId == manifest.id }.map { event in
+                    try event.statusJSON().filter {
+                        ["trigger_id","hook_id","enabled","intervalMinutes","cron","cooldownMinutes","quietHours","missedPolicy"].contains($0.key)
+                    }
+                }
+                // MCP-backed handlers refer to the configured server. Never read plugin KV or return headers.
+                let servers = Set(manifest.tools.compactMap { $0.remote?.server })
+                let refs: [Fields] = servers.sorted().map { name in
+                    let server = mcpConfigStore.servers.first { $0.name == name }
+                    return ["credentialRef": "mcp:" + name, "configured": server?.headers.isEmpty == false,
+                            "writable": false, "lastUpdatedAt": NSNull()]
+                }
+                return ["id": manifest.id, "version": manifest.version, "hash": installed.package.hash,
+                        "pluginEnabled": installed.isEnabled, "events": schedule, "credentials": refs]
+            }
+        }
+        @MainActor func snapshot() throws -> Fields {
+            let limits = council.settings.limits
+            let jev = sharedSettings.jevSettings
+            let quick: Fields = ["apiStyle": jev.apiStyle.rawValue, "providerModel": jev.providerModel,
+                                 "pinnedModelVersion": jev.pinnedModelVersion ?? "",
+                                 "credential": ["credentialRef": "jev", "configured": sharedSettings.hasJevApiKey(),
+                                                "writable": true, "lastUpdatedAt": NSNull()] as Fields]
+            var result: Fields = [
+                "dynamicSubAgents": sharedSettings.allowsDynamicSubAgents,
+                "subAgentMaxConcurrentRuns": sharedSettings.subAgentMaxConcurrentRuns,
+                "subAgentTimeoutMinutes": sharedSettings.subAgentTimeoutMinutes,
+                "subAgentModelPool": sharedSettings.subAgentModelPool.map { $0.modelId.toHexDashString() },
+                "dynamicSeatGeneration": council.dynamicSeatGeneration, "seatWebSearch": council.seatWebSearch,
+                "councilLimits": ["maxSeats": limits.maxSeats, "defaultRounds": limits.defaultRounds,
+                                  "seatTimeoutSeconds": limits.seatTimeoutSeconds, "outputBudgetCharacters": limits.outputBudgetCharacters],
+                "councilSeats": sharedSettings.savedCouncilSeats, "jev": quick
+            ]
+            if action == "get" || id != nil { result["plugins"] = try pluginRows() }
+            return action == "get" ? result : result.filter { values[$0.key] != nil || $0.key == "plugins" }
+        }
+        let before = try snapshot()
+        if action == "get" {
+            return ["ok": true, "fields": fields, "values": before,
+                    "hint": "用 id 指定插件，pluginEvent 传 trigger_id 或 hook_id 及 enabled 或调度参数。MCP 认证由 mcp_manage 维护。jev 可设置 apiStyle、providerModel 和 pinnedModelVersion。"]
+        }
+        guard !values.isEmpty else { throw InvalidEdit("请提供扩展设置") }
+        if let id {
+            guard values.count == 1, let installed = (before["plugins"] as? [Fields])?.first,
+                  let hash = installed["hash"] as? String else { return ["ok": false, "status": "not_found"] }
+            if let enabled = values["pluginEnabled"] as? Bool {
+                let output = await pluginToolService.execute(toolName: enabled ? "plugin_enable" : "plugin_disable",
+                    arguments: IOSWorkspaceStore.json(["id": id, "expected_hash": hash]))
+                guard ChatToolCallParsing.jsonObject(output)?["ok"] as? Bool == true else { throw InvalidEdit("插件状态保存失败") }
+            } else if let changes = values["pluginEvent"] as? Fields {
+                let allowed = ["trigger_id","hook_id","enabled","missed_policy","interval_minutes","cron","cooldown_minutes","quiet_hours"]
+                guard Set(changes.keys).isSubset(of: allowed),
+                      (changes["trigger_id"] == nil) != (changes["hook_id"] == nil) else { return unsupported }
+                var event = changes
+                event["plugin_id"] = id
+                if let enabled = changes["enabled"] as? Bool {
+                    guard changes.count == 2 else { return unsupported }
+                    event["action"] = enabled ? "enable" : "disable"
+                } else {
+                    guard changes["enabled"] == nil else { return unsupported }
+                    event["action"] = "update"
+                }
+                let output = try await pluginToolService.control(event)
+                guard ChatToolCallParsing.jsonObject(output)?["ok"] as? Bool == true else { throw InvalidEdit("触发器保存失败") }
+            } else { return unsupported }
+        } else if let jev = values["jev"] as? Fields {
+            guard values.count == 1, !jev.isEmpty, Set(jev.keys).isSubset(of: ["apiStyle","providerModel","pinnedModelVersion"]),
+                  jev.values.allSatisfy({ $0 is String }) else { return unsupported }
+            let result = try await appConfig("set", ["domain": "jev", "values": jev], pending)
+            guard result["ok"] as? Bool == true else { return result }
+        } else if let seats = values["councilSeats"] {
+            guard values.count == 1 else { return unsupported }
+            let result = try await appConfig("set", ["domain": "settings", "values": ["councilSeats": seats]], pending)
+            guard result["ok"] as? Bool == true else { return result }
+        } else {
+            guard Set(values.keys).isSubset(of: ["dynamicSubAgents","subAgentMaxConcurrentRuns","subAgentTimeoutMinutes",
+                                                 "subAgentModelPool","dynamicSeatGeneration","seatWebSearch","councilLimits"]) else { return unsupported }
+            for key in ["dynamicSubAgents", "dynamicSeatGeneration", "seatWebSearch"] where values[key] != nil {
+                guard let flag = values[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return unsupported }
+            }
+            func integer(_ key: String, _ old: Int, _ range: ClosedRange<Int>) throws -> Int {
+                guard let value = values[key] else { return old }
+                guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                      let number = Int(n.stringValue), range.contains(number) else { throw InvalidEdit("设置值无效 \(key)") }
+                return number
+            }
+            let count = try integer("subAgentMaxConcurrentRuns", sharedSettings.subAgentMaxConcurrentRuns, 1...10)
+            let minutes = try integer("subAgentTimeoutMinutes", sharedSettings.subAgentTimeoutMinutes, 1...60)
+            var limits = council.settings.limits
+            if let raw = values["councilLimits"] {
+                guard let patch = raw as? [String: Int], !patch.isEmpty,
+                      Set(patch.keys).isSubset(of: ["maxSeats","defaultRounds","seatTimeoutSeconds","outputBudgetCharacters"]) else { return unsupported }
+                limits.maxSeats = patch["maxSeats"] ?? limits.maxSeats
+                limits.defaultRounds = patch["defaultRounds"] ?? limits.defaultRounds
+                limits.seatTimeoutSeconds = patch["seatTimeoutSeconds"] ?? limits.seatTimeoutSeconds
+                limits.outputBudgetCharacters = patch["outputBudgetCharacters"] ?? limits.outputBudgetCharacters
+                guard limits == limits.normalized() else { throw InvalidEdit("议会限制超出可用范围") }
+            }
+            if let raw = values["subAgentModelPool"] {
+                guard let ids = raw as? [String], Set(ids).count == ids.count,
+                      ids.allSatisfy({ id in
+                          VoiceChatTarget.resolve(in: sharedSettings.snapshot, selectedID: id)?.model.id.toHexDashString() == id
+                      }) else { throw InvalidEdit("子代理模型不可用或重复") }
+                sharedSettings.setSubAgentModelPool(modelIds: ids)
+            }
+            if count != sharedSettings.subAgentMaxConcurrentRuns || minutes != sharedSettings.subAgentTimeoutMinutes {
+                sharedSettings.setSubAgentExecutionLimits(maxConcurrentRuns: count, timeoutMinutes: minutes)
+            }
+            if let enabled = values["dynamicSubAgents"] as? Bool { sharedSettings.setDynamicSubAgentsAllowed(enabled) }
+            if let dynamic = values["dynamicSeatGeneration"] as? Bool { council.dynamicSeatGeneration = dynamic }
+            if let search = values["seatWebSearch"] as? Bool { council.seatWebSearch = search }
+            if limits != council.settings.limits { council.settings.limits = limits }
+        }
+        let after = try snapshot()
+        return ["ok": true, "domain": "extensions", "before": before, "after": after,
+                "effective": id == nil ? "next_turn" : "immediate"]
     }
 }

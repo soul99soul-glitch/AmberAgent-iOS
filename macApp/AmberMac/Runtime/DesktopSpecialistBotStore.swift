@@ -1,6 +1,12 @@
 import Foundation
 import Observation
 
+enum DesktopBotAvatarChange: Sendable {
+    case unchanged
+    case clear
+    case replace(DesktopAvatarImport)
+}
+
 /// Persistent profile for an optional on-device Specialist Bot (专职小 Bot).
 ///
 /// The main persona is owned exclusively by `DesktopAgentSoulStore` and is never stored here.
@@ -8,8 +14,19 @@ struct DesktopSpecialistBot: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var name: String
     var avatarEmoji: String
+    fileprivate var avatarImageID: UUID?
+    fileprivate var avatarDirectory: URL?
+
+    var avatarAsset: DesktopAvatarAsset? {
+        guard let id = avatarImageID, let avatarDirectory else { return nil }
+        return DesktopAvatarAsset(url: avatarDirectory.appendingPathComponent(id.uuidString + ".image"), id: id)
+    }
+
     var tagline: String
     var rolePrompt: String
+    var modelID: UUID?
+    var pinned = false
+    var archived = false
     var conversationID: UUID
     var createdAtMs: Int64
     var updatedAtMs: Int64
@@ -50,8 +67,8 @@ struct DesktopSpecialistBot: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, avatarEmoji, tagline, rolePrompt, instructions
-        case conversationId, conversationID
+        case id, name, avatarEmoji, avatarImageID, tagline, rolePrompt, instructions
+        case conversationId, conversationID, modelID, pinned, archived
         case createdAtMs, updatedAtMs, unreadCount, lastMessagePreview, lastMessageAtMs
     }
 
@@ -60,10 +77,14 @@ struct DesktopSpecialistBot: Codable, Equatable, Identifiable, Sendable {
         id = try c.decode(String.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         avatarEmoji = try c.decodeIfPresent(String.self, forKey: .avatarEmoji) ?? DesktopSpecialistBotStore.defaultAvatarEmoji
+        avatarImageID = try? c.decode(UUID.self, forKey: .avatarImageID)
         tagline = try c.decodeIfPresent(String.self, forKey: .tagline) ?? ""
         rolePrompt = try c.decodeIfPresent(String.self, forKey: .rolePrompt)
             ?? c.decodeIfPresent(String.self, forKey: .instructions)
             ?? ""
+        modelID = try c.decodeIfPresent(UUID.self, forKey: .modelID)
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         if let rawConv = try c.decodeIfPresent(String.self, forKey: .conversationId)
             ?? c.decodeIfPresent(String.self, forKey: .conversationID),
            let parsed = UUID(uuidString: rawConv) {
@@ -83,8 +104,12 @@ struct DesktopSpecialistBot: Codable, Equatable, Identifiable, Sendable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encode(avatarEmoji, forKey: .avatarEmoji)
+        try c.encodeIfPresent(avatarImageID, forKey: .avatarImageID)
         try c.encode(tagline, forKey: .tagline)
         try c.encode(rolePrompt, forKey: .rolePrompt)
+        try c.encodeIfPresent(modelID, forKey: .modelID)
+        try c.encode(pinned, forKey: .pinned)
+        try c.encode(archived, forKey: .archived)
         try c.encode(conversationID.uuidString.lowercased(), forKey: .conversationId)
         try c.encode(createdAtMs, forKey: .createdAtMs)
         try c.encode(updatedAtMs, forKey: .updatedAtMs)
@@ -179,7 +204,10 @@ final class DesktopSpecialistBotStore {
         return bot
     }
 
-    func list() -> [DesktopSpecialistBot] { bots }
+    // Keep all conversation IDs registered for bot isolation, including archived profiles.
+    func list() -> [DesktopSpecialistBot] {
+        bots.filter { !$0.archived }.sorted { $0.pinned && !$1.pinned }
+    }
 
     func find(id: String?) -> DesktopSpecialistBot? {
         guard let clean = id?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return nil }
@@ -193,8 +221,8 @@ final class DesktopSpecialistBotStore {
 
     func find(idOrName query: String?) -> DesktopSpecialistBot? {
         guard let clean = query?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return nil }
-        if let exactID = bots.first(where: { $0.id == clean }) { return exactID }
-        return bots.first { $0.name.caseInsensitiveCompare(clean) == .orderedSame }
+        if let exactID = bots.first(where: { $0.id == clean }) { return exactID.archived ? nil : exactID }
+        return bots.first { !$0.archived && $0.name.caseInsensitiveCompare(clean) == .orderedSame }
     }
 
     @discardableResult
@@ -203,7 +231,8 @@ final class DesktopSpecialistBotStore {
         rolePrompt: String,
         avatarEmoji: String = DesktopSpecialistBotStore.defaultAvatarEmoji,
         tagline: String = "",
-        conversationID: UUID? = nil
+        conversationID: UUID? = nil,
+        avatar: DesktopBotAvatarChange = .unchanged
     ) throws -> DesktopSpecialistBot {
         let cleanName = Self.clamp(name.trimmingCharacters(in: .whitespacesAndNewlines), limit: Self.maxNameLength)
         guard !cleanName.isEmpty else { throw DesktopSpecialistBotError.emptyName }
@@ -229,8 +258,7 @@ final class DesktopSpecialistBotStore {
             lastMessagePreview: "",
             lastMessageAtMs: 0
         )
-        try commit(bots + [bot])
-        return bot
+        return try saveProfile(bot, replacing: nil, avatar: avatar)
     }
 
     @discardableResult
@@ -239,7 +267,12 @@ final class DesktopSpecialistBotStore {
         name: String? = nil,
         avatarEmoji: String? = nil,
         tagline: String? = nil,
-        rolePrompt: String? = nil
+        rolePrompt: String? = nil,
+        pinned: Bool? = nil,
+        archived: Bool? = nil,
+        modelID: UUID? = nil,
+        clearModel: Bool = false,
+        avatar: DesktopBotAvatarChange = .unchanged
     ) throws -> DesktopSpecialistBot? {
         guard let index = bots.firstIndex(where: { $0.id == id }) else { return nil }
         let existing = bots[index]
@@ -269,31 +302,70 @@ final class DesktopSpecialistBotStore {
             resolvedPrompt = existing.rolePrompt
         }
 
-        if resolvedName == existing.name &&
-            resolvedEmoji == existing.avatarEmoji &&
-            resolvedTagline == existing.tagline &&
-            resolvedPrompt == existing.rolePrompt {
-            return existing
-        }
-
         var updated = existing
         updated.name = resolvedName
         updated.avatarEmoji = resolvedEmoji
         updated.tagline = resolvedTagline
         updated.rolePrompt = resolvedPrompt
+        if let pinned { updated.pinned = pinned }
+        if let archived { updated.archived = archived }
+        if clearModel { updated.modelID = nil }
+        else if let modelID { updated.modelID = modelID }
+        if case .unchanged = avatar, updated == existing { return existing }
         updated.updatedAtMs = clockMs()
 
+        return try saveProfile(updated, replacing: index, avatar: avatar)
+    }
+
+    private func saveProfile(_ profile: DesktopSpecialistBot, replacing index: Int?,
+                             avatar: DesktopBotAvatarChange) throws -> DesktopSpecialistBot {
+        var bot = profile
+        let old = bot.avatarAsset
+        switch avatar {
+        case .unchanged: break
+        case .clear:
+            bot.avatarImageID = nil
+            bot.avatarDirectory = nil
+        case .replace(let image):
+            guard let storageFile else { throw DesktopSpecialistBotError.storageFailure("头像目录不可用") }
+            let directory = Self.avatarDirectory(for: storageFile)
+            bot.avatarImageID = UUID()
+            bot.avatarDirectory = directory
+            guard let new = bot.avatarAsset else { throw DesktopSpecialistBotError.storageFailure("无法保存头像") }
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try image.data.write(to: new.url, options: .atomic)
+            } catch {
+                throw DesktopSpecialistBotError.storageFailure(error.localizedDescription)
+            }
+        }
         var next = bots
-        next[index] = updated
-        try commit(next)
-        return updated
+        if let index { next[index] = bot } else { next.append(bot) }
+        do { try commit(next) }
+        catch {
+            if case .replace = avatar { removeUnusedAvatar(bot.avatarAsset) }
+            throw error
+        }
+        if old != bot.avatarAsset { removeUnusedAvatar(old) }
+        return bot
+    }
+
+    private static func avatarDirectory(for file: URL) -> URL {
+        file.deletingLastPathComponent().appendingPathComponent("avatars", isDirectory: true)
+    }
+
+    func removeUnusedAvatar(_ asset: DesktopAvatarAsset?) {
+        guard let asset, !bots.contains(where: { $0.avatarImageID == asset.id }) else { return }
+        try? FileManager.default.removeItem(at: asset.url)
+        Task { await DesktopAvatarDecoder.shared.evict(assetID: asset.id) }
     }
 
     @discardableResult
-    func delete(id: String) throws -> DesktopSpecialistBot? {
+    func delete(id: String, deferAvatarCleanup: Bool = false) throws -> DesktopSpecialistBot? {
         guard let existing = bots.first(where: { $0.id == id }) else { return nil }
         let next = bots.filter { $0.id != id }
         try commit(next)
+        if !deferAvatarCleanup { removeUnusedAvatar(existing.avatarAsset) }
         recordedReplyMessageIDs.removeValue(forKey: id)
         if activeViewedConversationID == existing.conversationID {
             activeViewedConversationID = nil
@@ -391,12 +463,12 @@ final class DesktopSpecialistBotStore {
     }
 
     func hasUnreadExcluding(_ conversationID: UUID?) -> Bool {
-        bots.contains { $0.conversationID != conversationID && $0.unreadCount > 0 }
+        bots.contains { !$0.archived && $0.conversationID != conversationID && $0.unreadCount > 0 }
     }
 
     func totalUnreadCount(excluding conversationID: UUID? = nil) -> Int {
         bots.reduce(0) { sum, bot in
-            bot.conversationID == conversationID ? sum : sum + bot.unreadCount
+            bot.archived || bot.conversationID == conversationID ? sum : sum + bot.unreadCount
         }
     }
 
@@ -463,6 +535,7 @@ final class DesktopSpecialistBotStore {
             guard !trimmedID.isEmpty, !trimmedName.isEmpty, seenIDs.insert(trimmedID).inserted else { return nil }
             var normalized = bot
             normalized.avatarEmoji = normalizeEmoji(bot.avatarEmoji)
+            if bot.avatarImageID != nil { normalized.avatarDirectory = avatarDirectory(for: file) }
             normalized.unreadCount = max(0, bot.unreadCount)
             return normalized
         }

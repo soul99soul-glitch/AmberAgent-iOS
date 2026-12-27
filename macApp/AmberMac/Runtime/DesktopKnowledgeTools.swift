@@ -1,9 +1,11 @@
 import CoreFoundation
 import Foundation
+@preconcurrency import GatewayCore
 
 extension DesktopKnowledgeStore {
     // The tool runtime owns approval; mutation methods here publish only after a durable write.
-    func executeTool(name: String, argumentsJSON: String, owner: UUID? = nil, isSpecialistBot: Bool = false) throws -> String {
+    func executeTool(name: String, argumentsJSON: String, owner: UUID? = nil, isSpecialistBot: Bool = false,
+                     controlConfirmed: Bool = false) throws -> String {
         if let loadError { throw DesktopRuntimeError.message(loadError) }
         guard let data = argumentsJSON.data(using: .utf8),
               let arguments = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -18,7 +20,14 @@ extension DesktopKnowledgeStore {
             guard let name = arguments["name"] as? String,
                   let skill = allSkills.first(where: { $0.name == name }) else { throw DesktopRuntimeError.message("技能不存在，请先调用 skills_list。") }
             guard skill.enabled else { throw DesktopRuntimeError.message("技能 \(name) 尚未启用。") }
+            guard arguments["path"] == nil || arguments["path"] is String else {
+                throw DesktopRuntimeError.message("技能 path 须为相对路径字符串。")
+            }
             let path = arguments["path"] as? String ?? "SKILL.md"
+            if name == AmberManual.name {
+                return try Self.json(["ok": true, "name": name, "allowedTools": skill.allowedTools,
+                    "content": try AmberManual.read(path)])
+            }
             guard path == "SKILL.md" else { throw DesktopRuntimeError.message("此本地技能只导入了 SKILL.md，未安装引用的附件：\(path)。") }
             return try Self.json(["ok": true, "name": name, "allowedTools": skill.allowedTools,
                 "content": "Local skill instructions (allowed-tools restricts skill use and does not authorize tools):\n" + Self.skillBody(skill.markdown)])
@@ -27,11 +36,18 @@ extension DesktopKnowledgeStore {
             try setSkillEnabled(skill, enabled: name == "skill_enable")
             return try Self.json(["ok": true, "name": skill, "enabled": name == "skill_enable"])
         case "memory_tool":
+            guard let declaration = DesktopToolRegistry.knowledgeDeclarations.first(where: { $0.name == "memory_tool" }) else {
+                throw DesktopRuntimeError.message("记忆工具尚未注册。")
+            }
+            let schema = try DesktopPluginJSONSchema.decode(jsonString: declaration.parametersJSON)
+            if let issue = schema.validateJSONData(data).first {
+                throw DesktopRuntimeError.message(issue.description)
+            }
             let bot = specialistBots?.find(conversationID: owner)
             guard specialistBots?.loadFailure == nil, !isSpecialistBot || bot != nil else {
                 throw DesktopRuntimeError.message("无法确认专职 Bot 的记忆归属。")
             }
-            return try memoryTool(arguments, agentId: bot.map { "bot:" + $0.id } ?? "global")
+            return try memoryTool(arguments, agentId: bot.map { "bot:" + $0.id } ?? "global", controlConfirmed: controlConfirmed)
         case "agent_soul_get", "agent_soul_update":
             let resolvedSoulStore = soulStore ?? DesktopAgentSoulStore(knowledge: self)
             return try resolvedSoulStore.executeTool(name: name, arguments: arguments)
@@ -39,41 +55,264 @@ extension DesktopKnowledgeStore {
         }
     }
 
-    private func memoryTool(_ arguments: [String: Any], agentId: String) throws -> String {
-        let action = arguments["action"] as? String ?? "list"
+    private func memoryTool(_ arguments: [String: Any], agentId: String, controlConfirmed: Bool) throws -> String {
+        guard let action = arguments["action"] as? String else { throw DesktopRuntimeError.message("缺少记忆操作。") }
+        let dryRun = arguments["dry_run"] as? Bool ?? false
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let owned = memories.filter { $0.agentId == agentId && !$0.deleted }
+        let query = ((arguments["query"] ?? arguments["q"] ?? arguments["text"]) as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = min(50, max(1, Self.integer(arguments["limit"]) ?? (action == "list" ? 24 : 10)))
+        let revision = Self.integer(arguments["revision"])
+        guard arguments["items"] == nil || ["archive", "unarchive", "pin", "unpin", "merge"].contains(action) else {
+            throw DesktopRuntimeError.message("该操作不接受批量编号。")
+        }
+        if arguments["tags"] != nil && !["create", "edit", "merge"].contains(action) {
+            throw DesktopRuntimeError.message("请在新增、编辑或合并时设置标签。")
+        }
+        if arguments["local_only"] != nil && !["create", "edit"].contains(action) {
+            throw DesktopRuntimeError.message("仅支持在单条新增或编辑时设置 local_only。")
+        }
         switch action {
-        case "list", "search", "query":
-            let limit = min(40, max(1, Self.integer(arguments["limit"]) ?? (action == "list" ? 24 : 10)))
-            let query = (arguments["query"] ?? arguments["q"] ?? arguments["text"]) as? String ?? ""
-            var results = recall(query: action == "list" ? "" : query, limit: memories.count, agentId: agentId)
-            if let scope = arguments["scope"] as? String, scope != "all" {
-                guard let scope = DesktopMemoryScope(rawValue: scope) else { throw DesktopRuntimeError.message("无效记忆 scope。") }
-                results = results.filter { $0.scope == scope }
-            }
-            let limited = Array(results.prefix(limit))
-            return try Self.json(["ok": true, "action": action, "memories": limited.map { try Self.object($0) },
+        case "list", "search", "query", "status":
+            let state = arguments["state"] as? String ?? "active"
+            let scope = arguments["scope"] as? String ?? "all"
+            let results = owned.filter { row in
+                guard scope == "all" || row.scope.rawValue == scope else { return false }
+                if state == "archived" && !row.archived { return false }
+                if state == "active" && (row.archived || (row.expiresAt ?? .max) <= now) { return false }
+                return action == "list" || query.isEmpty || Self.safeText(row.content).localizedCaseInsensitiveContains(query)
+                    || row.tags.contains { Self.safeText($0).localizedCaseInsensitiveContains(query) }
+                    || row.topicTitle.map { Self.safeText($0).localizedCaseInsensitiveContains(query) } == true
+            }.sorted { $0.pinned != $1.pinned ? $0.pinned : $0.updatedAt > $1.updatedAt }
+            let limited = results.prefix(action == "status" ? 0 : limit)
+            return try Self.json(["ok": true, "action": action, "state": state, "memories": try limited.map { try memoryOutput($0) },
                 "count": limited.count, "total": results.count, "truncated": results.count > limited.count])
         case "read":
             let record = try memory(arguments, agentId: agentId)
-            return try Self.json(["ok": true, "action": action, "memory": Self.object(record)])
+            return try Self.json(["ok": true, "action": action, "memory": try memoryOutput(record)])
         case "create", "edit":
+            guard action != "create" || (arguments["id"] == nil && revision == nil) else {
+                throw DesktopRuntimeError.message("新增记忆不能指定已有编号或版本。")
+            }
             let original = action == "edit" ? try memory(arguments, agentId: agentId) : DesktopMemoryRecord(content: "")
+            if let revision, revision != original.updatedAt {
+                return try Self.json(["ok": false, "action": action, "results": [receipt(original, "conflict")]])
+            }
             var fields = try Self.object(original)
-            let editable = ["content", "scope", "kind", "sourceConversationId", "sourceMessageIds", "supersedesIds", "expiresAt", "confidence", "pinned", "archived"]
-            for key in editable where arguments.keys.contains(key) { fields[key] = arguments[key] }
+            let editable = ["content", "scope", "kind", "sourceConversationId", "sourceMessageIds", "supersedesIds", "expiresAt", "confidence", "pinned", "archived", "tags", "local_only"]
+            guard editable.contains(where: { arguments[$0] != nil }) else { throw DesktopRuntimeError.message("缺少记忆修改内容。") }
+            for key in editable where arguments.keys.contains(key) {
+                fields[key == "local_only" ? "localOnly" : key] = arguments[key]
+            }
+            if let tags = arguments["tags"] { fields["tags"] = try Self.checkedTags(tags) }
             var record = try JSONDecoder().decode(DesktopMemoryRecord.self, from: JSONSerialization.data(withJSONObject: fields))
             if agentId != "global" { record.assistantId = agentId }
-            guard record.supersedesIds.allSatisfy({ id in memories.contains { $0.id == id && $0.agentId == agentId } }) else {
-                throw DesktopRuntimeError.message("无法引用其他化身的记忆。")
+            guard record.supersedesIds.allSatisfy({ id in id != record.id && owned.contains { $0.id == id } }) else {
+                throw DesktopRuntimeError.message("无法引用自身或其他化身的记忆。")
             }
-            guard record.kind != .topic else { throw DesktopRuntimeError.message("主题是聚合记录，不能通过 memory_tool 手动写入。") }
-            let saved = try saveMemory(record)
-            return try Self.json(["ok": true, "action": action, "memory": Self.object(saved)])
+            guard record.kind != .topic, original.kind != .topic else { throw DesktopRuntimeError.message("主题是聚合记录，不能手动编辑。") }
+            if record.expiresAt == 0 || (original.archived && !record.archived && (record.expiresAt ?? .max) <= now) {
+                record.expiresAt = nil
+            }
+            record.content = record.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !record.content.isEmpty, record.content.count <= 64_000 else { throw DesktopRuntimeError.message("记忆正文须为 1–64000 字符。") }
+            if action == "edit", !dryRun, !controlConfirmed, !Self.isSyncEligible(original),
+               record.scope != .shortTerm, !record.localOnly,
+               original.scope == .shortTerm || original.localOnly || arguments["scope"] != nil {
+                return try Self.json(["ok": false, "status": "approval_required"])
+            }
+            let changed = record != original
+            let saved = changed && !dryRun ? try saveMemory(record) : original
+            let status = !changed ? "unchanged" : dryRun ? "would_change" : action == "create" ? "created" : "updated"
+            if dryRun && action == "create" { return try Self.json(["ok": true, "action": action, "status": status]) }
+            return try Self.json(["ok": true, "action": action, "memory": try memoryOutput(saved), "results": [receipt(saved, status)]])
+        case "archive", "unarchive", "pin", "unpin", "merge":
+            return try mutateMemories(arguments, action: action, owned: owned, now: now, dryRun: dryRun)
         case "delete":
             let record = try memory(arguments, agentId: agentId)
-            try deleteMemory(id: record.id)
-            return try Self.json(["ok": true, "action": action, "id": record.id])
-        default: throw DesktopRuntimeError.message("memory_tool action 须为 list/read/search/query/create/edit/delete。")
+            if let revision, revision != record.updatedAt {
+                return try Self.json(["ok": false, "action": action, "results": [receipt(record, "conflict")]])
+            }
+            if !dryRun { try deleteMemory(id: record.id) }
+            return try Self.json(["ok": true, "action": action, "id": record.id, "status": dryRun ? "would_delete" : "deleted"])
+        case "wiki_read", "wiki_search", "wiki_edit", "wiki_history", "wiki_revert":
+            return try memoryWiki(arguments, action: action, agentId: agentId, query: query, limit: limit, dryRun: dryRun)
+        default: throw DesktopRuntimeError.message("不支持的记忆操作。")
+        }
+    }
+
+    private func mutateMemories(_ arguments: [String: Any], action: String, owned: [DesktopMemoryRecord],
+                                now: Int64, dryRun: Bool) throws -> String {
+        let batch = arguments["items"] as? [[String: Any]]
+        guard (batch == nil) != (arguments["id"] == nil), batch == nil || arguments["revision"] == nil else {
+            throw DesktopRuntimeError.message("请只提供 id 或 items，批量操作把 revision 写在每一项内。")
+        }
+        let items = batch ?? [arguments]
+        let ids = items.compactMap { Self.integer($0["id"]) }
+        guard (1...50).contains(items.count), ids.count == items.count, Set(ids).count == items.count else {
+            throw DesktopRuntimeError.message("请提供 1–50 个不重复的记忆编号。")
+        }
+        let records = Dictionary(uniqueKeysWithValues: owned.map { ($0.id, $0) })
+        var results: [Int: [String: Any]] = [:]
+        var changes: [DesktopMemoryRecord] = []
+        for (id, item) in zip(ids, items) {
+            guard var row = records[id] else {
+                results[id] = ["id": id, "status": "not_found", "archived": NSNull(), "revision": NSNull(), "sync": "failed"]
+                continue
+            }
+            if let revision = Self.integer(item["revision"]), revision != row.updatedAt {
+                results[id] = receipt(row, "conflict")
+                continue
+            }
+            if action == "merge" { changes.append(row); continue }
+            switch action {
+            case "archive": row.archived = true
+            case "unarchive":
+                if row.archived && (row.expiresAt ?? .max) <= now { row.expiresAt = nil }
+                row.archived = false
+            case "pin", "unpin": row.pinned = action == "pin"
+            default: throw DesktopRuntimeError.message("操作无效。")
+            }
+            if row == records[id] { results[id] = receipt(row, "unchanged") }
+            else { changes.append(row) }
+        }
+        let valid = results.values.allSatisfy { $0["status"] as? String == "unchanged" }
+        if action == "merge" {
+            guard ids.count >= 2 else { throw DesktopRuntimeError.message("合并需要至少两条记忆，首条为目标。") }
+            if valid {
+                guard changes.allSatisfy({ !$0.archived && $0.kind != .topic }) else { throw DesktopRuntimeError.message("仅能合并未归档的普通记忆。") }
+                let text = (arguments["content"] as? String ?? changes.map(\.content).joined(separator: "\n"))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty, text.count <= 64_000 else { throw DesktopRuntimeError.message("合并正文须为 1–64000 字符。") }
+                let privateInput = changes.contains { !Self.isSyncEligible($0) }
+                if let tags = arguments["tags"] { changes[0].tags = try Self.checkedTags(tags) }
+                if let raw = arguments["kind"] as? String {
+                    guard let kind = DesktopMemoryKind(rawValue: raw), kind != .topic else {
+                        throw DesktopRuntimeError.message("记忆类型无效。")
+                    }
+                    changes[0].kind = kind
+                }
+                if let confidence = arguments["confidence"] as? Double { changes[0].confidence = confidence }
+                if let raw = arguments["scope"] as? String {
+                    guard let scope = DesktopMemoryScope(rawValue: raw) else { throw DesktopRuntimeError.message("记忆层级无效。") }
+                    if changes[0].agentId == "global" { changes[0].assistantId = scope.assistantID }
+                    changes[0].scope = scope
+                }
+                if let pinned = arguments["pinned"] as? Bool { changes[0].pinned = pinned }
+                if let expiry = Self.integer(arguments["expiresAt"]) { changes[0].expiresAt = expiry == 0 ? nil : Int64(expiry) }
+                changes[0].content = text
+                if privateInput && Self.isSyncEligible(changes[0]) {
+                    throw DesktopRuntimeError.message("不能将仅本机的记忆并入可同步的目标。")
+                }
+                changes[0].supersedesIds = Array(Set(changes[0].supersedesIds + ids.dropFirst())).sorted()
+                for index in changes.indices.dropFirst() { changes[index].archived = true }
+            } else {
+                for row in changes { results[row.id] = receipt(row, "skipped") }
+                changes.removeAll()
+            }
+        }
+        if dryRun {
+            for row in changes {
+                if let previous = records[row.id] { results[row.id] = receipt(previous, "would_change") }
+            }
+        } else if !changes.isEmpty {
+            for saved in try saveMemoryChanges(changes) { results[saved.id] = receipt(saved, "updated") }
+        }
+        return try Self.json(["ok": valid, "action": action, "dry_run": dryRun, "results": ids.compactMap { results[$0] }])
+    }
+
+    private func receipt(_ row: DesktopMemoryRecord, _ status: String) -> [String: Any] {
+        ["id": row.id, "revision": row.updatedAt, "archived": row.archived, "status": status,
+         "sync": status == "conflict" ? "conflict" : syncState(row)]
+    }
+
+    private func syncState(_ row: DesktopMemoryRecord) -> String {
+        guard Self.isSyncEligible(row) else { return "local_only" }
+        guard let coordinator = memorySyncCoordinator, coordinator.canUpload(row) else { return "disabled" }
+        return row.dirty ? "pending" : row.syncedRev > 0 ? "synced" : "failed"
+    }
+
+    private func memoryOutput(_ row: DesktopMemoryRecord) throws -> [String: Any] {
+        var output = try Self.object(row)
+        output["revision"] = row.updatedAt
+        output["local_only"] = row.localOnly
+        output["sync"] = syncState(row)
+        for (key, value) in output {
+            if let text = value as? String { output[key] = Self.safeText(text) }
+            if let texts = value as? [String] { output[key] = texts.map { Self.safeText($0) } }
+        }
+        return output
+    }
+
+    private static func checkedTags(_ raw: Any) throws -> [String] {
+        guard let tags = raw as? [String], tags.count <= 20 else { throw DesktopRuntimeError.message("标签最多 20 个。") }
+        let trimmed = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard Set(trimmed).count == trimmed.count, trimmed.allSatisfy({
+            (1...40).contains($0.count) && safeText($0) == $0 && !$0.lowercased().hasPrefix("cloud:")
+        }) else { throw DesktopRuntimeError.message("标签须为 1–40 字的非敏感文本且不重复。") }
+        return trimmed
+    }
+
+    private static func safeText(_ text: String) -> String {
+        if text.contains("PRIVATE KEY-----") { return DesktopHistoryRedaction.mask }
+        return DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(text))
+    }
+
+    // Handwritten revisions are local to this persona. The generated index never persists memory text.
+    private func memoryWiki(_ args: [String: Any], action: String, agentId: String,
+                            query: String, limit: Int, dryRun: Bool) throws -> String {
+        struct Entry: Codable { let revision: Int; let content: String }
+        let folder = directory.appendingPathComponent("memory-wiki", isDirectory: true)
+        let url = folder.appendingPathComponent(Secrets.sha256(agentId) + ".json")
+        var history = FileManager.default.fileExists(atPath: url.path)
+            ? try JSONDecoder().decode([Entry].self, from: Data(contentsOf: url)) : []
+        let revision = history.last?.revision ?? 0
+        let text = history.last?.content ?? ""
+        switch action {
+        case "wiki_history":
+            let list: [[String: Any]] = history.reversed().prefix(limit).map {
+                ["revision": $0.revision, "content": Self.safeText($0.content)]
+            }
+            return try Self.json(["ok": true, "revision": revision, "history": list])
+        case "wiki_edit", "wiki_revert":
+            if let expected = Self.integer(args["revision"]), expected != revision {
+                return try Self.json(["ok": false, "status": "conflict", "revision": revision])
+            }
+            let replacement: String?
+            if action == "wiki_revert" {
+                guard let target = Self.integer(args["target_revision"]) else { throw DesktopRuntimeError.message("缺少 target_revision。") }
+                replacement = history.first { $0.revision == target }?.content
+            } else { replacement = args["content"] as? String }
+            guard let replacement, replacement.count <= 64_000 else { throw DesktopRuntimeError.message("版本不存在或内容无效。") }
+            if action == "wiki_edit", DesktopHistoryRedaction.isPlaceholderCredential(replacement)
+                || replacement.contains(IOSCredentialRedactor.mask) || replacement.contains(DesktopHistoryRedaction.mask)
+                || replacement.localizedCaseInsensitiveContains("[redacted]") || replacement.localizedCaseInsensitiveContains("<redacted>")
+                || replacement.contains("[已隐藏]") {
+                throw DesktopRuntimeError.message("不能把脱敏占位符写入 Wiki。")
+            }
+            if replacement == text || dryRun {
+                return try Self.json(["ok": true, "status": replacement == text ? "unchanged" : "would_change", "revision": revision])
+            }
+            history.append(.init(revision: revision + 1, content: replacement))
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let temporary = folder.appendingPathComponent(UUID().uuidString)
+            let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw DesktopRuntimeError.message("无法创建 Wiki 版本文件。") }
+            defer { unlink(temporary.path) }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try handle.write(contentsOf: JSONEncoder().encode(history))
+            try handle.close()
+            guard rename(temporary.path, url.path) == 0 else { throw DesktopRuntimeError.message("保存 Wiki 失败。") }
+            return try Self.json(["ok": true, "status": "updated", "revision": revision + 1, "sync": "local_only"])
+        default:
+            let matches: (String) -> Bool = { query.isEmpty || Self.safeText($0).localizedCaseInsensitiveContains(query) }
+            let index = recall(query: "", limit: memories.count, agentId: agentId).filter { matches($0.content) }
+            let rows: [[String: Any]] = index.prefix(limit).map {
+                ["id": $0.id, "revision": $0.updatedAt, "content": String(Self.safeText($0.content).prefix(240))]
+            }
+            return try Self.json(["ok": true, "revision": revision, "content": matches(text) ? Self.safeText(text) : "",
+                                  "index": rows, "total": index.count])
         }
     }
 
@@ -87,7 +326,7 @@ extension DesktopKnowledgeStore {
     private static func integer(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue.isFinite, number.doubleValue.rounded() == number.doubleValue else { return nil }
-        return Int(exactly: number.int64Value)
+        return Int(exactly: number)
     }
     private static func object(_ record: DesktopMemoryRecord) throws -> [String: Any] {
         guard let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as? [String: Any] else {

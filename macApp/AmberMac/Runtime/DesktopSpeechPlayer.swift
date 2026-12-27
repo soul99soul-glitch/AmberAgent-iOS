@@ -25,6 +25,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
 }
 
 @MainActor final class DesktopSystemSpeechBackend: NSObject, DesktopSpeechBackend, AVSpeechSynthesizerDelegate {
+    var onProgress: (() -> Void)?
     private let synthesizer = AVSpeechSynthesizer()
     private var active: (utterance: ObjectIdentifier, id: UUID,
         completion: @MainActor @Sendable (UUID, DesktopSpeechCompletion) -> Void)?
@@ -59,6 +60,15 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
     func stop() {
         active = nil
         synthesizer.stopSpeaking(at: .immediate)
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                                      willSpeakRangeOfSpeechString range: NSRange, utterance: AVSpeechUtterance) {
+        let identifier = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            guard let self, self.active?.utterance == identifier else { return }
+            self.onProgress?()
+        }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
@@ -120,7 +130,25 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         self.settings = settings
         self.backend = backend ?? DesktopSystemSpeechBackend()
         self.cloudPlayer = cloudPlayer ?? StreamingAudioPlayer()
+        (self.backend as? DesktopSystemSpeechBackend)?.onProgress = { [weak self] in
+            self?.voiceCall?.notePlaybackProgress()
+        }
         wireCloudPlayer()
+    }
+
+    /// Called only for a newly completed local turn, never from a transcript row.
+    func announce(_ replies: [DesktopMessage], route: VoiceAudioRoute) {
+        guard settings.automaticSpeech, !isSpeaking, !isReservedForCall,
+              !VoiceCallRuntimeRegistry.shared.hasActiveCall, !DesktopAudioPlayerController.busy else { return }
+        if let clip = replies.reversed().lazy.compactMap(\.replyVoice).first {
+            settings.playNewVoice(clip, route: route)
+            return
+        }
+        guard route.isHeadworn, let reply = replies.last(where: {
+            $0.role == .assistant && $0.state == .complete && !$0.isHiddenFromTimeline &&
+            !$0.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { return }
+        speak(text: String(reply.plainDisplayText.prefix(6_000)), messageID: reply.id)
     }
 
     func loadVoices() async {
@@ -271,6 +299,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
     // MARK: - Internal Helpers
 
     private func reportPlaybackStarted() {
+        voiceCall?.notePlaybackProgress(started: true)
         let callback = onPlaybackStarted
         onPlaybackStarted = nil
         callback?()
@@ -280,6 +309,7 @@ enum DesktopSpeechCompletion: Sendable { case finished, cancelled }
         cloudPlayer.onChunkStarted = { [weak self] in self?.reportPlaybackStarted() }
         cloudPlayer.onOutputLevelChanged = { [weak self] level in
             self?.levelMeter.outputLevel = level
+            if level > 0 { self?.voiceCall?.notePlaybackProgress() }
         }
         cloudPlayer.onFallbackToSystem = { [weak self] sentence, reason, done in
             guard let self else {

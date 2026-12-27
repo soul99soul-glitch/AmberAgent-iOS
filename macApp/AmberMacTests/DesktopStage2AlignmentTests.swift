@@ -202,6 +202,53 @@ final class DesktopStage2AlignmentTests: XCTestCase {
 
     // MARK: - 1. Track H-2: Cloud Health Read Tools
 
+    func testControlToolRiskAndCredentialBoundary() async throws {
+        for name in ["app_config", "data_manage"] {
+            XCTAssertEqual(DesktopToolRegistry.declarations.filter { $0.name == name }.count, 1)
+        }
+        for (name, input) in [
+            ("app_config", #"{"domain":"permissions","action":"set","values":{"trustProfile":"fullAutonomy"}}"#),
+            ("app_config", #"{"domain":"sync","action":"set","values":{"memorySyncEnabled":true}}"#),
+            ("data_manage", #"{"domain":"note","action":"clear","confirmed":true}"#),
+            ("app_config", #"{"domain":"settings","action":"set","values":{"launchAtLogin":false}}"#),
+            ("app_config", #"{"domain":"settings","action":"set","key":"launchAtLogin","value":true}"#),
+            ("data_manage", #"{"domain":"device","action":"revoke","source":"gateway"}"#),
+            ("data_manage", #"{"domain":"device","action":"unpair"}"#),
+            ("data_manage", #"{"domain":"todo","action":"clear_completed","ids":["a"]}"#),
+            ("data_manage", #"{"domain":"storyline","action":"resume"}"#),
+            ("memory_tool", #"{"action":"edit","id":1,"local_only":false}"#),
+            ("memory_tool", #"{"action":"delete","id":1}"#)
+        ] {
+            XCTAssertTrue(DesktopToolRegistry.requiresControlConfirmation(name, arguments: input))
+            XCTAssertTrue(DesktopToolRegistry.approvalMetadata(for: name, arguments: input).requiresLocalApproval)
+        }
+        XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "memory_tool", arguments: #"{"action":"archive","id":1}"#), .l2)
+        XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "data_manage", arguments: #"{"domain":"device","action":"list"}"#), .l1)
+        let safe = DesktopControlOutput.sanitize(#"{"rows":[{"apiKey":"fictional","access_token":"fictional","text":"-----BEGIN OPENSSH PRIVATE KEY-----fictional"}],"configured":true}"#)
+        XCTAssertFalse(safe.contains("fictional"))
+        XCTAssertTrue(safe.contains("configured"))
+        let secret = "https://name:hidden123@example.org/?token=hidden123"
+        XCTAssertFalse(DesktopControlOutput.sanitize(secret).contains("hidden123"))
+        XCTAssertFalse(DesktopMacDialogueCoordinator.redact(secret).contains("hidden123"))
+        for end in ["", "\n-----END OPENSSH PRIVATE KEY-----"] {
+            let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nhidden123" + end
+            XCTAssertFalse(DesktopHistoryRedaction.redact(pem).contains("hidden123"))
+        }
+        let todos = DesktopPersonalTodoStore()
+        _ = try todos.add(title: secret, note: secret, resultSummary: secret, sourceLabel: secret)
+        let listing = DesktopPersonalTodoTools.execute(name: "todo_list", arguments: ["include_completed": true], store: todos)
+        XCTAssertTrue(listing.contains("example.org"))
+        XCTAssertFalse(listing.contains("hidden123"))
+        let schema = try XCTUnwrap(DesktopToolRegistry.declarations.first { $0.name == "data_manage" })
+        XCTAssertFalse(schema.parametersJSON.contains("miniapp"))
+        let workspace = DesktopWorkspace.uiFixture()
+        let result = try await workspace.runControlTool("app_config", input: #"{"action":"list_domains"}"#, owner: UUID())
+        XCTAssertTrue(result.contains("voice_tts"))
+        let invalid = try await workspace.runControlTool("app_config",
+            input: #"{"action":"set","domain":"settings","values":{}}"#, owner: UUID())
+        XCTAssertTrue(invalid.contains("invalid_request"))
+    }
+
     func testHealthToolsAreReadOnlyApprovalFreeAndDeclared() {
         let names = Set(DesktopToolRegistry.declarations.map(\.name))
         XCTAssertTrue(names.contains("health_summary_read"))

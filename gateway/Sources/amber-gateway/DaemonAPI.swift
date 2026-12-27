@@ -348,7 +348,8 @@ extension Daemon {
                 auditFields["tool"] = tool
             }
             audit.record("amber-decision", auditFields)
-            forwardToAmber(.init(action: .decide, sessionKey: key, toolCallId: call, allow: allow, deviceName: device.name)) { [weak self] response in
+            forwardToAmber(.init(action: .decide, sessionKey: key, toolCallId: call, allow: allow, deviceName: device.name,
+                deviceId: device.id, approvalProof: .init(platform: device.platform, headers: request.headers))) { [weak self] response in
                 if (200..<300).contains(response.status) {
                     self?.deviceEventHub.publish(
                         type: DeviceEventType.approvalResolved,
@@ -382,7 +383,8 @@ extension Daemon {
             }
             audit.record("amber-approval-resolve", ["device": device.id, "approvalId": approvalId])
             forwardRawJSONToAmber(
-                .init(action: .resolveApproval, deviceName: device.name, deviceId: device.id, rawBody: rawText, approvalId: approvalId)
+                .init(action: .resolveApproval, deviceName: device.name, deviceId: device.id, rawBody: rawText, approvalId: approvalId,
+                      approvalProof: .init(platform: device.platform, headers: request.headers))
             ) { [weak self] response in
                 if (200..<300).contains(response.status) {
                     let resolvedStatus = ((try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any])?["status"] as? String ?? "resolved"
@@ -715,6 +717,7 @@ extension Daemon {
                 guard decoded.status < 300 else {
                     if decoded.requiresLocalApproval != nil || decoded.riskLevel != nil || decoded.targetDevice != nil || decoded.targetSummary != nil {
                         var payload: [String: Any] = ["error": decoded.error ?? "操作未完成"]
+                        if let code = decoded.code { payload["code"] = code }
                         if let requiresLocalApproval = decoded.requiresLocalApproval { payload["requiresLocalApproval"] = requiresLocalApproval }
                         if let riskLevel = decoded.riskLevel { payload["riskLevel"] = riskLevel }
                         if let targetDevice = decoded.targetDevice { payload["targetDevice"] = targetDevice }
@@ -763,6 +766,7 @@ extension Daemon {
                 guard decoded.status < 300 else {
                     if decoded.requiresLocalApproval != nil || decoded.riskLevel != nil || decoded.targetDevice != nil || decoded.targetSummary != nil {
                         var payload: [String: Any] = ["error": decoded.error ?? "操作未完成"]
+                        if let code = decoded.code { payload["code"] = code }
                         if let requiresLocalApproval = decoded.requiresLocalApproval { payload["requiresLocalApproval"] = requiresLocalApproval }
                         if let riskLevel = decoded.riskLevel { payload["riskLevel"] = riskLevel }
                         if let targetDevice = decoded.targetDevice { payload["targetDevice"] = targetDevice }
