@@ -497,7 +497,7 @@ final class CrossDevicePhase2Tests: XCTestCase {
                 causedByRequestId: "local-task-request"),
             MacGatewayCloudDialogueEvent(seq: 4, id: "local-result", kind: .taskResult, role: "assistant",
                 text: "Task delegated from this conversation", topicId: "local-task", workItemId: "work:local",
-                conversationId: localID, causedByRequestId: "local-task-request"),
+                conversationId: localID, causedByRequestId: "local-task-request", createdAtMs: 1_700_000_000_000),
         ]
         let page = try JSONEncoder().encode(MacGatewayCloudDialogueEventsPage(items: history, nextCursor: 4))
         let client = makeStubClient { request in
@@ -545,6 +545,8 @@ final class CrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(store.lastCrossDeviceEventSeq, 1)
         XCTAssertTrue(store.cloudDialogueEvents.contains { $0.id == liveEvent.id })
         XCTAssertEqual(inserted.map(\.payload.detailText), [history[2].text])
+        XCTAssertEqual(inserted.first?.sourceDeviceId, "cloud")
+        XCTAssertEqual(inserted.first?.createdAt, 1_700_000_000_000)
         XCTAssertEqual(targets, [localID])
         XCTAssertFalse(store.allUnifiedDelegatedRuns(for: localID).contains { $0.workItemId == "work:other" })
     }

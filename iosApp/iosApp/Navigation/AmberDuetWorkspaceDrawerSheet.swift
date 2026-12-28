@@ -28,6 +28,7 @@ struct AmberDuetWorkspaceDrawerSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @State private var collabAttention = false
     @State private var showingPersonaStudio = false
     @State private var showingMoreSpacesAndThemes = false
 
@@ -360,9 +361,15 @@ struct AmberDuetWorkspaceDrawerSheet: View {
             VStack(spacing: 0) {
                 spaceListRow(title: "手机自动化", subtitle: "连续任务与运行记录", icon: "iphone.gen3", destination: .phoneAutomations)
                 Divider().padding(.leading, 48)
-                spaceListRow(title: "任务看板", subtitle: "后台与云端任务", icon: "checklist", destination: .macTasks)
-                Divider().padding(.leading, 48)
-                spaceListRow(title: "协作中心", subtitle: "跨端收件与交付", icon: "tray.2", destination: .collabCenter)
+                spaceListRow(title: "任务看板", subtitle: "跨端动态与后台任务", icon: "checklist", destination: .macTasks,
+                             attention: collabAttention || !gateway.activeBoardSlots.isEmpty)
+                    .task(id: "\(gateway.connection?.deviceId ?? ""):\(gateway.collabBoardRevision)") {
+                        collabAttention = false
+                        guard let actor = gateway.connection?.deviceId,
+                              let items = try? await conversationStore.localCollabItems(actor: actor),
+                              !Task.isCancelled, actor == gateway.connection?.deviceId else { return }
+                        collabAttention = items.contains { $0.needsAttention || $0.showsUnread(actor: actor) }
+                    }
                 Divider().padding(.leading, 48)
                 spaceListRow(title: "主动任务", subtitle: "云端提醒与监控", icon: "bell.badge", destination: .cloudProactiveCenter)
                 Divider().padding(.leading, 48)
@@ -458,7 +465,8 @@ struct AmberDuetWorkspaceDrawerSheet: View {
         title: String,
         subtitle: String,
         icon: String,
-        destination: Route
+        destination: Route,
+        attention: Bool = false
     ) -> some View {
         Button {
             dismiss()
@@ -475,6 +483,11 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                 Text(IOSAppLocalization.string(title, defaultValue: title))
                     .font(.body)
                     .foregroundStyle(AmberTheme.foreground)
+
+                if attention {
+                    Circle().fill(AmberTheme.accent).frame(width: 6, height: 6)
+                        .accessibilityLabel("有待查看的任务")
+                }
 
                 Spacer()
 

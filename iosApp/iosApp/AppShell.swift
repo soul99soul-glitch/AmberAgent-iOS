@@ -377,7 +377,7 @@ struct AppShell: View {
         }
         for slot in [store, store.mac] {
             for event in slot.cloudDialogueEvents {
-                slot.writeBackUnifiedDelegatedResultIfNeeded(for: event)
+                slot.writeBackUnifiedDelegatedResultIfNeeded(for: event, replayingHistory: true)
             }
         }
         store.activeCrossDeviceCardStatusUpdater = { [chatViewModel] cardId, status, targetId in
@@ -508,6 +508,9 @@ struct AppShell: View {
         }
 
         let router = IOSCrossDeviceCardActionRouter.shared
+        router.onOpenCollaboration = { [rootRouter] task in
+            rootRouter.navigate(to: .collabTask(task))
+        }
         router.onRefreshScreen = { [chatViewModel] card in
             guard card.canRefreshScreen(activeCardID: MacGatewayStore.shared.activeRemoteScreenCardID) else { return }
             let owner = chatViewModel.currentConversationId?.toHexDashString()
@@ -2128,7 +2131,9 @@ private extension View {
             case .macTasks:
                 MacTasksBoardView()
             case .collabCenter:
-                IOSCollabCenterView(gateway: .shared)
+                MacTasksBoardView(initialFacet: .history)
+            case .collabTask(let task):
+                MacTasksBoardView(initialFacet: .history, task: task)
             case .gatewayTasks(let role):
                 MacTasksBoardView(initialRole: role)
             case .phoneControl:

@@ -94,6 +94,8 @@ class CollabCenterTest {
             assertEquals(centerBuckets.toSet(), buckets.keys)
             assertEquals(listOf(JsonPrimitive("a")), buckets.getValue("sent").jsonArray.toList())
             assertEquals(buckets["sent"], buckets["running"])
+            assertEquals("false", request("$prefix/center").rows().single().jsonObject.str("unread"))
+            assertEquals("true", request("$prefix/center", mac.token).rows().single().jsonObject.str("unread"))
             assertEquals(1, request("$prefix/center", mac.token).getValue("buckets").jsonObject.getValue("inbox").jsonArray.size)
             val detail = "$prefix/tasks/detail?taskId=a"
             request(detail, other.token, code = 404)
@@ -128,6 +130,9 @@ class CollabCenterTest {
             assertEquals("true", request("$prefix/sync").rows().single().jsonObject.str("unread"))
             state.macMergeStore.pruneTasks(System.currentTimeMillis() + TASK_RETENTION_MS + 1)
             val entry = request(detail)
+            val listed = request("$prefix/center").rows().single().jsonObject
+            assertEquals("request", listed.str("requestPreview"))
+            assertEquals("private result", listed.str("resultPreview"))
             assertEquals("ledger", entry.getValue("origin").jsonObject.str("originLedgerId"))
             val branch = entry.branch()
             assertEquals("request", branch.getValue("request").jsonObject.str("summary"))
@@ -185,6 +190,21 @@ class CollabCenterTest {
         transition("phone", "ack", cmd) { 4 }
     }
 
+    @Test fun silentCompletionDefaultsToUnreadOnlyForTheOwner() {
+        val dir = Files.createTempDirectory("center-silent").toFile()
+        try {
+            MacGatewayMergeStore(dir).use { db ->
+                val store = db.reports
+                store.sealed("quiet", "silent")
+                fun unread(actor: String) = store.page(actor, null, 0, 10).rows().single().jsonObject.str("unread")
+                assertEquals("true", unread("phone"))
+                assertEquals("false", unread("mac"))
+                store.updateView("mac", "quiet", true, null, 3)
+                assertEquals("true", unread("mac"))
+            }
+        } finally { dir.deleteRecursively() }
+    }
+
     @Test fun onlyExpiredAckedBodiesAreRemovedAndTombstonesCannotExecuteAgain() {
         val dir = Files.createTempDirectory("center-retention").toFile()
         try {
@@ -192,12 +212,19 @@ class CollabCenterTest {
                 val store = db.reports
                 val raw = store.sealed("a")
                 store.ack(raw)
+                val listed = store.page("phone", null, 0, 10).rows().single().jsonObject
+                assertEquals("false", listed.str("unread"))
+                assertEquals("prompt", listed.str("requestPreview"))
+                assertEquals("result", listed.str("resultPreview"))
+                assertEquals("true", store.updateView("phone", "a", true, null, 5)!!.str("unread"))
                 store.sealed("unacked")
                 store.ack(store.sealed("pending", phase = "failed"))
                 assertEquals(0, store.pruneCenter(104, 100))
                 assertEquals(1, store.pruneCenter(105, 100))
                 val tombstone = store.read("a")!!
                 assertNull(store.result(tombstone))
+                assertEquals(JsonNull, store.detail("phone","a")!!["requestPreview"])
+                assertEquals(JsonNull, store.detail("phone","a")!!["resultPreview"])
                 assertEquals(JsonNull, store.detail("phone","a")!!.branch()["request"])
                 for (id in listOf("pending", "unacked")) {
                     assertNotNull(store.result(store.read(id)!!))

@@ -36,12 +36,42 @@ private const val latest = """NOT EXISTS(SELECT 1 FROM collab_delivery_projectio
 private const val result = """(p.state IN ('ready','claimed','prepared','committed','projected','acked')
     OR EXISTS(SELECT 1 FROM collab_event_receipt r WHERE r.delivery_id=p.delivery_id
         AND r.message_kind IN ('raw_result','final','receipt')))"""
+// Only display known text fields. Never serialize an attachment, recovery ref or arbitrary JSON.
+private fun JsonElement.preview(depth: Int = 0): String? {
+    if (depth > 6) return null
+    return when (this) {
+        is JsonArray -> firstNotNullOfOrNull { it.preview(depth + 1) }
+        is JsonObject -> listOf("task", "text", "detailText", "result", "answer", "output", "summary",
+            "message", "messages", "arguments", "args", "prompt", "content").firstNotNullOfOrNull { get(it)?.preview(depth + 1) }
+        is JsonPrimitive -> {
+            if (!isString) return null
+            val line = buildString {
+                for (ch in content) {
+                    if (length == 160) break
+                    if (ch.isWhitespace()) {
+                        if (isNotEmpty() && last() != ' ') append(' ')
+                    } else if (ch.isISOControl()) return null else append(ch)
+                }
+                if (lastOrNull()?.isHighSurrogate() == true) deleteAt(lastIndex)
+            }.trimEnd()
+            line.takeUnless { it.isEmpty() || it.startsWith("data:", ignoreCase = true) ||
+                (it.length >= 128 && it.all { c -> c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "+/=_-" }) }
+        }
+    }
+}
+
 private const val entries = """SELECT p.realm,p.task_id,p.delivery_id,p.result_version,p.delivery_mode,
     p.owner_device_id,p.origin_device_id,p.origin_ledger_id,p.target_conversation_id,p.anchor_message_id,
     p.state,p.phase,p.created_at_ms,p.updated_at_ms,p.approval_status,p.summary_failed,p.missing_attachment,
     p.pruned_at_ms,v.unread,v.archived_at_ms,v.last_viewed_at_ms,v.updated_at_ms,$conflict,$pending,$result,
     (SELECT r.source_device_id FROM collab_event_receipt r WHERE r.delivery_id=p.delivery_id ORDER BY r.rowid LIMIT 1),
-    p.claim_epoch,p.lease_until_ms,p.visible_message_id,p.card_message_id,p.history_only
+    p.claim_epoch,p.lease_until_ms,p.visible_message_id,p.card_message_id,
+    (p.history_only=1 OR EXISTS(SELECT 1 FROM collab_event_receipt r WHERE r.delivery_id=p.delivery_id
+        AND r.event_id='history:' || p.visible_message_id)),
+    CASE WHEN p.pruned_at_ms IS NULL THEN (SELECT r.detail_json -> '$.request' FROM collab_event_receipt r
+        WHERE r.delivery_id=p.delivery_id AND json_type(r.detail_json,'$.request') <> 'null' ORDER BY r.rowid LIMIT 1) END,
+    CASE WHEN p.pruned_at_ms IS NULL THEN (SELECT r.detail_json -> '$.result' FROM collab_event_receipt r
+        WHERE r.delivery_id=p.delivery_id AND json_type(r.detail_json,'$.result') <> 'null' ORDER BY r.rowid DESC LIMIT 1) END
     FROM collab_delivery_projection p LEFT JOIN collab_participant_view_state v
     ON v.realm=p.realm AND v.task_id=p.task_id AND v.participant_id=?
     WHERE p.realm=? AND (p.owner_device_id=? OR EXISTS(SELECT 1 FROM collab_event_receipt r
@@ -62,8 +92,12 @@ private fun SQLiteStatement.item(actor: String): JsonObject {
             if (!historyOnly && state in listOf("waiting","ready","claimed","prepared") && !failed && phase != "failed" && phase != "cancelled") add("running")
         }
     }
+    val defaultUnread = !historyOnly && (getLong(23) == 1L || (owner && hasResult && getText(4) == "silent") ||
+        (!owner && JsonPrimitive("running") in buckets))
     return buildJsonObject {
         put("realm", getText(0))
+        put("requestPreview", optional(31)?.let { collabJson.parseToJsonElement(it).preview() })
+        put("resultPreview", optional(32)?.let { collabJson.parseToJsonElement(it).preview() })
         put("participantId", actor)
         put("taskId", getText(1))
         put("deliveryId", getText(2))
@@ -85,7 +119,7 @@ private fun SQLiteStatement.item(actor: String): JsonObject {
         put("summaryFailed", failed)
         put("missingAttachment", state != "acked" && getLong(16) == 1L)
         put("prunedAtMs", time(17))
-        put("unread", if (isNull(18)) !owner || hasResult else getLong(18) == 1L)
+        put("unread", if (isNull(18)) defaultUnread else getLong(18) == 1L)
         put("archivedAtMs", time(19))
         put("lastViewedAtMs", time(20))
         put("aliasConflict", getLong(22) == 1L)

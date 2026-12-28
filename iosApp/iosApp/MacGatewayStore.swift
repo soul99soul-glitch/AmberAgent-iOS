@@ -508,6 +508,7 @@ final class MacGatewayStore {
     @ObservationIgnored var resumingCollab = false
     @ObservationIgnored var centerDeliveries = Set<String>()
     @ObservationIgnored var collabSummaryGenerator: ((String) async -> String?)?
+    var collabBoardRevision = 0
     @ObservationIgnored var syncingCollab = false
     @ObservationIgnored var collabWatch: Task<Void, Never>?
     @ObservationIgnored var reconciledCollabScope: String?

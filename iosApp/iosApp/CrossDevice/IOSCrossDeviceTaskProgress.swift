@@ -227,8 +227,9 @@ extension MacGatewayStore {
                                 "revision": .int(snapshot.revision),
                                 "statusLine": .string(snapshot.statusLine ?? "")])
         guard let result = try? await store.receiveDelivery(row, realm: collabRealm, device: device,
-            source: source, conversation: target), result.status == "progress" || result.status == "waiting",
-              connection?.deviceId == device else { return }
+            source: source, conversation: target), connection?.deviceId == device else { return }
+        if result.status == "progress" || result.status == "orphaned" { collabBoardRevision &+= 1 }
+        guard result.status == "progress" || result.status == "waiting" else { return }
         applyTaskProgress(snapshot, now: now)
         if snapshot.phase.isTerminal && mode != "raw" {
             Task { await resumeCollabDeliveries() }

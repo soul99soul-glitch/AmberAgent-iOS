@@ -1027,6 +1027,7 @@ extension MacGatewayStore {
                     guard let state = try? await collabModel?.conversationStore?.receiveDelivery(
                         ledger, realm: collabRealm, device: connection.deviceId, source: item.sourceDeviceId,
                         conversation: targetConvId), state.status == "orphaned" else { return false }
+                    collabBoardRevision &+= 1
                 }
                 settleExpectation()
                 finishOutgoingTask(id: id, status: "cancelled", at: item.createdAtMs)
@@ -1046,6 +1047,7 @@ extension MacGatewayStore {
             guard let state = try? await store.receiveDelivery(row, realm: collabRealm, device: connection.deviceId,
                 source: item.sourceDeviceId, conversation: targetConvId), state.status == "received",
                 client === targetClient else { return }
+            collabBoardRevision &+= 1
             removePendingReturnResultHandoff(roundtripKey: id,
                 conversationKey: Self.normalizedReturnResultConversationKey(targetConvId))
         }

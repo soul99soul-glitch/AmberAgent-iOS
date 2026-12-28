@@ -2157,6 +2157,8 @@ final class IOSConversationStore {
             executionLineIDs.remove(key)
         }
 
+        // The storage transaction also orphans any unconfirmed deliveries for these conversations.
+        chatSyncGateway?.collabBoardRevision &+= 1
         onDeletionCommitted(allDeletedIDs)
         let deletedConversationKeys = allDeletedIDs.map { $0.toHexDashString() }
         recapGenerator.invalidate(conversationIDs: deletedConversationKeys)

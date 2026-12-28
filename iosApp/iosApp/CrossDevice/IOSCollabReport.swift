@@ -66,6 +66,9 @@ extension MacGatewayStore {
                 let state = try await store.receiveDelivery(row, realm: row.realm, device: device,
                     source: source, conversation: conversation)
                 guard self.client === client else { throw CancellationError() }
+                if state.status == "orphaned" || (local == nil && state.status == "ready") {
+                    collabBoardRevision &+= 1
+                }
                 if state.status == "orphaned" {
                     clearCenterExpectation(row)
                     finishOutgoingTask(id: task, status: "cancelled", at: detail.updatedAtMs)
@@ -161,10 +164,11 @@ extension MacGatewayStore {
                         throw CancellationError()
                     }
                     _ = try await advanceReport(.fail, row: claim, requestID: request)
-                    _ = try await store.storage.failCollabSummary(realm: row.realm, taskId: row.taskId,
+                    let changed = try await store.storage.failCollabSummary(realm: row.realm, taskId: row.taskId,
                         resultVersion: row.resultVersion, deliveryId: delivery, owner: row.owner, claimEpoch: epoch,
-                        claimRequestId: request)
+                        claimRequestId: request).boolValue
                     if self.client === client {
+                        if changed { collabBoardRevision &+= 1 }
                         // The durable failed row, not foreground polling, owns explicit retries.
                         clearCenterExpectation(row)
                     }

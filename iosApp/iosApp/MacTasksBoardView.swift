@@ -6,6 +6,8 @@ struct MacTasksBoardView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(RouterPath.self) private var router
+    @State private var facet: CollabFacet
+    @State private var pendingTask: String?
     @State private var creatingSchedule = false
     @State private var showsDone = false
     @State private var deepLinkedCloudTask: DeepLinkedCloudTask?
@@ -18,7 +20,10 @@ struct MacTasksBoardView: View {
     let store: MacGatewayStore
     private static let refreshInterval: Duration = .seconds(10)
 
-    init(store: MacGatewayStore = .shared, initialRole: MacGatewayEndpointRole? = nil) {
+    init(store: MacGatewayStore = .shared, initialRole: MacGatewayEndpointRole? = nil,
+         initialFacet: CollabFacet = .active, task: String? = nil) {
+        _pendingTask = State(initialValue: task)
+        _facet = State(initialValue: initialRole != nil || store.endpointRole == .mac ? .scheduled : initialFacet)
         self.store = store
         let defaultRole: MacGatewayEndpointRole =
             (store.endpointRole == .cloud && !store.hasCloudConnection && store.hasMacConnection)
@@ -44,41 +49,30 @@ struct MacTasksBoardView: View {
 
     var body: some View {
         let currentStore = activeStore
+        let gateway = store.endpointRole == .mac ? MacGatewayStore.shared : store
         ZStack {
             AmberTheme.background.ignoresSafeArea()
             VStack(spacing: 0) {
                 header
-                if showsSlotPicker {
-                    Picker(L("终端"), selection: $selectedRole) {
-                        Text(verbatim: MacGatewayEndpointRole.cloud.displayName).tag(MacGatewayEndpointRole.cloud)
-                        Text(verbatim: MacGatewayEndpointRole.mac.displayName).tag(MacGatewayEndpointRole.mac)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
-                    .accessibilityIdentifier("macTasks.slotPicker")
+                IOSCollabCenterView(gateway: gateway, facet: $facet, pendingTask: $pendingTask) {
+                    scheduledBoard
                 }
-                ScrollView {
-                    VStack(spacing: 0) {
-                        if currentStore.connection == nil {
-                            unpairedSection
-                        } else {
-                            boardSections
-                        }
-                    }
-                    .padding(.bottom, 36)
-                }
-                .scrollIndicators(.hidden)
-                .refreshable { await currentStore.refresh() }
+                .id(gateway.connection?.deviceId)
             }
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .tint(AmberTheme.accent)
-        .task(id: "\(currentStore.endpointRole.rawValue):\(currentStore.connection?.gatewayId ?? "")") {
-            guard currentStore.connection != nil else { return }
+        .task(id: "\(facet.rawValue):\(currentStore.endpointRole.rawValue):\(gateway.connection?.gatewayId ?? ""):\(gateway.macSlot?.connection?.gatewayId ?? "")") {
+            guard facet == .active || facet == .scheduled else { return }
             while !Task.isCancelled {
-                await currentStore.refresh()
+                if facet == .active {
+                    guard gateway.hasCloudConnection || gateway.hasMacConnection else { return }
+                    await gateway.refreshAll()
+                } else {
+                    guard currentStore.connection != nil else { return }
+                    await currentStore.refresh()
+                }
                 try? await Task.sleep(for: Self.refreshInterval)
             }
         }
@@ -95,6 +89,7 @@ struct MacTasksBoardView: View {
     private func consumePendingCloudTaskDeepLink() {
         guard let workItemId = store.pendingCloudTaskWorkItemId, !workItemId.isEmpty else { return }
         store.pendingCloudTaskWorkItemId = nil
+        facet = .scheduled
         selectedRole = .cloud
         deepLinkedCloudTask = DeepLinkedCloudTask(id: workItemId)
     }
@@ -105,13 +100,13 @@ struct MacTasksBoardView: View {
                 dismiss()
             }
             Spacer(minLength: 0)
-            Text(verbatim: L("任务"))
+            Text(verbatim: L("任务看板"))
                 .font(.title2.weight(.bold))
                 .foregroundStyle(AmberTheme.foreground)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            if activeStore.board != nil {
+            if facet == .scheduled, activeStore.board != nil {
                 AmberGlassCircleButton(systemImage: "plus", accessibilityLabel: "新建定时任务", size: 44, symbolSize: 17) {
                     creatingSchedule = true
                 }
@@ -121,7 +116,29 @@ struct MacTasksBoardView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
-        .padding(.bottom, showsSlotPicker ? 10 : 18)
+        .padding(.bottom, 10)
+    }
+
+    private var scheduledBoard: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                if showsSlotPicker {
+                    Picker(L("终端"), selection: $selectedRole) {
+                        Text(verbatim: MacGatewayEndpointRole.cloud.displayName).tag(MacGatewayEndpointRole.cloud)
+                        Text(verbatim: MacGatewayEndpointRole.mac.displayName).tag(MacGatewayEndpointRole.mac)
+                    }
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 16)
+                    .accessibilityIdentifier("macTasks.slotPicker")
+                }
+                if activeStore.connection == nil { unpairedSection }
+                else { boardSections }
+            }
+            .padding(.bottom, 36)
+        }
+        .scrollIndicators(.hidden)
+        .refreshable { await activeStore.refresh() }
     }
 
     // MARK: - Sections

@@ -139,15 +139,45 @@ internal fun ReportDeliveryStore.pruneCenter(now: Long, retentionMs: Long = body
 
 private fun SQLiteStatement.time(i: Int) = if (isNull(i)) null else getLong(i)
 
+// Only display known text fields. Never serialize an attachment, recovery ref or arbitrary JSON.
+private fun JsonElement.preview(depth: Int = 0): String? {
+    if (depth > 6) return null
+    return when (this) {
+        is JsonArray -> firstNotNullOfOrNull { it.preview(depth + 1) }
+        is JsonObject -> listOf("task", "text", "detailText", "result", "answer", "output", "summary",
+            "message", "messages", "arguments", "args", "prompt", "content").firstNotNullOfOrNull { get(it)?.preview(depth + 1) }
+        is JsonPrimitive -> {
+            if (!isString) return null
+            val line = buildString {
+                for (ch in content) {
+                    if (length == 160) break
+                    if (ch.isWhitespace()) {
+                        if (isNotEmpty() && last() != ' ') append(' ')
+                    } else if (ch.isISOControl()) return null else append(ch)
+                }
+                if (lastOrNull()?.isHighSurrogate() == true) deleteAt(lastIndex)
+            }.trimEnd()
+            line.takeUnless { it.isEmpty() || it.startsWith("data:", ignoreCase = true) ||
+                (it.length >= 128 && it.all { c -> c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c in "+/=_-" }) }
+        }
+    }
+}
+
+private const val dialogueSource = """FROM dialogue_events e JOIN dialogue_inputs i ON i.id=json_extract(e.payload,'$.causedByInputId')
+            WHERE e.id=? AND i.device_id=? AND i.id=? AND (COALESCE(json_extract(e.payload,'$.privateAudienceOnly'),0)=0
+                OR json_extract(e.payload,'$.audienceOwnerId')=?)"""
+
 private const val entries = """SELECT f.seq,d.start_json,d.delivery_id,d.state,d.phase,d.created_at_ms,
-    d.updated_at_ms,d.result_ref IS NOT NULL,COALESCE(v.unread, f.participant_id<>d.owner_device_id OR d.result_ref IS NOT NULL),
+    d.updated_at_ms,d.result_ref IS NOT NULL,v.unread,
     v.archived_at_ms,v.last_viewed_at_ms,d.summary_failed,COALESCE($pending,0),$conflict,d.pruned_at_ms,
-    (SELECT status $approvals ORDER BY created_at_ms DESC LIMIT 1), v.updated_at_ms,d.missing_attachment
+    (SELECT status $approvals ORDER BY created_at_ms DESC LIMIT 1), v.updated_at_ms,d.missing_attachment,
+    CASE WHEN d.pruned_at_ms IS NULL THEN d.request_json END,
+    CASE WHEN d.pruned_at_ms IS NULL THEN d.result_json END,d.result_ref
     FROM collab_feed f JOIN report_delivery d ON d.realm=f.realm AND d.task_id=f.task_id AND d.result_version=1
     LEFT JOIN collab_participant_view_state v USING(realm,participant_id,task_id)
     WHERE f.realm='cloud' AND f.participant_id=? AND d.negotiated=1"""
 
-private fun SQLiteStatement.entry(actor: String): JsonObject {
+private fun SQLiteStatement.entry(actor: String, store: ReportDeliveryStore): JsonObject {
     val start = gatewayJson.decodeFromString<ReportStart>(getText(1))
     val hasResult = getLong(7) != 0L
     val state = getText(3)
@@ -162,8 +192,25 @@ private fun SQLiteStatement.entry(actor: String): JsonObject {
             if (state in listOf("waiting", "ready", "claimed", "prepared") && phase != "failed" && phase != "cancelled" && !failed) add("running")
         }
     }
+    val defaultUnread = pending || (actor == start.owner && hasResult && start.deliveryMode == "silent") ||
+        (actor != start.owner && "running" in buckets)
+    fun text(index: Int) = if (isNull(index)) null else gatewayJson.parseToJsonElement(getText(index)).preview()
+    var requestPreview = text(18)
+    var resultPreview = text(19)
+    if (isNull(14) && start.executor == "cloud" && actor == start.owner &&
+        !isNull(20) && getText(20).startsWith("dialogue:")) {
+        store.query("""SELECT json_extract(i.payload,'$.text'),json_extract(e.payload,'$.text') $dialogueSource""",
+            getText(20).removePrefix("dialogue:"), actor, start.origin.anchorMessageId, actor) { row ->
+            if (row.step()) {
+                if (!row.isNull(0)) requestPreview = JsonPrimitive(row.getText(0)).preview()
+                if (!row.isNull(1)) resultPreview = JsonPrimitive(row.getText(1)).preview()
+            }
+        }
+    }
     return buildJsonObject {
         put("realm", start.realm)
+        put("requestPreview", requestPreview)
+        put("resultPreview", resultPreview)
         put("taskId", start.taskId)
         put("deliveryId", getText(2))
         put("resultVersion", start.resultVersion)
@@ -175,7 +222,7 @@ private fun SQLiteStatement.entry(actor: String): JsonObject {
         put("phase", phase)
         put("createdAtMs", getLong(5))
         put("updatedAtMs", maxOf(getLong(6), time(16) ?: 0L))
-        put("unread", getLong(8) == 1L)
+        put("unread", if (isNull(8)) defaultUnread else getLong(8) == 1L)
         put("archivedAtMs", time(9))
         put("lastViewedAtMs", time(10))
         put("prunedAtMs", time(14))
@@ -190,7 +237,7 @@ private fun SQLiteStatement.entry(actor: String): JsonObject {
 }
 
 private fun ReportDeliveryStore.lookup(actor: String, task: String) =
-    query("$entries AND f.task_id=?", actor, task) { if (it.step()) it.entry(actor) else null }
+    query("$entries AND f.task_id=?", actor, task) { if (it.step()) it.entry(actor, this) else null }
 
 internal fun ReportDeliveryStore.updateView(
     actor: String, task: String, unread: Boolean?, archived: Boolean?, now: Long,
@@ -234,7 +281,7 @@ internal fun ReportDeliveryStore.page(actor: String, stream: String?, after: Lon
     val saved = stream?.let { cursor(actor, it) } ?: 0L
     val start = after ?: saved
     val rows = query("$entries AND f.seq>? ORDER BY f.seq LIMIT ?", actor, start, limit + 1) { s ->
-        buildList { while (s.step()) add(s.entry(actor)) }
+        buildList { while (s.step()) add(s.entry(actor, this@page)) }
     }
     val items = rows.take(limit)
     val boundary = items.lastOrNull()?.getValue("cursor")?.jsonPrimitive?.long
@@ -279,9 +326,7 @@ internal fun ReportDeliveryStore.detail(actor: String, task: String): JsonObject
         row.start.executor == "cloud" && actor == row.start.owner) {
         query("""SELECT json_extract(i.payload,'$.text'),json_extract(e.payload,'$.text'),
             json_extract(e.payload,'$.attachments'),json_extract(e.payload,'$.outcome'),json_extract(i.payload,'$.attachments')
-            FROM dialogue_events e JOIN dialogue_inputs i ON i.id=json_extract(e.payload,'$.causedByInputId')
-            WHERE e.id=? AND i.device_id=? AND i.id=? AND (COALESCE(json_extract(e.payload,'$.privateAudienceOnly'),0)=0
-                OR json_extract(e.payload,'$.audienceOwnerId')=?)""",
+            $dialogueSource""",
             row.resultRef.removePrefix("dialogue:"), actor, row.start.origin.anchorMessageId, actor) { s ->
             if (s.step()) {
                 request = if (s.isNull(4)) JsonPrimitive(s.getText(0)) else buildJsonObject {

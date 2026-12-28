@@ -205,8 +205,10 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         CrossDevicePendingCall.save(["photo": call], to: defaults, deviceId: "ios")
         let receipt = CrossDeviceInboxCallReceipt(callId: "photo", targetDeviceId: "mac", status: "completed",
             result: .object(["detailText": .string("结果"), "relayId": .string("picture"), "mimeType": .string("image/png")]))
+        let revision = gateway.collabBoardRevision
         let accepted = await gateway.writeBackCrossDeviceCall(receipt, now: 100)
         XCTAssertFalse(accepted)
+        XCTAssertGreaterThan(gateway.collabBoardRevision, revision)
         let missing = try await store.localCollabDetail(actor: "ios", task: "photo", version: 1)
         XCTAssertEqual(missing?.missingAttachment, true)
         XCTAssertTrue(model.messages.isEmpty)
@@ -272,6 +274,7 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(model.messages.first.flatMap(ChatCrossDeviceCardMetadata.card(for:))?.statusDisplayText, "已取消")
         let local = try await store.localCollabDetail(actor: "ios", task: record.taskId, version: 1)
         XCTAssertEqual(local?.phase, "cancelled")
+        XCTAssertEqual(local?.silentResult(actor: "ios"), false)
         XCTAssertEqual(local?.state, "acked")
         XCTAssertEqual(try store.collabCounts()["speak"], 0)
     }
@@ -332,7 +335,9 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         let orphan = try await centerRow("deleted", mode: "summary")
         let removed = await store.deleteConversation(id: try XCTUnwrap(store.currentConversation?.id))
         XCTAssertTrue(removed)
+        let revision = gateway.collabBoardRevision
         try await gateway.settleCenterDelivery(orphan)
+        XCTAssertGreaterThan(gateway.collabBoardRevision, revision)
         XCTAssertNil(PendingDeviceReply.load(defaults)[orphan.taskId])
         let local = try await store.localCollabDetail(actor: "ios", task: orphan.taskId, version: 1)
         let remote = try await XCTUnwrap(gateway.client).collabDetail(task: orphan.taskId, actor: "ios")
@@ -578,7 +583,9 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         XCTAssertTrue(deleted)
         let late = packet("I3", target: other.toHexDashString(), body: "C")
         expect(late)
+        let revision = gateway.collabBoardRevision
         await handoff(late)
+        XCTAssertGreaterThan(gateway.collabBoardRevision, revision)
         let orphan = try await store.projection(row("I3"))
         XCTAssertEqual(orphan?.status, "orphaned")
         let reloaded = try await store.loadConversationForOrchestration(other)
@@ -765,6 +772,14 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         let baseline = try await store.projection(row("past"))
         XCTAssertEqual(baseline?.visibleMessageId, old.id.toHexDashString())
         XCTAssertEqual(baseline?.status, "acked")
+        let records = try await store.localCollabItems(actor: "ios")
+        let past = try XCTUnwrap(records.first { $0.taskId == "past" })
+        XCTAssertEqual(past.historyOnly, true)
+        XCTAssertEqual(past.createdAtMs, ChatContextSnapshot.epochMillis(from: old.createdAt))
+        XCTAssertNotEqual(past.executor, "ios")
+        XCTAssertFalse(past.unread)
+        let original = try await store.historicalResult(for: past, actor: "ios")
+        XCTAssertEqual(original, "既有交付")
         let preflight = await server.requestCount
         XCTAssertEqual(preflight, 0)
         let file = root.appendingPathComponent("fixture.txt")
@@ -834,6 +849,36 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         return record
     }
 
+    func testSilentPreferenceTogglePreservesLegacySelectionUntilEdited() async throws {
+        defaults.set("summary", forKey: IOSCollabMode.key)
+        defaults.set(90, forKey: IOSCollabMode.bodyKey)
+        let host = UIHostingController(rootView: IOSCollabPreferences().padding().defaultAppStorage(defaults))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+        func findSwitch(in view: UIView) -> UISwitch? {
+            if let toggle = view as? UISwitch { return toggle }
+            for child in view.subviews {
+                if let toggle = findSwitch(in: child) { return toggle }
+            }
+            return nil
+        }
+        host.view.layoutIfNeeded()
+        let toggle = try XCTUnwrap(findSwitch(in: host.view))
+        XCTAssertFalse(toggle.isOn)
+        XCTAssertEqual(defaults.string(forKey: IOSCollabMode.key), "summary")
+        for enabled in [true, false] {
+            toggle.setOn(enabled, animated: false)
+            toggle.sendActions(for: .valueChanged)
+            await Task.yield()
+            XCTAssertEqual(defaults.string(forKey: IOSCollabMode.key), enabled ? "silent" : "raw")
+            XCTAssertEqual(IOSCollabMode.preference(defaults), enabled ? .silent : .raw)
+            XCTAssertEqual(IOSCollabMode.bodyDays(defaults), 90)
+        }
+    }
+
     func testCenterParticipantFeaturesAndLegacyFallback() async throws {
         XCTAssertEqual(IOSCollabMode.preference(defaults), .raw)
         defaults.set("silent", forKey: IOSCollabMode.key)
@@ -849,13 +894,18 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(silent?.origin.anchorMessageId, cardID)
         XCTAssertNotEqual(silent?.origin.anchorMessageId, user.id.toHexDashString())
         defaults.set("summary", forKey: IOSCollabMode.key)
-        let summary = try await gateway.startDelivery(task: "summarize", target: "mac", conversation: conversation,
+        XCTAssertEqual(IOSCollabMode.preference(defaults), .raw)
+        let fresh = try await gateway.startDelivery(task: "new-default", target: "mac", conversation: conversation,
             call: false, client: client)
+        XCTAssertEqual(fresh?.deliveryMode, "raw")
+        XCTAssertEqual(defaults.string(forKey: IOSCollabMode.key), "summary")
+        let summary = try await gateway.startDelivery(task: "summarize", target: "mac", conversation: conversation,
+            call: false, client: client, preference: .summary)
         XCTAssertEqual(summary?.deliveryMode, "summary")
         XCTAssertEqual(silent?.deliveryMode, "silent")
         await server.enableCenter(legacy: true)
         let legacy = try await gateway.startDelivery(task: "old", target: "mac", conversation: conversation,
-            call: true, client: client)
+            call: true, client: client, preference: .summary)
         XCTAssertEqual(legacy?.deliveryMode, "raw")
         let unknown = await client.collabMode(.silent, owner: "ios", target: "mac", capabilities: nil)
         XCTAssertEqual(unknown, .raw)
@@ -891,7 +941,9 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
     func testCenterSummaryFailureRequiresExplicitSameVersionRetry() async throws {
         let record = try await centerRow("brief", mode: "summary")
         var generated = 0
-        gateway.collabSummaryGenerator = { raw in
+        var beforeFailure = gateway.collabBoardRevision
+        gateway.collabSummaryGenerator = { [weak gateway] raw in
+            beforeFailure = gateway?.collabBoardRevision ?? 0
             XCTAssertEqual(raw, "原始结果")
             generated += 1
             return nil
@@ -903,6 +955,8 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         let failed = try await store.localCollabDetail(actor: "ios", task: record.taskId, version: 1)
         let item = try XCTUnwrap(failed)
         XCTAssertTrue(item.summaryFailed && item.retryable && item.buckets.contains("pending"))
+        XCTAssertGreaterThan(gateway.collabBoardRevision, beforeFailure)
+        XCTAssertNil(item.anchor(actor: "ios"))
         XCTAssertEqual(item.deliveryId, record.deliveryId)
         let before = await server.actions
         XCTAssertEqual(before, ["claim", "fail"])
@@ -920,6 +974,7 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(saved?.deliveryId, record.deliveryId)
         XCTAssertEqual(saved?.branches?.first?.result?.collabText, "原始结果")
         XCTAssertEqual(saved?.summaryFailed, false)
+        XCTAssertEqual(saved?.anchor(actor: "ios")?.messageID, model.messages.first?.id.toHexDashString())
         XCTAssertEqual(provider.callCount, 0)
     }
 
@@ -982,10 +1037,85 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(model.messages.first.flatMap(ChatCrossDeviceCardMetadata.card(for:))?.status, .done)
     }
 
+    func testBoardRecoversLegacyCloudTimeOnlyForTheOriginalConversation() async throws {
+        var record = row("legacy")
+        record.executor = "cloud"
+        record.deliveryId = "local:cloud:legacy"
+        record.createdAtMs = 100
+        record.aliases = .init(workItemId: "legacy")
+        _ = try await store.receiveDelivery(record, realm: "cloud", device: "ios", source: "cloud", conversation: conversation)
+        gateway.cloudDialogueEvents = [MacGatewayCloudDialogueEvent(seq: 1, id: "event", kind: .taskResult,
+            role: "assistant", text: "结果", topicId: "topic", workItemId: "legacy", conversationId: conversation, createdAtMs: 42)]
+        var items = try await store.localCollabItems(actor: "ios")
+        try await gateway.restoreCollabDisplay(&items, store: store)
+        XCTAssertEqual(items.first?.createdAtMs, 42)
+        gateway.cloudDialogueEvents[0].conversationId = "other"
+        items = try await store.localCollabItems(actor: "ios")
+        try await gateway.restoreCollabDisplay(&items, store: store)
+        XCTAssertEqual(items.first?.createdAtMs, 100)
+    }
+
+    func testBoardMergesLegacyCloudAndKeepsDotsExclusiveToSilentResults() throws {
+        let json = #"""
+        {"realm":"cloud","taskId":"one","deliveryId":"d1","owner":"ios","executor":"cloud",
+         "origin":{"deviceId":"ios","conversationId":"home"},"resultVersion":1,"deliveryMode":"raw",
+         "state":"acked","phase":"completed","createdAtMs":1700000000000,"updatedAtMs":1700000010000,
+         "unread":true,"summaryFailed":false,"aliasConflict":false,"missingAttachment":false,
+         "retryable":false,"buckets":["sent","inbox"],"cursor":7}
+        """#
+        var legacy = try JSONDecoder().decode(IOSCollabItem.self, from: Data(json.utf8))
+        var local = legacy
+        local.requestPreview = "帮我查一下日程"
+        let merged = legacy.merging(local: local, actor: "ios")
+        XCTAssertEqual(merged.headline(peer: "云端"), local.requestPreview)
+        XCTAssertEqual(merged.peer(actor: "ios", peers: []), "云端")
+        XCTAssertFalse(merged.showsUnread(actor: "ios"))
+        XCTAssertFalse(merged.needsAttention)
+        XCTAssertTrue(merged.matches(.history, actor: "ios"))
+        XCTAssertEqual(merged.dateLabel(now: Date(timeIntervalSince1970: 1700000120)).1, "2分钟前")
+        legacy.executor = "ios"
+        XCTAssertEqual(legacy.peer(actor: "ios", peers: []), "其他设备")
+        legacy.buckets.append("pending")
+        XCTAssertTrue(legacy.matches(.active, actor: "ios"))
+        let silent = try JSONDecoder().decode(IOSCollabItem.self, from: Data(json.replacingOccurrences(of: "raw", with: "silent").utf8))
+        XCTAssertTrue(silent.showsUnread(actor: "ios"))
+        XCTAssertTrue(silent.matches(.silent, actor: "ios"))
+        XCTAssertFalse(silent.matches(.silent, actor: "cloud"))
+        XCTAssertFalse(silent.showsUnread(actor: "cloud"))
+        var orphan = silent
+        orphan.state = "orphaned"
+        XCTAssertFalse(orphan.showsUnread(actor: "ios"))
+        XCTAssertEqual(IOSCollabItem.taskKey("result:cloud:req#home#one"), "one")
+    }
+
+    func testBoardRefreshesForApprovalAndUncardedSilentDeliveryOnlyOnce() async throws {
+        let delivery = try await centerRow("pending", mode: "silent")
+        let snapshot = IOSCrossDeviceTaskSnapshot(roundtripId: delivery.taskId, conversationId: conversation,
+            originDeviceId: "ios", targetDeviceId: "mac", phase: .waitingApproval, revision: 1,
+            eventId: "approval", deliveryId: delivery.deliveryId, resultVersion: 1,
+            deliveryMode: "silent", owner: "ios", executor: "mac", scope: "collaboration", messageKind: "progress")
+        let before = gateway.collabBoardRevision
+        await gateway.receiveTaskProgress(snapshot)
+        XCTAssertGreaterThan(gateway.collabBoardRevision, before)
+        let pending = gateway.collabBoardRevision
+        await gateway.receiveTaskProgress(snapshot)
+        XCTAssertEqual(gateway.collabBoardRevision, pending)
+        try await gateway.settleCenterDelivery(delivery)
+        XCTAssertTrue(model.messages.isEmpty)
+        XCTAssertGreaterThan(gateway.collabBoardRevision, pending)
+        let done = gateway.collabBoardRevision
+        try await gateway.settleCenterDelivery(delivery)
+        XCTAssertEqual(gateway.collabBoardRevision, done)
+    }
+
     func testCenterNativeListRendering() async throws {
         _ = try await centerRow("quiet", mode: "silent")
         await gateway.resumeCollabDeliveries()
-        let view = NavigationStack { IOSCollabCenterView(gateway: gateway) }.environment(RouterPath())
+        var progress = row("other")
+        progress.messageKind = "progress"
+        progress.phase = "waiting_approval"
+        _ = try await store.receiveDelivery(progress, realm: "cloud", device: "ios", source: "mac", conversation: conversation)
+        let view = NavigationStack { MacTasksBoardView(store: gateway, initialFacet: .silent) }.environment(RouterPath())
         let host = UIHostingController(rootView: view)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -993,6 +1123,14 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         window.isHidden = false
         defer { window.isHidden = true; window.rootViewController = nil }
         try await Task.sleep(for: .milliseconds(500))
+        func displaysRow(_ view: UIView) -> Bool {
+            if let list = view as? UICollectionView, !list.indexPathsForVisibleItems.isEmpty { return true }
+            return view.subviews.contains(where: displaysRow)
+        }
+        for _ in 0..<60 where !displaysRow(host.view) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(displaysRow(host.view), "静默交付应有可见记录")
         host.view.layoutIfNeeded()
         let image = UIGraphicsImageRenderer(size: host.view.bounds.size).image { _ in
             host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)

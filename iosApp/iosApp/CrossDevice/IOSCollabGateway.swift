@@ -34,11 +34,16 @@ extension MacGatewayStore {
 
     func startDelivery(task: String, target: String, conversation: String,
                        call: Bool, client: MacGatewayClient, title: String = "跨端协作") async throws -> IOSCollabDelivery? {
+        try await startDelivery(task: task, target: target, conversation: conversation, call: call, client: client,
+                                title: title, preference: IOSCollabMode.preference(defaults))
+    }
+
+    func startDelivery(task: String, target: String, conversation: String, call: Bool,
+                       client: MacGatewayClient, title: String = "跨端协作", preference: IOSCollabMode) async throws -> IOSCollabDelivery? {
         guard collabEnabled, await client.supportsCollabDelivery else { return nil }
         guard self.client === client, let connection, let store = collabModel?.conversationStore,
               UUID(uuidString: conversation) != nil, !target.isEmpty, target != connection.deviceId,
               !task.isEmpty else { throw MacGatewayError.invalidResponse }
-        let preference = IOSCollabMode.preference(defaults)
         let mode = await client.collabMode(preference, owner: connection.deviceId, target: target,
             capabilities: pairedDevicesCapabilities.first { $0.deviceId == target }?.features)
         guard self.client === client else { throw CancellationError() }
@@ -181,6 +186,11 @@ extension MacGatewayStore {
                 verifiedDevice: device, source: source, conversation: conversation, realm: realm)
         }
         guard self.client === client, result.complete else { throw MacGatewayError.invalidResponse }
+        // A silent delivery may project successfully without touching a chat node.
+        if result.status == "orphaned" || (!received.complete && result.status == "projected") ||
+            result.inserted == true || result.cardUpdated == true {
+            collabBoardRevision &+= 1
+        }
         if result.status == "projected" {
             if delivery.hasPrefix("local:") {
                 try await store.storage.acknowledgeCollabDelivery(realm: realm, deliveryId: delivery)
@@ -334,32 +344,24 @@ extension MacGatewayStore {
                     let card = ChatCrossDeviceCardMetadata.card(for: message)
                     guard let key = ChatCrossDeviceAttributionMetadata.dedupeKey(for: message)
                         ?? (card?.status == .done || card?.status == .failed ? card?.cardId : nil) else { continue }
-                    let type: String, task: String
-                    if key.hasPrefix("handoff:return:") {
-                        type = "roundtrip_id"
-                        task = String(key.dropFirst("handoff:return:".count))
-                    } else if key.hasPrefix("device-call:") {
-                        type = "call_id"
-                        task = String(key.dropFirst("device-call:".count))
-                    } else if key.hasPrefix("result:cloud:"), key.contains("#"),
-                              let work = key.split(separator: "#").last {
-                        type = "work_item_id"
-                        task = String(work)
-                    } else { continue }
-                    guard !task.isEmpty else { continue }
+                    guard let task = IOSCollabItem.taskKey(key) else { continue }
+                    let type = key.hasPrefix("device-call:") ? "call_id" :
+                        (key.hasPrefix("handoff:return:") ? "roundtrip_id" : "work_item_id")
+                    let source = IOSCollabItem.historySource(key: key, card: card, actor: device)
                     let id = message.id.toHexDashString()
                     let conversation = summary.id.toHexDashString()
                     let row = IOSCollabDelivery(taskId: task, eventId: "history:\(id)",
-                        origin: .init(deviceId: device, conversationId: conversation), executor: device,
+                        origin: .init(deviceId: device, conversationId: conversation), executor: source,
                         owner: device, aliases: .init(), messageKind: "raw_result",
-                        deliveryId: "local:cloud:\(task)", state: "committed", visibleMessageId: id)
+                        deliveryId: "local:cloud:\(task)", state: "committed",
+                        createdAtMs: IOSCollabItem.historyTime(message, card: card), visibleMessageId: id)
                     guard try await store.projection(row) == nil else { continue }
                     let alias = IOSCollabAlias(realm: "cloud", aliasType: type, aliasValue: task, taskId: task,
                         originDeviceId: device, targetConversationId: conversation)
                     do { try await store.bindAlias(alias) }
                     catch MacGatewayError.invalidResponse { continue }
                     _ = try await store.storage.reconcileCollabDelivery(json: row.json(), verifiedRealm: "cloud",
-                        verifiedSource: device, localDevice: device, verifiedConversation: conversation)
+                        verifiedSource: source, localDevice: device, verifiedConversation: conversation)
                     try await store.storage.acknowledgeCollabDelivery(realm: "cloud", deliveryId: "local:cloud:\(task)")
                 }
                 guard page.hasOlder, page.firstSeq < before else { break }
@@ -370,5 +372,6 @@ extension MacGatewayStore {
         try Task.checkCancellation()
         guard store.acceptsImportEpoch(epoch), self.connection?.deviceId == device else { throw CancellationError() }
         defaults.set(true, forKey: flag)
+        collabBoardRevision &+= 1
     }
 }

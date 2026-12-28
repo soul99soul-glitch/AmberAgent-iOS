@@ -1966,8 +1966,11 @@ extension MacGatewayStore {
             if var ledger {
                 guard formatted.files.count + formatted.imageDataURLs.count == attachments.count else {
                     if formatted.missing { ledger.missingAttachment = true }
-                    _ = try? await collabModel?.conversationStore?.receiveDelivery(ledger, realm: collabRealm,
-                        device: connection.deviceId, source: owner.deviceId, conversation: owner.conversationId)
+                    if let state = try? await collabModel?.conversationStore?.receiveDelivery(ledger, realm: collabRealm,
+                        device: connection.deviceId, source: owner.deviceId, conversation: owner.conversationId),
+                       self.client === client, state.status == "received" || state.status == "orphaned" {
+                        collabBoardRevision &+= 1
+                    }
                     return false
                 }
                 if !attachments.isEmpty { ledger.missingAttachment = false }

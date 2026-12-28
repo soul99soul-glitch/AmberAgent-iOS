@@ -65,6 +65,40 @@ class CollabCenterTest {
         assertEquals(JsonPrimitive(now),detail()["lastViewedAtMs"])
     }
 
+    @Test fun previewsAndDefaultUnreadRespectHistoryAndParticipantChoices() = database {
+        accept(start.copy(request = buildJsonObject { put("task", "  整理\n  " + "记录".repeat(100)) }))
+        assertEquals(JsonPrimitive(false), detail()["unread"])
+        assertEquals(JsonPrimitive(true), view("cloud","mac","task")!!["unread"])
+        val preview = detail().getValue("requestPreview").jsonPrimitive.content
+        assertTrue(preview.startsWith("整理 记录"))
+        assertEquals(160, preview.length)
+        accept(start.copy(eventId="r", messageKind="raw_result", visibleMessageId=visible,
+            result=buildJsonObject { put("text", "回报\n完成"); put("dataBase64", "A".repeat(2000)) }), true)
+        val listed = collabJson.parseToJsonElement(center("cloud","phone",10,0)).jsonObject
+            .getValue("items").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive("回报 完成"), listed["resultPreview"])
+        assertEquals(JsonPrimitive(false), listed["unread"])
+        assertEquals(JsonPrimitive(false), view("cloud","mac","task")!!["unread"])
+        updateView("cloud","phone","task","""{"unread":true}""")
+        assertEquals(JsonPrimitive(true), detail()["unread"])
+        accept(start.copy(taskId="past",deliveryId="old",eventId="old",createdAtMs=1,deliveryMode="silent",
+            messageKind="receipt",result=JsonPrimitive("A".repeat(1024))))
+        assertEquals(JsonPrimitive(false), detail("past")["unread"])
+        assertEquals(JsonNull, detail("past")["resultPreview"])
+    }
+
+    @Test fun silentResultIsForOwnerAndNullFieldsDoNotMaskOtherReceipts() = database {
+        val event = start.copy(deliveryMode="silent")
+        accept(event.copy(request=JsonNull))
+        accept(event.copy(eventId="raw", messageKind="raw_result", result=JsonPrimitive("result")))
+        accept(event.copy(eventId="done", messageKind="receipt", result=JsonNull), true)
+        val owner = detail()
+        assertEquals(JsonPrimitive("request"), owner["requestPreview"])
+        assertEquals(JsonPrimitive("result"), owner["resultPreview"])
+        assertEquals(JsonPrimitive(true), owner["unread"])
+        assertEquals(JsonPrimitive(false), view("cloud","mac","task")!!["unread"])
+    }
+
     @Test fun viewsAreParticipantPrivateAndBranchesRetainOnlyTheirOwnEvents() = database {
         accept(start)
         assertEquals(setOf("sent","running"), buckets("phone"))
@@ -153,6 +187,7 @@ class CollabCenterTest {
             assertEquals(JsonPrimitive("body"),branch(id)["result"])
             assertEquals(2,branch(id).getValue("attachmentRefs").jsonArray.size)
         }
+        assertEquals(JsonNull,detail("old")["resultPreview"])
         assertEquals(JsonNull,branch("old")["result"])
         assertEquals(JsonPrimitive("live"),branch("old").getValue("attachmentRefs").jsonArray.single())
         assertEquals("acked",later.accept(raw("old"),true).status)

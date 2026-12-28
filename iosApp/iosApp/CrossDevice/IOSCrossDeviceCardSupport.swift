@@ -164,6 +164,7 @@ final class IOSCrossDeviceCardActionRouter {
     var onLoadFile: ((CrossDeviceCard) async -> URL?)?
     var onLoadVideo: ((CrossDeviceCard) async -> URL?)?
     var onLoadPoster: ((CrossDeviceCard) async -> UIImage?)?
+    var onOpenCollaboration: ((String) -> Void)?
     var onOpenFile: ((CrossDeviceCard) -> Void)?
     var onSendFileToAgent: ((CrossDeviceCard) async -> Void)?
     var onResolveApproval: ((CrossDeviceCard, String) async -> String?)?
@@ -306,7 +307,15 @@ struct IOSCrossDeviceCardView: View {
                         .padding(.leading, 4)
 
                     VStack(alignment: .leading, spacing: 10) {
-                        headerRow
+                        if card.kind == .result, let task = IOSCollabItem.taskKey(card.cardId) {
+                            Button { IOSCrossDeviceCardActionRouter.shared.onOpenCollaboration?(task) } label: {
+                                headerRow.contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("查看跨端任务详情")
+                        } else {
+                            headerRow
+                        }
                         cardBody
                     }
                     .padding(14)

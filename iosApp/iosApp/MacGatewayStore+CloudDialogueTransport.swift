@@ -938,7 +938,8 @@ extension MacGatewayStore {
                 cloudCompletionFeedback.complete(runID: event.completionFeedbackID,
                     messageID: event.id, textParts: [0: event.text])
             }
-            writeBackUnifiedDelegatedResultIfNeeded(for: event)
+            writeBackUnifiedDelegatedResultIfNeeded(for: event,
+                replayingHistory: event.seq <= previousCursor || (previousCursor == 0 && !expectsFirstReply))
         }
         if isLivePollBatch, self === MacGatewayStore.shared.slot(for: .cloud),
            sortedIncoming.contains(where: { $0.seq > previousCursor && $0.sourceKind == "open_loop_storyline" }),
@@ -969,6 +970,7 @@ extension MacGatewayStore {
     @discardableResult
     func writeBackUnifiedDelegatedResultIfNeeded(
         for event: MacGatewayCloudDialogueEvent,
+        replayingHistory: Bool = false,
         inserterOverride: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     ) -> Bool {
         guard event.isUnifiedDelegationTerminal else { return false }
@@ -1032,14 +1034,17 @@ extension MacGatewayStore {
             )
         }
         let status: CrossDeviceCard.Status = event.outcome == nil || event.outcome == .completed ? .done : .failed
+        let fallbackDate = matchingSubmission.createdAt ?? matchingSubmission.updatedAt
+        let timestamp = event.createdAtMs ?? event.updatedAtMs ??
+            (replayingHistory ? Int64(fallbackDate.timeIntervalSince1970 * 1000) : nil)
         let card = CrossDeviceCard(
             kind: .result,
             cardId: dedupeKey,
-            sourceDeviceId: connection?.deviceId ?? endpointRole.rawValue,
+            sourceDeviceId: endpointRole.rawValue,
             sourceDeviceName: connection?.name ?? targetLabel,
             title: title,
             status: status,
-            createdAt: event.createdAtMs ?? Int64(Date().timeIntervalSince1970 * 1_000),
+            createdAt: timestamp ?? Int64(Date().timeIntervalSince1970 * 1_000),
             payload: CrossDeviceCardPayload(
                 targetLabel: targetLabel,
                 summary: summary,
@@ -1091,9 +1096,11 @@ extension MacGatewayStore {
                 if collabModel != nil, let work = event.workItemId, !work.isEmpty {
                     let source = endpointRole.rawValue
                     do {
-                        let row = try await resolveDelivery(task: work, type: "work_item_id", source: source,
+                        var row = try await resolveDelivery(task: work, type: "work_item_id", source: source,
                             conversation: conversationId, event: event.id, negotiated: event.deliveryId != nil,
                             version: event.resultVersion ?? 1, deliveryID: event.deliveryId)
+                        row.createdAtMs = event.createdAtMs ?? row.createdAtMs ?? timestamp
+                        if row.request == nil, !titleSource.isEmpty { row.request = .string(titleSource) }
                         guard client === currentClient else { return }
                         saved = try await commitDelivery(row, key: dedupeKey, source: source,
                             conversation: conversationId, text: text, label: targetLabel, images: imageDataURLs,

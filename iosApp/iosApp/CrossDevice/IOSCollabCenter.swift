@@ -14,8 +14,14 @@ enum IOSCollabMode: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    var defaultSilent: Bool {
+        get { self == .silent }
+        set { self = newValue ? .silent : .raw }
+    }
+
     static func preference(_ defaults: UserDefaults) -> Self {
-        Self(rawValue: defaults.string(forKey: key) ?? "") ?? .raw
+        // An existing summary delivery keeps its negotiated mode. Only new tasks use the toggle.
+        defaults.string(forKey: key) == silent.rawValue ? .silent : .raw
     }
 
     static func bodyDays(_ defaults: UserDefaults) -> Int32 {
@@ -56,13 +62,16 @@ struct IOSCollabItem: Decodable, Identifiable, Equatable, Sendable {
         let errorCode, approvalStatus: String?
     }
     let realm, taskId, deliveryId, owner: String
-    let executor: String?
+    var executor: String?
     let origin: IOSCollabDelivery.Origin
     let resultVersion: Int32
     let deliveryMode: IOSCollabMode
     var state: String
     let phase: String
-    let createdAtMs, updatedAtMs: Int64
+    var createdAtMs: Int64
+    let updatedAtMs: Int64
+    var requestPreview, resultPreview, visibleMessageId: String?
+    var historyLabel: String?
     let archivedAtMs, prunedAtMs, cursor: Int64?
     let approvalStatus: String?
     var unread, summaryFailed, aliasConflict, missingAttachment, retryable: Bool
@@ -78,12 +87,34 @@ struct IOSCollabItem: Decodable, Identifiable, Equatable, Sendable {
         !taskId.isEmpty && !deliveryId.isEmpty && resultVersion > 0
     }
 
+    static func taskKey(_ key: String) -> String? {
+        for prefix in ["handoff:return:", "device-call:"] where key.hasPrefix(prefix) {
+            let task = String(key.dropFirst(prefix.count))
+            return task.isEmpty ? nil : task
+        }
+        guard key.hasPrefix("result:cloud:"), key.contains("#"), !key.hasSuffix("#") else { return nil }
+        return key.split(separator: "#").last.map(String.init)
+    }
+
+    static func historySource(key: String, card: CrossDeviceCard?, actor: String) -> String {
+        if key.hasPrefix("result:cloud:") { return "cloud" }
+        if let id = card?.sourceDeviceId, !id.isEmpty, id != actor { return id }
+        // Legacy attributed answers sometimes retain only a label. Never infer a paired ID from a name.
+        return "history:unknown"
+    }
+
+    static func historyTime(_ message: UIMessage, card: CrossDeviceCard?) -> Int64 {
+        if let time = card?.createdAt, time > 0 { return time }
+        return ChatContextSnapshot.epochMillis(from: message.createdAt) ?? 0
+    }
+
     var terminalCardStatus: CrossDeviceCard.Status {
         phase == "failed" || phase == "cancelled" ? .failed : .done
     }
 
     func merging(local: Self?, actor: String? = nil) -> Self {
         var merged = self
+        if remote { merged.visibleMessageId = nil }
         let inbox = actor.map { $0 != owner } ?? (buckets.contains("inbox") && !buckets.contains("sent"))
         if inbox || state == "acked" {
             merged.missingAttachment = false
@@ -95,13 +126,18 @@ struct IOSCollabItem: Decodable, Identifiable, Equatable, Sendable {
         if phase == "cancelled" { merged.buckets.removeAll { $0 == "running" } }
         guard let local, local.deliveryId == deliveryId, local.taskId == taskId,
               local.resultVersion == resultVersion, local.owner == owner else { return merged }
+        merged.visibleMessageId = local.visibleMessageId
+        if prunedAtMs == nil && local.prunedAtMs == nil {
+            merged.requestPreview = Self.preview(requestPreview) ?? local.requestPreview
+            merged.resultPreview = Self.preview(resultPreview) ?? local.resultPreview
+        }
         merged.aliasConflict = aliasConflict || local.aliasConflict
         if !inbox, state != "acked" {
             merged.missingAttachment = local.state != "acked" && (missingAttachment || local.missingAttachment)
         }
         merged.summaryFailed = summaryFailed || local.summaryFailed
         merged.retryable = retryable || local.retryable
-        merged.historyOnly = local.historyOnly
+        merged.historyOnly = historyOnly == true || local.historyOnly == true
         if !archived && !merged.buckets.contains("pending") && (local.buckets.contains("pending") ||
             merged.aliasConflict || merged.summaryFailed || merged.missingAttachment || local.state == "orphaned") {
             merged.buckets.append("pending")
@@ -178,6 +214,19 @@ extension IOSConversationStore {
         }
     }
 
+    func historicalResult(for item: IOSCollabItem, actor: String) async throws -> String? {
+        guard item.historyOnly == true, item.owner == actor, item.prunedAtMs == nil, !item.aliasConflict,
+              let id = KotlinUuid.companion.parseOrNull(uuidString: item.origin.conversationId),
+              let visible = item.visibleMessageId,
+              let message = try await storage.fetchNodesByMessageId(id: id, messageIds: [visible]).first?.second?.currentMessage,
+              message.id.toHexDashString() == visible, message.role == .assistant else { return nil }
+        let card = ChatCrossDeviceCardMetadata.card(for: message)
+        guard let key = ChatCrossDeviceAttributionMetadata.dedupeKey(for: message) ?? card?.cardId,
+              IOSCollabItem.taskKey(key) == item.taskId else { return nil }
+        if let card { return card.payload.detailText ?? card.payload.summary }
+        return message.toText()
+    }
+
     func localCollabDetail(actor: String, task: String, version: Int32) async throws -> IOSCollabItem? {
         guard let json = try await storage.collabTaskDetail(realm: "cloud", participantId: actor,
             taskId: task, resultVersion: version) else { return nil }
@@ -250,6 +299,7 @@ extension MacGatewayStore {
             guard saved.cursor >= next, saved.streamKey == "tasks", self.client === client else { throw MacGatewayError.invalidResponse }
             cursor = try await store.storage.advanceCollabSyncCursor(realm: "cloud", participantId: actor,
                 streamKey: "tasks", cursorValue: next).int64Value
+            collabBoardRevision &+= 1
             if !page.hasMore { return }
         }
     }
@@ -273,6 +323,7 @@ extension MacGatewayStore {
         let saved = try await store.storage.updateCollabView(realm: item.realm, participantId: actor,
             taskId: item.taskId, json: IOSCollabDelivery.recoveryRef(patch))
         guard item.remote || saved != nil else { throw MacGatewayError.invalidResponse }
+        collabBoardRevision &+= 1
     }
 
     func retryCollabSummary(_ item: IOSCollabItem) async throws {
@@ -286,5 +337,138 @@ extension MacGatewayStore {
             throw MacGatewayError.invalidResponse
         }
         try await settleCenterDelivery(row, retry: true)
+    }
+}
+
+enum CollabFacet: String, CaseIterable {
+    case active = "进行中", silent = "静默与来信", history = "全部记录", scheduled = "定时与会话"
+}
+
+extension IOSCollabItem {
+    var needsAttention: Bool {
+        !archived && historyOnly != true && (buckets.contains("running") || buckets.contains("pending") ||
+            summaryFailed || missingAttachment || approvalStatus == "pending" || phase == "waiting_approval" ||
+            (phase == "failed" && retryable))
+    }
+
+    func silentResult(actor: String) -> Bool {
+        actor == owner && phase != "cancelled" && state != "orphaned" &&
+            deliveryMode == .silent && !archived && historyOnly != true &&
+            (["ready", "claimed", "prepared", "committed", "projected", "acked"].contains(state) ||
+             (buckets.contains("sent") && buckets.contains("inbox")))
+    }
+
+    func showsUnread(actor: String) -> Bool { unread && silentResult(actor: actor) }
+
+    func matches(_ facet: CollabFacet, actor: String) -> Bool {
+        switch facet {
+        case .active: needsAttention
+        case .silent: silentResult(actor: actor)
+        case .history: true
+        case .scheduled: false
+        }
+    }
+
+    static func preview(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let line = value.prefix(1024).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !line.isEmpty, !line.lowercased().hasPrefix("data:"),
+              !line.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        let text = String(line.prefix(160))
+        if text.count >= 128 && text.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+            (48...57).contains($0) || [43, 47, 61, 95, 45].contains($0) }) { return nil }
+        return text
+    }
+
+    func peer(actor: String, peers: [IOSPairedDeviceCapabilitiesSnapshot]) -> String {
+        let id = actor == owner ? executor : owner
+        guard let id, !id.isEmpty, id != actor else { return "其他设备" }
+        if id == "cloud" { return "云端" }
+        let label = peers.first { $0.deviceId == id }?.deviceName ?? historyLabel ?? (id == "mac" ? "Mac" : "")
+        guard !label.isEmpty, label != peers.first(where: { $0.deviceId == actor })?.deviceName else {
+            return "其他设备"
+        }
+        return label
+    }
+
+    func headline(peer: String) -> String {
+        if prunedAtMs == nil, let text = Self.preview(requestPreview) ?? Self.preview(resultPreview) { return text }
+        return "与\(peer)的协作"
+    }
+
+    func subtitle(peer: String, actor: String) -> String {
+        let role = actor == owner ? "\(peer)处理" : "帮\(peer)处理"
+        return "\(role) · \(statusTitle)"
+    }
+
+    enum Day: String, CaseIterable { case today = "今天", yesterday = "昨天", older = "更早" }
+    func dateLabel(now: Date, calendar: Calendar = .current) -> (Day, String) {
+        guard createdAtMs > 0 else { return (.older, "") }
+        let date = Date(timeIntervalSince1970: Double(createdAtMs) / 1000)
+        let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+        if calendar.isDate(date, inSameDayAs: now) {
+            let minutes = Int(max(0, now.timeIntervalSince(date)) / 60)
+            if minutes == 0 { return (.today, "刚刚") }
+            if minutes < 60 { return (.today, "\(minutes)分钟前") }
+            return (.today, String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0))
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) { return (.yesterday, "昨天") }
+        return (.older, String(format: "%02d-%02d", parts.month ?? 0, parts.day ?? 0))
+    }
+}
+
+extension MacGatewayStore {
+    var activeBoardSlots: [MacGatewayStore] {
+        ([self] + (macSlot.map { [$0] } ?? [])).filter { slot in
+            slot.connection != nil && (slot.boardItems.contains { $0.column == .running || $0.column == .needsYou }
+                || slot.hasActiveCloudTasks)
+        }
+    }
+
+    // Pre-upgrade imports recorded the owner as executor and used the import time.
+    // Recover display metadata from the exact projected message, without rewriting its binding.
+    func restoreCollabDisplay(_ rows: inout [IOSCollabItem], store: IOSConversationStore) async throws {
+        let candidates = rows.indices.filter { rows[$0].visibleMessageId != nil && rows[$0].prunedAtMs == nil &&
+            (rows[$0].historyOnly == true || rows[$0].executor == rows[$0].owner) }
+        let byConversation = Dictionary(grouping: candidates) { rows[$0].origin.conversationId }
+        for (conversation, indices) in byConversation {
+            guard let id = KotlinUuid.companion.parseOrNull(uuidString: conversation) else { continue }
+            let ids = indices.compactMap { rows[$0].visibleMessageId }
+            try Task.checkCancellation()
+            guard let nodes = try? await store.storage.fetchNodesByMessageId(id: id, messageIds: ids) else { continue }
+            var messages: [String: UIMessage] = [:]
+            for node in nodes {
+                if let message = node.second?.currentMessage { messages[message.id.toHexDashString()] = message }
+            }
+            for index in indices {
+                var row = rows[index]
+                guard let message = messages[row.visibleMessageId ?? ""] else { continue }
+                let card = ChatCrossDeviceCardMetadata.card(for: message)
+                guard let key = ChatCrossDeviceAttributionMetadata.dedupeKey(for: message) ?? card?.cardId,
+                      IOSCollabItem.taskKey(key) == row.taskId else { continue }
+                row.executor = IOSCollabItem.historySource(key: key, card: card, actor: row.owner)
+                row.historyLabel = ChatCrossDeviceAttributionMetadata.sourceLabel(for: message) ?? card?.sourceDeviceName
+                row.createdAtMs = IOSCollabItem.historyTime(message, card: card)
+                row.requestPreview = row.requestPreview ?? IOSCollabItem.preview(card?.title)
+                let result = card.map { $0.payload.detailText ?? $0.payload.summary ?? "" } ?? message.toText()
+                row.resultPreview = row.resultPreview ?? IOSCollabItem.preview(result)
+                rows[index] = row
+            }
+        }
+        // Before event timestamps were forwarded, legacy Cloud deliveries were dated at launch.
+        guard rows.contains(where: { $0.executor == "cloud" && $0.deliveryId.hasPrefix("local:cloud:") }) else { return }
+        let events = Dictionary(grouping: cloudDialogueEvents.filter { $0.kind == .taskResult && $0.createdAtMs != nil },
+                                by: { $0.workItemId })
+        for index in rows.indices where rows[index].executor == "cloud" {
+            let row = rows[index]
+            guard row.owner == connection?.deviceId, row.deliveryId == "local:cloud:\(row.taskId)",
+                  let event = events[row.taskId]?.last(where: {
+                      $0.conversationId?.lowercased() == row.origin.conversationId.lowercased() &&
+                      ($0.deliveryId == nil || $0.deliveryId == row.deliveryId) &&
+                      (!$0.privateAudienceOnly || $0.audienceOwnerId == row.owner)
+                  }), let time = event.createdAtMs else { continue }
+            rows[index].createdAtMs = time
+        }
     }
 }
