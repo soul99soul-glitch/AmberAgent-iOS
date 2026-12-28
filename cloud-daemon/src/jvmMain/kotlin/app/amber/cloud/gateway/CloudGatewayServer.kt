@@ -57,6 +57,7 @@ private data class PairRequest(
     val nodeRole: String = "hybrid",
     val trustedApprovalSurface: Boolean? = null,
     val requestBootstrapSync: Boolean = false,
+    val features: List<String>? = null,
     val clientPublicJwk: JsonElement? = null,
 )
 
@@ -114,6 +115,8 @@ fun Application.configureCloudGateway(
     configureRelayRoutes(state, state.relayStore)
     configureApprovalsRoutes(state, agentApi)
     configureChatSyncRoutes(state)
+    configureReportDeliveryRoutes(state)
+    configureCollabCenterRoutes(state)
     configureTodoSyncRoutes(state, state.todoSyncStore)
     configureHealthSyncRoutes(state, state.healthSyncStore)
     configureHandoffRoutes(state, state.handoffStore)
@@ -152,7 +155,7 @@ fun Application.configureCloudGateway(
             ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
             ?.substringAfter(" ")
             ?.trim()
-        return when (val res = state.authenticateBearer(token)) {
+        return when (val res = state.authenticateBearer(token, advertisedFeatures())) {
             is CloudGatewayState.AuthResult.Authenticated -> res.device
             is CloudGatewayState.AuthResult.Unauthorized -> {
                 respondError(401, "unauthorized")
@@ -195,6 +198,7 @@ fun Application.configureCloudGateway(
                     protocolVersion = request.protocolVersion,
                     nodeRole = request.nodeRole,
                     trustedApprovalSurface = request.trustedApprovalSurface,
+                    features = request.features ?: call.advertisedFeatures().orEmpty(),
                 ) { device ->
                     if (request.requestBootstrapSync || clientPublicJwk != null) {
                         buildPairingBootstrap(device, clientPublicJwk, agentApi?.kernel?.configurationManager, soulStore, ruleStore)

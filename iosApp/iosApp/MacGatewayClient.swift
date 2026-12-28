@@ -684,7 +684,7 @@ actor MacGatewayClient {
             body["clientPublicJwk"] = clientPublicJwk
         }
         let bodyData = try JSONSerialization.data(withJSONObject: body)
-        let response = try await requestData("POST", "/v1/pair", bodyData: bodyData)
+        let response = try await requestData("POST", "/v1/pair", bodyData: bodyData, headers: IOSCollabDelivery.headers)
         if (200..<300).contains(response.status) {
             return try decode(response.data)
         }
@@ -697,7 +697,7 @@ actor MacGatewayClient {
                 "platform": "ios",
                 "deviceName": deviceName,
             ]
-            return try decode(await send("POST", "/v1/pair", body: legacyBody))
+            return try decode(await send("POST", "/v1/pair", body: legacyBody, headers: IOSCollabDelivery.headers))
         }
         throw Self.mappedHTTPError(from: response)
     }
@@ -768,7 +768,7 @@ actor MacGatewayClient {
     }
 
     func status() async throws -> MacGatewayStatus {
-        try decode(await send("GET", "/v1/status"))
+        try decode(await send("GET", "/v1/status", headers: IOSCollabDelivery.headers))
     }
 
     func setMonitored(taskKey: String, monitored: Bool) async throws {
@@ -910,6 +910,11 @@ actor MacGatewayClient {
         var headers: [String: String] = [:]
         var errorCode: String? { (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String }
         var currentRevision: Int? { (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["currentRevision"] as? Int }
+        var supportsCollabDelivery: Bool {
+            headerValue("X-Amber-Features")?.split(separator: ",").contains {
+                $0.trimmingCharacters(in: .whitespaces) == IOSCollabDelivery.feature
+            } == true
+        }
         func headerValue(_ name: String) -> String? {
             let lower = name.lowercased()
             return headers.first { $0.key.lowercased() == lower }?.value
@@ -1009,6 +1014,9 @@ actor MacGatewayClient {
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            if supportsCollabDelivery {
+                request.setValue(IOSCollabDelivery.advertised, forHTTPHeaderField: "X-Amber-Features")
+            }
             request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
             if let token {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1107,11 +1115,15 @@ actor MacGatewayClient {
         throw sawPinMismatch ? MacGatewayError.certificateMismatch : MacGatewayError.unreachable
     }
 
-    func fetchDeviceCapabilitiesWithPeerDirect() async throws -> (
+    var supportsCollabDelivery = false
+
+    func fetchDeviceCapabilitiesWithPeerDirect(collabEnabled: Bool = true) async throws -> (
         snapshots: [IOSPairedDeviceCapabilitiesSnapshot],
         peerDirectHeaderPresent: Bool
     ) {
-        let response = try await requestData("GET", "/v2/devices/capabilities?peerDirect=1")
+        if !collabEnabled { supportsCollabDelivery = false }
+        let response = try await requestData("GET", "/v2/devices/capabilities?peerDirect=1",
+            headers: collabEnabled ? IOSCollabDelivery.headers : [:])
         switch response.status {
         case 200..<300:
             let decoded: [IOSPairedDeviceCapabilitiesSnapshot]
@@ -1123,6 +1135,7 @@ actor MacGatewayClient {
             let headerPresent = response.headers.first {
                 $0.key.caseInsensitiveCompare("X-Amber-Peer-Direct") == .orderedSame
             }?.value.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+            supportsCollabDelivery = collabEnabled && response.supportsCollabDelivery
             return (decoded, headerPresent)
         case 401:
             throw MacGatewayError.unauthorized

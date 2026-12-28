@@ -125,7 +125,7 @@ protocol IOSDeviceToolTransport: Sendable {
 extension MacGatewayClient: IOSDeviceToolTransport {
     func putDeviceCapabilities(_ payload: IOSDeviceCapabilitiesPayload) async throws {
         let encoded = try JSONEncoder().encode(payload)
-        _ = try await sendData("PUT", "/v2/devices/self/capabilities", bodyData: encoded)
+        _ = try await sendData("PUT", "/v2/devices/self/capabilities", bodyData: encoded, headers: IOSCollabDelivery.headers)
     }
 
     func pollDeviceCalls(waitSeconds: Int = 25) async throws -> [IOSDeviceCallItem] {
@@ -135,7 +135,9 @@ extension MacGatewayClient: IOSDeviceToolTransport {
             throw MacGatewayError.invalidResponse
         }
         return rawArray.compactMap { entry in
-            guard let callId = entry["callId"] as? String,
+            guard (entry["scope"] == nil && entry["messageKind"] == nil) ||
+                    (entry["scope"] as? String == "collaboration" && entry["messageKind"] as? String == "execute"),
+                  let callId = entry["callId"] as? String,
                   let tool = entry["tool"] as? String else { return nil }
             let rawArgs = (entry["args"] as? [String: Any]) ?? [:]
             let deadlineAt = (entry["deadlineAt"] as? NSNumber)?.int64Value ?? 0
@@ -505,7 +507,9 @@ final class IOSDeviceToolExecutor {
                 guard canContinue(), consentStore.screenSnapshot,
                       let item = try? await relayTransport.createRelayItem(.init(
                         kind: "image", targetDeviceId: target, targetPlatform: nil, mimeType: "image/jpeg",
-                        filename: "amber-screen.jpg", text: nil, dataBase64: data.base64EncodedString(), ttlSeconds: 900
+                        filename: "amber-screen.jpg", text: CrossDeviceRoundtripAttachment.relayText,
+                        dataBase64: data.base64EncodedString(), ttlSeconds: 900, scope: "collaboration",
+                        taskId: call.callId, silent: true
                       )) else { return finish("error", ["message": "暂时无法返回 Amber 画面"]) }
                 return finish("ok", ["relayId": item.id, "mimeType": item.mimeType])
             }
@@ -588,8 +592,8 @@ final class IOSDeviceToolExecutor {
                                     kind: "image",
                                     mimeType: "image/jpeg",
                                     filename: "photo-\(asset.id.prefix(8)).jpg",
-                                    dataBase64: thumb.base64EncodedString(),
-                                    ttlSeconds: 900
+                                    text: CrossDeviceRoundtripAttachment.relayText, dataBase64: thumb.base64EncodedString(),
+                                    ttlSeconds: 900, scope: "collaboration", taskId: call.callId, silent: true
                                 )
                             ) {
                                 entry["relayId"] = meta.id
@@ -968,7 +972,9 @@ final class IOSDeviceToolLoop {
         guard let data = payload.screenshotJPEG, let requester = item.requesterDeviceId,
               let relay = try? await relayTransport.createRelayItem(.init(
                 kind: "image", targetDeviceId: requester, targetPlatform: nil, mimeType: "image/jpeg",
-                filename: "amber-screen.jpg", text: nil, dataBase64: data.base64EncodedString(), ttlSeconds: 900
+                filename: "amber-screen.jpg", text: CrossDeviceRoundtripAttachment.relayText,
+                dataBase64: data.base64EncodedString(), ttlSeconds: 900, scope: "collaboration",
+                taskId: item.callId, silent: true
               )) else {
             return IOSDeviceCallResultPayload(status: "error", result: .object([
                 "message": .string("暂时无法返回 Amber 画面")

@@ -204,53 +204,42 @@ struct DesktopToolbarSubframeProbe: NSViewRepresentable {
     }
 }
 
-/// External correspondence lives in the local dialogue journal, separate from the chat timeline.
-struct DesktopExternalInboxView: View {
-    @Bindable var workspace: DesktopWorkspace
+struct DesktopExternalLetterDetail: View {
+    let workspace: DesktopWorkspace
+    let letter: DesktopExternalLetter
     @State private var error: String?
 
     var body: some View {
-        let letters = workspace.externalLetters
-        let groups = Dictionary(grouping: letters, by: \.senderID)
-        let senders = letters.map(\.senderID).reduce(into: [String]()) { names, sender in
-            if !names.contains(sender) { names.append(sender) }
-        }
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
-                if letters.isEmpty {
-                    ContentUnavailableView("还没有外部来信", systemImage: "tray")
-                }
-                ForEach(senders, id: \.self) { sender in
-                    Section {
-                        ForEach(groups[sender] ?? []) { letter in
-                            card(letter)
-                        }
-                    } header: {
-                        Label(groups[sender]?.first?.sender ?? "外部 CLI", systemImage: "tray").font(.headline).foregroundStyle(DesktopTheme.ink)
-                    }
-                }
-            }
-            .frame(maxWidth: DesktopTheme.contentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity).padding(24)
-        }
-        .alert("无法放行", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("好") { error = nil }
-        } message: { Text(error ?? "") }
+        card(letter)
+            .alert("未能保存来信", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("好") { error = nil }
+            } message: { Text(error ?? "") }
+    }
+
+    private func update(_ action: String) {
+        do { try workspace.macDialogue?.updateInboxLetter(id: letter.id, action: action) }
+        catch { self.error = "请稍后再试。" }
     }
 
     private func card(_ letter: DesktopExternalLetter) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("外部来信 · CLI", systemImage: "arrow.down.left")
+                Label(letter.sender + " · 外部来信", systemImage: "arrow.down.left")
                     .foregroundStyle(DesktopTheme.accent)
                 Spacer()
                 if let date = letter.date { Text(date, style: .relative).foregroundStyle(.secondary) }
             }.font(.caption)
             Text(verbatim: letter.text).textSelection(.enabled)
+            HStack {
+                if !letter.isRead { Button("标为已读") { update("mark_read") } }
+                Button(letter.archived ? "取消归档" : "归档") { update(letter.archived ? "unarchive" : "archive") }
+                if letter.resolved { Text("仅记录").foregroundStyle(.secondary) }
+            }
             if letter.pending {
                 HStack {
                     Text("已暂停自动回复").foregroundStyle(.secondary)
                     Spacer()
+                    Button("只记录") { update("resolve") }
                     Button("允许回复一次") {
                         do { try workspace.macDialogue?.releaseExternalLetter(letter.id) }
                         catch { self.error = "来信未能保存，请稍后再试。" }

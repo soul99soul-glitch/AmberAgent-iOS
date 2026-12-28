@@ -165,6 +165,15 @@ struct CrossDeviceTaskSnapshot: Decodable, Equatable, Sendable {
     var revision: Int64
     var approvalId: String?
     var steps: [CrossDeviceOrchestrationStep]?
+    var eventId: String?
+    var deliveryId: String?
+    var resultVersion: Int32?
+    var origin: IOSCollabDelivery.Origin?
+    var deliveryMode: String?
+    var owner: String?
+    var executor: String?
+    var scope: String?
+    var messageKind: String?
 
     var taskId: String? { callId ?? roundtripId }
 }
@@ -303,6 +312,7 @@ struct IOSHandoffContinuityPacket: Codable, Equatable, Hashable, Sendable {
 }
 
 struct CrossDeviceHandoffCreateRequest: Codable, Equatable, Sendable {
+    var phase: String?
     var kind: String? = nil
     var roundtripId: String? = nil
     var autoReturn: Bool = false
@@ -572,14 +582,20 @@ struct CrossDevicePendingCall: Codable {
     var orchestration: Orchestration? = nil
     var continuationExpires: Date? = Date().addingTimeInterval(86_400)
     var invocationId: String? = nil
+    var negotiatedDelivery: Bool?
+    var centerOnly: Bool?
 
     private static func storageKey(deviceId: String) -> String {
         "crossDevice.pendingCalls.\(deviceId)"
     }
 
     static func load(from defaults: UserDefaults, deviceId: String) -> [String: Self] {
-        defaults.data(forKey: storageKey(deviceId: deviceId))
+        let stored = defaults.data(forKey: storageKey(deviceId: deviceId))
             .flatMap { try? JSONDecoder().decode([String: Self].self, from: $0) } ?? [:]
+        let now = Date()
+        let live = stored.filter { ($0.value.continuationExpires ?? .distantFuture) > now }
+        if live.count != stored.count { save(live, to: defaults, deviceId: deviceId) }
+        return live
     }
 
     static func save(_ calls: [String: Self], to defaults: UserDefaults, deviceId: String) {
@@ -587,7 +603,7 @@ struct CrossDevicePendingCall: Codable {
     }
 
     func card(for receipt: CrossDeviceInboxCallReceipt, now: Int64) -> CrossDeviceCard {
-        let accepted = tool == "mac_run_task" && receipt.result?.objectValue?["accepted"] == .bool(true)
+        let accepted = tool == "mac_run_task" && receipt.status == "completed" && receipt.result?.objectValue?["accepted"] == .bool(true)
         let status: CrossDeviceCard.Status = accepted ? .running : (receipt.status == "completed" ? .done : .failed)
         let result = receipt.result?.objectValue
         let resultSummary = ["summary", "output", "text", "message"]
@@ -1424,6 +1440,7 @@ struct CrossDeviceCardPayload: Codable, Equatable, Hashable, Sendable {
     var posterRef: String? = nil
 
     // result
+    var terminalPhase: String?
     var targetLabel: String? = nil
     var summary: String? = nil
     var detailText: String? = nil
@@ -1620,7 +1637,7 @@ struct CrossDeviceCard: Codable, Equatable, Hashable, Identifiable, Sendable {
         case .pending: return "等待处理"
         case .running: return "进行中"
         case .done: return "已完成"
-        case .failed: return "未完成"
+        case .failed: return payload.terminalPhase == "cancelled" ? "已取消" : "未完成"
         case .expired: return "已过期"
         }
     }
@@ -1752,6 +1769,54 @@ struct CrossDeviceRemoteScreenPeekResponse: Decodable, Equatable, Sendable {
     var message: String? = nil
 }
 
+/// Both transports deliver the executor's words directly. A transport ACK can arrive before those words.
+enum CrossDeviceDelivery {
+    case waiting
+    case raw(String)
+    case failed(String)
+
+    var status: CrossDeviceCard.Status {
+        switch self {
+        case .waiting: .running
+        case .raw: .done
+        case .failed: .failed
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .waiting: "正在等待处理结果"
+        case .raw(let text), .failed(let text): text
+        }
+    }
+
+    @MainActor
+    static func resolve(status: String, result: CrossDeviceJSONValue?, hasAttachments: Bool,
+                        error: String? = nil, sealedText: String? = nil) -> Self {
+        // A sealed assistant body is data, even when it looks like a transport envelope.
+        if let sealedText {
+            if status == "failed" || status == "cancelled" {
+                return .failed(sealedText.isEmpty ? (status == "cancelled" ? "已取消" : "设备未能完成调用") : sealedText)
+            }
+            guard status == "completed", !sealedText.isEmpty || hasAttachments else { return .waiting }
+            return .raw(sealedText)
+        }
+        let fields = result?.objectValue
+        let phase = fields?["phase"]?.stringValue ?? fields?["status"]?.stringValue
+        let waiting = ["pending", "accepted", "queued", "running", "working", "progress", "waiting_approval"]
+        if waiting.contains(status) { return .waiting }
+        if !["completed", "ok"].contains(status) || ["failed", "cancelled"].contains(phase ?? "") || fields?["ok"] == .bool(false) {
+            let reason = error ?? fields?["error"]?.objectValue?["message"]?.stringValue ?? fields?["error"]?.stringValue
+            let detail = MacGatewayStore.readableCrossDeviceAnswer(reason.map(CrossDeviceJSONValue.string))
+                ?? MacGatewayStore.readableCrossDeviceAnswer(result)
+            return .failed(detail ?? "设备未能完成调用")
+        }
+        if fields?["accepted"] == .bool(true) || waiting.contains(phase ?? "") { return .waiting }
+        if let answer = MacGatewayStore.readableCrossDeviceAnswer(result) { return .raw(answer) }
+        return hasAttachments ? .raw("") : .waiting
+    }
+}
+
 /// A committed result, scoped to its original conversation. Never interpret remote text as a request.
 struct CrossDeviceReply {
     let key: String
@@ -1797,6 +1862,8 @@ struct CrossDeviceReply {
 struct PendingDeviceReply: Codable {
     let conversationId: String
     let target: String
+    var negotiatedDelivery: Bool?
+    var centerOnly: Bool?
     var expires = Date().addingTimeInterval(86_400)
 
     @MainActor

@@ -49,12 +49,13 @@ internal suspend fun ApplicationCall.authenticateGatewayDevice(
     requireManagement: Boolean = false,
     corruptedMessage: String? = null,
     redactError: Boolean = false,
+    recordFeatures: Boolean = false,
 ): PairedDevice? {
     val token = request.header(HttpHeaders.Authorization)
         ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
         ?.substringAfter(' ')
         ?.trim()
-    return when (val auth = state.authenticateBearer(token)) {
+    return when (val auth = state.authenticateBearer(token, if (recordFeatures) advertisedFeatures() else null)) {
         is CloudGatewayState.AuthResult.Authenticated -> {
             if (!requireManagement) return auth.device
             try {

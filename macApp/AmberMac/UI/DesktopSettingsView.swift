@@ -884,6 +884,7 @@ struct DesktopSettingsView: View {
                     editingPrompt = true
                 }
             }
+            DesktopCollabPreferences(defaults: settings.defaults)
             Section("聊天显示") {
                 Picker("回复呈现方式", selection: $settings.replyDeliveryMode) {
                     ForEach(DesktopReplyDeliveryMode.allCases, id: \.self) { Text($0.title).tag($0) }

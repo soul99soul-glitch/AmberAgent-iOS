@@ -187,6 +187,7 @@ struct MacGatewaySettingsView: View {
                     // 3. 最近跨设备活动（默认折叠，最多 5 条）
                     IOSCrossDeviceRecentActivitySection(activities: store.recentCrossDeviceActivities)
 
+                    IOSCollabPreferences()
                     fullSyncSection
 
                     // 4. 高级（默认折叠：同步、云端配置、手动刷新、诊断、任务、取消配对）

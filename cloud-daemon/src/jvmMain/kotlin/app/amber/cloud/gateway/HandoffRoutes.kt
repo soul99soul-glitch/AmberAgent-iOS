@@ -16,11 +16,16 @@ import io.ktor.server.routing.routing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 
 /**
  * Cross-device conversation handoff endpoints:
@@ -78,57 +83,120 @@ internal fun Application.configureHandoffRoutes(
                 return@post call.respondError(400, "invalid_handoff_payload")
             } ?: return@post call.respondError(413, "handoff_payload_too_large")
 
-            val req = try {
-                handoffRequestJson.decodeFromString<HandoffCreateRequest>(raw)
-            } catch (_: SerializationException) {
-                return@post call.respondError(400, "invalid_handoff_payload")
-            } catch (_: IllegalArgumentException) {
-                return@post call.respondError(400, "invalid_handoff_payload")
+            val fields = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                ?: return@post call.respondError(400, "invalid_handoff_payload")
+            val returning = (fields["kind"] as? JsonPrimitive)?.content?.trim()?.lowercase() == HandoffStore.KIND_RETURN_RESULT
+            val roundtrip = (fields["roundtripId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (call.rejectUnsupported(state, device.id, if (returning) "return" else "start", fields, roundtrip)) return@post
+            val req = runCatching { handoffRequestJson.decodeFromJsonElement<HandoffCreateRequest>(fields) }.getOrNull()
+                ?: return@post call.respondError(400, "invalid_handoff_payload")
+            val reports = state.macMergeStore.reports
+            val negotiated = call.wantsReports()
+            if (!returning && "deliveryMode" in fields && (!negotiated || "taskId" !in fields)) {
+                return@post call.respondError(409, "delivery_not_negotiated")
+            }
+            val report = if (negotiated && !returning && "taskId" in fields) {
+                val start = runCatching { gatewayJson.decodeFromJsonElement<ReportStart>(fields) }.getOrNull()
+                    ?: return@post call.respondError(400, "invalid_delivery")
+                if (!start.valid(device.id, req.targetDeviceId, req.sourceConversationId ?: req.conversationId) ||
+                    start.taskId != req.roundtripId || state.findDeviceById(start.executor) == null) {
+                    return@post call.respondError(400, "invalid_delivery")
+                }
+                start.copy(aliases = ReportAliases(roundtripId = req.roundtripId, workItemId = req.workItemId,
+                    requestId = start.aliases.requestId))
+            } else null
+            var replay: JsonObject? = null
+            var detailOnly = false
+            val outcome = try {
+                state.withPairedDevice(device) {
+                    val previous = req.roundtripId?.trim()?.let { reports.read(it) }
+                    if ("deliveryId" in fields && fields["deliveryId"] != previous?.deliveryId?.let(::JsonPrimitive)) {
+                        throw ReportConflict()
+                    }
+                    if (returning && previous == null && "taskId" in fields) {
+                        throw ReportConflict()
+                    }
+                    val eventId = if (returning && previous?.negotiated == true && (negotiated || "deliveryMode" in fields))
+                        previous.returnEvent(fields, device.id) else null
+                    if (previous?.negotiated == true) {
+                        val start = previous.start
+                        if (returning) {
+                            if (start.aliases.roundtripId != req.roundtripId || device.id != start.executor || req.targetDeviceId != start.owner ||
+                                req.targetConversationId != start.origin.conversationId) throw ReportConflict()
+                            val stored = reports.result(previous) as? JsonObject
+                            if (stored == null && previous.resultRef != null) throw ReportConflict()
+                            if (stored != null) replay = if (!negotiated) stored else
+                                reports.decorate(stored, start.taskId, device.id, "raw_result")
+                        } else {
+                            if (report != start.copy(aliases = start.aliases.copy(handoffId = null))) throw ReportConflict()
+                            val packet = start.aliases.handoffId ?: throw ReportConflict()
+                            // Reuse the live packet if available. After transport ACK, retain only a
+                            // decodable receipt without re-enqueuing the original prompt.
+                            val original = state.findDeviceById(start.executor)?.let { handoffStore.getForTarget(packet, it) }
+                            val receipt = original ?: HandoffItem(
+                                id = packet, host = req.host, summary = "", roundtripId = start.taskId,
+                                sourceConversationId = start.origin.conversationId, sourceDeviceId = device.id,
+                                sourceDeviceName = device.name, sourcePlatform = device.platform,
+                                targetDeviceId = start.executor, createdAtMs = previous.createdAtMs,
+                                expiresAtMs = previous.createdAtMs + HandoffStore.TTL_SECONDS * 1_000L,
+                            )
+                            replay = reports.decorate(json.encodeToJsonElement(receipt).jsonObject, start.taskId, device.id, "execute")
+                        }
+                        if (replay != null) return@withPairedDevice null
+                    } else if (report != null && (previous != null ||
+                        !call.acceptsStart(state, report, device, state.findDeviceById(report.executor)))) throw ReportConflict()
+                    detailOnly = returning && previous?.detailOnly == true
+                    val created = handoffStore.create(device, req, enqueue = !detailOnly) { item ->
+                        item.roundtripId == null || state.crossDeviceTasks.handoff(
+                            item, item.targetDeviceId?.let(state::findDeviceById)?.name ?: "目标设备",
+                            report?.copy(aliases = report.aliases.copy(handoffId = item.id)), eventId,
+                        )
+                    }
+                    if (created is HandoffCreateOutcome.Created && !detailOnly) {
+                        val createdItem = created.item
+                        state.recordAudit(
+                            "handoff-create",
+                            mapOf(
+                                "device" to device.id,
+                                "handoffId" to createdItem.id,
+                                "host" to createdItem.host,
+                                "kind" to createdItem.kind,
+                            ),
+                        )
+                        state.eventBus.publish(
+                            type = CrossDeviceEventBus.EVENT_HANDOFF_CREATED,
+                            payload = buildJsonObject {
+                                put("id", createdItem.id)
+                                put("sourceDeviceId", createdItem.sourceDeviceId)
+                                createdItem.targetPlatform?.let { put("targetPlatform", it) }
+                            },
+                            targetDeviceId = createdItem.targetDeviceId,
+                            conversationId = createdItem.targetConversationId ?: createdItem.sourceConversationId,
+                            eventId = "handoff_created:${createdItem.id}",
+                        )
+                        state.deviceEventBus.publish(
+                            type = DeviceEventTypes.HANDOFF_CREATED,
+                            sourceDevice = device,
+                            targetDeviceId = createdItem.targetDeviceId,
+                            targetPlatform = createdItem.targetPlatform,
+                            entityId = createdItem.id,
+                        )
+                    }
+                    created
+                    }
+            } catch (_: ReportConflict) {
+                return@post call.respondError(409, "delivery_conflict")
+            }
+            replay?.let {
+                DeliveryCounts.add("duplicate_suppressed")
+                return@post call.respondGatewayJson(it.toString(), HttpStatusCode.Created)
             }
 
-            val outcome = state.withPairedDevice(device) {
-                val created = handoffStore.create(device, req) { item ->
-                    item.roundtripId == null || state.crossDeviceTasks.handoff(
-                        item, item.targetDeviceId?.let(state::findDeviceById)?.name ?: "目标设备",
-                    )
-                }
-                if (created is HandoffCreateOutcome.Created) {
-                    val createdItem = created.item
-                    state.recordAudit(
-                        "handoff-create",
-                        mapOf(
-                            "device" to device.id,
-                            "handoffId" to createdItem.id,
-                            "host" to createdItem.host,
-                            "kind" to createdItem.kind,
-                        ),
-                    )
-                    state.eventBus.publish(
-                        type = CrossDeviceEventBus.EVENT_HANDOFF_CREATED,
-                        payload = buildJsonObject {
-                            put("id", createdItem.id)
-                            put("sourceDeviceId", createdItem.sourceDeviceId)
-                            createdItem.targetPlatform?.let { put("targetPlatform", it) }
-                        },
-                        targetDeviceId = createdItem.targetDeviceId,
-                        conversationId = createdItem.targetConversationId ?: createdItem.sourceConversationId,
-                        eventId = "handoff_created:${createdItem.id}",
-                    )
-                    state.deviceEventBus.publish(
-                        type = DeviceEventTypes.HANDOFF_CREATED,
-                        sourceDevice = device,
-                        targetDeviceId = createdItem.targetDeviceId,
-                        targetPlatform = createdItem.targetPlatform,
-                        entityId = createdItem.id,
-                    )
-                }
-                created
-            } ?: return@post call.respondError(401, "unauthorized")
-
             when (outcome) {
+                null -> return@post call.respondError(401, "unauthorized")
                 is HandoffCreateOutcome.Created -> {
                     val createdItem = outcome.item
-                    if (state.pushConfigured) {
+                    if (!detailOnly && state.pushConfigured) {
                         appScope.launch(Dispatchers.IO) {
                             try {
                                 state.sendHandoffWakeupPush(createdItem)
@@ -139,7 +207,7 @@ internal fun Application.configureHandoffRoutes(
                             }
                         }
                     }
-                    state.sendToPairedDevices(
+                    if (!detailOnly) state.sendToPairedDevices(
                         failureAudit = "handoff-push-failed",
                         urgent = true,
                         filterDevice = { target ->
@@ -154,7 +222,9 @@ internal fun Application.configureHandoffRoutes(
                         else state.buildHandoffPushPayload(target, createdItem)
                     }
                     call.respondText(
-                        json.encodeToString(HandoffItem.serializer(), createdItem),
+                        if (!call.wantsReports()) json.encodeToString(HandoffItem.serializer(), createdItem)
+                        else reports.decorate(json.encodeToJsonElement(createdItem).jsonObject,
+                            createdItem.roundtripId, device.id, if (returning) "raw_result" else "execute").toString(),
                         ContentType.Application.Json,
                         HttpStatusCode.Created,
                     )
@@ -174,7 +244,11 @@ internal fun Application.configureHandoffRoutes(
             }
             val list = handoffStore.listLatestForTarget(device = device, sinceMs = sinceMs)
             call.respondText(
-                json.encodeToString(HandoffListResponse.serializer(), list),
+                if (!call.wantsReports()) json.encodeToString(HandoffListResponse.serializer(), list)
+                else JsonObject(json.encodeToJsonElement(list).jsonObject + ("items" to JsonArray(list.items.map {
+                    state.macMergeStore.reports.decorate(json.encodeToJsonElement(it).jsonObject, it.roundtripId,
+                        device.id, if (it.kind == HandoffStore.KIND_RETURN_RESULT) "raw_result" else "execute")
+                }))).toString(),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )
@@ -183,12 +257,14 @@ internal fun Application.configureHandoffRoutes(
         delete("/v2/handoff/{id}") {
             val device = call.authenticateDevice() ?: return@delete
             val id = call.parameters["id"].orEmpty().trim()
-            val deleted = if (id.isEmpty() || id.length > 128) null else handoffStore.deleteAndReturn(id, device)
+            val deleted = if (id.isEmpty() || id.length > 128) null else handoffStore.deleteAndReturn(id, device) { item ->
+                item.roundtripId?.let { task ->
+                    if (item.kind == HandoffStore.KIND_CONTINUE) state.macMergeStore.acknowledgeRequest(task, item.id)
+                    if (item.kind == HandoffStore.KIND_RETURN_RESULT) state.macMergeStore.acknowledgeReturn(task, item.id)
+                }
+            }
             if (deleted == null) {
                 return@delete call.respondError(404, "handoff_not_found")
-            }
-            if (deleted.kind == HandoffStore.KIND_RETURN_RESULT && deleted.roundtripId != null) {
-                state.macMergeStore.acknowledgeReturn(deleted.roundtripId, deleted.id)
             }
             state.recordAudit("handoff-delete", mapOf("device" to device.id, "handoffId" to id))
             val deletedPayload = buildJsonObject {

@@ -14,6 +14,9 @@ struct IOSRelayItemCreateRequest: Codable, Equatable, Sendable {
     var text: String? = nil
     var dataBase64: String? = nil
     var ttlSeconds: Int? = nil
+    var scope: String?
+    var taskId: String?
+    var silent: Bool?
 }
 
 struct IOSRelayItemMetadata: Codable, Equatable, Sendable, Identifiable {
@@ -30,6 +33,14 @@ struct IOSRelayItemMetadata: Codable, Equatable, Sendable, Identifiable {
     var textPreview: String? = nil
     var createdAtMs: Int64
     var expiresAtMs: Int64
+    var scope: String?
+    var taskId: String?
+    var silent: Bool?
+
+    var isTaskAttachment: Bool {
+        scope == "collaboration" || silent == true || taskId?.isEmpty == false ||
+            textPreview == CrossDeviceRoundtripAttachment.relayText
+    }
 }
 
 struct IOSRelayItemFull: Codable, Equatable, Sendable, Identifiable {
@@ -48,6 +59,14 @@ struct IOSRelayItemFull: Codable, Equatable, Sendable, Identifiable {
     var expiresAtMs: Int64
     var text: String? = nil
     var dataBase64: String? = nil
+}
+
+extension IOSRelayItemFull {
+    var attachmentData: Data? {
+        if let dataBase64 { return Data(base64Encoded: dataBase64) }
+        guard let text, text != CrossDeviceRoundtripAttachment.relayText else { return nil }
+        return Data(text.utf8)
+    }
 }
 
 struct IOSRelayItemListResponse: Codable, Equatable, Sendable {
@@ -69,6 +88,7 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
     var tools: [String]
     var consent: [String: Bool]
     var live: Bool
+    var features: [String]?
     var pushReachable: Bool = false
     var updatedAtMs: Int64
     var toolSpecs: [CrossDeviceToolSpec]? = nil
@@ -106,7 +126,7 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, pushReachable, updatedAtMs, toolSpecs, lanAccel, peerDirect
+        case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, features, pushReachable, updatedAtMs, toolSpecs, lanAccel, peerDirect
     }
 
     init(from decoder: Decoder) throws {
@@ -119,6 +139,7 @@ struct IOSPairedDeviceCapabilitiesSnapshot: Codable, Equatable, Sendable, Identi
         tools = try c.decode([String].self, forKey: .tools)
         consent = try c.decode([String: Bool].self, forKey: .consent)
         live = try c.decode(Bool.self, forKey: .live)
+        features = try c.decodeIfPresent([String].self, forKey: .features)
         pushReachable = try c.decodeIfPresent(Bool.self, forKey: .pushReachable) ?? false
         updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
         toolSpecs = try c.decodeIfPresent([CrossDeviceToolSpec].self, forKey: .toolSpecs)
@@ -162,9 +183,14 @@ extension MacGatewayClient {
     static let relayMaxDecodedBytes = 8 * 1024 * 1024
     static let maxDeviceNameLength = 64
 
-    func fetchDeviceCapabilities() async throws -> [IOSPairedDeviceCapabilitiesSnapshot] {
-        let data = try await sendData("GET", "/v2/devices/capabilities")
-        return try JSONDecoder().decode([IOSPairedDeviceCapabilitiesSnapshot].self, from: data)
+    func fetchDeviceCapabilities(collabEnabled: Bool = true) async throws -> [IOSPairedDeviceCapabilitiesSnapshot] {
+        if !collabEnabled { supportsCollabDelivery = false }
+        let response = try await requestData("GET", "/v2/devices/capabilities",
+            headers: collabEnabled ? IOSCollabDelivery.headers : [:])
+        guard (200..<300).contains(response.status) else { throw Self.mappedHTTPError(from: response) }
+        let peers = try JSONDecoder().decode([IOSPairedDeviceCapabilitiesSnapshot].self, from: response.data)
+        supportsCollabDelivery = collabEnabled && response.supportsCollabDelivery
+        return peers
     }
 
     func renameDevice(deviceId: String, name: String) async throws -> IOSDeviceRenameResponse {
@@ -226,8 +252,10 @@ extension MacGatewayClient {
 
     func getRelayItem(id: String) async throws -> IOSRelayItemFull {
         let encodedId = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
-        let data = try await sendData("GET", "/v2/relay/items/\(encodedId)", slow: true)
-        return try JSONDecoder().decode(IOSRelayItemFull.self, from: data)
+        let response = try await requestData("GET", "/v2/relay/items/\(encodedId)", slow: true)
+        if response.status == 404 || response.status == 410 { throw MacGatewayError.notFound }
+        guard (200..<300).contains(response.status) else { throw Self.mappedHTTPError(from: response) }
+        return try JSONDecoder().decode(IOSRelayItemFull.self, from: response.data)
     }
 
     func deleteRelayItem(id: String) async throws -> IOSRelayItemDeleteResponse {
@@ -972,7 +1000,7 @@ enum IOSRelayToolService {
                 let selfId = store.connection?.deviceId
                 var peers = store.pairedDevicesCapabilities.filter { $0.deviceId != selfId }
                 if peers.isEmpty, let activeClient = clientProvider?() ?? store.client,
-                   let fetched = try? await activeClient.fetchDeviceCapabilities() {
+                   let fetched = try? await activeClient.fetchDeviceCapabilities(collabEnabled: store.collabEnabled) {
                     if clientProvider == nil {
                         store.pairedDevicesCapabilities = fetched
                     }
@@ -1049,6 +1077,7 @@ enum IOSRelayToolService {
                     return encodeJSON(["ok": false, "error": "missing_source_conversation", "message": "当前对话标识缺失，无法发起跨端往返。"])
                 }
 
+                let roundtripId = "rt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
                 var uploadedAttachments: [CrossDeviceHandoffAttachment] = []
                 for ref in requestedAttachments {
                     if FileManager.default.fileExists(atPath: ref) {
@@ -1067,7 +1096,7 @@ enum IOSRelayToolService {
                                 filename: fileName,
                                 text: CrossDeviceRoundtripAttachment.relayText,
                                 dataBase64: data.base64EncodedString(),
-                                ttlSeconds: 900
+                                ttlSeconds: 900, scope: "collaboration", taskId: roundtripId, silent: true
                             )
                         ) {
                             uploadedAttachments.append(
@@ -1108,7 +1137,6 @@ enum IOSRelayToolService {
                     )
                 )
 
-                let roundtripId = "rt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
                 PendingDeviceReply.track(.init(conversationId: sourceConversationId, target: resolvedDeviceId),
                                          id: roundtripId, defaults: store.defaults)
                 let request = CrossDeviceHandoffBuilder.buildRequest(
@@ -1128,7 +1156,7 @@ enum IOSRelayToolService {
 
                 var sentID: String?
                 defer {
-                    if sentID != roundtripId,
+                    if sentID != roundtripId, PendingDeviceReply.load(store.defaults)[roundtripId]?.negotiatedDelivery != true,
                        PendingDeviceReply.claim(id: roundtripId, conversationId: sourceConversationId,
                                                 source: resolvedDeviceId, defaults: store.defaults), let sentID {
                         PendingDeviceReply.track(.init(conversationId: sourceConversationId, target: resolvedDeviceId),

@@ -333,7 +333,7 @@ final class KMPProviderIntegrationTests: XCTestCase {
         let result = try XCTUnwrap(coordinator.page(after: 0, limit: 50).items.first { $0.kind == "task_result" })
         XCTAssertTrue(result.text.contains("工具"))
         let executor = DesktopDeviceToolExecutor(consentStore: .init(defaults: UserDefaults(suiteName: UUID().uuidString)!))
-        let payload = await executor.buildMacTaskFinalResultPayload(workItemId: workItemId,
+        let payload = await executor.buildMacTaskFinalResultPayload(callId: "call-mac", workItemId: workItemId,
             succeeded: result.outcome == "completed", summary: result.text, durationMs: 0)
         XCTAssertEqual(payload.status, "error")
         XCTAssertEqual(payload.result.objectValue?["summary"]?.stringValue, result.text)

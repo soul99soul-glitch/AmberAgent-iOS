@@ -115,13 +115,14 @@ final class IOSAgentExperienceStore {
         var remaining = 6000
         for (index, message) in messages.enumerated() {
             if message.role == .user {
-                source = sourceIds.contains(message.id.toHexDashString()) && !isInherited(message) && IosMailboxMessageBridge.shared.kind(message: message) == nil ? message : nil
+                source = sourceIds.contains(message.id.toHexDashString()) && IOSChatSync.chatKind(message) == "user_direct" ? message : nil
             }
-            guard let source else { continue }
+            guard let source, IOSChatSync.chatKind(message) != nil else { continue }
             let task = String(IOSContextCompactionFidelity.redactCredentials(source.toText()).prefix(400))
             let end = messages[(index + 1)...].firstIndex(where: { $0.role == .user }) ?? messages.endIndex
             let completion = messages[index..<end].last(where: { $0.role == .assistant })?.id.toHexDashString() ?? message.id.toHexDashString()
-            for case let tool as UIMessagePart.Tool in message.parts where tool.isExecuted && tool.toolName != "memory_tool" {
+            for case let tool as UIMessagePart.Tool in message.parts where tool.isExecuted && tool.toolName != "memory_tool"
+                && !CrossDeviceToolNames.unifiedToolNames.contains(tool.toolName) && tool.toolName != "mac_run_task" {
                 let input = ChatToolCallParsing.jsonObject(tool.input) != nil
                     ? IOSSecretArgumentRedaction.redactedArgumentsJSON(tool.input) : tool.input
                 let raw = input + "\n" + tool.output.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")

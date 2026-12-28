@@ -362,6 +362,8 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                 Divider().padding(.leading, 48)
                 spaceListRow(title: "任务看板", subtitle: "后台与云端任务", icon: "checklist", destination: .macTasks)
                 Divider().padding(.leading, 48)
+                spaceListRow(title: "协作中心", subtitle: "跨端收件与交付", icon: "tray.2", destination: .collabCenter)
+                Divider().padding(.leading, 48)
                 spaceListRow(title: "主动任务", subtitle: "云端提醒与监控", icon: "bell.badge", destination: .cloudProactiveCenter)
                 Divider().padding(.leading, 48)
                 spaceListRow(title: "设置", subtitle: "连接、模型与历史存档", icon: "gearshape", destination: .settings)

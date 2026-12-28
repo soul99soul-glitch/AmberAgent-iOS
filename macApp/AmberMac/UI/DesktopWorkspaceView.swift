@@ -62,7 +62,12 @@ struct DesktopWorkspaceView: View {
             HStack(alignment: .top, spacing: 0) {
                 navigationRail
                 if workspace.activeSurface == .externalInbox {
-                    DesktopExternalInboxView(workspace: workspace)
+                    DesktopCollabCenterView(workspace: workspace) { target in
+                        transcriptFocus = target
+                        workspace.select(target.conversationID)
+                        workspace.cloudDialoguePresented = false
+                    }
+                        .id(workspace.cloudSelf?.connection?.deviceId)
                         .transition(.opacity)
                 } else if workspace.activeSurface == .personalTasks {
                     DesktopPersonalTasksView(
@@ -320,9 +325,9 @@ struct DesktopWorkspaceView: View {
             }
 
             railDivider
-            railButton("外部收件箱", symbol: "tray", selected: workspace.activeSurface == .externalInbox,
-                       badge: workspace.externalUnreadCount) {
-                workspace.openExternalInbox()
+            railButton("协作中心", symbol: "tray", selected: workspace.activeSurface == .externalInbox,
+                       badge: workspace.collabUnreadCount) {
+                workspace.openCollabCenter()
             }
             railButton("动态", symbol: "note.text", selected: workspace.activeSurface == .notesWall,
                        badge: workspace.notesWallUnreadCount) {
@@ -699,9 +704,6 @@ struct DesktopWorkspaceView: View {
         store.activeOrchestrationCardInserter = { [weak workspace] card, conversationId in
             await workspace?.persistOrchestrationCard(card, conversationIdHex: conversationId) ?? false
         }
-        store.onDeviceCallReply = { [weak workspace] reply, expected in
-            workspace?.receiveDeviceReply(reply, expected: expected)
-        }
         store.activeReturnResultHandoffHandler = { [weak workspace] handoff in
             await workspace?.applyReturnResultHandoff(handoff) ?? false
         }
@@ -725,6 +727,11 @@ struct DesktopWorkspaceView: View {
             guard let workspace else { return }
             await workspace.waitUntilLoaded()
             await workspace.resumePendingCrossDeviceRoundtrips()
+        }
+        store.collabAnchor = { [weak workspace] id in workspace?.collabOrigin(id) }
+        store.collabSummarizer = { [weak workspace] body in
+            guard let workspace else { throw CancellationError() }
+            return try await workspace.summarizeCollaboration(body)
         }
         store.activeRemoteAssistantMessageInserter = { [weak workspace] resultID, sourceLabel, text, images, conversationId in
             await workspace?.persistRemoteAssistantReply(
@@ -1043,7 +1050,7 @@ struct DesktopWorkspaceView: View {
         case .chat:
             workspace.selectedConversationTitle
         case .externalInbox:
-            "外部收件箱"
+            "协作中心"
         case .personalTasks:
             "任务"
         case .notesWall:

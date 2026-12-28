@@ -3119,3 +3119,104 @@ private struct IOSLatestImageGenerationStoreState: Codable, Equatable, Sendable 
     var latest: Entry? = nil
     var scannedVersions: [String: Int64] = [:]
 }
+
+extension IOSConversationStore {
+    /// Serialize with variant and snapshot writes. KMP mutates only the card and the
+    /// final node inside its SQLite transaction. Publish that delta after commit.
+    func projectDelivery(_ receipt: IOSCollabDelivery, key: String, text: String, label: String,
+                         images: [String], files: [CrossDeviceCardAttachment], status: CrossDeviceCard.Status,
+                         model: ChatViewModel, verifiedDevice: String, source: String,
+                         conversation: String, realm: String) async throws -> IOSCollabProjection {
+        guard let id = KotlinUuid.companion.parseOrNull(uuidString: conversation),
+              receipt.committed, receipt.deliveryMode != "summary" || receipt.messageKind == "final",
+              !model.isBusyForChatSync(id), !isMessageMutationInProgress(for: id),
+              messageSnapshotWriteCounts[sequenceKey(for: id), default: 0] == 0,
+              beginBranchMutation(for: id) else { throw MacGatewayError.invalidResponse }
+        defer { finishBranchMutation(for: id) }
+        let epoch = importEpoch
+        guard beginConversationWrite(expectedImportEpoch: epoch, allowDuringImport: false) else { throw CancellationError() }
+        defer { finishConversationWrite() }
+
+        let mapped = try await projection(receipt)
+        let prior = currentConversation?.id == id ? currentConversation : try await storage.loadHotWindow(
+            id: id, minTail: Self.defaultHotWindowMinTail, hardCap: Self.defaultHotWindowHardCap)?.conversation
+        let keys = Set([key, UnifiedDelegationResultKey.legacyKey(for: key)].compactMap { $0 })
+        let existing = prior?.currentMessages.last { message in
+            ChatCrossDeviceAttributionMetadata.dedupeKey(for: message).map(keys.contains) == true
+        }
+        var card = prior?.currentMessages.last { message in
+            ChatCrossDeviceCardMetadata.card(for: message).map { keys.contains($0.cardId) } == true
+        }
+        if card == nil, let anchor = receipt.origin.anchorMessageId,
+           let original = try await storage.fetchNodesByMessageId(id: id, messageIds: [anchor]).first?.second?.currentMessage,
+           let info = ChatCrossDeviceCardMetadata.card(for: original), keys.contains(info.cardId) {
+            card = original
+        }
+        var row = receipt
+        let silent = row.deliveryMode == "silent"
+        let stable = IOSChatSync.stableID("delivery:\(realm):\(row.deliveryId ?? "")")
+        let visible = mapped?.visibleMessageId.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0) }
+            ?? (row.resultVersion == 1 ? existing?.id : nil) ?? stable
+        row.visibleMessageId = silent ? nil : visible.toHexDashString()
+        row.cardMessageId = card?.id.toHexDashString()
+        var replacement: UIMessage?
+        if let card, var info = ChatCrossDeviceCardMetadata.card(for: card) {
+            info.status = status
+            info.payload.terminalPhase = row.phase
+            // The body belongs only to the attributed answer.
+            info.payload.summary = nil
+            info.payload.detailText = nil
+            replacement = ChatCrossDeviceCardMetadata.makeMessage(for: info, id: card.id)
+        }
+        let documents = files.compactMap { file -> UIMessagePart.Document? in
+            guard let path = file.localPath else { return nil }
+            return UIMessagePart.Document(url: URL(fileURLWithPath: path).absoluteString,
+                fileName: file.name, mime: file.mimeType, metadata: nil)
+        }
+        guard silent || (!text.isEmpty || !images.isEmpty || !documents.isEmpty),
+              documents.count == files.count, acceptsImportEpoch(epoch) else { throw MacGatewayError.invalidResponse }
+        let final = silent ? nil : ChatCrossDeviceAttributionMetadata.makeMessage(
+            dedupeKey: key, text: text, sourceLabel: label,
+            images: images.map { UIMessagePart.Image(url: $0, metadata: nil) }, documents: documents, id: visible)
+        func node(_ message: UIMessage) -> MessageNode {
+            MessageNode(id: message.id, messages: [message], selectIndex: 0, isFavorite: false)
+        }
+        let json = try await storage.projectCollabDelivery(json: row.json(), verifiedRealm: realm,
+            verifiedSource: source, localDevice: verifiedDevice, verifiedConversation: conversation,
+            finalNode: final.map(node), cardNode: replacement.map(node))
+        let result = try JSONDecoder().decode(IOSCollabProjection.self, from: Data(json.utf8))
+        guard result.inserted == true || result.cardUpdated == true else { return result }
+        advanceWriteSequence(for: id)
+        guard acceptsImportEpoch(epoch), !isDeletedConversation(id) else { throw CancellationError() }
+        if result.inserted == true {
+            storage.recordCollabActivity(name: "delivery_commit")
+            totalNodeCountByConversation[sequenceKey(for: id), default: 0] += 1
+        }
+        let ids = [row.visibleMessageId, row.cardMessageId].compactMap { $0 }
+        let nodes = try await storage.fetchNodesByMessageId(id: id, messageIds: ids).compactMap(\.second)
+        guard acceptsImportEpoch(epoch), !isDeletedConversation(id) else { throw CancellationError() }
+        func merge(_ messages: [UIMessage]) -> [UIMessage] {
+            var merged = messages
+            for node in nodes {
+                let message = node.currentMessage
+                if let index = merged.firstIndex(where: { $0.id == message.id }) {
+                    merged[index] = message
+                } else if message.id == visible, result.inserted == true { merged.append(message) }
+            }
+            return merged
+        }
+        if let snapshot = currentConversation?.id == id ? currentConversation : prior {
+            var updated = snapshot.messageNodes.map { old in nodes.first { $0.currentMessage.id == old.currentMessage.id } ?? old }
+            if result.inserted == true, !updated.contains(where: { $0.currentMessage.id == visible }),
+               let appended = nodes.first(where: { $0.currentMessage.id == visible }) { updated.append(appended) }
+            let persisted = conversationWithNodes(snapshot, nodes: updated)
+            if currentConversation?.id == id { setCurrent(persisted) }
+            if let owner = model.runRegistry.run(for: id)?.state {
+                owner.messages = merge(owner.messages)
+                if model.currentConversationId == id { model.bumpMessageRevision(reason: .assistantStreamClosed) }
+            }
+            await upsertSummaryOrRefresh(for: persisted)
+        }
+        return result
+    }
+}

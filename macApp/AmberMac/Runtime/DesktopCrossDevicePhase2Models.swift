@@ -355,6 +355,7 @@ struct DesktopPendingRoundtripReply: Codable, Equatable, Sendable {
     var isFailureNotice: Bool = false
     var terminalPhase: String? = nil
     var continuity: DesktopContinuityContextRecord? = nil
+    var delivery: DesktopCollabDelivery?
 
     private static let storageKey = "desktop.crossDevice.pendingRoundtripReplies.v1"
     static let terminalRetentionMs: Int64 = 24 * 60 * 60 * 1_000
@@ -891,6 +892,7 @@ enum DesktopOrchestrationStepStatus: String, Codable, Equatable, Hashable, Senda
     case waitingApproval = "waiting_approval"
     case done
     case failed
+    case cancelled
     case skipped
 
     var displayText: String {
@@ -900,6 +902,7 @@ enum DesktopOrchestrationStepStatus: String, Codable, Equatable, Hashable, Senda
         case .waitingApproval: "等你确认"
         case .done: "已完成"
         case .failed: "未完成"
+        case .cancelled: "已取消"
         case .skipped: "已跳过"
         }
     }
@@ -958,7 +961,7 @@ struct DesktopOrchestrationCard: Codable, Equatable, Hashable, Identifiable, Sen
         case .pending: "等待处理"
         case .running: "进行中"
         case .done: "已完成"
-        case .failed: "未完成"
+        case .failed: payload.steps.contains { $0.status == .cancelled } && !payload.steps.contains { $0.status == .failed } ? "已取消" : "未完成"
         case .expired: "已过期"
         }
     }

@@ -226,6 +226,7 @@ struct DesktopCloudDialogueReceipt: Decodable, Sendable {
     let eventId: String
     let requestId: String
     var workItemIds: [String]? = nil
+    var negotiatedDelivery: Bool?
 }
 
 extension DesktopCloudClient {
@@ -260,7 +261,7 @@ extension DesktopCloudClient {
         guard receipt.ok, receipt.action == "archive" else { throw DesktopCloudError.invalidResponse }
     }
 
-    func submitDialogue(_ request: DesktopCloudDialogueSubmission) async throws -> DesktopCloudDialogueReceipt {
+    func submitDialogue(_ request: DesktopCloudDialogueSubmission, delegation: Bool = false) async throws -> DesktopCloudDialogueReceipt {
         let hasAttachments = request.attachments?.isEmpty == false
         if hasAttachments {
             let (_, features) = try await dialoguePage(conversationID: request.conversationId, after: 0, limit: 1)
@@ -268,8 +269,13 @@ extension DesktopCloudClient {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
+        var requested = Self.dialogueHeaders
+        let featureHeader = DesktopMessageReactionConstants.dialogueFeaturesHeader
+        if delegation && supportsCollabDelivery {
+            requested[featureHeader, default: ""] += "," + DesktopCollabDelivery.feature
+        }
         let (status, data, headers) = try await sendRawWithHeaders("POST", "/v2/dialogue/messages",
-            rawBody: encoder.encode(request), headers: Self.dialogueHeaders)
+            rawBody: encoder.encode(request), headers: requested)
         if let error = Self.responseError(status: status, data: data) { throw error }
         if hasAttachments {
             let features = DesktopDialogueFeatureSupport.parse(headers.first {
@@ -277,7 +283,11 @@ extension DesktopCloudClient {
             }?.value)
             guard features.attachments else { throw DesktopCloudError.server("云端未确认已接收附件，请核对发送结果。") }
         }
-        return try decode(data)
+        var receipt: DesktopCloudDialogueReceipt = try decode(data)
+        receipt.negotiatedDelivery = delegation && DesktopDialogueFeatureSupport.parse(headers.first {
+            $0.key.caseInsensitiveCompare(featureHeader) == .orderedSame
+        }?.value).raw.contains(DesktopCollabDelivery.feature)
+        return receipt
     }
 }
 

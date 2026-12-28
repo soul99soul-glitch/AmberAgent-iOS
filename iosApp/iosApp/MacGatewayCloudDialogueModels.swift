@@ -331,10 +331,15 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
     var emoji: String? = nil
     var createdAtMs: Int64? = nil
     var updatedAtMs: Int64? = nil
+    var deliveryId: String?
+    var resultVersion: Int32?
+    var requiredVersion: Int?
+    var requiredFeature: String?
     var privateAudienceOnly = false
     var audienceOwnerId: String? = nil
 
     private enum CodingKeys: String, CodingKey {
+        case deliveryId, resultVersion, requiredVersion, requiredFeature
         case seq, id, kind, role, text, topicId, privateAudienceOnly, audienceOwnerId
         case workItemId, outcome, soulRevision, conversationId
         case causedByInputId, causedByRequestId, parentRunId
@@ -347,6 +352,10 @@ struct MacGatewayCloudDialogueEvent: Codable, Equatable, Identifiable, Sendable 
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        deliveryId = try container.decodeIfPresent(String.self, forKey: .deliveryId)
+        resultVersion = try container.decodeIfPresent(Int32.self, forKey: .resultVersion)
+        requiredVersion = try container.decodeIfPresent(Int.self, forKey: .requiredVersion)
+        requiredFeature = try container.decodeIfPresent(String.self, forKey: .requiredFeature)
         audienceOwnerId = try container.decodeIfPresent(String.self, forKey: .audienceOwnerId)
         privateAudienceOnly = try container.decodeIfPresent(Bool.self, forKey: .privateAudienceOnly) ?? false
         seq = try container.decode(Int64.self, forKey: .seq)

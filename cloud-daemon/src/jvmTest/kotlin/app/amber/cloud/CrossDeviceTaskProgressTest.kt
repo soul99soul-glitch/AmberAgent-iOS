@@ -1,6 +1,8 @@
 package app.amber.cloud
 
 import app.amber.cloud.gateway.*
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
 import app.amber.cloud.runtime.CloudMemoryStore
 import app.amber.cloud.runtime.DeviceToolInvokeExecutor
 import kotlinx.coroutines.async
@@ -30,6 +32,29 @@ class CrossDeviceTaskProgressTest {
         val executor get() = state.loadDevicesStrict().single { it.id == mac.deviceId }
         val origin get() = state.loadDevicesStrict().single { it.id == phone.deviceId }
         lateinit var http: HttpClient
+        var collab = false
+
+        fun enableCollab() {
+            collab = true
+            state.applyDeviceCapabilities(executor, DeviceCapabilitiesRequest(
+                protocol = DeviceToolMailbox.PROTOCOL_VERSION, tools = listOf("mac_run_task"),
+                consent = mapOf("mac_run_task" to true), features = COLLAB_FEATURES))
+            state.deviceToolMailbox.registerSseConnection(mac.deviceId)
+        }
+
+        fun start(id: String, mode: String = "raw") = """"taskId":"$id","origin":{"deviceId":"${phone.deviceId}",
+            "conversationId":"home"},"executor":"${mac.deviceId}","eventId":"execute:$id","deliveryMode":"$mode""""
+
+        fun outbound(id: String, mode: String = "raw") = """{${start(id,mode)},"kind":"continue","host":"local",
+            "sourceConversationId":"home","autoReturn":true,"roundtripId":"$id","targetDeviceId":"${mac.deviceId}",
+            "summary":"original $id"}"""
+
+        fun result(id: String) = """{"kind":"return_result","taskId":"$id","roundtripId":"$id",
+            "targetDeviceId":"${phone.deviceId}","targetConversationId":"home","summary":"private $id",
+            "eventId":"answer:$id","messageKind":"raw_result"}"""
+
+        fun callBody(id: String, mode: String = "raw") = """{${start(id,mode)},"tool":"mac_run_task",
+            "conversationId":"home","arguments":{"task":"original $id"}}"""
 
         fun restart() {
             state.close()
@@ -45,6 +70,7 @@ class CrossDeviceTaskProgressTest {
         suspend fun request(path: String, body: String? = null, token: String = phone.token, code: Int = 200): JsonObject {
             val response = http.request("/v2/$path") {
                 bearerAuth(token)
+                if (collab) header(REPORT_FEATURE_HEADER, COLLAB_FEATURES.joinToString(","))
                 if (body != null) {
                     method = HttpMethod.Post
                     contentType(ContentType.Application.Json)
@@ -366,5 +392,278 @@ class CrossDeviceTaskProgressTest {
 
     private companion object {
         fun JsonObject.text(name: String) = getValue(name).jsonPrimitive.content
+    }
+
+    @Test fun requiredCapabilitiesAreRejectedBeforeAnyExecutionEvenOnLegacyRetry() = Fixture().use { f ->
+        f.server {
+            enableCollab()
+            val calls = "devices/${mac.deviceId}/calls"
+            for ((i,field) in listOf(""""requiredVersion":2""",""""requiredFeature":"collab_v2"""",
+                    """"requiredFeatures":["summary","future"]""").withIndex()) {
+                fun unsupported(body: String) = "{$field," + body.drop(1)
+                val code = if (i == 0) "unsupported_delivery_version" else "unsupported_delivery_feature"
+                val id = "rt$i"
+                val call = "call$i"
+                assertContains(request("handoff",unsupported(outbound(id)),code=409).toString(),code)
+                assertContains(request(calls,unsupported(callBody(call)),code=409).toString(),code)
+                assertContains(request("handoff",unsupported(result(id)),mac.token,409).toString(),code)
+                assertContains(request("devices/self/calls/$call/result",unsupported("""{"status":"ok"}"""),mac.token,409)
+                    .toString(),code)
+                assertContains(request("cross-device/delivery/claim",unsupported("""{"taskId":"$id"}"""),code=409)
+                    .toString(),code)
+                assertNull(state.macMergeStore.reports.read(id))
+                assertNull(state.macMergeStore.reports.read(call))
+            }
+            assertTrue(state.handoffStore.listLatestForTarget(executor).items.isEmpty())
+            assertTrue(state.deviceToolMailbox.pollCalls(executor,0).isEmpty())
+            request("devices/self/calls/future/result","""{"requiredVersion":2,"futureStatus":true}""",mac.token,409)
+            request("handoff","""{"requiredFeature":"future","kind":{}}""",code=409)
+            request("handoff",outbound("self").replace(mac.deviceId,phone.deviceId),code=400)
+        }
+        f.restart()
+        f.server {
+            collab = false
+            request("handoff",outbound("rt0").replace(""""deliveryMode":"raw",""" ,""),code=409)
+            request("devices/${mac.deviceId}/calls",callBody("call1"),code=409)
+            enableCollab()
+            val hint = """"requiredVersion":1,"requiredFeature":"collab_delivery_v1","extraHint":"ok","""
+            request("handoff","{$hint"+outbound("ok").drop(1),code=201)
+            request("handoff","{$hint"+result("ok").drop(1),mac.token,201)
+            assertEquals("committed",state.macMergeStore.reports.read("ok")?.state)
+            request("devices/${mac.deviceId}/calls","{$hint"+callBody("valid").drop(1))
+            request("devices/self/calls/valid/result","""{$hint"status":"ok","result":{"summary":"ok"}}""",mac.token)
+        }
+    }
+
+    @Test fun unacknowledgedQueuedHandoffAloneSurvivesRestart() = Fixture().use { f ->
+        lateinit var original: JsonObject
+        f.server {
+            enableCollab()
+            original = request("handoff",outbound("keep"),code=201)
+            val ack = request("handoff",outbound("ack"),code=201)
+            assertEquals(200,http.delete("/v2/handoff/${ack.text("id")}") { bearerAuth(mac.token) }.status.value)
+            request("handoff",outbound("running"),code=201)
+            request("handoffs/running/progress","""{"phase":"running","revision":1}""",mac.token)
+        }
+        f.restart()
+        f.server {
+            val packet = request("cross-device/inbox",token=mac.token).getValue("handoffs").jsonArray.single().jsonObject
+            for (key in listOf("id","deliveryId","eventId","summary")) assertEquals(original[key],packet[key])
+            assertEquals(original,request("handoff",outbound("keep"),code=201))
+        }
+        f.time += HandoffStore.TTL_SECONDS * 1000L + 1
+        f.restart()
+        assertTrue(f.state.handoffStore.listLatestForTarget(f.executor).items.isEmpty())
+    }
+
+    @Test fun lateBodySignalsReadinessOnceAndCorrectsTimeoutAfterPrune() = Fixture().use { f ->
+        f.server {
+            enableCollab()
+            val reports = state.macMergeStore.reports
+            for ((id,mode) in listOf("first" to "summary","second" to "silent","timeout" to "silent","late" to "silent")) {
+                val created = request("handoff",outbound(id,mode),code=201)
+                val delivery = created.text("deliveryId")
+                if (id == "late" || id == "timeout") {
+                    request("handoffs/$id/progress","""{"phase":"running","revision":10}""",mac.token)
+                    time += IDLE_MS + 1
+                    state.deviceToolMailbox.expireStaleCalls()
+                    assertEquals("failed",reports.detail(phone.deviceId,id)?.text("phase"))
+                    if (id == "late") {
+                        time += TASK_RETENTION_MS + 1
+                        state.macMergeStore.pruneTasks(time)
+                        assertNull(state.macMergeStore.readTask(id,time))
+                    }
+                } else request("handoffs/$id/progress","""{"phase":"completed","revision":10}""",mac.token)
+                assertEquals("waiting",reports.read(id)?.state)
+                val before = reports.detail(phone.deviceId,id)!!.getValue("branches").jsonArray.single().jsonObject
+                    .getValue("timeline").jsonArray.last().jsonObject.text("revision").toLong()
+                val seq = state.eventBus.latestEventSeq()
+                repeat(2) { request("handoff",result(id),mac.token,201) }
+                val frames = state.eventBus.replayAfter(origin,seq,setOf(CrossDeviceEventBus.EVENT_DEVICE_CALL_PROGRESS))
+                    as EventReplayResult.Events
+                val ready = state.resolveSseEvent(frames.events.single().envelope,origin,wantsReports=true)!!.payload.jsonObject
+                assertEquals(delivery,ready.text("deliveryId"))
+                assertEquals("completed",ready.text("phase"))
+                assertEquals(before + 1,ready.text("revision").toLong())
+                assertEquals(before + 1,reports.read(id)?.resultRevision)
+                assertEquals(if (mode == "silent") "committed" else "ready", ready.text("state"))
+                assertFalse("private $id" in ready.toString())
+                assertFalse(JsonPrimitive("pending") in reports.detail(phone.deviceId,id)!!.getValue("buckets").jsonArray)
+                assertTrue(state.handoffStore.listLatestForTarget(origin).items.isEmpty())
+                if (id == "late") {
+                    val cmd = ReportCommand(id,1,delivery,0)
+                    reports.transition(phone.deviceId,"project",cmd) { time }
+                    reports.transition(phone.deviceId,"ack",cmd) { time }
+                    assertEquals(1,reports.pruneCenter(time+101,100))
+                }
+            }
+        }
+    }
+
+    @Test fun callWriteFailureLeavesMailboxRetryableAndExpiredReplayUsesEnvelope() = Fixture().use { f ->
+        f.server {
+            enableCollab()
+            val path = "devices/${mac.deviceId}/calls"
+            val call = request(path,callBody("run","summary"))
+            val mailbox = state.deviceToolMailbox
+            val reports = state.macMergeStore.reports
+            val accepted = DeviceCallResultRequest("accepted",buildJsonObject { put("accepted",true); put("workItemId","w1") })
+            val done = DeviceCallResultRequest("ok",buildJsonObject { put("workItemId","w1"); put("summary","private") })
+            fun submit(req: DeviceCallResultRequest) = mailbox.submitResult(executor,"run",req)
+            BundledSQLiteDriver().open(dir.resolve("orchestration.db").path).use { db ->
+                fun rejectWrite(block: () -> Unit) {
+                    db.execSQL("""CREATE TRIGGER reject_write BEFORE UPDATE ON report_delivery
+                        BEGIN SELECT RAISE(ABORT,'injected failure'); END""")
+                    try { assertFails { block() } } finally { db.execSQL("DROP TRIGGER reject_write") }
+                }
+                rejectWrite { submit(accepted) }
+                assertNull(reports.resolve("work_item_id","w1"))
+                assertFalse(assertIs<DeviceCallSubmitOutcome.Accepted>(submit(accepted)).replayed)
+                assertTrue(assertIs<DeviceCallSubmitOutcome.Accepted>(submit(accepted)).replayed)
+                rejectWrite { mailbox.cancelCall("run") }
+                rejectWrite { submit(done) }
+                assertEquals("waiting", reports.read("run")?.state)
+                assertFalse(assertIs<DeviceCallSubmitOutcome.Accepted>(submit(done)).replayed)
+                assertTrue(assertIs<DeviceCallSubmitOutcome.Accepted>(submit(done)).replayed)
+                request(path,callBody("expires"))
+                time += MAX_TASK_MS + 1
+                rejectWrite { mailbox.expireStaleCalls() }
+                assertEquals("waiting",reports.read("expires")?.state)
+                mailbox.expireStaleCalls()
+                assertEquals("committed",reports.read("expires")?.state)
+            }
+            assertEquals("ready", reports.read("run")?.state)
+            time += TASK_RETENTION_MS + 1
+            mailbox.expireStaleCalls()
+            assertNull(state.macMergeStore.readTask("run",time))
+            val replay = request(path,callBody("run","summary"))
+            assertEquals("completed",replay.text("status"))
+            for (key in listOf("deliveryId","taskId","owner","executor","deliveryMode")) assertEquals(call[key],replay[key])
+            assertFalse("private" in replay.toString())
+            val legacy = gatewayJson.decodeFromString<ReportStart>(callBody("legacy")).copy(aliases=ReportAliases(callId="legacy"))
+            reports.transaction { reports.register(legacy,false,time) }
+            request(path,callBody("legacy"),code=409)
+        }
+    }
+
+    @Test fun rollbackPreservesSummaryLeasesFailReplayAndPreparedRecovery() = Fixture().use { f ->
+        val ids = mutableMapOf<String,String>()
+        fun body(id: String, epoch: Int, key: String) = """{"taskId":"$id","resultVersion":1,"deliveryId":"${ids[id]}",
+            "claimEpoch":$epoch,"claimRequestId":"$key","answerRef":"answer-$id","extraHint":"ok"}"""
+        val path = "cross-device/delivery"
+        f.server {
+            enableCollab()
+            for (id in listOf("waiting","ready","prepared")) {
+                ids[id] = request("handoff",outbound(id,"summary"),code=201).text("deliveryId")
+                if (id != "waiting") request("handoff",result(id),mac.token,201)
+            }
+            request("$path/claim",body("prepared",0,"first"))
+            request("$path/prepare",body("prepared",1,"first"))
+        }
+        f.time += ReportDeliveryStore.LEASE_MS + 1
+        f.restart()
+        f.state.collabDeliveryEnabled = false
+        f.server {
+            request("handoff",outbound("new","summary"),code=409)
+            request("$path/claim",body("ready",0,"wrong"),mac.token,409)
+            request("handoff",result("waiting"),mac.token,201)
+            for (id in ids.keys) {
+                var epoch = if (id == "prepared") 1 else 0
+                if (id == "ready") {
+                    request("$path/claim",body(id,0,"attempt"))
+                    val failed = body(id,1,"attempt")
+                    val first = request("$path/fail",failed)
+                    assertEquals(first,request("$path/fail",failed))
+                    assertEquals("ready",first.text("state"))
+                    assertNull(first["claimRequestId"])
+                    assertEquals(JsonPrimitive(true),first["summaryFailed"])
+                    assertEquals(JsonPrimitive(true),request("$path?taskId=$id")["summaryFailed"])
+                    request("$path/fail",body(id,1,"wrong"),code=409)
+                    epoch++
+                }
+                val claim = body(id,epoch,"retry")
+                val claimed = request("$path/claim",claim)
+                assertEquals(claimed,request("$path/claim",claim))
+                assertEquals(JsonPrimitive(false),claimed["summaryFailed"])
+                if (id == "ready") request("$path/fail",body(id,1,"attempt"),code=409)
+                val cmd = body(id,epoch+1,"retry")
+                for (action in listOf("prepare","commit","project","ack")) request("$path/$action",cmd)
+                assertEquals("acked",request("$path?taskId=$id").text("state"))
+            }
+        }
+    }
+
+    @Test fun cancelledHandoffDoesNotRestartOrRemainRunning() = Fixture().use { f ->
+        f.server {
+            enableCollab()
+            request("handoff",outbound("cancel"),code=201)
+            assertTrue(state.unpairDevice(mac.deviceId))
+        }
+        f.restart()
+        val detail = assertNotNull(f.state.macMergeStore.reports.detail(f.phone.deviceId,"cancel"))
+        assertEquals("cancelled",detail.text("phase"))
+        assertEquals("waiting",detail.text("state"))
+        assertEquals(listOf(JsonPrimitive("sent")),detail.getValue("buckets").jsonArray.toList())
+        assertEquals(JsonNull,detail.getValue("branches").jsonArray.single().jsonObject["result"])
+    }
+
+    @Test fun taskRelaysAreDownloadableWithoutFileEventsPushOrInboxEvenBeforeResult() = Fixture().use { f ->
+        f.server {
+            enableCollab()
+            val sent = java.util.concurrent.CopyOnWriteArrayList<PushMessagePayload>()
+            state.pushSender = PushSender { sent.add(it); Result.success(Unit) }
+            assertEquals(200,state.registerPushToken(origin,"relay-test-token","sandbox").first)
+            request("devices/${mac.deviceId}/calls",callBody("pdf","silent"))
+            request("handoff",outbound("return","silent"),code=201)
+            val bytes = java.util.Base64.getEncoder().encodeToString(ByteArray(100 * 1024) { 42 })
+            suspend fun upload(fields: String, kind: String = "file", mime: String = "application/pdf") =
+                request("relay/items","""{"kind":"$kind","mimeType":"$mime","targetDeviceId":"${phone.deviceId}",
+                    "dataBase64":"$bytes","ttlSeconds":1,$fields}""",mac.token,201)
+            suspend fun ids(path: String, key: String) = request(path).getValue(key).jsonArray.map { it.jsonObject.text("id") }
+            suspend fun verifyOrdinaryFiles(expected: List<String>) {
+                assertEquals(expected,sent.filter { it.type == "relay" }.map { it.relayId })
+                assertEquals(expected,events(origin,CrossDeviceEventBus.EVENT_RELAY_CREATED).map { it.payload.jsonObject.text("id") })
+                assertEquals(expected,state.deviceEventBus.pollEvents(origin,waitSeconds=0).events
+                    .filter { it.type == DeviceEventTypes.RELAY_CREATED }.map { it.entityId })
+                assertEquals(expected.toSet(),ids("cross-device/inbox","relayItems").toSet())
+                assertEquals(expected.toSet(),ids("relay/items?targetSelf=true","items").toSet())
+                assertEquals(expected.toSet(),ids("relay/items","items").toSet())
+            }
+            val artifact = upload(""""scope":"collaboration","taskId":"pdf","silent":true""")
+            val legacy = upload(""""text":"随跨端消息送达的附件"""")
+            for (marker in listOf(""""scope":"collaboration"""", """"purpose":"collaboration"""",
+                    """"taskId":"other-task"""", """"silent":true""", """"deliveryMode":"silent"""")) {
+                val item = upload(marker)
+                assertEquals("collaboration",item.text("scope"))
+                assertEquals(100 * 1024,item.text("byteSize").toInt())
+            }
+            verifyOrdinaryFiles(emptyList())
+            assertEquals("pdf",artifact.text("taskId"))
+            for (item in listOf(artifact,legacy)) {
+                assertEquals("collaboration",item.text("scope"))
+                val path = "relay/items/${item.text("id")}"
+                val full = request(path)
+                assertEquals(bytes,full.text("dataBase64"))
+                assertEquals("collaboration",full.text("scope"))
+                request(path,token=other.token,code=404)
+            }
+            val pdf = artifact.text("id")
+            val handoff = legacy.text("id")
+            request("devices/self/calls/pdf/result",
+                """{"status":"ok","result":{"attachments":[{"relayId":"$pdf","name":"report.pdf"}]}}""",mac.token)
+            request("handoff",result("return").dropLast(1) + ""","messages":[{"role":"assistant","text":"file",
+                "attachments":[{"relayId":"$handoff","mimeType":"application/pdf"}]}]}""",mac.token,201)
+            time += 2000
+            for ((task,id) in listOf("pdf" to pdf,"return" to handoff)) {
+                val branch = request("cross-device/tasks/detail?taskId=$task").getValue("branches").jsonArray.single().jsonObject
+                assertEquals(JsonPrimitive(id),branch.getValue("attachmentRefs").jsonArray.single())
+                assertEquals(bytes,request("relay/items/$id").text("dataBase64"))
+            }
+            verifyOrdinaryFiles(emptyList())
+            val file = upload(""""filename":"report.pdf"""")
+            val recording = upload(""""filename":"recording.mp4"""","video","video/mp4")
+            assertFalse("scope" in file || "taskId" in file || "scope" in recording)
+            verifyOrdinaryFiles(listOf(file.text("id"),recording.text("id")))
+        }
     }
 }

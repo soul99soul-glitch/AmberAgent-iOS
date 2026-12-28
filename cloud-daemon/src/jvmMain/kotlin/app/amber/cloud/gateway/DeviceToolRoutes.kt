@@ -20,11 +20,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
@@ -91,12 +94,12 @@ internal fun Application.configureDeviceToolRoutes(
         )
     }
 
-    suspend fun ApplicationCall.authenticateDevice(): PairedDevice? {
+    suspend fun ApplicationCall.authenticateDevice(recordFeatures: Boolean = false): PairedDevice? {
         val token = request.header(HttpHeaders.Authorization)
             ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
             ?.substringAfter(' ')
             ?.trim()
-        return when (val auth = state.authenticateBearer(token)) {
+        return when (val auth = state.authenticateBearer(token, if (recordFeatures) advertisedFeatures() else null)) {
             is CloudGatewayState.AuthResult.Authenticated -> auth.device
             is CloudGatewayState.AuthResult.Unauthorized -> {
                 respondError(401, "unauthorized")
@@ -135,7 +138,8 @@ internal fun Application.configureDeviceToolRoutes(
         }
         get("/v2/handoffs/{roundtripId}/status") {
             val device = call.authenticateDevice() ?: return@get
-            val payload = state.crossDeviceTasks.payload(device, call.parameters["roundtripId"].orEmpty(), call = false)
+            val payload = state.crossDeviceTasks.payload(device, call.parameters["roundtripId"].orEmpty(),
+                call = false, reports = call.wantsReports())
                 ?: return@get call.respondError(404, "task_not_found")
             call.respondText(payload.toString(), ContentType.Application.Json)
         }
@@ -143,21 +147,25 @@ internal fun Application.configureDeviceToolRoutes(
             val device = call.authenticateDevice() ?: return@get
             val tasks = state.crossDeviceTasks.list(device)
             call.respondText(buildJsonObject {
-                put("items", taskJson.encodeToJsonElement(tasks))
+                put("items", if (!call.wantsReports()) taskJson.encodeToJsonElement(tasks) else JsonArray(tasks.map {
+                    state.macMergeStore.reports.decorate(taskJson.encodeToJsonElement(it).jsonObject, it.taskId, device.id, "progress")
+                }))
                 put("serverTimeMs", mailbox.clockMs())
             }.toString(), ContentType.Application.Json)
         }
 
         get("/v2/devices/capabilities") {
-            call.authenticateDevice() ?: return@get
+            call.authenticateDevice(recordFeatures = true) ?: return@get
+            if (state.collabDeliveryEnabled) call.response.headers.append(REPORT_FEATURE_HEADER,
+                if (call.wantsReports()) COLLAB_FEATURES.joinToString(",") else COLLAB_DELIVERY)
             val includeAllPeerDirect = call.request.queryParameters["peerDirect"] == "1"
             val pairedList = runCatching { state.loadDevicesStrict() }
                 .getOrElse { return@get call.respondError(500, "device_store_unavailable") }
             val pairedById = pairedList.associateBy { it.id }
-            val snapshots = if (includeAllPeerDirect) {
-                call.response.headers.append("X-Amber-Peer-Direct", "1")
+            val snapshots = if (includeAllPeerDirect || call.wantsReports() || pairedList.any { it.features.isNotEmpty() }) {
+                if (includeAllPeerDirect) call.response.headers.append("X-Amber-Peer-Direct", "1")
                 val byDeviceId = mailbox.listCapabilities().associateBy { it.deviceId }
-                pairedList.map { paired ->
+                pairedList.filter { includeAllPeerDirect || call.wantsReports() || it.features.isNotEmpty() || it.id in byDeviceId }.map { paired ->
                     val snap = byDeviceId[paired.id]
                     if (snap != null) {
                         snap.copy(
@@ -167,7 +175,7 @@ internal fun Application.configureDeviceToolRoutes(
                             mailModelDestination = null,
                             lastReadAtMs = null,
                             lastErrorCategory = null,
-                            peerDirect = paired.peerDirect,
+                            peerDirect = paired.peerDirect.takeIf { includeAllPeerDirect },
                             pushReachable = state.isDevicePushReachable(paired),
                         )
                     } else {
@@ -179,7 +187,7 @@ internal fun Application.configureDeviceToolRoutes(
                             appVersion = "",
                             tools = emptyList(),
                             consent = emptyMap(),
-                            peerDirect = paired.peerDirect,
+                            peerDirect = paired.peerDirect.takeIf { includeAllPeerDirect },
                             live = false,
                             pushReachable = state.isDevicePushReachable(paired),
                             updatedAtMs = 0L,
@@ -199,7 +207,7 @@ internal fun Application.configureDeviceToolRoutes(
                 }
             }
             call.respondText(
-                json.encodeToString(snapshots),
+                json.encodeToString(snapshots.map { it.copy(features = pairedById.getValue(it.deviceId).features) }),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )
@@ -234,7 +242,8 @@ internal fun Application.configureDeviceToolRoutes(
             val request = runCatching { json.decodeFromString<DeviceCapabilitiesRequest>(raw) }.getOrElse {
                 return@put call.respondError(400, "invalid_capabilities_payload")
             }
-            when (val outcome = state.applyDeviceCapabilities(device, request, mailbox)) {
+            when (val outcome = state.applyDeviceCapabilities(device,
+                request.copy(features = request.features ?: call.advertisedFeatures()), mailbox)) {
                 is CloudGatewayState.CapabilitiesApplyOutcome.Accepted -> {
                     val snapshot = outcome.snapshot
                     onCapabilitiesAccepted(snapshot)
@@ -324,7 +333,9 @@ internal fun Application.configureDeviceToolRoutes(
             }
             val calls = mailbox.pollCalls(device, waitSeconds)
             call.respondText(
-                json.encodeToString(calls),
+                if (!call.wantsReports()) json.encodeToString(calls) else JsonArray(calls.map {
+                    state.macMergeStore.reports.decorate(json.encodeToJsonElement(it).jsonObject, it.callId, device.id, "execute")
+                }).toString(),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )
@@ -340,10 +351,18 @@ internal fun Application.configureDeviceToolRoutes(
             } catch (_: Exception) {
                 return@post call.respondError(400, "invalid_result_payload")
             } ?: return@post call.respondError(400, "result_payload_too_large")
-            val req = runCatching { json.decodeFromString<DeviceCallResultRequest>(bodyText) }.getOrElse {
-                return@post call.respondError(400, "invalid_result_payload")
+            val fields = runCatching { json.parseToJsonElement(bodyText) as? JsonObject }.getOrNull()
+                ?: return@post call.respondError(400, "invalid_result_payload")
+            if (call.rejectUnsupported(state, device.id, "result", fields, callId)) return@post
+            val req = runCatching { json.decodeFromJsonElement<DeviceCallResultRequest>(fields) }.getOrNull()
+                ?: return@post call.respondError(400, "invalid_result_payload")
+            val eventId = try {
+                if (req.status == "accepted" || !call.wantsReports()) null else
+                    state.macMergeStore.reports.read(callId)?.takeIf { it.negotiated }?.returnEvent(fields, device.id)
+            } catch (_: ReportConflict) {
+                return@post call.respondError(409, "delivery_conflict")
             }
-            when (val outcome = mailbox.submitResult(device, callId, req)) {
+            when (val outcome = mailbox.submitResult(device, callId, req, eventId)) {
                 is DeviceCallSubmitOutcome.Accepted -> {
                     state.recordAudit(
                         "device-call-result",
@@ -392,6 +411,7 @@ internal fun Application.configureDeviceToolRoutes(
             val body = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
                 ?: return@post call.respondError(400, "invalid_call_request")
 
+            if (call.rejectUnsupported(state, requester.id, "start", body)) return@post
             val hasRedeliveryKeys = "invocationId" in body || "deadlineAt" in body || "peerRequest" in body
             val hasTopLevelTool = "tool" in body
             if (hasRedeliveryKeys && hasTopLevelTool) {
@@ -484,17 +504,41 @@ internal fun Application.configureDeviceToolRoutes(
                     return@post call.respondError(400, "invalid_tool")
                 }
             }
-            val response = mailbox.invokeFromClient(
-                requester = requester,
-                targetDeviceId = targetDeviceId,
-                tool = tool,
-                arguments = arguments,
-                waitSeconds = waitSeconds,
-                conversationId = conversationId,
-                pairedDevices = pairedDevices,
-                invocationId = invocationId,
-                deadlineAtMs = deadlineAtMs,
-            )
+            if ("deliveryMode" in requestObject && (!call.wantsReports() || "taskId" !in requestObject)) {
+                return@post call.respondError(409, "delivery_not_negotiated")
+            }
+            val report = if (call.wantsReports() && "taskId" in requestObject) {
+                val start = runCatching { gatewayJson.decodeFromJsonElement<ReportStart>(requestObject) }.getOrNull()
+                    ?: return@post call.respondError(400, "invalid_delivery")
+                if (tool != "mac_run_task" || !start.valid(requester.id, targetDeviceId, conversationId) ||
+                    start.taskId.length > 128 || '/' in start.taskId || hasRedeliveryKeys) {
+                    return@post call.respondError(400, "invalid_delivery")
+                }
+                val previous = state.macMergeStore.reports.read(start.taskId)
+                if ("deliveryId" in requestObject && requestObject["deliveryId"] != previous?.deliveryId?.let(::JsonPrimitive)) {
+                    return@post call.respondError(409, "delivery_conflict")
+                }
+                if (previous == null && !call.acceptsStart(state, start, requester, pairedDevices.find { it.id == targetDeviceId })) {
+                    return@post call.respondError(409, "delivery_disabled")
+                }
+                start.copy(aliases = ReportAliases(callId = start.taskId, requestId = start.aliases.requestId))
+            } else null
+            val response = try {
+                mailbox.invokeFromClient(
+                    requester = requester,
+                    targetDeviceId = targetDeviceId,
+                    tool = tool,
+                    arguments = arguments,
+                    waitSeconds = waitSeconds,
+                    conversationId = conversationId,
+                    pairedDevices = pairedDevices,
+                    invocationId = invocationId,
+                    deadlineAtMs = deadlineAtMs,
+                    report = report,
+                )
+            } catch (_: ReportConflict) {
+                return@post call.respondError(409, "delivery_conflict")
+            }
             if (response.callId.isNotEmpty()) {
                 state.recordAudit(
                     "device-client-call",
@@ -507,12 +551,14 @@ internal fun Application.configureDeviceToolRoutes(
                     ),
                 )
             }
-            call.respondText(
-                state.crossDeviceTasks.payload(requester, response.callId, call = true)?.toString()
-                    ?: clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
-                ContentType.Application.Json,
-                HttpStatusCode.OK,
-            )
+            val payload = state.crossDeviceTasks.payload(requester, response.callId, call = true, reports = call.wantsReports())
+            val reply = payload ?: run {
+                val row = report?.takeIf { it.taskId == response.callId }?.let { state.macMergeStore.reports.read(it.taskId) }
+                val safe = if (row?.detailOnly == true) response.copy(result = null, error = null) else response
+                val item = clientCallJson.encodeToJsonElement(safe).jsonObject
+                if (row == null) item else JsonObject(row.envelope() + item)
+            }
+            call.respondText(reply.toString(), ContentType.Application.Json, HttpStatusCode.OK)
         }
 
         // §2.1 Initiator-only poll for a previously started client device call.
@@ -522,7 +568,7 @@ internal fun Application.configureDeviceToolRoutes(
             val response = mailbox.getClientCall(requester, callId)
                 ?: return@get call.respondError(404, "call_not_found")
             call.respondText(
-                state.crossDeviceTasks.payload(requester, response.callId, call = true)?.toString()
+                state.crossDeviceTasks.payload(requester, response.callId, call = true, reports = call.wantsReports())?.toString()
                     ?: clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,

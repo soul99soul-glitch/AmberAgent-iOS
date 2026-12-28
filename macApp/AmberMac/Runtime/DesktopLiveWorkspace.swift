@@ -120,6 +120,13 @@ import Foundation
         )
         if let cloudSelf {
             cloudSelf.chatSync.workspace = self
+            insights.deliveryStore = cloudSelf
+            if !isTestHost {
+                Task { [weak self] in
+                    await self?.waitUntilLoaded()
+                    try? await self?.reconcileCollabHistory()
+                }
+            }
             cloudSelf.chatSync.schedule(cloudSelf)
         }
         cloudSelf?.boundPersonalTodoStore = personalTodos
@@ -138,9 +145,6 @@ import Foundation
             }
             cloudStore.activeOrchestrationCardInserter = { [weak self] card, conversationId in
                 await self?.persistOrchestrationCard(card, conversationIdHex: conversationId) ?? false
-            }
-            cloudStore.onDeviceCallReply = { [weak self] reply, expected in
-                self?.receiveDeviceReply(reply, expected: expected)
             }
             cloudStore.activeReturnResultHandoffHandler = { [weak self] handoff in
                 await self?.applyReturnResultHandoff(handoff) ?? false

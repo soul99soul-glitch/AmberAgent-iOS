@@ -635,11 +635,11 @@ final class DesktopMacDialogueTests: XCTestCase {
     func testMacRunTaskReportsRelayFailureAlongsideDeliveredFiles() async throws {
         let executor = DesktopDeviceToolExecutor(consentStore: .init(defaults: UserDefaults(suiteName: UUID().uuidString)!))
         let large = Data(repeating: 0x25, count: 80 * 1024)
-        executor.uploadRelayMedia = { _, _, _, name, _ in
+        executor.uploadRelayMedia = { _, _, _, name, _, _ in
             if name == "sent.pdf" { return "rly_success" }
             throw DesktopRuntimeError.message("private transport diagnostics")
         }
-        let payload = await executor.buildMacTaskFinalResultPayload(
+        let payload = await executor.buildMacTaskFinalResultPayload(callId: "call-mac",
             workItemId: "task", succeeded: true, summary: "整理完成", detailText: "已生成两份报告",
             artifacts: [.init(name: "sent.pdf", mimeType: "application/pdf", data: large),
                         .init(name: "missing.pdf", mimeType: "application/pdf", data: large)], durationMs: 10)
@@ -664,11 +664,11 @@ final class DesktopMacDialogueTests: XCTestCase {
             DesktopMacTaskOutputArtifact(name: "preview.txt", mimeType: "text/plain", data: Data(repeating: 1, count: 47 * 1024)),
             DesktopMacTaskOutputArtifact(name: "report.pdf", mimeType: "application/pdf", data: Data(repeating: 2, count: 80 * 1024))
         ]
-        executor.uploadRelayMedia = { _, _, _, name, _ in
+        executor.uploadRelayMedia = { _, _, _, name, _, _ in
             XCTAssertEqual(name, "report.pdf")
             return "rly_full"
         }
-        let payload = await executor.buildMacTaskFinalResultPayload(
+        let payload = await executor.buildMacTaskFinalResultPayload(callId: "call-mac",
             workItemId: "task", succeeded: true, summary: "整理完成", detailText: detail,
             artifacts: artifacts, durationMs: 10)
         XCTAssertLessThanOrEqual(try payload.encodeJSONData().count, DesktopDeviceToolExecutor.maxPayloadBytes)
@@ -680,8 +680,8 @@ final class DesktopMacDialogueTests: XCTestCase {
         XCTAssertNotNil(attachments.first?.objectValue?["dataBase64"])
         XCTAssertEqual(attachments.last?.objectValue?["relayId"]?.stringValue, "rly_full")
 
-        executor.uploadRelayMedia = { _, _, _, _, _ in String(repeating: "x", count: 2_000) }
-        let partial = await executor.buildMacTaskFinalResultPayload(
+        executor.uploadRelayMedia = { _, _, _, _, _, _ in String(repeating: "x", count: 2_000) }
+        let partial = await executor.buildMacTaskFinalResultPayload(callId: "call-mac",
             workItemId: "task", succeeded: true, summary: "整理完成", detailText: detail,
             artifacts: artifacts, durationMs: 10)
         XCTAssertLessThanOrEqual(try partial.encodeJSONData().count, DesktopDeviceToolExecutor.maxPayloadBytes)

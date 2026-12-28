@@ -6,6 +6,16 @@ import SwiftUI
 @preconcurrency import Shared
 
 extension Model {
+    var withoutBuiltInTools: Model {
+        guard !tools.isEmpty else { return self }
+        return Model(modelId: modelId, displayName: displayName, id: id, type: type,
+                     customHeaders: customHeaders, customBodies: customBodies,
+                     inputModalities: inputModalities, outputModalities: outputModalities,
+                     abilities: abilities, tools: Set<BuiltInTools>(), contextWindowTokens: contextWindowTokens,
+                     maxOutputTokens: maxOutputTokens, metadataLabel: metadataLabel,
+                     supportedReasoningLevels: supportedReasoningLevels, providerOverwrite: providerOverwrite)
+    }
+
     // Older saved models may rely on registry capabilities, just like the chat composer.
     var resolvingTaskAbilities: Model {
         guard abilities.isEmpty,

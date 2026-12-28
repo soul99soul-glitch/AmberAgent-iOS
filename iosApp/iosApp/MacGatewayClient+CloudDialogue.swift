@@ -6,6 +6,14 @@ extension MacGatewayClient {
         MacGatewayMessageReactionConstants.featuresHeader: MacGatewayMessageReactionConstants.defaultFeaturesHeaderValue,
     ]
 
+    private var deliveryDialogueHeaders: [String: String] {
+        var headers = Self.dialogueHeaders
+        if supportsCollabDelivery {
+            headers[MacGatewayMessageReactionConstants.featuresHeader, default: ""] += "," + IOSCollabDelivery.advertised
+        }
+        return headers
+    }
+
     private static let dialoguePathAllowed: CharacterSet = {
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/?#[]")
@@ -39,13 +47,16 @@ extension MacGatewayClient {
         path: String,
         request: Request,
         legacyRequest: Request?,
+        delegation: Bool = false,
         requiresAttachments: Bool = false
     ) async throws -> MacGatewayCloudDialogueReceipt {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let primaryData = try encoder.encode(request)
-        var response = try await requestData("POST", path, bodyData: primaryData, headers: Self.dialogueHeaders, slow: true)
-        if let legacyRequest,
+        let negotiated = delegation && supportsCollabDelivery
+        var response = try await requestData("POST", path, bodyData: primaryData,
+                                             headers: negotiated ? deliveryDialogueHeaders : Self.dialogueHeaders, slow: true)
+        if !negotiated, let legacyRequest,
            response.status == 400,
            Self.isInvalidRequestResponse(response) {
             let legacyData = try encoder.encode(legacyRequest)
@@ -59,7 +70,7 @@ extension MacGatewayClient {
     }
 
     /// `POST /v2/dialogue/messages`
-    func postDialogueMessage(_ request: MacGatewayCloudDialogueInputRequest) async throws -> MacGatewayCloudDialogueReceipt {
+    func postDialogueMessage(_ request: MacGatewayCloudDialogueInputRequest, delegation: Bool = false) async throws -> MacGatewayCloudDialogueReceipt {
         if let validationError = request.validationError {
             throw MacGatewayError.server(validationError)
         }
@@ -74,12 +85,13 @@ extension MacGatewayClient {
             path: "/v2/dialogue/messages",
             request: request,
             legacyRequest: legacyRequest,
+            delegation: delegation,
             requiresAttachments: request.attachments?.isEmpty == false
         )
     }
 
     /// `POST /v2/work-items/{id}/inputs`
-    func postWorkItemInput(workItemId: String, _ request: MacGatewayCloudDialogueInputRequest) async throws -> MacGatewayCloudDialogueReceipt {
+    func postWorkItemInput(workItemId: String, _ request: MacGatewayCloudDialogueInputRequest, delegation: Bool = false) async throws -> MacGatewayCloudDialogueReceipt {
         if let validationError = request.validationError {
             throw MacGatewayError.server(validationError)
         }
@@ -92,6 +104,7 @@ extension MacGatewayClient {
             path: "/v2/work-items/\(encodedId)/inputs",
             request: request,
             legacyRequest: legacyRequest,
+            delegation: delegation,
             requiresAttachments: request.attachments?.isEmpty == false
         )
     }
@@ -164,7 +177,7 @@ extension MacGatewayClient {
         let response = try await requestData(
             "GET",
             "/v2/dialogue/events?\(encodedQuery)",
-            headers: Self.dialogueHeaders
+            headers: deliveryDialogueHeaders
         )
         let features = MacGatewayDialogueFeatureSupport.parse(
             response.headerValue(MacGatewayMessageReactionConstants.featuresHeader)

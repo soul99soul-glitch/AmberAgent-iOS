@@ -1626,6 +1626,12 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         )
         viewModel.conversationStore = conversationStore
         viewModel.reloadFromStore()
+        let gateway = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        gateway.configureForTesting(connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"],
+            port: 47821, fingerprint: "test", deviceId: "ios-self"), client: makeStubClient { _ in (404, Data()) })
+        gateway.pairedDevicesCapabilities = [.init(deviceId: "mac-1", deviceName: "Mac Studio", platform: "macos",
+            protocol: "test", appVersion: "1", tools: [], consent: [:], live: true, updatedAtMs: 1)]
+        viewModel.roundtripGateway = gateway
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         func makeHandoff(roundtripId: String, text: String) -> IOSHandoffItem {

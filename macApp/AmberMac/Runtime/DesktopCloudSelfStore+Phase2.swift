@@ -4,6 +4,24 @@ import Foundation
 
 // MARK: - Phase 2 Cross-Device Orchestration, SSE Event Routing, LAN Accel & F-lite Video Recording
 
+@MainActor
+extension CrossDeviceInboxCallReceipt {
+    var desktopDelivery: CrossDeviceDelivery {
+        let attachments = CrossDeviceCardAttachment.deviceCallAttachments(from: result?.objectValue)
+        let video = result?.objectValue?["durationMs"] != nil && result?.objectValue?["relayId"] != nil
+        return .resolve(status: status, result: result, hasAttachments: video || attachments?.isEmpty == false,
+                        error: resolvedErrorMessage ?? summary)
+    }
+
+    var desktopStatus: String {
+        switch desktopDelivery {
+        case .waiting: "pending"
+        case .failed: "failed"
+        case .raw: "completed"
+        }
+    }
+}
+
 extension DesktopCloudSelfStore {
     // MARK: - Lifecycle
 
@@ -12,6 +30,7 @@ extension DesktopCloudSelfStore {
         startEventStream(connection: connection, token: token)
         startDeviceEventConsumer()
         Task { @MainActor [weak self] in
+            await self?.recoverDeliveries()
             await self?.macCloudBridge?.reconcile()
             await self?.refreshPeerSessionCheckpoints()
         }
@@ -108,6 +127,8 @@ extension DesktopCloudSelfStore {
         case .connected:
             Task { [weak self] in
                 await self?.refreshPairedDevicesCapabilities()
+                await self?.recoverDeliveries()
+                try? await self?.syncCollabCenter()
                 await self?.syncNoteArchives()
             }
             chatSync.schedule(self)
@@ -183,7 +204,13 @@ extension DesktopCloudSelfStore {
         decoder.dateDecodingStrategy = .secondsSince1970
         let conversationId = root["conversationId"] as? String
 
+        if let routing = try? decoder.decode(DesktopCollabRouting.self, from: payloadData), !routing.supported {
+            retainUnsupported(payloadData)
+            return true
+        }
         switch eventType {
+        case "device_call.progress":
+            await receiveCollabProgress(payloadData)
         case "approval.created":
             let now = Int64(Date().timeIntervalSince1970 * 1_000)
             guard var item = try? decoder.decode(DesktopPendingApprovalItem.self, from: payloadData),
@@ -281,8 +308,9 @@ extension DesktopCloudSelfStore {
             removePendingReturnResultHandoff(id: deleted.id)
 
         case "relay.created":
-            guard let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData),
-                  item.textPreview != CrossDeviceRoundtripAttachment.relayText else { return true }
+            guard let fields = payloadAny as? [String: Any],
+                  DesktopCloudClient.isStandaloneRelay(fields),
+                  let item = try? decoder.decode(RelayItemMetadata.self, from: payloadData) else { return true }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByKey(
                 incoming: [item],
                 existing: relayInboxItems,
@@ -350,7 +378,7 @@ extension DesktopCloudSelfStore {
         case "device_call.completed":
             guard let callResp = try? decoder.decode(CrossDeviceCallResponse.self, from: payloadData) else { return true }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-            let receipt = CrossDeviceInboxCallReceipt(
+            var receipt = CrossDeviceInboxCallReceipt(
                 callId: callResp.callId,
                 status: callResp.status,
                 summary: callResp.error?.message,
@@ -358,6 +386,9 @@ extension DesktopCloudSelfStore {
                 result: callResp.result,
                 createdAtMs: nowMs
             )
+            receipt.status = receipt.desktopStatus
+            let alreadyTerminal = recentCallReceipts.contains { $0.callId == receipt.callId && $0.status != "pending" }
+            if alreadyTerminal && receipt.status == "pending" { return true }
             recentCallReceipts = Array(
                 CrossDeviceInboxDeduplicator.mergeByID(
                     incoming: [receipt],
@@ -374,6 +405,8 @@ extension DesktopCloudSelfStore {
                         updated.removeValue(forKey: callResp.callId)
                         CrossDevicePendingCall.save(updated, to: defaults, deviceId: connection.deviceId)
                     }
+                } else if alreadyTerminal {
+                    deliveryCounts.duplicate_suppressed += 1
                 }
             }
 
@@ -443,20 +476,45 @@ extension DesktopCloudSelfStore {
     }
 
     func insertDeviceCallReceipt(_ receipt: CrossDeviceInboxCallReceipt, owner: CrossDevicePendingCall, now: Int64) async -> Bool {
-        guard receipt.status != "pending", writingCallIds.insert(receipt.callId).inserted else { return false }
-        defer { writingCallIds.remove(receipt.callId) }
-        guard await persistDeviceCallReceipt(receipt, owner: owner, now: now) else { return false }
-        onDeviceCallReply?(CrossDeviceReply(call: receipt, owner: owner), (owner.continuationExpires ?? .distantPast) > Date())
-        return true
-    }
-
-    private func persistDeviceCallReceipt(_ receipt: CrossDeviceInboxCallReceipt, owner: CrossDevicePendingCall, now: Int64) async -> Bool {
-        if let card = activeOrchestrationsByConversation[owner.conversationId],
+        guard receipt.targetDeviceId == nil || receipt.targetDeviceId == owner.deviceId,
+              receipt.tool == nil || receipt.tool == owner.tool else { return false }
+        guard writingCallIds.insert(receipt.callId).inserted else {
+            deliveryCounts.duplicate_suppressed += 1
+            return false
+        }
+        let callID = receipt.callId
+        defer { writingCallIds.remove(callID) }
+        var receipt = receipt
+        var row: DesktopCollabDelivery?
+        if let ledger = collabStorage {
+            do {
+                var resolved = try await resolveDelivery(task: callID, type: "call_id", source: owner.deviceId,
+                    conversation: owner.conversationId, event: "result:\(callID)", negotiated: owner.negotiatedDelivery)
+                if resolved.deliveryMode != "raw" { return await settleSpecialDelivery(resolved) }
+                if let payload = resolved.result {
+                    let call = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: JSONEncoder().encode(payload))
+                    guard call.callId == callID else { return false }
+                    resolved.missingAttachment = nil
+                    if call.status == "cancelled" { resolved.phase = "cancelled" }
+                    receipt = .init(callId: callID, status: call.status, error: call.error, result: call.result)
+                    _ = try await ledger.receive(resolved, device: resolved.owner, source: owner.deviceId, conversation: owner.conversationId)
+                }
+                row = resolved
+            } catch let unsupported as DesktopUnsupportedDelivery {
+                retainUnsupported(unsupported.data)
+                return false
+            } catch { return false }
+        }
+        let delivery = receipt.desktopDelivery
+        if case .waiting = delivery { return false }
+        let succeeded = delivery.status == .done
+        receipt.status = succeeded ? "completed" : "failed"
+        if row == nil, let card = activeOrchestrationsByConversation[owner.conversationId],
            let step = card.payload.steps.first(where: { $0.callId == receipt.callId && $0.status == .running }) {
             await finishLocalOrchestrationStep(
                 handle: .init(conversationKey: owner.conversationId, taskId: card.payload.taskId, stepId: step.stepId),
                 response: .init(callId: receipt.callId, status: receipt.status, result: receipt.result, error: receipt.error),
-                errorMessage: receipt.resolvedErrorMessage
+                errorMessage: succeeded ? nil : delivery.text
             )
         }
         if owner.tool == "screen.record", receipt.status == "completed", let result = receipt.result?.objectValue {
@@ -469,20 +527,16 @@ extension DesktopCloudSelfStore {
             let sourceName = owner.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "另一台设备"
                 : owner.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-            var body = DesktopToolHumanDetailFormatter.humanTextFromDeviceCallResult(
-                receipt.result,
-                errorMessage: receipt.resolvedErrorMessage,
-                tool: owner.tool,
-                sourceDeviceName: sourceName
-            )
+            var body = delivery.text
             var images: [DesktopMessageImage] = []
             var fileLines: [String] = []
             if let attachments = CrossDeviceCardAttachment.deviceCallAttachments(from: receipt.result?.objectValue) {
                 for att in attachments {
                     var resolvedPath = att.localPath
                     if (resolvedPath?.isEmpty ?? true), let relayId = att.relayId, !relayId.isEmpty,
-                       let client = activeCloudClient,
-                       let item = try? await client.getRelayItem(id: relayId) {
+                       let item = await downloadDeliveryAttachment(relayId, row: row),
+                       item.id == relayId, item.sourceDeviceId == owner.deviceId,
+                       item.targetDeviceId == nil || item.targetDeviceId == connection?.deviceId {
                         let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
                         if let data, !data.isEmpty {
                             let path = Self.persistCrossDeviceMedia(data: data, mimeType: item.mimeType, preferredName: att.name)
@@ -493,6 +547,8 @@ extension DesktopCloudSelfStore {
                         images.append(DesktopMessageImage(url: path, name: att.name, title: att.name))
                     } else if let path = resolvedPath, !path.isEmpty {
                         fileLines.append(Self.crossDeviceFileReference(name: att.name, path: path))
+                    } else if row != nil, att.relayId != nil {
+                        return false
                     } else {
                         fileLines.append("📎 \(att.name)")
                     }
@@ -501,7 +557,13 @@ extension DesktopCloudSelfStore {
             if !fileLines.isEmpty {
                 body = body.isEmpty ? fileLines.joined(separator: "\n") : "\(body)\n\n\(fileLines.joined(separator: "\n"))"
             }
-            return await inserter("device_call:\(receipt.callId)", sourceName, body, images, owner.conversationId)
+            guard !body.isEmpty || !images.isEmpty else { return false }
+            var target = DesktopRemoteDelivery.rawCall(id: callID, succeeded: succeeded)
+            if var row {
+                if !images.isEmpty || !fileLines.isEmpty { row.missingAttachment = false }
+                target = .committed(row, key: target.messageID, receipt: target.receiptID, succeeded: succeeded)
+            }
+            return await inserter(target, sourceName, body, images, owner.conversationId)
         }
         return await activeCrossDeviceCardInserter?(owner.card(for: receipt, now: now), owner.conversationId) == true
     }
@@ -527,6 +589,7 @@ extension DesktopCloudSelfStore {
     @discardableResult
     func createPhase2ConversationHandoff(
         _ request: DesktopPhase2HandoffCreateRequest,
+        delivery: DesktopCollabDelivery? = nil,
         silentNotice: Bool = false
     ) async -> DesktopUnifiedHandoffItem? {
         guard let client = activeCloudClient else {
@@ -536,8 +599,20 @@ extension DesktopCloudSelfStore {
             return nil
         }
         do {
-            let created = try await client.createPhase2Handoff(request)
-            guard activeCloudClient === client else { return nil }
+            let created = try await client.createPhase2Handoff(request, delivery: delivery)
+            guard activeCloudClient === client, permitsDelivery(created) else { return nil }
+            if let delivery {
+                guard let confirmed = created.delivery, created.roundtripId == delivery.taskId,
+                      confirmed.origin == delivery.origin, confirmed.executor == delivery.executor,
+                      confirmed.deliveryMode == delivery.deliveryMode, confirmed.eventId == delivery.eventId else { return nil }
+                if delivery.messageKind == "execute", let storage = collabStorage {
+                    var confirmed = confirmed
+                    confirmed.request = request.messages.last.map { .string($0.text) }
+                    confirmed.attachmentRefs = request.messages.last?.attachments?.map(\.relayId)
+                    _ = try await storage.receive(confirmed, device: delivery.owner, source: delivery.executor,
+                                                  conversation: delivery.origin.conversationId)
+                }
+            }
             cloudFeatureAvailability.handoffSupported = true
             if !silentNotice && !request.autoReturn && request.roundtripId == nil {
                 let msg = request.kind == DesktopHandoffKind.returnResult.rawValue
@@ -688,15 +763,25 @@ extension DesktopCloudSelfStore {
               let idx = card.payload.steps.firstIndex(where: { $0.stepId == handle.stepId }) else {
             return
         }
+        if let initialResponse, initialResponse.status == "pending",
+           card.payload.steps[idx].callId == initialResponse.callId { return }
         var response = initialResponse
         if let initialResponse, initialResponse.status == "pending",
            let receipt = recentCallReceipts.first(where: { $0.callId == initialResponse.callId && $0.status != "pending" }) {
             response = .init(callId: receipt.callId, status: receipt.status, result: receipt.result, error: receipt.error)
         }
+        Self.updateOrchestration(&card, index: idx, response: response, errorMessage: errorMessage)
+        activeOrchestrationsByConversation[handle.conversationKey] = card
+        _ = await activeOrchestrationCardInserter?(card, handle.conversationKey)
+    }
+
+    static func updateOrchestration(_ card: inout DesktopOrchestrationCard, index idx: Int,
+                                    response: CrossDeviceCallResponse?, errorMessage: String?) {
         let succeeded = response != nil && (response?.status == "completed" || response?.status == "ok")
         let pending = response?.status == "pending"
-        card.payload.steps[idx].callId = response?.callId
-        card.payload.steps[idx].status = pending ? .running : (succeeded ? .done : .failed)
+        if let call = response?.callId, !call.isEmpty { card.payload.steps[idx].callId = call }
+        let cancelled = response?.status == "cancelled"
+        card.payload.steps[idx].status = pending ? .running : (succeeded ? .done : cancelled ? .cancelled : .failed)
         let summaryText: String = {
             if let errorMessage = errorMessage ?? response?.error?.message, !errorMessage.isEmpty { return errorMessage }
             if let obj = response?.result?.objectValue {
@@ -704,6 +789,7 @@ extension DesktopCloudSelfStore {
                     if let s = obj[key]?.stringValue, !s.isEmpty { return String(s.prefix(160)) }
                 }
             }
+            if cancelled { return "已取消" }
             return pending ? "等待目标设备完成" : (succeeded ? "已完成" : "调用未完成")
         }()
         card.payload.steps[idx].outputSummary = summaryText
@@ -712,7 +798,7 @@ extension DesktopCloudSelfStore {
         }
 
         let anyRunning = card.payload.steps.contains { $0.status == .running || $0.status == .pending || $0.status == .waitingApproval }
-        let anyFailed = card.payload.steps.contains { $0.status == .failed }
+        let anyFailed = card.payload.steps.contains { $0.status == .failed || $0.status == .cancelled }
         if anyRunning {
             card.status = .running
         } else if anyFailed {
@@ -729,8 +815,6 @@ extension DesktopCloudSelfStore {
                 attachments: attachments.isEmpty ? nil : attachments
             )
         }
-        activeOrchestrationsByConversation[handle.conversationKey] = card
-        _ = await activeOrchestrationCardInserter?(card, handle.conversationKey)
     }
 
     // MARK: - F-lite `device_screen_record` Agent Tool

@@ -14,6 +14,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 
 @Serializable
 data class CrossDeviceInboxResponse(
@@ -90,7 +94,16 @@ internal fun Application.configureCrossDeviceInboxRoutes(
                 callReceipts = callReceipts,
             )
             call.respondText(
-                json.encodeToString(CrossDeviceInboxResponse.serializer(), response),
+                if (!call.wantsReports()) json.encodeToString(CrossDeviceInboxResponse.serializer(), response)
+                else JsonObject(json.encodeToJsonElement(response).jsonObject + mapOf(
+                    "handoffs" to JsonArray(handoffs.map {
+                        state.macMergeStore.reports.decorate(json.encodeToJsonElement(it).jsonObject,
+                            it.roundtripId,device.id,if (it.kind == HandoffStore.KIND_RETURN_RESULT) "raw_result" else "execute")
+                    }),
+                    "callReceipts" to JsonArray(callReceipts.map {
+                        state.macMergeStore.reports.decorate(json.encodeToJsonElement(it).jsonObject,it.callId,device.id,"raw_result")
+                    })
+                )).toString(),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )

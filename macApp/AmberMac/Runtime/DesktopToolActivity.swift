@@ -1212,29 +1212,16 @@ enum DesktopToolHumanDetailFormatter {
         return cleaned.isEmpty ? nil : clipped(cleaned, limit: 220)
     }
 
-    /// Extracts human-readable text from a remote `device_call` JSON result without dumping raw JSON.
-    static func humanTextFromDeviceCallResult(
-        _ result: CrossDeviceJSONValue?,
-        errorMessage: String?,
-        tool: String,
-        sourceDeviceName: String
-    ) -> String {
-        if let err = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
-            let safeErr = sanitizeApprovalText(err, fallbackTitle: "在 \(sourceDeviceName) 上的操作未完成。")
-            return safeErr
+    @MainActor
+    static func rawReturnBody(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A return_result is assistant prose, including structured data. Only a bare
+        // acceptance packet can stand in for an answer on the legacy wire.
+        if text.first == "{", let fields = try? JSONDecoder().decode([String: CrossDeviceJSONValue].self, from: Data(text.utf8)),
+           fields.count == 1, fields["accepted"] == .bool(true) || fields["callId"]?.stringValue != nil {
+            return ""
         }
-        if let obj = result?.objectValue {
-            let foundation = obj.mapValues(\.foundationObject)
-            if let text = extractHumanText(from: foundation) {
-                return text
-            }
-        } else if let str = result?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
-            if !(str.hasPrefix("{") || str.hasPrefix("[")) {
-                return IOSCredentialRedactor.redactCredentials(str)
-            }
-        }
-        let action = DesktopToolActivity.humanSubToolAction(for: tool) ?? "操作"
-        return "已在 \(sourceDeviceName) 完成「\(action)」。"
+        return IOSCredentialRedactor.redactCredentials(text)
     }
 
     static func remoteAssistantBody(_ raw: String, toolName: String) -> String {
@@ -1261,7 +1248,7 @@ enum DesktopToolHumanDetailFormatter {
         return cleaned
     }
 
-    private static func extractHumanText(from obj: [String: Any]) -> String? {
+    fileprivate static func extractHumanText(from obj: [String: Any]) -> String? {
         for key in ["detailText", "answer", "reply", "text", "output", "summary", "message"] {
             if let s = (obj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !s.isEmpty,
@@ -1305,5 +1292,20 @@ enum DesktopToolHumanDetailFormatter {
     private static func clipped(_ raw: String, limit: Int) -> String {
         let collapsed = IOSCredentialRedactor.redactCredentials(raw).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return collapsed.count > limit ? String(collapsed.prefix(limit - 1)) + "…" : collapsed
+    }
+}
+
+extension MacGatewayStore {
+    /// Shared Apple receipt classification needs the actual answer, without a synthetic success fallback.
+    static func readableCrossDeviceAnswer(_ value: CrossDeviceJSONValue?) -> String? {
+        if let fields = value?.objectValue {
+            return DesktopToolHumanDetailFormatter.extractHumanText(from: fields.mapValues(\.foundationObject))
+        }
+        guard let text = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        if text.first == "{" || text.first == "[", (try? JSONSerialization.jsonObject(with: Data(text.utf8))) != nil {
+            return nil
+        }
+        return IOSCredentialRedactor.redactCredentials(text)
     }
 }

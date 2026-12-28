@@ -165,7 +165,10 @@ final class IOSMemoryExtractionCoordinator {
         let baselineIds = Set(baseline.map { $0.id.toHexDashString() })
         // Select the turn before filtering its text. A wake or credential-bearing
         // turn must not cause a previous user message to be queued again.
-        let sources = baseline.last(where: { Self.isUserTurn($0) }).map { [$0] } ?? []
+        let sources = baseline.last {
+            $0.role == .user && !IOSAgentExperienceStore.isInherited($0) &&
+                IosMailboxMessageBridge.shared.kind(message: $0) == nil
+        }.map { [$0] } ?? []
         let added = completed.filter { $0.role == .user && !baselineIds.contains($0.id.toHexDashString()) }
         var ids = pending[key] ?? []
         var explicitIds = explicitPending[key] ?? []
@@ -382,6 +385,7 @@ final class IOSMemoryExtractionCoordinator {
                     removePending(conversationKey, ids: sourceIds)
                     continue
                 }
+                for _ in sources { conversations.storage.recordCollabActivity(name: "memory_source") }
                 report("正在从用户发言中提炼记忆…")
                 // Snapshot related records before the model call; save() uses the
                 // captured updatedAt as the CAS token so a concurrent edit turns
@@ -482,12 +486,11 @@ final class IOSMemoryExtractionCoordinator {
     }
 
     private static func isUserTurn(_ message: UIMessage) -> Bool {
-        message.role == .user && !IOSAgentExperienceStore.isInherited(message)
-            && IosMailboxMessageBridge.shared.kind(message: message) == nil
+        IOSChatSync.chatKind(message) == "user_direct"
     }
 
     private static func userText(_ message: UIMessage) -> String {
-        guard isUserTurn(message), !IOSChatSync.isRemote(message), !ChatRuntimeContextBuilder.isScheduledWakeConversation([message]) else { return "" }
+        guard isUserTurn(message) else { return "" }
         let text = message.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }
             .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         // File previews share the text parts. Check before truncation, including
@@ -495,7 +498,7 @@ final class IOSMemoryExtractionCoordinator {
         return IOSContextCompactionFidelity.redactCredentials(text) == text ? text : ""
     }
 
-    private static func sourceTexts(_ conversation: Conversation, ids: [String]) -> [String: String] {
+    static func sourceTexts(_ conversation: Conversation, ids: [String]) -> [String: String] {
         var result: [String: String] = [:]
         for message in conversation.currentMessages {
             let id = message.id.toHexDashString()
@@ -509,15 +512,22 @@ final class IOSMemoryExtractionCoordinator {
     /// The assistant turn right before each source message, so the model can
     /// resolve references like "第二个方案". Context only: facts still need
     /// verbatim user evidence.
-    private static func assistantContext(_ conversation: Conversation, ids: [String]) -> [String: String] {
+    static func assistantContext(_ conversation: Conversation, ids: [String]) -> [String: String] {
         var result: [String: String] = [:]
         var lastAssistant: String?
+        var isolated = false
         for message in conversation.currentMessages {
             if message.role == .assistant {
+                guard !isolated, IOSChatSync.chatKind(message) == "final" else {
+                    lastAssistant = nil
+                    continue
+                }
                 let text = message.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }
                     .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty { lastAssistant = text }
             } else if message.role == .user {
+                isolated = !isUserTurn(message)
+                if isolated { lastAssistant = nil; continue }
                 let id = message.id.toHexDashString()
                 if ids.contains(id), let lastAssistant,
                    IOSContextCompactionFidelity.redactCredentials(lastAssistant) == lastAssistant {

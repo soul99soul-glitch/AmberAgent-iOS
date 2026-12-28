@@ -523,10 +523,9 @@ extension ChatViewModel {
         return updated
     }
 
-    /// A device call or delegation can start as a card and finish as attributed prose.
-    /// Other card and message keys (e.g. handoffs) keep their separate identities.
+    /// A task can start as a running card and finish as attributed prose in the same row.
     private static func crossDeviceMessageIndex(in messages: [UIMessage], key: String, isCard: Bool) -> Int? {
-        let sharedResult = key.hasPrefix("device-call:") || key.hasPrefix("result:")
+        let sharedResult = key.hasPrefix("device-call:") || key.hasPrefix("result:") || key.hasPrefix("handoff:return:")
         func lookup(_ candidate: String) -> Int? {
             messages.lastIndex { message in
                 if isCard || sharedResult, ChatCrossDeviceCardMetadata.card(for: message)?.cardId == candidate {
@@ -545,6 +544,12 @@ extension ChatViewModel {
         _ card: CrossDeviceCard,
         targetConversationIdHex: String? = nil
     ) async -> Bool {
+        func initialCardMessage() -> UIMessage {
+            if card.status == .running && (card.cardId.hasPrefix("device-call:") || card.cardId.hasPrefix("handoff:return:")) {
+                return ChatCrossDeviceCardMetadata.makeMessage(for: card, id: IOSChatSync.stableID("collab-card:\(card.cardId)"))
+            }
+            return ChatCrossDeviceCardMetadata.makeMessage(for: card)
+        }
         let pendingApproval = card.kind == .approval && card.status == .pending
         let original = currentRun.state
         let normalizedTarget = targetConversationIdHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -585,7 +590,7 @@ extension ChatViewModel {
                 let existingId = owner.messages[existingIndex].id
                 owner.messages[existingIndex] = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
             } else {
-                owner.messages.append(ChatCrossDeviceCardMetadata.makeMessage(for: card))
+                owner.messages.append(initialCardMessage())
             }
             if isCurrentConversation(ownerId) {
                 bumpMessageRevision(reason: .assistantStreamClosed)
@@ -620,7 +625,7 @@ extension ChatViewModel {
             let existingId = updatedMessages[existingIndex].id
             updatedMessages[existingIndex] = ChatCrossDeviceCardMetadata.makeMessage(for: card, id: existingId)
         } else {
-            updatedMessages.append(ChatCrossDeviceCardMetadata.makeMessage(for: card))
+            updatedMessages.append(initialCardMessage())
         }
         let saved = await store.save(messages: updatedMessages, to: targetUUID, ifUnchangedSince: baseline)
         if saved, card.kind == .approval {
@@ -760,6 +765,7 @@ extension ChatViewModel {
     /// expandable source marker, persists ongoing `<cross-device-continuity>` context, and triggers one auto-greet turn.
     @discardableResult
     func continueFromCrossDeviceHandoffInCurrentConversation(_ handoff: IOSHandoffItem) async -> Bool {
+        guard handoff.permitsIntake else { return false }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         guard !handoff.isReturnResult, handoff.expiresAtMs > nowMs,
               acceptingHandoffIds.insert(handoff.id).inserted else { return false }
@@ -1020,6 +1026,7 @@ extension ChatViewModel {
               !runRegistry.current(for: id).hasActiveOrQueuedTask,
               !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: id) else { return }
         pendingDeviceReplies[key]?.removeFirst()
+        deviceReportStartCount += 1
         generateResponse(inputDigest: chatInputDigest(for: reply.key), conversationId: id,
                          transientInternalUserPrompt: reply.prompt, suppressTools: true)
     }
@@ -1131,7 +1138,7 @@ extension ChatViewModel {
         roundtripStore: IOSPendingRoundtripReplyStore = .shared
     ) async -> Bool {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        guard handoff.isUnifiedRoundtripRequest, handoff.expiresAtMs > nowMs else { return false }
+        guard handoff.permitsIntake, handoff.isUnifiedRoundtripRequest, handoff.expiresAtMs > nowMs else { return false }
         let key = handoff.resolvedRoundtripKey
         guard !key.isEmpty else { return false }
         let inflightKey = "rt:\(key)"
@@ -1145,7 +1152,7 @@ extension ChatViewModel {
                 await startOrEnqueueRoundtripReply(for: existing, roundtripStore: roundtripStore)
             } else if existing.state == .pendingReturn {
                 Task { @MainActor in
-                    _ = await MacGatewayStore.shared.sendRoundtripReturnResult(for: existing, roundtripStore: roundtripStore)
+                    _ = await (roundtripGateway ?? .shared).sendRoundtripReturnResult(for: existing, roundtripStore: roundtripStore)
                 }
             }
             return true
@@ -1173,7 +1180,7 @@ extension ChatViewModel {
         }
 
         // Best-effort download of attachments referenced by the incoming message (single failure never blocks prose).
-        let slot = MacGatewayStore.shared.slot(for: handoff.endpointRole)
+        let slot = (roundtripGateway ?? .shared).slot(for: handoff.endpointRole)
         let messageId = existingMessage?.id
             ?? existing.flatMap { KotlinUuid.companion.parseOrNull(uuidString: $0.anchorMessageId) }
             ?? KotlinUuid.companion.random()
@@ -1186,7 +1193,7 @@ extension ChatViewModel {
                 sourceConversationId: handoff.resolvedConversationId ?? "",
                 endpointRole: handoff.endpointRole,
                 pairingDeviceId: handoff.pairingDeviceId ?? slot.connection?.deviceId ?? "",
-                state: .persisting, createdAtMs: nowMs, expiresAtMs: handoff.expiresAtMs
+                state: .persisting, createdAtMs: nowMs, expiresAtMs: handoff.expiresAtMs, deliveryId: handoff.deliveryId
             )
             guard roundtripStore.insertIfAbsent(intake, nowMs: nowMs) else { return false }
         }
@@ -1328,6 +1335,17 @@ extension ChatViewModel {
         return true
     }
 
+    private func ownsRoundtripReply(_ record: IOSPendingRoundtripReply, anchor: UIMessage? = nil) -> Bool {
+        let slot = (roundtripGateway ?? .shared).slot(for: record.endpointRole)
+        guard slot.endpointRole == record.endpointRole, !record.pairingDeviceId.isEmpty,
+              slot.connection?.deviceId == record.pairingDeviceId,
+              slot.pairedDevicesCapabilities.contains(where: { $0.deviceId == record.sourceDeviceId })
+        else { return false }
+        guard let anchor else { return true }
+        return anchor.role == .user && ChatMessageProjector.messageId(for: anchor) == record.anchorMessageId &&
+            ChatCrossDeviceAttributionMetadata.dedupeKey(for: anchor) == "roundtrip:in:\(record.roundtripId)"
+    }
+
     /// Triggers or queues B-side normal generation for a persisted `PendingRoundtripReply`.
     /// Unlike legacy auto-greet, pending roundtrip requests are never discarded when the user sends a message.
     func startOrEnqueueRoundtripReply(
@@ -1337,17 +1355,11 @@ extension ChatViewModel {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         guard record.expiresAtMs > nowMs else { return }
         guard let latest = roundtripStore.record(for: record.roundtripId, nowMs: nowMs),
-              latest.state == .pendingReply else {
+              latest.state == .pendingReply, latest.expiresAtMs > nowMs, ownsRoundtripReply(latest) else {
             return
         }
-        guard let targetConvUUID = KotlinUuid.companion.parseOrNull(uuidString: latest.conversationId) else {
-            failUnstartedRoundtripReply(
-                ChatRoundtripReplyContext(roundtripId: latest.roundtripId, sourceDeviceName: latest.sourceDeviceName),
-                reason: "找不到对应对话",
-                roundtripStore: roundtripStore
-            )
-            return
-        }
+        guard let targetConvUUID = KotlinUuid.companion.parseOrNull(uuidString: latest.conversationId),
+              conversationStore?.isDeletedConversation(targetConvUUID) != true else { return }
         let convKey = targetConvUUID.toHexDashString().lowercased()
         let targetRun = runRegistry.current(for: targetConvUUID)
         if targetRun.hasActiveOrQueuedTask
@@ -1366,16 +1378,11 @@ extension ChatViewModel {
            let saved = try? await conversationStore?.loadConversationForOrchestration(targetConvUUID) {
             targetRun.state.messages = saved.currentMessages
         }
-        guard let anchor = targetRun.state.messages.first(where: {
-            ChatMessageProjector.messageId(for: $0) == latest.anchorMessageId
-        }) else {
-            failUnstartedRoundtripReply(
-                ChatRoundtripReplyContext(roundtripId: latest.roundtripId, sourceDeviceName: latest.sourceDeviceName),
-                reason: "找不到收到的消息",
-                roundtripStore: roundtripStore
-            )
-            return
-        }
+        guard !Task.isCancelled, !targetRun.hasActiveOrQueuedTask,
+              roundtripStore.record(for: latest.roundtripId) == latest,
+              let anchor = targetRun.state.messages.first(where: {
+                  ChatMessageProjector.messageId(for: $0) == latest.anchorMessageId
+              }), ownsRoundtripReply(latest, anchor: anchor) else { return }
 
         // Single-start lock: transition `pending_reply` -> `replying` before launching LLM.
         guard let replying = roundtripStore.transition(
@@ -1388,6 +1395,7 @@ extension ChatViewModel {
         }
 
         let anchorText = anchor.toText().trimmingCharacters(in: .whitespacesAndNewlines)
+        conversationStore?.storage.recordCollabActivity(name: "execute_start")
         let digest = chatInputDigest(for: "roundtrip:\(replying.roundtripId)")
         generateResponse(
             inputDigest: digest,
@@ -1488,16 +1496,15 @@ extension ChatViewModel {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         guard let latest = roundtripStore.record(for: key, nowMs: nowMs),
               latest.state == .pendingReply,
-              latest.expiresAtMs > nowMs else {
+              latest.expiresAtMs > nowMs, ownsRoundtripReply(latest) else {
             return false
         }
         guard backgroundFastReplyCancelHandlers[key] == nil,
               !backgroundFastReplyCommittingIds.contains(key) else {
             return false
         }
-        guard let targetConvUUID = KotlinUuid.companion.parseOrNull(uuidString: latest.conversationId) else {
-            return false
-        }
+        guard let targetConvUUID = KotlinUuid.companion.parseOrNull(uuidString: latest.conversationId),
+              conversationStore?.isDeletedConversation(targetConvUUID) != true else { return false }
         let targetRun = runRegistry.current(for: targetConvUUID)
         guard !targetRun.hasActiveOrQueuedTask,
               !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: targetConvUUID) else {
@@ -1518,6 +1525,7 @@ extension ChatViewModel {
             return false
         }
         let anchor = targetRun.state.messages[anchorIndex]
+        guard ownsRoundtripReply(latest, anchor: anchor) else { return false }
         // Requests carrying document files or images unsupported natively by the chat model require foreground tools/vision.
         if anchor.parts.contains(where: { $0 is UIMessagePart.Document }) {
             return false
@@ -1536,22 +1544,8 @@ extension ChatViewModel {
             state: targetRun.state,
             excludedToolNames: ChatRoundtripReplyContext.excludedToolNames
         )
-        let noToolModel = Model(
-            modelId: baseParams.model.modelId,
-            displayName: baseParams.model.displayName,
-            id: baseParams.model.id,
-            type: baseParams.model.type,
-            customHeaders: baseParams.model.customHeaders,
-            customBodies: baseParams.model.customBodies,
-            inputModalities: baseParams.model.inputModalities,
-            outputModalities: baseParams.model.outputModalities,
-            abilities: baseParams.model.abilities,
-            tools: Set<BuiltInTools>(),
-            contextWindowTokens: baseParams.model.contextWindowTokens,
-            providerOverwrite: baseParams.model.providerOverwrite
-        )
         let noToolParams = TextGenerationParams(
-            model: noToolModel,
+            model: baseParams.model.withoutBuiltInTools,
             temperature: baseParams.temperature,
             topP: baseParams.topP,
             maxTokens: baseParams.maxTokens,
@@ -1658,7 +1652,7 @@ extension ChatViewModel {
               !IOSChatBackgroundGenerationCoordinator.shared.hasActiveJob(conversationId: targetConvUUID),
               !hasAssistantReplyAfterAnchor(in: targetRun.state.messages, anchorId: latest.anchorMessageId),
               let currentRecord = roundtripStore.record(for: key, nowMs: commitNowMs),
-              currentRecord.state == .pendingReply,
+              currentRecord == latest, ownsRoundtripReply(currentRecord, anchor: anchor),
               currentRecord.expiresAtMs > commitNowMs else {
             return false
         }
@@ -1703,6 +1697,7 @@ extension ChatViewModel {
                 item.replyText = cleanedReplyForReturn
                 item.replyAttachmentPaths = []
                 item.isFailureNotice = nil
+                item.terminalPhase = "completed"
                 item.state = .pendingReturn
             }
         ) else {
@@ -1722,7 +1717,7 @@ extension ChatViewModel {
                 return true
             }
             #endif
-            _ = await MacGatewayStore.shared.sendRoundtripReturnResult(
+            _ = await (roundtripGateway ?? .shared).sendRoundtripReturnResult(
                 for: pendingReturn,
                 retryDelaysSeconds: [1],
                 roundtripStore: roundtripStore
@@ -1743,7 +1738,7 @@ extension ChatViewModel {
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
         for interrupted in roundtripStore.allRecords(nowMs: nowMs)
-        where interrupted.state == .replying && interrupted.expiresAtMs > nowMs {
+        where interrupted.state == .replying && interrupted.expiresAtMs > nowMs && ownsRoundtripReply(interrupted) {
             let owner = KotlinUuid.companion.parseOrNull(uuidString: interrupted.conversationId)
             let hasActiveSlot = owner.flatMap { runRegistry.run(for: $0) }?.orderedSlots.contains {
                 !$0.isTerminal && $0.roundtripReplyContext?.roundtripId == interrupted.roundtripId
@@ -1808,6 +1803,7 @@ extension ChatViewModel {
             mutate: { item in
                 item.replyText = failText
                 item.isFailureNotice = true
+                item.terminalPhase = "failed"
                 item.state = .pendingReturn
             }
         ) else { return }
@@ -1839,6 +1835,7 @@ extension ChatViewModel {
                     item.replyText = cancelText
                     item.replyAttachmentPaths = []
                     item.isFailureNotice = true
+                    item.terminalPhase = "cancelled"
                     item.state = .pendingReturn
                 }
             ) {
@@ -1904,6 +1901,7 @@ extension ChatViewModel {
                 mutate: { item in
                     item.replyText = replyText
                     item.replyAttachmentPaths = attachmentPaths
+                    item.terminalPhase = "completed"
                     item.state = .pendingReturn
                 }
             ) {
@@ -1931,6 +1929,7 @@ extension ChatViewModel {
                 item.replyText = failText
                 item.replyAttachmentPaths = []
                 item.isFailureNotice = true
+                item.terminalPhase = "failed"
                 item.state = .pendingReturn
             }
         ) {
@@ -1955,7 +1954,7 @@ extension ChatViewModel {
         }
         #endif
         Task { @MainActor in
-            _ = await MacGatewayStore.shared.sendRoundtripReturnResult(
+            _ = await (roundtripGateway ?? .shared).sendRoundtripReturnResult(
                 for: record,
                 roundtripStore: roundtripStore
             )

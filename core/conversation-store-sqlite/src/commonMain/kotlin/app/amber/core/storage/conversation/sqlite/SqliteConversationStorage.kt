@@ -29,6 +29,8 @@ import app.amber.core.storage.conversation.sha256Hex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -397,6 +399,7 @@ class SqliteConversationStorage(
                 val children = mutableListOf<Uuid>()
                 inImmediateTransaction(pool.writer) {
                     // Cascade delete any execution lines owned by this conversation (§2.3 / §2.7).
+                    CollabLedger(pool.writer).orphan(idText)
                     pool.writerStatements.use(SQL_SELECT_CHILD_EXECUTION_LINE_IDS) { stmt ->
                         stmt.bindText(1, idText)
                         stmt.bindText(2, ConversationSqlSchema.KIND_EXECUTION_LINE)
@@ -967,16 +970,180 @@ class SqliteConversationStorage(
         val pool = ensureReady()
         requireWritable(pool)
         return pool.writeUpdatingCaches {
-            saveWindowLocked(pool, conversation, windowStartSeq)
+            checkNotNull(saveWindowLocked(pool, conversation, windowStartSeq))
         }
+    }
+
+    // Session-only counters. Clients record the operations they own, especially TTS and model starts.
+    private val collabCounts = MutableStateFlow(
+        listOf("execute_start", "report_start", "delivery_commit", "final_visible_insert", "duplicate_suppressed",
+            "stale_claim_rejected", "sync_export", "memory_source", "speak").associateWith { 0L },
+    )
+
+    fun recordCollabActivity(name: String) {
+        if (name in collabCounts.value) collabCounts.update { it + (name to it.getValue(name) + 1L) }
+    }
+
+    fun collabDiagnostics(): String = collabJson.encodeToString(collabCounts.value)
+
+    private suspend fun <T> collabTransaction(block: CollabLedger.() -> T): T {
+        val pool = ensureReady()
+        requireWritable(pool)
+        return pool.writeUpdatingCaches {
+            withContext(Dispatchers.Default) {
+                inImmediateTransaction(pool.writer) { CollabLedger(pool.writer).block() }
+            }
+        }
+    }
+
+    private suspend fun <T> collabRead(block: CollabLedger.() -> T): T {
+        val pool = ensureReady()
+        return pool.readerMutex.withLock {
+            withContext(Dispatchers.Default) {
+                inReadTransaction(pool.reader) { CollabLedger(pool.reader).block() }
+            }
+        }
+    }
+
+    // Use the authenticated participant. Offset is local pagination only, never a sync cursor.
+    // Task detail version 0 selects the latest version. View patches support unread, archived,
+    // archivedAtMs and lastViewedAtMs. Null timestamps clear those fields.
+    @Throws(Throwable::class)
+    suspend fun collabCenter(realm: String, participantId: String, limit: Int = 50, offset: Int = 0): String =
+        collabRead { center(realm, participantId, limit, offset) }
+
+    @Throws(Throwable::class)
+    suspend fun collabTaskDetail(realm: String, participantId: String, taskId: String, resultVersion: Int = 0): String? =
+        collabRead { detail(realm, participantId, taskId, resultVersion) }
+
+    @Throws(Throwable::class)
+    suspend fun collabViewState(realm: String, participantId: String, taskId: String): String? =
+        collabRead { view(realm, participantId, taskId)?.toString() }
+
+    @Throws(Throwable::class)
+    suspend fun updateCollabView(realm: String, participantId: String, taskId: String, json: String): String? =
+        collabTransaction { updateView(realm, participantId, taskId, json) }
+
+    @Throws(Throwable::class)
+    suspend fun collabSyncCursor(realm: String, participantId: String, streamKey: String): Long =
+        collabRead { cursor(realm, participantId, streamKey) }
+
+    @Throws(Throwable::class)
+    suspend fun advanceCollabSyncCursor(realm: String, participantId: String, streamKey: String, cursorValue: Long): Long =
+        collabTransaction { advance(realm, participantId, streamKey, cursorValue) }
+
+    @Throws(Throwable::class)
+    suspend fun receiveCollabInboxEvent(
+        json: String, verifiedRealm: String, verifiedOrigin: String, localDevice: String,
+        verifiedConversation: String,
+    ): String =
+        collabTransaction {
+            val result = receive(decodeCollabReceipt(json, verifiedRealm), verifiedOrigin, localDevice,
+                verifiedConversation, committed = false, reconcile = false, inbox = true) { _, _ -> error("inbox insert") }
+            collabJson.encodeToString(CollabProjectionResult.serializer(), result)
+        }
+
+    // Mirror successful authority claim/fail responses only. Only a true claim may start generation.
+    @Throws(Throwable::class)
+    suspend fun recordCollabSummaryClaim(
+        realm: String, taskId: String, resultVersion: Int, deliveryId: String, owner: String,
+        claimEpoch: Long, claimRequestId: String, leaseUntilMs: Long,
+    ): Boolean =
+        collabTransaction {
+            claimSummary(realm, taskId, resultVersion, deliveryId, owner, claimEpoch, claimRequestId, leaseUntilMs)
+        }
+
+    @Throws(Throwable::class)
+    suspend fun failCollabSummary(
+        realm: String, taskId: String, resultVersion: Int, deliveryId: String, owner: String,
+        claimEpoch: Long, claimRequestId: String,
+    ): Boolean =
+        collabTransaction {
+            failSummary(realm, taskId, resultVersion, deliveryId, owner, claimEpoch, claimRequestId)
+        }
+
+    // Pass only expired references confirmed unused by the attachment owner. Never deletes files.
+    @Throws(Throwable::class)
+    suspend fun pruneCollabHistory(
+        realm: String, bodyDays: Int = 30, historyDays: Int = 90, expiredAttachmentRefsJson: String = "[]",
+    ): Int =
+        collabTransaction { prune(realm, bodyDays, historyDays, expiredAttachmentRefsJson) }
+
+    @Throws(Throwable::class)
+    suspend fun bindCollabAlias(json: String): Boolean =
+        collabTransaction { bind(collabJson.decodeFromString<CollabAlias>(json)) }
+
+    @Throws(Throwable::class)
+    suspend fun resolveCollabAlias(realm: String, type: String, value: String): String? =
+        collabRead { resolve(realm, type, value)?.let { collabJson.encodeToString(CollabAlias.serializer(), it) } }
+
+    @Throws(Throwable::class)
+    suspend fun collabProjection(realm: String, taskId: String, resultVersion: Int): String? =
+        collabRead {
+            status(realm, taskId, resultVersion)?.let { collabJson.encodeToString(CollabProjectionResult.serializer(), it) }
+        }
+
+    @Throws(Throwable::class)
+    suspend fun pendingCollabDeliveries(realm: String, limit: Int): String = collabRead { pending(realm, limit) }
+
+    @Throws(Throwable::class)
+    suspend fun acknowledgeCollabDelivery(realm: String, deliveryId: String) {
+        collabTransaction { ack(realm, deliveryId) }
+    }
+
+    // Use the authenticated realm, paired participant, local identity and originating ledger, never wire values.
+    @Throws(Throwable::class)
+    suspend fun receiveCollabEvent(
+        json: String, verifiedRealm: String, verifiedSource: String, localDevice: String, verifiedConversation: String,
+    ): String = collabTransaction {
+        val result = receive(decodeCollabReceipt(json, verifiedRealm), verifiedSource, localDevice, verifiedConversation,
+            committed = false, reconcile = false) { _, _ -> error("uncommitted projection") }
+        collabJson.encodeToString(CollabProjectionResult.serializer(), result)
+    }
+
+    @Throws(Throwable::class)
+    suspend fun reconcileCollabDelivery(
+        json: String, verifiedRealm: String, verifiedSource: String, localDevice: String, verifiedConversation: String,
+    ): String = collabTransaction {
+        val result = receive(decodeCollabReceipt(json, verifiedRealm), verifiedSource, localDevice, verifiedConversation,
+            committed = true, reconcile = true) { _, _ -> error("historical insert") }
+        collabJson.encodeToString(CollabProjectionResult.serializer(), result)
+    }
+
+    private class CollabWrite(
+        val receipt: CollabReceipt, val source: String, val device: String, val conversation: String,
+        val finalNode: MessageNode?, val cardNode: MessageNode?,
+    ) {
+        lateinit var result: CollabProjectionResult
+    }
+
+    /** Invoke only after authority commit. Append the fixed final ID to the current disk tail,
+     * updating only the identified card. Never replace history with a stale caller window. */
+    @Throws(Throwable::class)
+    suspend fun projectCollabDelivery(
+        json: String, verifiedRealm: String, verifiedSource: String, localDevice: String, verifiedConversation: String,
+        finalNode: MessageNode?, cardNode: MessageNode?,
+    ): String {
+        val receipt = decodeCollabReceipt(json, verifiedRealm)
+        require(receipt.deliveryMode != "silent" || finalNode == null)
+        val pool = ensureReady()
+        requireWritable(pool)
+        val write = CollabWrite(receipt, verifiedSource, localDevice, verifiedConversation, finalNode, cardNode)
+        pool.writeUpdatingCaches { saveWindowLocked(pool, collab = write) }
+        if (write.result.inserted) recordCollabActivity("final_visible_insert")
+        else if (!write.result.cardUpdated && write.result.status in setOf("projected", "acked") &&
+            receipt.deliveryMode != "silent") recordCollabActivity("duplicate_suppressed")
+        return collabJson.encodeToString(CollabProjectionResult.serializer(), write.result)
     }
 
     private suspend fun saveWindowLocked(
         pool: DbPool,
-        incoming: Conversation,
-        windowStartSeq: Long,
-    ): ConversationWindow {
-        val id = incoming.id
+        incomingWindow: Conversation? = null,
+        fromSeq: Long = Long.MIN_VALUE,
+        collab: CollabWrite? = null,
+    ): ConversationWindow? {
+        var windowStartSeq = fromSeq
+        val id = incomingWindow?.id ?: Uuid.parse(requireNotNull(collab).conversation)
         val idText = id.toString().lowercase()
         val (writeCacheSnapshot, previousMemo) = pool.readWriteCacheAndMemo(idText)
         val nextMemo = previousMemo ?: BlobRefMemo()
@@ -992,7 +1159,7 @@ class SqliteConversationStorage(
             val blobCandidates = mutableSetOf<String>()
             var anyPlaceholder = false
             var returnedNodes: List<MessageNode> = emptyList()
-            var mergedConversation: Conversation = incoming
+            lateinit var mergedConversation: Conversation
             var newWindowStartSeq = Long.MIN_VALUE
             var hasOlder = false
             var isExecutionLine = false
@@ -1008,30 +1175,67 @@ class SqliteConversationStorage(
 
             inImmediateTransaction(pool.writer) {
                 val existingRow = readConversationMetaRow(pool.writer, pool.writerStatements, idText)
-                mergedConversation = if (existingRow != null) {
-                    mergeMessageWriteWithExistingMetadata(incoming, existingRow.header)
+                val existingWindowRows = LinkedHashMap<String, ExistingNodeMeta>()
+                if (collab != null) {
+                    // Only the selected card belongs to this diff. Unrelated rows, including messages
+                    // appended by other writers, must neither be rewritten nor be treated as deletions.
+                    collab.result = CollabLedger(pool.writer).receive(collab.receipt, collab.source, collab.device,
+                        collab.conversation, committed = true, reconcile = false) { insert, update ->
+                        val header = checkNotNull(existingRow).header
+                        val nodes = mutableListOf<MessageNode>()
+                        windowStartSeq = existingRow.nextSeq
+                        if (update) {
+                            val replacement = requireNotNull(collab.cardNode)
+                            val card = requireNotNull(collab.receipt.cardMessageId).lowercase()
+                            require(replacement.messages.size == 1 && replacement.currentMessage.id.toString() == card)
+                            pool.writer.prepare("""SELECT node_id,seq,content_hash,node_json FROM messages
+                                WHERE conversation_id=? AND selected_message_id=?""").use { row ->
+                                row.bindText(1, idText)
+                                row.bindText(2, card)
+                                require(row.step())
+                                windowStartSeq = row.getLong(1)
+                                val key = row.getText(0)
+                                existingWindowRows[key] = ExistingNodeMeta(key, windowStartSeq, row.getText(2))
+                                val original = JsonInstant.decodeFromString(MessageNode.serializer(), row.getText(3))
+                                require(original.currentMessage.role == replacement.currentMessage.role)
+                                nodes.add(original.copy(messages = original.messages.map {
+                                    if (it.id == replacement.currentMessage.id) replacement.currentMessage else it
+                                }))
+                            }
+                        }
+                        if (insert) {
+                            val final = requireNotNull(collab.finalNode)
+                            require(final.messages.size == 1 && final.currentMessage.role == MessageRole.ASSISTANT &&
+                                final.currentMessage.id.toString() == collab.receipt.visibleMessageId?.lowercase())
+                            require(!pool.writer.prepare("SELECT 1 FROM messages WHERE conversation_id=? AND node_id=?").use {
+                                it.bindText(1, idText)
+                                it.bindText(2, final.id.toString())
+                                it.step()
+                            })
+                            nodes.add(final)
+                        }
+                        mergedConversation = header.copy(messageNodes = nodes, updateAt = Clock.System.now())
+                    }
+                    if (!collab.result.inserted && !collab.result.cardUpdated) return@inImmediateTransaction
                 } else {
-                    incoming
+                    val incoming = requireNotNull(incomingWindow)
+                    mergedConversation = if (existingRow != null) {
+                        mergeMessageWriteWithExistingMetadata(incoming, existingRow.header)
+                    } else incoming
+                    // Step 1: Read existing rows in window (seq >= windowStartSeq)
+                    pool.writerStatements.use(SQL_SELECT_EXISTING_WINDOW_ROWS) { stmt ->
+                        stmt.bindText(1, idText)
+                        stmt.bindLong(2, windowStartSeq)
+                        while (stmt.step()) {
+                            val nodeId = stmt.getText(0)
+                            existingWindowRows[nodeId] = ExistingNodeMeta(nodeId, stmt.getLong(1), stmt.getText(2))
+                        }
+                    }
                 }
                 val kind = existingRow?.kind ?: ConversationSqlSchema.KIND_MAIN
                 isExecutionLine = kind == ConversationSqlSchema.KIND_EXECUTION_LINE
                 val parentId = existingRow?.parentConversationId
                 val currentNextSeq = existingRow?.nextSeq ?: 0L
-
-                // Step 1: Read existing rows in window (seq >= windowStartSeq)
-                val existingWindowRows = LinkedHashMap<String, ExistingNodeMeta>()
-                pool.writerStatements.use(SQL_SELECT_EXISTING_WINDOW_ROWS) { stmt ->
-                    stmt.bindText(1, idText)
-                    stmt.bindLong(2, windowStartSeq)
-                    while (stmt.step()) {
-                        val nodeId = stmt.getText(0)
-                        existingWindowRows[nodeId] = ExistingNodeMeta(
-                            nodeId = nodeId,
-                            seq = stmt.getLong(1),
-                            contentHash = stmt.getText(2),
-                        )
-                    }
-                }
 
                 val incomingNodes = mergedConversation.messageNodes
                 val incomingNodeIds = incomingNodes.map { it.id.toString().lowercase() }
@@ -1227,6 +1431,7 @@ class SqliteConversationStorage(
                 returnedNodes = resultNodes
             }
 
+            if (collab != null && !collab.result.inserted && !collab.result.cardUpdated) return@withContext null
             // Step 7: Post-commit blob pruning (§2.4 step 7)
             if (blobCandidates.isNotEmpty() && !anyPlaceholder) {
                 val unreferenced = blobCandidates.filter { blobName ->
@@ -1250,7 +1455,7 @@ class SqliteConversationStorage(
             // Step 8: Keep cold-start tail cache in sync when this conversation owns it.
             if (!isExecutionLine && isColdStartCachedConversationLocked(idText)) {
                 val tailLimit = ColdStartTailCache.DEFAULT_TAIL_LIMIT
-                if (lazyBlobHydration && !anyPlaceholder && (returnedNodes.size >= tailLimit || !hasOlder)) {
+                if (collab == null && lazyBlobHydration && !anyPlaceholder && (returnedNodes.size >= tailLimit || !hasOlder)) {
                     val synced = runCatching {
                         val tailCount = minOf(returnedNodes.size, tailLimit)
                         val dropCount = returnedNodes.size - tailCount
@@ -1324,6 +1529,7 @@ class SqliteConversationStorage(
             )
         }
 
+        if (outcome == null) return null
         // Update write cache, blob memo, and invalidate summary/hot-window caches only after COMMIT succeeds.
         pool.commitSaveWindowCaches(
             conversationIdText = idText,

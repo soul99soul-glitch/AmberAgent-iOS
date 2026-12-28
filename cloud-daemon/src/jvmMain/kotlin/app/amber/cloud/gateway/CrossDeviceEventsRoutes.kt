@@ -91,6 +91,7 @@ internal fun Application.configureCrossDeviceEventsRoutes(
                 ?.filter { it.isNotEmpty() }
                 ?.toSet()
                 .orEmpty()
+            val wantsReports = call.wantsReports()
             val wantsStatusSync = CrossDeviceEventBus.EVENT_APPROVAL_STATUS_SYNCED in topics
             // Approval receipt names can differ on the wire for old mobile inboxes.
             val replayTopics = if (wantsStatusSync || CrossDeviceEventBus.EVENT_APPROVAL_RESOLVED in topics) {
@@ -130,7 +131,7 @@ internal fun Application.configureCrossDeviceEventsRoutes(
                                     }
                                     is EventReplayResult.Events -> {
                                         for (event in replay.events) {
-                                            val frame = state.resolveSseEvent(event.envelope, device, wantsStatusSync) ?: continue
+                                            val frame = state.resolveSseEvent(event.envelope, device, wantsStatusSync, wantsReports) ?: continue
                                             if (!eventBus.matchesTopics(frame.type, topics)) continue
                                             writeStringUtf8(eventBus.formatSseFrame(frame))
                                             flush()

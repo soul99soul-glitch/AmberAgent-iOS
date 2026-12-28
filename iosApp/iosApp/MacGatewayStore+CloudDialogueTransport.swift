@@ -92,7 +92,7 @@ extension MacGatewayStore {
         do {
             await initialCloudSoulSync?.value
             guard self.client === client else { return .failure(CancellationError()) }
-            let receipt = try await client.postDialogueMessage(request)
+            let receipt = try await client.postDialogueMessage(request, delegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation)
             guard self.client === client else { return .failure(CancellationError()) }
             cloudDialogueTransportState = .healthy
             isReachable = true
@@ -214,7 +214,8 @@ extension MacGatewayStore {
         defer { busyCloudDialogueRequestIds.remove(requestId) }
 
         do {
-            let receipt = try await client.postWorkItemInput(workItemId: effectiveWorkItemId, request)
+            let receipt = try await client.postWorkItemInput(workItemId: effectiveWorkItemId, request,
+                delegation: existing?.isUnifiedDelegation ?? isUnifiedDelegation)
             guard self.client === client else { return .failure(CancellationError()) }
             let merged = applyReceipt(receipt)
             persistCloudDialogueState()
@@ -971,6 +972,11 @@ extension MacGatewayStore {
         inserterOverride: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
     ) -> Bool {
         guard event.isUnifiedDelegationTerminal else { return false }
+        guard (event.requiredVersion ?? 1) == 1,
+              event.requiredFeature == nil || event.requiredFeature == IOSCollabDelivery.feature else {
+            retainUnsupported(event, id: event.id)
+            return false
+        }
         // A direct Cloud reply belongs to the dialogue timeline. Only Cloud task results
         // are also persisted as local cards, including when replaying cached history.
         guard endpointRole != .cloud || event.kind == .taskResult else { return false }
@@ -1081,14 +1087,23 @@ extension MacGatewayStore {
                     }
                 }
                 guard client === currentClient else { return }
-                saved = await assistantInserter(
-                    dedupeKey,
-                    IOSCredentialRedactor.redactCredentials(textParts.joined(separator: "\n\n")),
-                    targetLabel,
-                    imageDataURLs,
-                    files,
-                    conversationId
-                )
+                let text = IOSCredentialRedactor.redactCredentials(textParts.joined(separator: "\n\n"))
+                if collabModel != nil, let work = event.workItemId, !work.isEmpty {
+                    let source = endpointRole.rawValue
+                    do {
+                        let row = try await resolveDelivery(task: work, type: "work_item_id", source: source,
+                            conversation: conversationId, event: event.id, negotiated: event.deliveryId != nil,
+                            version: event.resultVersion ?? 1, deliveryID: event.deliveryId)
+                        guard client === currentClient else { return }
+                        saved = try await commitDelivery(row, key: dedupeKey, source: source,
+                            conversation: conversationId, text: text, label: targetLabel, images: imageDataURLs,
+                            files: files, status: status).complete
+                    } catch { saved = false }
+                } else if event.deliveryId != nil {
+                    saved = false
+                } else {
+                    saved = await assistantInserter(dedupeKey, text, targetLabel, imageDataURLs, files, conversationId)
+                }
             } else if let cardInserter {
                 saved = await cardInserter(card, conversationId)
             } else {

@@ -14,6 +14,8 @@ struct IOSChatSyncMessage: Codable, Sendable {
     var originDeviceId: String?
     var originDeviceName: String?
     var seq: Int64?
+    var scope: String?
+    var messageKind: String?
 }
 
 private struct ChatUpload: Encodable { let messages: [IOSChatSyncMessage] }
@@ -63,17 +65,48 @@ final class IOSChatSync {
             modelId: message.modelId, usage: message.usage, translation: message.translation)
     }
 
-    static func upload(_ message: UIMessage, botId: String?, terminal: Bool = false) -> IOSChatSyncMessage? {
-        guard message.role == .user || (message.role == .assistant && (terminal || message.finishedAt != nil)),
+    /// Pre-envelope local chat has no scope fields. Infer its kind only after all
+    /// trusted source markers have passed. Explicit metadata can restrict, never elevate.
+    static func chatKind(_ message: UIMessage) -> String? {
+        guard message.role == .user || message.role == .assistant,
               ChatMessageProjector.isConversationMessage(message),
               !ChatMessageProjector.isVoiceCallSummaryCard(message),
               !ChatCrossDeviceCardMetadata.isCrossDeviceCard(message),
-              !message.parts.contains(where: { IosToolOutputJsonBridge.shared.metadataString(
-                  part: $0, key: BotCollaborationToolCatalog.relayHopMetadataKey) != nil }),
               !ChatViewModel.isLocalGenerationError(message), !ChatViewModel.isOutputLimitNotice(message),
               !IOSAgentExperienceStore.isInherited(message),
+              IosMailboxMessageBridge.shared.kind(message: message) == nil,
               !ChatRuntimeContextBuilder.isScheduledWakeConversation([message]),
-              ChatCrossDeviceAttributionMetadata.dedupeKey(for: message) == nil,
+              ChatCrossDeviceAttributionMetadata.dedupeKey(for: message) == nil else { return nil }
+        let expected = message.role == .user ? "user_direct" : "final"
+        for part in message.parts {
+            let bridge = IosToolOutputJsonBridge.shared
+            if bridge.metadataString(part: part, key: BotCollaborationToolCatalog.relayHopMetadataKey) != nil { return nil }
+            let scope = bridge.metadataString(part: part, key: "scope")
+            let kind = bridge.metadataString(part: part, key: "messageKind")
+            guard (scope == nil && kind == nil) || (scope == "chat" && kind == expected) else { return nil }
+        }
+        return expected
+    }
+
+    // Legacy execution outputs can lack metadata. Inherit isolation from their input,
+    // including when it lives on the preceding SQLite page.
+    static func internalInput(_ message: UIMessage) -> Bool {
+        message.role == .user && !isRemote(message) && chatKind(message) == nil
+    }
+
+    static func priorInput(store: IOSConversationStore, id: KotlinUuid, before: Int64) async throws -> UIMessage? {
+        var cursor = before
+        while true {
+            try Task.checkCancellation()
+            let page = try await store.storage.loadOlderNodes(id: id, beforeSeq: cursor, limit: 64)
+            if let user = page.nodes.last(where: { $0.currentMessage.role == .user }) { return user.currentMessage }
+            guard page.hasOlder, page.firstSeq < cursor else { return nil }
+            cursor = page.firstSeq
+        }
+    }
+
+    static func upload(_ message: UIMessage, botId: String?, terminal: Bool = false) -> IOSChatSyncMessage? {
+        guard let kind = Self.chatKind(message), terminal || kind == "user_direct" || message.finishedAt != nil,
               let created = ChatContextSnapshot.epochMillis(from: message.createdAt) else { return nil }
         var placeholders: [String] = []
         for part in message.parts {
@@ -118,7 +151,8 @@ final class IOSChatSync {
         return IOSChatSyncMessage(clientMessageId: message.id.toHexDashString(),
             conversationKey: botId.map { "bot:\($0)" } ?? "primary", botId: botId,
             role: message.role == .user ? "user" : "assistant", text: bounded,
-            attachmentPlaceholders: Array(placeholders.prefix(8)), createdAtMs: created)
+            attachmentPlaceholders: Array(placeholders.prefix(8)), createdAtMs: created,
+            scope: "chat", messageKind: kind)
     }
 
     // Stable IDs let SQLite check retries against the whole history, including older windows.
@@ -134,7 +168,10 @@ final class IOSChatSync {
               item.conversationKey == (item.botId.map { "bot:\($0)" } ?? "primary") else {
             throw URLError(.cannotParseResponse)
         }
-        guard origin != deviceId else { return nil }
+        guard origin != deviceId,
+              (item.scope == nil && item.messageKind == nil) ||
+                (item.scope == "chat" && item.messageKind == (item.role == "user" ? "user_direct" : "final"))
+        else { return nil }
         let key = "chat.sync:\(origin.utf8.count):\(origin):\(item.clientMessageId)"
         let label = (item.originDeviceName ?? "").filter { !$0.isNewline && !"[]<>".contains($0) }
             .trimmingCharacters(in: .whitespaces)
@@ -194,8 +231,12 @@ final class IOSChatSync {
     func enqueueCompleted(_ messages: [UIMessage], excluding baseline: Set<String>,
                           in id: KotlinUuid, gateway: MacGatewayStore) {
         guard gateway.cloudChatSyncEnabled else { return }
-        for message in messages where message.role == .assistant && !baseline.contains(message.id.toHexDashString()) {
-            enqueue(message, in: id, gateway: gateway)
+        var isolated = false
+        for message in messages {
+            if message.role == .user { isolated = Self.internalInput(message) }
+            if !isolated, message.role == .assistant, !baseline.contains(message.id.toHexDashString()) {
+                enqueue(message, in: id, gateway: gateway)
+            }
         }
     }
 
@@ -275,7 +316,16 @@ final class IOSChatSync {
                         try check()
                         let page = try await store.storage.loadOlderNodes(id: id, beforeSeq: before, limit: 100)
                         guard !page.nodes.isEmpty, page.firstSeq < before else { break }
-                        for node in page.nodes.reversed() {
+                        var isolated = false
+                        if page.hasOlder, page.nodes.first?.currentMessage.role != .user,
+                           let prior = try await Self.priorInput(store: store, id: id, before: page.firstSeq) {
+                            isolated = Self.internalInput(prior)
+                        }
+                        let eligible = page.nodes.filter { node in
+                            if node.currentMessage.role == .user { isolated = Self.internalInput(node.currentMessage) }
+                            return !isolated
+                        }
+                        for node in eligible.reversed() {
                             if let row = Self.upload(node.currentMessage, botId: botId), row.createdAtMs >= cutoff {
                                 history.append(row)
                                 count += 1
@@ -291,9 +341,15 @@ final class IOSChatSync {
                 if !ids.isEmpty {
                     let nodes = try await store.storage.fetchNodesByMessageId(id: id, messageIds: ids)
                     let pendingIDs = Set(ids)
-                    let valid = nodes.compactMap(\.second).flatMap(\.messages)
-                        .filter { pendingIDs.contains($0.id.toHexDashString()) }
-                        .compactMap { Self.upload($0, botId: botId, terminal: true) }
+                    var valid: [IOSChatSyncMessage] = []
+                    for pair in nodes {
+                        guard let node = pair.second, let seq = pair.first?.int64Value else { continue }
+                        if node.currentMessage.role == .assistant,
+                           let user = try await Self.priorInput(store: store, id: id, before: seq),
+                           Self.internalInput(user) { continue }
+                        valid += node.messages.filter { pendingIDs.contains($0.id.toHexDashString()) }
+                            .compactMap { Self.upload($0, botId: botId, terminal: true) }
+                    }
                     stale.formUnion(pendingIDs.subtracting(valid.map(\.clientMessageId)))
                     outgoing += valid
                 }
@@ -323,6 +379,9 @@ final class IOSChatSync {
                       zip(rows[index..<end], receipt.results).allSatisfy({ row, result in
                           result.clientMessageId == row.clientMessageId && ["accepted", "deduplicated", "rejected"].contains(result.status)
                       }) else { throw URLError(.badServerResponse) }
+                for result in receipt.results where result.status == "accepted" {
+                    store.storage.recordCollabActivity(name: "sync_export")
+                }
                 rejected += receipt.results.filter { $0.status == "rejected" }.count
                 index = end
             }

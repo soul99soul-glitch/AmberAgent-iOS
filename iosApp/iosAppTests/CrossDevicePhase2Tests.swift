@@ -2294,7 +2294,7 @@ extension CrossDevicePhase2Tests {
         XCTAssertEqual(store.tasksForDock(conversationId: "origin").map(\.id), ["new", "server"])
     }
 
-    func testReturnResultOnlyContinuesWhenNoAssistantBodyWasWritten() async throws {
+    func testReturnResultSettlesOnlyFinalTextAndNeverContinues() async throws {
         let suite = "test.return.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -2303,7 +2303,8 @@ extension CrossDevicePhase2Tests {
         var bodies: [String] = []
         store.continueDeviceReply = { continuations.append($0.key) }
         store.activeCrossDeviceAssistantMessageInserter = { _, text, _, _, _, _ in bodies.append(text); return true }
-        store.activeCrossDeviceCardInserter = { _, _ in true }
+        var cards: [CrossDeviceCard] = []
+        store.activeCrossDeviceCardInserter = { card, _ in cards.append(card); return true }
         for id in ["written", "empty", "card"] {
             if id == "card" { store.activeCrossDeviceAssistantMessageInserter = nil }
             PendingDeviceReply.track(.init(conversationId: "origin", target: "mac"), id: id, defaults: defaults)
@@ -2312,10 +2313,13 @@ extension CrossDevicePhase2Tests {
                 sourcePlatform: "macos", targetDeviceId: "phone", createdAtMs: 100, expiresAtMs: 9_999_999_999_000)
             let persisted = await store.applyReturnResultHandoff(item)
             XCTAssertTrue(persisted)
-            XCTAssertNil(PendingDeviceReply.load(defaults)[id])
+            XCTAssertEqual(PendingDeviceReply.load(defaults)[id] != nil, id == "empty")
         }
-        XCTAssertEqual(bodies, ["已整理好", "已从 Mac 带回结果。"])
-        XCTAssertEqual(continuations, ["handoff:return:empty", "handoff:return:card"])
+        XCTAssertEqual(bodies, ["已整理好"])
+        XCTAssertEqual(cards.map(\.status), [.running, .done])
+        XCTAssertEqual(cards.last?.payload.detailText, "已整理好")
+        XCTAssertTrue(continuations.isEmpty)
+        XCTAssertEqual(store.finalVisibleInsertCount, 2)
     }
 
     func testDeviceTaskProgressApprovalResumeAndTerminalWriteback() async throws {

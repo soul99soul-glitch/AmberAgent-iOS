@@ -251,15 +251,17 @@ final class DesktopWorkspace {
     var macDialogue: DesktopMacDialogueCoordinator?
     var externalConversationIDs = Set<UUID>()
     var externalLetters: [DesktopExternalLetter] = []
+    var archivedExternalLetters: [DesktopExternalLetter] = []
+    var collabUnreadCount: Int { externalUnreadCount + (cloudSelf?.unreadCollabTasks.count ?? 0) }
     var externalUnreadCount: Int { externalLetters.count { !$0.isRead } }
 
     func openExternalInbox() {
-        activeSurface = .externalInbox
-        refreshExternalInbox()
+        macDialogue?.markExternalRead()
+        openCollabCenter()
     }
 
     func refreshExternalInbox() {
-        if activeSurface == .externalInbox { macDialogue?.markExternalRead() }
+        archivedExternalLetters = macDialogue?.inboxLetters(archived: true) ?? []
         externalLetters = macDialogue?.externalLetters ?? []
     }
     var boardWriter: DesktopBoardWriter?
@@ -557,6 +559,7 @@ final class DesktopWorkspace {
     @ObservationIgnored var statusProvider: (any DesktopTextProvider)?
     var dialoguePersonaStatus: [UUID: DesktopPersonaStatus] = [:]
     @ObservationIgnored let provider: any DesktopTextProvider
+    @ObservationIgnored var collabWrites: [UUID: [DesktopCollabWrite]] = [:]
     @ObservationIgnored var persistence: Task<Void, Never>?
     @ObservationIgnored var activeTasks: [UUID: ActiveGeneration] = [:]
     var activeToolHeadlines: [UUID: String] = [:]
@@ -574,7 +577,6 @@ final class DesktopWorkspace {
     @ObservationIgnored var queuedRequestTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored var inFlightHandoffAcceptIds: Set<String> = []
     @ObservationIgnored var inFlightAutoGreetKeys: Set<String> = []
-    @ObservationIgnored var pendingDeviceReplies: [UUID: [CrossDeviceReply]] = [:]
     @ObservationIgnored var pendingAutoGreetByConversation: [UUID: (continuityId: String, sourceDeviceName: String)] = [:]
     @ObservationIgnored var inFlightRoundtripReplyIds: Set<String> = []
     @ObservationIgnored var inFlightRoundtripReturnIds: Set<String> = []
@@ -1976,7 +1978,7 @@ final class DesktopWorkspace {
            !replyTo.unavailable,
            !replyTo.preview.isEmpty {
             let context = try DesktopJSON.encode(["role": replyTo.role, "preview": replyTo.preview])
-            quotePart = "引用的消息：\(context)"
+            quotePart = replyTo.quoteContext(context)
         } else {
             quotePart = ""
         }
@@ -2127,7 +2129,7 @@ final class DesktopWorkspace {
            !replyTo.unavailable,
            !replyTo.preview.isEmpty {
             let context = try DesktopJSON.encode(["role": replyTo.role, "preview": replyTo.preview])
-            let suffix = "\n\n引用的消息：\(context)"
+            let suffix = "\n\n" + replyTo.quoteContext(context)
             messages[lastUser].text += suffix
             if let canonical = messages[lastUser].canonicalJSON {
                 guard var document = try JSONSerialization.jsonObject(with: Data(canonical.utf8)) as? [String: Any],

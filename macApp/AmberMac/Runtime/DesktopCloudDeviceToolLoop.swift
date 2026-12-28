@@ -50,6 +50,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         let acceptance: Task<Void, Never>
     }
 
+    @ObservationIgnored var onTaskAccepted: (() -> Void)?
     @ObservationIgnored private var seenCallIds: [String] = []
     @ObservationIgnored private var pendingMacRunTasks: [String: PendingMacRunTask] = [:]
     @ObservationIgnored private let appVersion: String
@@ -261,6 +262,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         }
         if item.tool == "mac_run_task", payload.status == "accepted",
            let workItemId = payload.result.objectValue?["workItemId"]?.stringValue, !workItemId.isEmpty {
+            onTaskAccepted?()
             reportingBridge?.bindWorkItem(workItemId, callId: item.callId)
             let acceptance = Task { await submit() }
             pendingMacRunTasks[workItemId] = PendingMacRunTask(
@@ -303,6 +305,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         await pending.acceptance.value
         guard generation == gen, !Task.isCancelled else { return false }
         let finalPayload = await executor.buildMacTaskFinalResultPayload(
+            callId: pending.callId,
             workItemId: pending.workItemId,
             succeeded: succeeded,
             summary: summary,

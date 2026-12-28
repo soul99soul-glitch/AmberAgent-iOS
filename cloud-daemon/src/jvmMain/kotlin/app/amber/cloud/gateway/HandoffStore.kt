@@ -154,6 +154,7 @@ class HandoffStore(
     fun create(
         device: PairedDevice,
         request: HandoffCreateRequest,
+        enqueue: Boolean = true,
         beforeDelivery: ((HandoffItem) -> Boolean)? = null,
     ): HandoffCreateOutcome {
         val kind = request.kind?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: KIND_CONTINUE
@@ -319,6 +320,7 @@ class HandoffStore(
         )
 
         if (beforeDelivery?.invoke(item) == false) return HandoffCreateOutcome.Invalid(409, "roundtrip_conflict")
+        if (!enqueue) return HandoffCreateOutcome.Created(item)
         synchronized(lock) {
             pruneExpiredLocked(now)
             if (items.size >= maxItems) {
@@ -332,10 +334,10 @@ class HandoffStore(
         return HandoffCreateOutcome.Created(item)
     }
 
-    internal fun restoreReturns(returns: List<HandoffItem>) = synchronized(lock) {
+    internal fun restorePackets(packets: List<HandoffItem>) = synchronized(lock) {
         val now = clockMs()
-        for (item in returns.asReversed()) {
-            if (item.kind == KIND_RETURN_RESULT && item.expiresAtMs > now) items[item.id] = item
+        for (item in packets.take(maxItems - items.size).asReversed()) {
+            if (item.expiresAtMs > now) items[item.id] = item
         }
     }
 
@@ -358,11 +360,14 @@ class HandoffStore(
         items[id]?.takeIf { it.isTarget(device) }
     }
 
-    fun deleteAndReturn(id: String, device: PairedDevice): HandoffItem? = synchronized(lock) {
+    fun deleteAndReturn(
+        id: String, device: PairedDevice, beforeRemove: (HandoffItem) -> Unit = {},
+    ): HandoffItem? = synchronized(lock) {
         val now = clockMs()
         pruneExpiredLocked(now)
         val existing = items[id.trim()] ?: return@synchronized null
         if (!existing.canAccess(device)) return@synchronized null
+        beforeRemove(existing)
         items.remove(existing.id)
         inbox.remove(existing.id)
         existing

@@ -117,6 +117,7 @@ private actor DesktopInsightStore {
 
 @MainActor @Observable
 final class DesktopConversationInsights {
+    @ObservationIgnored weak var deliveryStore: DesktopCloudSelfStore?
     private(set) var activeOwners: Set<UUID> = []
     private(set) var errors: [UUID: String] = [:]
     private var records: [UUID: DesktopInsightRecord] = [:]
@@ -308,22 +309,22 @@ final class DesktopConversationInsights {
                     }
                 }
                 var input = [DesktopMessage(role: .system, text: Self.prompt(kind))]
+                // Checkpoint coverage still includes all IDs. Only ordinary chat is eligible as source text.
+                let eligible = Set(source.ordinaryChat.map(\.id))
+                let selected = (kind == .compact ? segment : source).filter { eligible.contains($0.id) }
+                guard !selected.isEmpty else { throw DesktopRuntimeError.message("暂无可用于回顾的对话。") }
                 if kind == .compact {
+                    segment = selected
                     if let handoff = previous?.handoff {
                         input.append(DesktopMessage(role: .user, text: "已有上下文 handoff（不要重复其中的事实，只需并入新进展）：\n" + DesktopHistoryRedaction.redact(handoff)))
                     }
-                    input += segment.map {
-                        var sanitized = $0.voiceHistoryMessage
-                        sanitized.text = DesktopHistoryRedaction.redact(sanitized.text)
-                        return sanitized
-                    }
-                } else {
-                    input += source.map {
-                        var sanitized = $0.voiceHistoryMessage
-                        sanitized.text = DesktopHistoryRedaction.redact(sanitized.text)
-                        return sanitized
-                    }
                 }
+                input += selected.map {
+                    var sanitized = $0.voiceHistoryMessage
+                    sanitized.text = DesktopHistoryRedaction.redact(sanitized.text)
+                    return sanitized
+                }
+                self.deliveryStore?.recordDeliveryActivity("memory_source", count: selected.count)
                 let run = try provider.start(configuration: configuration, apiKey: apiKey, messages: input, responseID: UUID())
                 runs[owner] = run
                 var text = ""

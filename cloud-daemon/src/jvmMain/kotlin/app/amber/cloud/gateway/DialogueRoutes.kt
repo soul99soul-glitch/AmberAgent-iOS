@@ -59,7 +59,8 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
             .orEmpty()
     fun ApplicationCall.negotiateDialogueFeatures(): Set<String> {
         val supported = setOf(DIALOGUE_FEATURE_REPLY_REF_V1, DIALOGUE_FEATURE_REACTION_V1, DIALOGUE_FEATURE_ATTACHMENTS_V1, VOICE_MESSAGE_VERSION)
-        val negotiated = if (isLegacyClient()) emptySet() else requestedDialogueFeatures().intersect(supported)
+        val features = if (state.collabDeliveryEnabled) supported + COLLAB_DELIVERY else supported
+        val negotiated = if (isLegacyClient()) emptySet() else requestedDialogueFeatures().intersect(features)
         if (negotiated.isNotEmpty()) {
             response.header("X-Amber-Dialogue-Features", negotiated.sorted().joinToString(","))
         }
@@ -78,6 +79,11 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                 ?: return error(413, "payload_too_large")
             val text = rawBytes.decodeToString(throwOnInvalidSequence = true)
             val body=json.decodeFromString<DialogueRequest>(text)
+            val fields = json.parseToJsonElement(text).jsonObject
+            if (fields["scope"]?.let { it != JsonPrimitive("chat") } == true ||
+                fields["messageKind"]?.let { it != JsonPrimitive("user_direct") } == true) {
+                return error(400, "invalid_dialogue_source")
+            }
             val attachmentsInput = body.attachments?.takeIf { it.isNotEmpty() }
             if (attachmentsInput != null && kind == "stop") {
                 return error(400, "invalid_request")
@@ -104,6 +110,7 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                 replyToRef = body.replyTo,
                 attachments = attachmentsInput,
                 legacyClient = isLegacyClient(),
+                collabDelivery = COLLAB_DELIVERY in negotiated,
             )
             respondText(json.encodeToString(receipt),ContentType.Application.Json,
                 if(kind=="stop"||receipt.replayed||receipt.state=="cancelled")HttpStatusCode.OK else HttpStatusCode.Accepted)
@@ -190,8 +197,13 @@ internal fun Application.configureDialogueRoutes(state:CloudGatewayState,kernel:
                 val notes = if (conversationId == PRIMARY_CONVERSATION_ID.toString() && !call.isLegacyClient()) {
                     kernel.noteProjection()
                 } else emptyMap()
+                val wantsCollab = !call.isLegacyClient() && COLLAB_DELIVERY in call.requestedDialogueFeatures()
+                val items = if (!wantsCollab) pageObject.getValue("items") else JsonArray(page.items.map { event ->
+                    val item = json.encodeToJsonElement(DialogueEvent.serializer(), event).jsonObject
+                    state.macMergeStore.reports.decorateDialogue(item, device.id)
+                })
                 val payload = JsonObject(
-                    pageObject + notes +
+                    pageObject + ("items" to items) + notes +
                         ("memoryRev" to JsonPrimitive(kernel.memoryStore.currentMemoryRev())) +
                         ("dismissedProactiveSignalIds" to JsonArray(dismissedIds.map(::JsonPrimitive)))
                 )

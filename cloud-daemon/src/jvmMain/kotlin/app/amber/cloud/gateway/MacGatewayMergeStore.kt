@@ -144,11 +144,26 @@ class MacGatewayMergeStore(
     private val lock = Any()
     private val dbFile = File(dataDir, "orchestration.db")
     private val connection: SQLiteConnection
+    internal val reports: ReportDeliveryStore
 
     init {
         dataDir.mkdirs()
         connection = BundledSQLiteDriver().open(dbFile.absolutePath)
         initSchema()
+        reports = ReportDeliveryStore(connection, lock)
+        // Transport ACKs remain independent from visible delivery acknowledgements.
+        reports.transaction {
+            connection.prepare("""SELECT task_json,result_json FROM cross_device_tasks t
+                WHERE json_extract(task_json,'$.snapshot.conversationId') IS NOT NULL
+                AND (json_extract(task_json,'$.tool') IS NULL OR json_extract(task_json,'$.tool')='mac_run_task')
+                AND NOT EXISTS (SELECT 1 FROM report_delivery d WHERE d.realm='cloud'
+                AND d.task_id=t.task_id AND d.result_version=1)""").use { row ->
+                while (row.step()) {
+                    val task = json.decodeFromString<StoredTask>(row.getText(0))
+                    recordReport(task, if (row.isNull(1)) null else json.parseToJsonElement(row.getText(1)))
+                }
+            }
+        }
     }
 
     private fun initSchema() = synchronized(lock) {
@@ -197,6 +212,10 @@ class MacGatewayMergeStore(
                 settled_ms INTEGER, result_json TEXT, return_acked INTEGER NOT NULL DEFAULT 0
             )
         """.trimIndent())
+        if (!connection.prepare("SELECT 1 FROM pragma_table_info('cross_device_tasks') WHERE name='request_acked'")
+                .use { it.step() }) {
+            connection.execSQL("ALTER TABLE cross_device_tasks ADD COLUMN request_acked INTEGER NOT NULL DEFAULT 0")
+        }
         connection.execSQL("CREATE INDEX IF NOT EXISTS idx_cross_device_settled ON cross_device_tasks(settled_ms)")
         connection.execSQL(
             "CREATE INDEX IF NOT EXISTS idx_device_approvals_status ON device_approvals(status, created_at_ms)",
@@ -412,42 +431,59 @@ class MacGatewayMergeStore(
         updated to false
     }
 
-    internal fun writeTask(task: StoredTask, result: JsonElement? = null, expired: Boolean = false): List<StoredDeviceApproval> =
-        synchronized(lock) {
+    private fun recordReport(task: StoredTask, result: JsonElement?, request: JsonElement? = null) {
+        val snap = task.snapshot
+        val conversation = snap.conversationId ?: return
+        if (task.tool != null && task.tool != "mac_run_task") return
+        val start = task.report ?: ReportStart(snap.taskId, "execute:${snap.taskId}",
+            ReportOrigin(snap.originDeviceId, conversation), snap.targetDeviceId,
+            aliases = ReportAliases(callId = snap.callId, roundtripId = snap.roundtripId,
+                handoffId = task.handoffId, workItemId = snap.workItemId))
+        val record = reports.register(start, task.report != null, snap.startedAtMs)
+        reports.alias("work_item_id", snap.workItemId, start.taskId)
+        if (record.negotiated && record.state == "waiting") reports.recordProgress(record, snap, request)
+        if (result == null) return
+        val packetId = if (snap.roundtripId != null) json.decodeFromString<HandoffItem>(result.toString()).id else null
+        reports.alias("handoff_id", packetId, start.taskId)
+        reports.seal(record, task.resultEventId ?: packetId?.let { "handoff_created:$it" } ?: reports.generatedEventId("result:${snap.taskId}"),
+            "task:${snap.taskId}", result, snap.serverTimeMs, snap.revision)
+    }
+
+    internal fun writeTask(task: StoredTask, result: JsonElement? = null, expired: Boolean = false,
+        request: JsonElement? = null): List<StoredDeviceApproval> =
+        reports.transaction {
             val snap = task.snapshot
-            val terminal = snap.finishedAtMs != null
-            if (terminal) connection.execSQL("BEGIN IMMEDIATE")
-            try {
-                connection.prepare("""
-                    INSERT OR REPLACE INTO cross_device_tasks(task_id, origin_id, task_json, settled_ms, result_json)
-                    VALUES (?, ?, ?, ?, ?)
-                """.trimIndent()).use { stmt ->
-                    stmt.bindText(1, snap.taskId)
-                    stmt.bindText(2, snap.originDeviceId)
-                    stmt.bindText(3, json.encodeToString(task))
-                    if (snap.status != "pending") stmt.bindLong(4, snap.serverTimeMs) else stmt.bindNull(4)
-                    if (result != null) stmt.bindText(5, result.toString()) else stmt.bindNull(5)
-                    stmt.step()
-                }
-                if (!terminal) return@synchronized emptyList()
-                val ids = connection.prepare("""
-                    SELECT id FROM device_approvals WHERE status = 'pending' AND owner_device_id = ?
-                    AND (call_id = ? OR roundtrip_id = ?)
-                """.trimIndent()).use { stmt ->
-                    stmt.bindText(1, snap.targetDeviceId)
-                    stmt.bindText(2, snap.taskId)
-                    stmt.bindText(3, snap.taskId)
-                    buildList { while (stmt.step()) add(stmt.getText(0)) }
-                }
-                val closed = ids.mapNotNull { id ->
-                    resolveDeviceApproval(id, if (expired) "expired" else "cancelled", "cloud-daemon",
-                        null, null, snap.serverTimeMs)?.first
-                }
-                connection.execSQL("COMMIT")
-                closed
-            } catch (e: Throwable) {
-                if (terminal) connection.execSQL("ROLLBACK")
-                throw e
+            // Recheck admission under SQLite's write lock, including across gateway instances.
+            if (task.report != null && snap.revision == task.report.revision && result == null && reports.read(snap.taskId) != null) {
+                throw ReportConflict()
+            }
+            recordReport(task, result, request)
+            connection.prepare("""
+                INSERT INTO cross_device_tasks(task_id, origin_id, task_json, settled_ms, result_json)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET task_json=excluded.task_json,
+                    settled_ms=excluded.settled_ms, result_json=COALESCE(result_json,excluded.result_json)
+                WHERE origin_id=excluded.origin_id AND settled_ms IS NULL
+            """.trimIndent()).use { stmt ->
+                stmt.bindText(1, snap.taskId)
+                stmt.bindText(2, snap.originDeviceId)
+                stmt.bindText(3, json.encodeToString(task))
+                if (snap.status != "pending") stmt.bindLong(4, snap.serverTimeMs) else stmt.bindNull(4)
+                if (result != null) stmt.bindText(5, result.toString()) else stmt.bindNull(5)
+                stmt.step()
+            }
+            if (snap.finishedAtMs == null) return@transaction emptyList()
+            val ids = connection.prepare("""
+                SELECT id FROM device_approvals WHERE status = 'pending' AND owner_device_id = ?
+                AND (call_id = ? OR roundtrip_id = ?)
+            """.trimIndent()).use { stmt ->
+                stmt.bindText(1, snap.targetDeviceId)
+                stmt.bindText(2, snap.taskId)
+                stmt.bindText(3, snap.taskId)
+                buildList { while (stmt.step()) add(stmt.getText(0)) }
+            }
+            ids.mapNotNull { id ->
+                resolveDeviceApproval(id, if (expired) "expired" else "cancelled", "cloud-daemon",
+                    null, null, snap.serverTimeMs)?.first
             }
         }
 
@@ -474,18 +510,52 @@ class MacGatewayMergeStore(
         }
     }
 
-    internal fun attachResult(id: String, result: JsonElement) = synchronized(lock) {
-        connection.prepare("UPDATE cross_device_tasks SET result_json = ? WHERE task_id = ? AND result_json IS NULL").use {
-            it.bindText(1, result.toString())
-            it.bindText(2, id)
-            it.step()
+    /** A terminal progress frame or local timeout can precede the authoritative return body. */
+    internal fun attachLateReturn(item: HandoffItem, eventId: String?): TaskSnapshot? = reports.transaction {
+        val id = requireNotNull(item.roundtripId)
+        val record = reports.read(id) ?: return@transaction null // Untracked legacy return.
+        val start = record.start
+        if (start.aliases.roundtripId != id || start.executor != item.sourceDeviceId ||
+            start.owner != item.targetDeviceId || start.origin.conversationId != item.targetConversationId) throw ReportConflict()
+        val task = readTask(id, item.createdAtMs)
+        val previous = reports.query("""SELECT snapshot FROM collab_progress WHERE delivery_id=?
+            ORDER BY revision DESC LIMIT 1""", record.deliveryId) {
+            if (it.step()) taskJson.decodeFromString<TaskSnapshot>(it.getText(0)) else null
+        } ?: task?.snapshot ?: TaskSnapshot(taskId = id, roundtripId = id, conversationId = start.origin.conversationId,
+            originDeviceId = start.owner, targetDeviceId = start.executor, targetDeviceName = item.sourceDeviceName,
+            startedAtMs = record.createdAtMs, revision = start.revision)
+        val next = previous.advance(TaskProgress(item.phase ?: "completed"), item.createdAtMs)
+        val result = json.parseToJsonElement(json.encodeToString(item))
+        if (!reports.seal(record, eventId ?: "handoff_created:${item.id}", "task:$id",
+                result, item.createdAtMs, next.revision)) return@transaction null
+        reports.alias("handoff_id", item.id, id)
+        if (record.negotiated) reports.recordProgress(record, next, null)
+        if (task != null) reports.write("""UPDATE cross_device_tasks SET result_json=?,task_json=?
+            WHERE task_id=? AND result_json IS NULL""", result.toString(), json.encodeToString(task.copy(snapshot = next)), id)
+        next.takeIf { record.negotiated }
+    }
+
+    internal fun pendingRequests(now: Long): List<HandoffItem> = synchronized(lock) {
+        reports.query("""SELECT d.request_json FROM cross_device_tasks t JOIN report_delivery d USING(task_id)
+            WHERE d.realm='cloud' AND d.negotiated=1 AND t.settled_ms IS NULL AND t.request_acked=0
+              AND d.phase='queued' AND d.state='waiting' AND json_extract(t.task_json,'$.deadlineMs')>?
+              AND json_extract(t.task_json,'$.snapshot.roundtripId')=t.task_id
+              AND json_extract(d.request_json,'$.kind')='continue' AND json_extract(d.request_json,'$.expiresAtMs')>?
+            ORDER BY d.created_at_ms DESC LIMIT ?""", now, now, HandoffStore.MAX_ITEMS) { row ->
+            buildList { while (row.step()) add(taskJson.decodeFromString<HandoffItem>(row.getText(0))) }
         }
+    }
+
+    internal fun acknowledgeRequest(roundtripId: String, handoffId: String) = synchronized(lock) {
+        reports.write("""UPDATE cross_device_tasks SET request_acked=1 WHERE task_id=?
+            AND json_extract(task_json,'$.handoffId')=?""", roundtripId, handoffId)
     }
 
     internal fun pendingReturns(now: Long): List<HandoffItem> = synchronized(lock) {
         connection.prepare("""
             SELECT result_json FROM cross_device_tasks WHERE settled_ms >= ? AND return_acked = 0
                 AND result_json IS NOT NULL AND json_extract(task_json, '$.snapshot.roundtripId') IS NOT NULL
+                AND COALESCE(json_extract(task_json,'$.report.deliveryMode'),'raw')='raw'
             ORDER BY settled_ms DESC LIMIT ?
         """.trimIndent()).use { stmt ->
             stmt.bindLong(1, now - TASK_RETENTION_MS)
@@ -521,7 +591,13 @@ class MacGatewayMergeStore(
         }
     }
 
+    private var nextCenterPrune = 0L
+
     internal fun pruneTasks(now: Long) = synchronized(lock) {
+        if (now >= nextCenterPrune) {
+            reports.pruneCenter(now)
+            nextCenterPrune = now + TASK_RETENTION_MS
+        }
         connection.prepare("DELETE FROM cross_device_tasks WHERE settled_ms < ?").use {
             it.bindLong(1, now - TASK_RETENTION_MS)
             it.step()

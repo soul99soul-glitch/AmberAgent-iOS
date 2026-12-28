@@ -2,6 +2,12 @@ package app.amber.cloud.orchestration
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
+import app.amber.cloud.gateway.ReportDeliveryStore
+import app.amber.cloud.gateway.ReportAliases
+import app.amber.cloud.gateway.ReportOrigin
+import app.amber.cloud.gateway.ReportStart
+import app.amber.cloud.gateway.recordAttachments
+import kotlinx.serialization.json.encodeToJsonElement
 import app.amber.cloud.channel.ChannelKind
 import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.security.CredentialRedactor
@@ -159,6 +165,7 @@ object DialogueEventKinds {
     val privateAudienceOnly: Boolean = false,
     val mailConsentReceipt: String? = null,
     val historyDeviceId: String? = null,
+    internal val collabDelivery: Boolean = false,
 )
 
 @Serializable data class DialogueReceipt(
@@ -268,6 +275,7 @@ class DialogueReactionConflict(val current: DialogueReactionResult) : IllegalArg
 
 /** Uses the orchestration connection and its monitor; input + outward event commit before ACK. */
 class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any) {
+    private val reports: ReportDeliveryStore
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     @Volatile
@@ -344,8 +352,48 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                 signal_id TEXT PRIMARY KEY, view_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
             )
         """.trimIndent())
+        reports = ReportDeliveryStore(db, lock)
         restorePrivateQuoteAudiences()
+        restoreDeliveryAliases()
+        transaction {
+            // Native inputs can fan out. Keep the request on the wire, never as a unique work alias.
+            db.execSQL("""DELETE FROM report_alias WHERE realm='cloud' AND alias_type='request_id'
+                AND task_id IN (SELECT task_id FROM report_delivery WHERE realm='cloud'
+                    AND json_extract(start_json,'$.executor')='cloud')""")
+            db.execSQL("""UPDATE report_delivery AS d SET phase=json_extract(e.payload,'$.outcome')
+                FROM dialogue_events e WHERE d.phase IS NULL AND d.result_ref LIKE 'dialogue:%' AND e.id=substr(d.result_ref,10)
+                AND json_extract(d.start_json,'$.executor')='cloud'
+                AND d.anchor_message_id=json_extract(e.payload,'$.causedByInputId')
+                AND json_extract(e.payload,'$.outcome') IN ('completed','failed','cancelled')""")
+        }
     } }
+
+    // Only local worker records with a matching admitted input prove the origin of old results.
+    // Imported ledger events alone never qualify. No events are published during this scan.
+    private fun restoreDeliveryAliases() {
+        if (!hasWorkItemsTableLocked()) return
+        if (db.prepare("SELECT 1 FROM dialogue_migrations WHERE name='report-alias-v1'").use { it.step() }) return
+        var after = ""
+        do {
+            val more = transaction {
+                val batch = db.prepare("""SELECT w.work_item_id,e.payload FROM work_items w
+                    JOIN dialogue_events e ON e.id='result:' || w.work_item_id
+                    WHERE w.work_item_id>? AND json_extract(w.record_json,'$.causedByInputId') =
+                        json_extract(e.payload,'$.causedByInputId')
+                    ORDER BY w.work_item_id LIMIT 64""").use { row ->
+                    row.bindText(1, after)
+                    buildList { while (row.step()) add(row.getText(0) to row.getText(1)) }
+                }
+                for ((work, payload) in batch) {
+                    val event = json.decodeFromString<DialogueEvent>(payload)
+                    if (event.kind == DialogueEventKinds.TASK_RESULT && event.workItemId == work) linkDelivery(event, work)
+                    after = work
+                }
+                if (batch.size < 64) db.execSQL("INSERT OR IGNORE INTO dialogue_migrations VALUES('report-alias-v1')")
+                batch.size == 64
+            }
+        } while (more)
+    }
 
     /** M3 originally copied quote previews into ordinary events. Restore only proven ancestry. */
     private fun restorePrivateQuoteAudiences() = transaction {
@@ -388,9 +436,12 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         """.trimIndent())
     }
 
-    internal fun <T> transaction(block: () -> T): T {
+    internal fun <T> transaction(block: () -> T): T = transaction({}, block)
+
+    private fun <T> transaction(beforeBegin: () -> Unit, block: () -> T): T {
         val committedEvents: List<DialogueEvent>
         val result = synchronized(lock) {
+            beforeBegin()
             pendingPostCommitEvents.clear()
             db.execSQL("BEGIN IMMEDIATE")
             try {
@@ -564,29 +615,45 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
     fun accept(
         input: DialogueInput,
         fingerprint: String,
-        prepare: (DialogueInput) -> DialogueInput = { it },
+        prepare: ((DialogueInput) -> DialogueInput)? = null,
         validate: () -> Unit = {},
-    ): Pair<DialogueInput, Boolean> = transaction {
+    ): Pair<DialogueInput, Boolean> {
+        // Relay reads and capacity checks may take the gateway lock. Serialize preparation
+        // with other admissions, before SQLite's writer lock. Recheck identity in the write.
+        var prepared = input
+        return transaction(beforeBegin = {
+            if (prepare != null && find(input.deviceId, input.requestId) == null &&
+                !(input.kind == "followup" && input.workItemId?.let(::resolveWorkItemLifecycleLocked)?.isStoppingOrTerminal == true)) {
+                checkEpoch(input)
+                prepared = prepare(input)
+            }
+        }) { acceptLocked(input, fingerprint, prepared, validate) }
+    }
+
+    private fun checkEpoch(input: DialogueInput) {
+        val work = input.workItemId ?: return
+        val epoch = input.epoch ?: return
+        if (currentMaxEpochLocked(work)?.let { epoch < it } == true) throw DialogueConflict("stale_epoch")
+    }
+
+    private fun acceptLocked(
+        input: DialogueInput, fingerprint: String, prepared: DialogueInput, validate: () -> Unit,
+    ): Pair<DialogueInput, Boolean> {
         db.prepare("SELECT payload,fingerprint FROM dialogue_inputs WHERE device_id=? AND request_id=?").use {
             it.bindText(1, input.deviceId); it.bindText(2, input.requestId)
             if (it.step()) {
                 if (it.getText(1) != fingerprint) throw DialogueConflict("request_id_conflict")
-                return@transaction json.decodeFromString<DialogueInput>(it.getText(0)) to true
+                return json.decodeFromString<DialogueInput>(it.getText(0)) to true
             }
         }
         validate()
         val targetWorkItemId = input.workItemId
-        if (targetWorkItemId != null && input.epoch != null) {
-            val currentEpoch = currentMaxEpochLocked(targetWorkItemId)
-            if (currentEpoch != null && input.epoch < currentEpoch) {
-                throw DialogueConflict("stale_epoch")
-            }
-        }
+        checkEpoch(input)
         val lifecycle = targetWorkItemId?.let(::resolveWorkItemLifecycleLocked)
         val cancelledFollowup = input.kind == "followup" && lifecycle?.isStoppingOrTerminal == true
         val terminalStop = input.kind == "stop" && lifecycle?.isTerminal == true
         val lateStop = input.kind == "stop" && lifecycle == WorkItemLifecycle.COMPLETED
-        val accepted = input.let { if (cancelledFollowup) it else prepare(it) }
+        val accepted = (if (cancelledFollowup) input else prepared)
             .copy(closedOnArrival = cancelledFollowup || terminalStop)
         val consumed = when {
             cancelledFollowup || lateStop -> 2
@@ -622,7 +689,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                 )
             )
         }
-        accepted to false
+        return accepted to false
     }
     /** Persist an input idempotently without mirroring into native `dialogue_events`. */
     fun acceptSilent(input: DialogueInput, fingerprint: String): Pair<DialogueInput, Boolean> = transaction {
@@ -1021,6 +1088,9 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         if (!appendEventRawLocked(event)) return@transaction false
         val workItemId = event.workItemId
         if (workItemId != null) {
+            if (event.kind == DialogueEventKinds.TASK_RESULT && event.id == "result:$workItemId") {
+                linkDelivery(event, workItemId)
+            }
             updateWorkItemEpochLocked(workItemId, event.epoch)
             when (event.kind) {
                 DialogueEventKinds.STOP_REQUESTED -> upsertWorkItemLifecycleLocked(workItemId, WorkItemLifecycle.STOPPING)
@@ -1034,6 +1104,38 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             }
         }
         true
+    }
+
+    // Only canonical native settlements can supply this binding. Imports never enter this path.
+    private fun linkDelivery(event: DialogueEvent, work: String) {
+        val origin = event.causedByInputId?.let(::findById) ?: return
+        val conversation = origin.conversationId ?: PRIMARY_CONVERSATION_ID.toString()
+        if ((event.conversationId ?: PRIMARY_CONVERSATION_ID.toString()) != conversation || event.causedByRequestId != null &&
+            origin.requestId != event.causedByRequestId) return
+        if (!event.isVisibleTo(origin.deviceId)) return
+        // A device-supplied work alias is a lookup hint, never proof of native ancestry.
+        val direct = reports.read(work)
+        val known = listOfNotNull(direct, reports.resolve("work_item_id", work)?.let { reports.read(it) })
+            .firstOrNull { row ->
+                row.start.executor == "cloud" && row.start.owner == origin.deviceId &&
+                    row.start.origin.conversationId == conversation && row.start.origin.anchorMessageId == origin.id &&
+                    row.start.aliases.workItemId == work
+            }
+        val task = known?.start?.taskId ?: if (direct == null) work else "native:$work"
+        if (known == null && direct != null && reports.read(task) != null) return
+        val now = event.createdAtMs ?: System.currentTimeMillis()
+        val row = known ?: reports.register(ReportStart(
+            task, reports.generatedEventId("native:${origin.id}:$work"), ReportOrigin(origin.deviceId, conversation,
+                origin.id, origin.parentRunId, origin.ledgerId), "cloud",
+            aliases = ReportAliases(requestId = origin.requestId, workItemId = work,
+                runId = event.parentRunId, originLedgerId = origin.ledgerId)), origin.collabDelivery, now)
+        if (!reports.seal(row, reports.generatedEventId(event.id), "dialogue:${event.id}", null, now)) return
+        val phase = event.outcome?.lowercase()?.takeIf { it in setOf("completed", "failed", "cancelled") } ?: "completed"
+        reports.write("UPDATE report_delivery SET phase=? WHERE delivery_id=?", phase, row.deliveryId)
+        if (row.negotiated) {
+            val attachments = origin.attachments.orEmpty() + event.attachments.orEmpty()
+            if (attachments.isNotEmpty()) reports.recordAttachments(row.deliveryId, json.encodeToJsonElement(attachments))
+        }
     }
 
     /**

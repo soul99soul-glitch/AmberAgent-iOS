@@ -28,6 +28,20 @@ enum DesktopSyncText {
     }
 }
 
+extension Array where Element == DesktopMessage {
+    /// Older Mac builds marked only the inbound user anchor. Keep its unmarked assistant
+    /// output out of backfill, including multi-bubble turns, until the next user input.
+    var ordinaryChat: [DesktopMessage] {
+        var execution = false
+        return filter { message in
+            if message.role == .user, message.remoteResultID?.hasPrefix("chat.sync:") != true {
+                execution = message.remoteResultID?.hasPrefix("roundtrip:in:") == true || message.botRelay != nil
+            }
+            return !execution && message.ordinaryChatKind != nil
+        }
+    }
+}
+
 struct DesktopChatSyncMessage: Codable, Sendable {
     var clientMessageId: String
     var conversationKey: String
@@ -40,16 +54,15 @@ struct DesktopChatSyncMessage: Codable, Sendable {
     var originDeviceId: String?
     var originDeviceName: String?
     var seq: Int64?
+    var scope: String?
+    var messageKind: String?
 
     static func stableID(_ key: String) -> UUID {
         SHA256.hash(data: Data(key.utf8)).withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 
     static func upload(_ message: DesktopMessage, botID: String?, name: String) -> Self? {
-        guard botID.map(DesktopSyncText.validBot) ?? true, message.state == .complete, message.role == .user || message.role == .assistant,
-              !message.isHiddenFromTimeline, !message.isCrossDeviceCard, !message.isVoiceCallSummary, !message.isProvisionalVoiceTranscript,
-              message.remoteResultID == nil, message.remoteSourceLabel == nil, message.botRelay == nil,
-              message.tools.allSatisfy({ $0.status != .pending && $0.status != .running }),
+        guard botID.map(DesktopSyncText.validBot) ?? true, let kind = message.ordinaryChatKind,
               let date = message.effectiveCreatedAt, (0.001...253_402_214_400).contains(date.timeIntervalSince1970) else { return nil }
         // Voice can precede a quote or another tool in the same batch, while
         // ordinary display text is only taken from the post-tool suffix.
@@ -91,10 +104,12 @@ struct DesktopChatSyncMessage: Codable, Sendable {
         return Self(clientMessageId: message.id.uuidString.lowercased(), conversationKey: botID.map { "bot:\($0)" } ?? "primary",
                     botId: botID, role: message.role.rawValue, text: DesktopSyncText.bounded(body, units: 32768),
                     attachmentPlaceholders: placeholders, createdAtMs: Int64(date.timeIntervalSince1970 * 1000),
-                    toolSummary: summary, originDeviceName: DesktopSyncText.device(name))
+                    toolSummary: summary, originDeviceName: DesktopSyncText.device(name), scope: "chat", messageKind: kind)
     }
 
     @MainActor func incoming(local: String) throws -> DesktopMessage? {
+        guard (scope == nil && messageKind == nil) ||
+                (scope == "chat" && messageKind == (role == "user" ? "user_direct" : "final")) else { return nil }
         guard let origin = originDeviceId, !origin.isEmpty, !clientMessageId.isEmpty,
               role == "user" || role == "assistant", (1...253_402_214_400_000).contains(createdAtMs),
               botId.map(DesktopSyncText.validBot) ?? true,
@@ -167,7 +182,7 @@ private extension DesktopCloudClient {
         guard !messages.isEmpty else { return }
         let key = store.syncKey("chat.pending")
         var pending = store.defaults.dictionary(forKey: key) as? [String: String] ?? [:]
-        for message in messages where message.state == .complete && message.remoteResultID == nil {
+        for message in messages.ordinaryChat {
             pending[message.id.uuidString.lowercased()] = owner.uuidString
         }
         store.defaults.set(pending, forKey: key)
@@ -250,7 +265,7 @@ private extension DesktopCloudClient {
                 guard let value else { continue }
                 let bot = key == "primary" ? nil : String(key.dropFirst(4))
                 var count = 0
-                for message in value.messages.reversed() {
+                for message in value.messages.ordinaryChat.reversed() {
                     let id = message.id.uuidString.lowercased()
                     let queued = ids.contains(id)
                     let recent = backfill && count < 200 && (message.effectiveCreatedAt?.timeIntervalSince1970 ?? 0) * 1000 >= Double(cutoff)
@@ -281,6 +296,7 @@ private extension DesktopCloudClient {
                 if receipt.results.contains(where: { $0.status == "rejected" }) {
                     store.notice = .init(text: "部分消息未被云端接收，原消息仍保留在本机。", isError: true)
                 }
+                store.recordDeliveryActivity("sync_export", count: receipt.results.count { $0.status == "accepted" })
                 rows = rows.dropFirst(count)
             }
             try check()

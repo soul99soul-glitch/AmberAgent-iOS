@@ -85,6 +85,7 @@ internal fun Application.configureRelayRoutes(
                             "byteSize" to meta.byteSize.toString(),
                         ),
                     )
+                    if (meta.isTaskAttachment) return@withPairedDevice created
                     state.eventBus.publish(
                         type = CrossDeviceEventBus.EVENT_RELAY_CREATED,
                         payload = buildJsonObject {
@@ -109,7 +110,7 @@ internal fun Application.configureRelayRoutes(
             when (outcome) {
                 is RelayCreateOutcome.Created -> {
                     val meta = outcome.metadata
-                    state.sendToPairedDevices(
+                    if (!meta.isTaskAttachment) state.sendToPairedDevices(
                         failureAudit = "relay-push-failed",
                         urgent = false,
                         filterDevice = { target ->

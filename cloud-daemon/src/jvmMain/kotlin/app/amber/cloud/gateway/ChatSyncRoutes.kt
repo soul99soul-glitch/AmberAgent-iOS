@@ -29,8 +29,14 @@ internal data class ChatSyncMessageUploadDto(
     val toolSummary: String? = null,
     val createdAtMs: Long,
     val originDeviceName: String? = null,
+    val scope: String? = null,
+    val messageKind: String? = null,
+    val deliveryId: String? = null,
 ) {
     fun rejection(): String? = when {
+        scope != null && scope != "chat" -> "invalid_scope"
+        messageKind != null && messageKind !in setOf("user_direct", "final") -> "invalid_message_kind"
+        deliveryId != null && (deliveryId.isBlank() || deliveryId.length > 128 || deliveryId.any(Char::isISOControl)) -> "invalid_delivery_id"
         clientMessageId.isBlank() || clientMessageId.length > 128 || clientMessageId.any { it.isISOControl() } ||
             CredentialRedactor.redact(clientMessageId) != clientMessageId -> "invalid_id"
         conversationKey == "primary" && botId != null -> "invalid_conversation"
@@ -58,6 +64,7 @@ internal data class ChatSyncMessageUploadDto(
     val clientMessageId: String, val conversationKey: String, val botId: String?, val role: String,
     val text: String, val attachmentPlaceholders: List<String>, val toolSummary: String?,
     val createdAtMs: Long, val serverReceivedAtMs: Long,
+    val deliveryId: String? = null,
 )
 
 internal class ChatSyncStore(dir: File) : AutoCloseable {
@@ -101,7 +108,7 @@ internal class ChatSyncStore(dir: File) : AutoCloseable {
                     m.clientMessageId, m.conversationKey, m.conversationKey.substringAfter("bot:", "").ifBlank { null },
                     m.role, scrub(m.text, 32768),
                     m.attachmentPlaceholders.map { scrub(it, 120) }, m.toolSummary?.let { scrub(it, 240) },
-                    m.createdAtMs, System.currentTimeMillis(),
+                    m.createdAtMs, System.currentTimeMillis(), m.deliveryId,
                 )
                 db.prepare("INSERT INTO messages(origin, client_id, payload) VALUES(?,?,?)").use {
                     it.bindText(1, device.id)
@@ -113,6 +120,7 @@ internal class ChatSyncStore(dir: File) : AutoCloseable {
             }
             val receipt = ChatReceipt(results.count { it.status == "accepted" }, results.count { it.status == "deduplicated" }, latest(), results)
             db.execSQL("COMMIT")
+            DeliveryCounts.add("sync_export", receipt.accepted.toLong())
             return receipt
         } catch (e: Throwable) {
             db.execSQL("ROLLBACK")

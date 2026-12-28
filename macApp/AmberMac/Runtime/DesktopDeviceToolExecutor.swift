@@ -360,7 +360,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
     ]
 
     var uploadScreen: (@MainActor (String, Data) async throws -> String)?
-    var uploadRelayMedia: (@MainActor (_ targetDeviceId: String?, _ kind: String, _ mimeType: String, _ filename: String, _ data: Data) async throws -> String)?
+    var uploadRelayMedia: (@MainActor (_ targetDeviceId: String?, _ kind: String, _ mimeType: String, _ filename: String, _ data: Data, _ taskId: String?) async throws -> String)?
     var runMacTask: (@MainActor (String, String, [String]) async throws -> String?)?
     // Only the live workspace can resolve a local, enabled, explicitly shared block.
     var runBlock: (@MainActor @Sendable (DesktopDeviceCallItem, String, String) async throws -> String?)?
@@ -684,7 +684,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
                     return finish("error", ["message": "录屏文件大小异常，请重试"])
                 }
                 let videoRelayId = try await uploadRelayMedia(
-                    targetDeviceId, "video", "video/mp4", videoURL.lastPathComponent, videoData
+                    targetDeviceId, "video", "video/mp4", videoURL.lastPathComponent, videoData, nil
                 )
                 var result: [String: Any] = [
                     "relayId": videoRelayId,
@@ -701,7 +701,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
                         "image",
                         "image/jpeg",
                         "mac-screen-poster.jpg",
-                        posterData
+                        posterData, nil
                     )
                 }
                 return finish("ok", result)
@@ -1303,6 +1303,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
     ///   larger artifacts (or those whose inline base64 would push the total payload over 64 KiB) are uploaded
     ///   to `/v2/relay/items` first and referenced by `relayId` in `attachments` (per Phase 1 §2.1 & Phase 2 §4.2).
     func buildMacTaskFinalResultPayload(
+        callId: String,
         workItemId: String,
         succeeded: Bool,
         summary: String,
@@ -1395,7 +1396,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             }
             let relayKind = mime.lowercased().hasPrefix("image/") ? "image" : "file"
             do {
-                let relayId = try await uploadRelayMedia(targetDeviceId, relayKind, mime, name, artifact.data)
+                let relayId = try await uploadRelayMedia(targetDeviceId, relayKind, mime, name, artifact.data, callId)
                 guard !relayId.isEmpty else {
                     failures[index] = "中继未返回引用"
                     continue

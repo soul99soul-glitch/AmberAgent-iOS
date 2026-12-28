@@ -172,7 +172,10 @@ extension DesktopWorkspace {
         noteConversationHistory(value, edited: !streamingCheckpoint)
         updateSummary(value)
         let capturedWindowStartSeq = windowStartSeq(for: value.id)
+        let projections = collabWrites[value.id] ?? []
         enqueue(ownerID: value.id) {
+            var value = value
+            for projection in projections { projection.merge(into: &value) }
             let savedWindow = try await self.storage.saveWindow(value, windowStartSeq: capturedWindowStartSeq)
             let saved = savedWindow.conversation
             guard let index = self.conversations.firstIndex(where: { $0.id == value.id }) else { return }

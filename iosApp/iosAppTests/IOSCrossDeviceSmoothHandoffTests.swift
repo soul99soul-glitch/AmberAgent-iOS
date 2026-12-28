@@ -1103,13 +1103,15 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
             anchorMessageId: "anchor", sourceDeviceId: "paired-peer", sourceDeviceName: "Mac",
             sourceConversationId: "origin", pairingDeviceId: "ios-self", state: .pendingReturn,
             replyText: "已在 iPhone 取消这次回复。", createdAtMs: now, expiresAtMs: now + 900_000,
-            isFailureNotice: true
+            isFailureNotice: true, terminalPhase: "cancelled"
         )
         pending.upsert(record)
         let attempts = Mutex(0)
         let client = MacGatewayClient(
             addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test",
             transport: { request, _ in
+                let fields = try JSONDecoder().decode([String: CrossDeviceJSONValue].self, from: XCTUnwrap(request.httpBody))
+                XCTAssertEqual(fields["phase"], .string("cancelled"))
                 let status = attempts.withLock { count in
                     count += 1
                     return count == 1 ? 503 : 201
@@ -1267,7 +1269,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         }
     }
 
-    private func makeTimingGateHarness() async throws -> (
+    private func makeTimingGateHarness(autoGenerateResponses: Bool = false) async throws -> (
         defaults: UserDefaults,
         suiteName: String,
         convDir: URL,
@@ -1283,7 +1285,7 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
         let conversationStore = IOSConversationStore(baseDirectory: convDir)
         await conversationStore.bootstrap()
 
-        let viewModel = ChatViewModel(settingsStore: SettingsStore(), autoGenerateResponses: false)
+        let viewModel = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: autoGenerateResponses)
         viewModel.conversationStore = conversationStore
         viewModel.reloadFromStore()
 
@@ -1323,6 +1325,92 @@ final class IOSCrossDeviceSmoothHandoffTests: IOSChatKernelRunHostTestCase {
             }
         }
         return (defaults, suiteName, convDir, conversationStore, viewModel, store, deletedIds)
+    }
+
+    func testInterleavedRawReturnsSettleOnlyTheirOwnExpectation() async throws {
+        let h = try await makeTimingGateHarness(autoGenerateResponses: true)
+        defer {
+            h.defaults.removePersistentDomain(forName: h.suiteName)
+            try? FileManager.default.removeItem(at: h.convDir)
+        }
+        let conversation = try XCTUnwrap(h.viewModel.currentConversationId).toHexDashString()
+        let probe = DeviceReportProbe(model: h.viewModel, store: h.store)
+        for id in ["a", "b"] {
+            PendingDeviceReply.track(.init(conversationId: conversation, target: "mi-15"), id: id, defaults: h.defaults)
+            h.store.registerOutgoingTask(roundtripId: id, conversationId: conversation, target: "mi-15", name: nil)
+        }
+        for attempt in 0..<10 {
+            for id in ["b", "a"] {
+                let item = makeReturnResultHandoff(id: "\(id)-\(attempt)", roundtripId: id,
+                    targetConvHex: conversation, text: "同一份答复", createdAtMs: 100)
+                let applied = await h.store.receiveReturnResultHandoff(item)
+                XCTAssertTrue(applied)
+                if attempt == 0 && id == "b" {
+                    XCTAssertEqual(Set(PendingDeviceReply.load(h.defaults).keys), ["a"])
+                    XCTAssertFalse(try XCTUnwrap(h.store.crossDeviceTasks["a"]).isSettled)
+                }
+                if attempt == 0 && id == "a" {
+                    // Persistence succeeded, but the process stopped before clearing this expectation.
+                    PendingDeviceReply.track(.init(conversationId: conversation, target: "mi-15"), id: id, defaults: h.defaults)
+                }
+            }
+        }
+        await probe.assertNoReport()
+        XCTAssertTrue(PendingDeviceReply.load(h.defaults).isEmpty)
+        XCTAssertEqual(h.viewModel.messages.map { ChatCrossDeviceAttributionMetadata.dedupeKey(for: $0) },
+                       ["handoff:return:b", "handoff:return:a"])
+        XCTAssertEqual(h.viewModel.messages.map { $0.toText() }, ["同一份答复", "同一份答复"])
+        XCTAssertEqual(h.deletedIds.snapshot().count, 20)
+        XCTAssertEqual(h.viewModel.deviceReportStartCount, 0)
+        XCTAssertEqual(h.store.finalVisibleInsertCount, 2)
+        XCTAssertEqual(h.store.duplicateSuppressedCount, 18)
+    }
+
+    func testCardOnlyReturnDoesNotGenerateASecondAnswer() async throws {
+        let h = try await makeTimingGateHarness(autoGenerateResponses: true)
+        defer {
+            h.defaults.removePersistentDomain(forName: h.suiteName)
+            try? FileManager.default.removeItem(at: h.convDir)
+        }
+        let conversation = try XCTUnwrap(h.viewModel.currentConversationId).toHexDashString()
+        let probe = DeviceReportProbe(model: h.viewModel, store: h.store)
+        h.store.activeCrossDeviceAssistantMessageInserter = nil
+        PendingDeviceReply.track(.init(conversationId: conversation, target: "mi-15"), id: "card", defaults: h.defaults)
+        let item = makeReturnResultHandoff(id: "first", roundtripId: "card", targetConvHex: conversation,
+                                           text: "已经整理完成", createdAtMs: 100)
+        let applied = await h.store.receiveReturnResultHandoff(item)
+        XCTAssertTrue(applied)
+        XCTAssertEqual(h.viewModel.messages.count, 1)
+        XCTAssertEqual(h.viewModel.messages.last.flatMap { ChatCrossDeviceCardMetadata.card(for: $0) }?.payload.detailText, "已经整理完成")
+        await probe.assertNoReport()
+        XCTAssertTrue(PendingDeviceReply.load(h.defaults).isEmpty)
+    }
+
+    func testEmptyAndTechnicalReturnCannotConsumeLaterAnswer() async throws {
+        let h = try await makeTimingGateHarness(autoGenerateResponses: true)
+        defer {
+            h.defaults.removePersistentDomain(forName: h.suiteName)
+            try? FileManager.default.removeItem(at: h.convDir)
+        }
+        let conversation = try XCTUnwrap(h.viewModel.currentConversationId).toHexDashString()
+        let probe = DeviceReportProbe(model: h.viewModel, store: h.store)
+        PendingDeviceReply.track(.init(conversationId: conversation, target: "mi-15"), id: "rt", defaults: h.defaults)
+        h.store.registerOutgoingTask(roundtripId: "rt", conversationId: conversation, target: "mi-15", name: nil)
+        for (index, body) in [" ", #"{"accepted":true,"summary":"已接手"}"#, #"{"phase":"running","revision":2}"#].enumerated() {
+            let item = makeReturnResultHandoff(id: "interim-\(index)", roundtripId: "rt",
+                                               targetConvHex: conversation, text: body, createdAtMs: 100)
+            _ = await h.store.receiveReturnResultHandoff(item)
+        }
+        XCTAssertNotNil(PendingDeviceReply.load(h.defaults)["rt"])
+        XCTAssertFalse(try XCTUnwrap(h.store.crossDeviceTasks["rt"]).isSettled)
+        XCTAssertTrue(h.viewModel.messages.allSatisfy { ChatCrossDeviceCardMetadata.card(for: $0)?.status == .running })
+        let final = makeReturnResultHandoff(id: "final", roundtripId: "rt", targetConvHex: conversation,
+                                           text: "结果已核对", createdAtMs: 110)
+        let applied = await h.store.receiveReturnResultHandoff(final)
+        XCTAssertTrue(applied)
+        XCTAssertEqual(h.viewModel.messages.map { $0.toText() }, ["结果已核对"])
+        XCTAssertTrue(PendingDeviceReply.load(h.defaults).isEmpty)
+        await probe.assertNoReport()
     }
 
     func testReturnResultTimingGateDefersDuringGenerationAndSegmentedRevealThenFlushesFIFOAndAcks() async throws {

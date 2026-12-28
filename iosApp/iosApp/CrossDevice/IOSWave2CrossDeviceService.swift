@@ -124,6 +124,13 @@ struct IOSHandoffCreateRequest: Codable, Equatable, Sendable {
 
 struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var id: String
+    var deliveryId: String?
+    var resultVersion: Int32?
+    var scope: String?
+    var messageKind: String?
+    var phase: String?
+    var requiredFeature: String?
+    var requiredVersion: Int?
     var kind: String? = nil
     var roundtripId: String? = nil
     var autoReturn: Bool = false
@@ -149,6 +156,7 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     var pairingDeviceId: String? = nil
 
     private enum CodingKeys: String, CodingKey {
+        case deliveryId, resultVersion, scope, messageKind, phase, requiredFeature, requiredVersion
         case id, kind, roundtripId, autoReturn, conversationId, sourceConversationId, targetConversationId, workItemId, host, title, summary
         case recentMessages, messages, pendingTask, sourceDeviceId, sourceDeviceName
         case sourcePlatform, targetDeviceId, targetPlatform, createdAtMs, expiresAtMs, continuity
@@ -209,6 +217,13 @@ struct IOSHandoffItem: Codable, Equatable, Sendable, Identifiable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        deliveryId = try c.decodeIfPresent(String.self, forKey: .deliveryId)
+        resultVersion = try c.decodeIfPresent(Int32.self, forKey: .resultVersion)
+        scope = try c.decodeIfPresent(String.self, forKey: .scope)
+        messageKind = try c.decodeIfPresent(String.self, forKey: .messageKind)
+        phase = try c.decodeIfPresent(String.self, forKey: .phase)
+        requiredFeature = try c.decodeIfPresent(String.self, forKey: .requiredFeature)
+        requiredVersion = try c.decodeIfPresent(Int.self, forKey: .requiredVersion)
         kind = try c.decodeIfPresent(String.self, forKey: .kind)
         roundtripId = try c.decodeIfPresent(String.self, forKey: .roundtripId)
         autoReturn = try c.decodeIfPresent(Bool.self, forKey: .autoReturn) ?? false
@@ -308,6 +323,8 @@ struct IOSPendingRoundtripReply: Codable, Equatable, Sendable {
     var expiresAtMs: Int64
     var terminalAtMs: Int64? = nil
     var isFailureNotice: Bool? = nil
+    var terminalPhase: String?
+    var deliveryId: String?
     var continuity: PendingCrossDeviceContinuityContext? = nil
 }
 
@@ -476,11 +493,15 @@ extension MacGatewayClient {
         bodyData: Data? = nil,
         headers: [String: String] = [:],
         slow: Bool = false,
+        negotiatedDispatch: Bool = false,
         map404: Bool = true,
         forbiddenMessage: String? = nil,
         fallbackError: String? = nil
     ) async throws -> Response {
         let response = try await requestData(method, path, bodyData: bodyData, headers: headers, slow: slow)
+        if negotiatedDispatch, (400..<500).contains(response.status), response.status != 408 {
+            throw IOSCollabDispatchRejection(reason: response.status == 404 ? .notFound : Self.mappedHTTPError(from: response))
+        }
         switch response.status {
         case 200..<300:
             return try JSONDecoder().decode(Response.self, from: response.data)
@@ -548,11 +569,26 @@ extension MacGatewayClient {
         )
     }
 
-    func createUnifiedHandoff(_ request: CrossDeviceHandoffCreateRequest) async throws -> IOSHandoffItem {
-        try await sendWave2JSON(
+    func createUnifiedHandoff(_ request: CrossDeviceHandoffCreateRequest,
+                              delivery: IOSCollabDelivery? = nil, returningDeliveryID: String? = nil) async throws -> IOSHandoffItem {
+        let data: Data
+        if let id = returningDeliveryID, let task = request.roundtripId, request.kind == "return_result" {
+            // Send only fields the executor can verify. Keep the business ID stable across retries.
+            var fields = try JSONDecoder().decode([String: CrossDeviceJSONValue].self, from: Self.encodeWave2JSON(request))
+            fields["taskId"] = .string(task)
+            fields["eventId"] = .string("return:" + id)
+            fields["deliveryId"] = .string(id)
+            fields["messageKind"] = .string("raw_result")
+            data = try Self.encodeWave2JSON(fields)
+        } else {
+            data = try delivery?.encoding(request) ?? Self.encodeWave2JSON(request)
+        }
+        return try await sendWave2JSON(
             "POST",
             "/v2/handoff",
-            bodyData: try Self.encodeWave2JSON(request),
+            bodyData: data,
+            headers: delivery == nil && returningDeliveryID == nil ? [:] : IOSCollabDelivery.headers,
+            negotiatedDispatch: delivery != nil,
             fallbackError: "暂时无法发起对话接力，请稍后重试"
         )
     }
@@ -561,6 +597,7 @@ extension MacGatewayClient {
         try await sendWave2JSON(
             "GET",
             "/v2/handoff/latest?since=\(max(0, since))",
+            headers: supportsCollabDelivery ? IOSCollabDelivery.headers : [:],
             fallbackError: "暂时无法获取接力记录，请重试"
         )
     }
@@ -590,20 +627,24 @@ extension MacGatewayClient {
     /// §2.1 Client-initiated cross-device tool call.
     func invokeDeviceCall(
         targetDeviceId: String,
-        request: CrossDeviceCallRequest
+        request: CrossDeviceCallRequest,
+        delivery: IOSCollabDelivery? = nil
     ) async throws -> CrossDeviceCallResponse {
         let encodedDeviceId = targetDeviceId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? targetDeviceId
         return try await sendWave2JSON(
             "POST",
             "/v2/devices/\(encodedDeviceId)/calls",
-            bodyData: try Self.encodeWave2JSON(request),
+            bodyData: try delivery?.encoding(request) ?? Self.encodeWave2JSON(request),
+            headers: delivery == nil ? [:] : IOSCollabDelivery.headers,
             slow: true,
+            negotiatedDispatch: delivery != nil,
             fallbackError: "暂时无法调用目标设备，请重试"
         )
     }
 
     func fetchActiveCrossDeviceTasks() async throws -> IOSActiveCrossDeviceTasks {
-        try await sendWave2JSON("GET", "/v2/cross-device/tasks/active")
+        try await sendWave2JSON("GET", "/v2/cross-device/tasks/active",
+                                headers: supportsCollabDelivery ? IOSCollabDelivery.headers : [:])
     }
 
     /// §2.1 Poll client-initiated cross-device tool call status.
@@ -623,6 +664,7 @@ extension MacGatewayClient {
         try await sendWave2JSON(
             "GET",
             "/v2/cross-device/inbox?since=\(max(0, since))",
+            headers: supportsCollabDelivery ? IOSCollabDelivery.headers : [:],
             fallbackError: "暂时无法刷新跨设备消息，请重试"
         )
     }
@@ -1219,7 +1261,8 @@ extension MacGatewayStore {
             .sorted { $0.createdAtMs < $1.createdAtMs }
         for item in candidates {
             guard !Task.isCancelled else { return accepted }
-            guard autoAcceptingHandoffIds.insert(item.id).inserted else { continue }
+            guard item.supportedDelivery else { retainUnsupported(item, id: item.id); continue }
+            guard item.permitsIntake, autoAcceptingHandoffIds.insert(item.id).inserted else { continue }
             defer { autoAcceptingHandoffIds.remove(item.id) }
 
             if item.isUnifiedRoundtripRequest {
@@ -1325,7 +1368,7 @@ extension MacGatewayStore {
                     filename: filename,
                     text: CrossDeviceRoundtripAttachment.relayText,
                     dataBase64: data.base64EncodedString(),
-                    ttlSeconds: 900
+                    ttlSeconds: 900, scope: "collaboration", taskId: key, silent: true
                 )
             ) {
                 uploadedAttachments.append(
@@ -1345,7 +1388,7 @@ extension MacGatewayStore {
             handoffMessages = [CrossDeviceHandoffMessage(role: "assistant", text: effectiveReply, attachments: uploadedAttachments)]
         }
 
-        let request = CrossDeviceHandoffBuilder.buildRequest(
+        var request = CrossDeviceHandoffBuilder.buildRequest(
             kind: "return_result",
             roundtripId: key,
             autoReturn: false,
@@ -1359,6 +1402,7 @@ extension MacGatewayStore {
             messages: handoffMessages
         )
 
+        request.phase = record.terminalPhase ?? (record.isFailureNotice == true ? "failed" : "completed")
         let totalAttempts = 1 + retryDelaysSeconds.count
         for attemptIndex in 0..<totalAttempts {
             guard !Task.isCancelled,
@@ -1368,7 +1412,7 @@ extension MacGatewayStore {
                       $0.returnAttempts += 1
                   }) != nil else { return false }
             do {
-                _ = try await activeClient.createUnifiedHandoff(request)
+                _ = try await activeClient.createUnifiedHandoff(request, returningDeliveryID: record.deliveryId)
                 roundtripStore.transition(roundtripId: key, expectedStates: [.pendingReturn]) { item in
                     item.state = item.isFailureNotice == true ? .failed : .returned
                 }
@@ -1742,21 +1786,47 @@ extension MacGatewayStore {
             return .failure(MacGatewayError.server(localized("请先连接 Amber 云端后再调用其他设备")))
         }
         do {
-            let response = try await client.invokeDeviceCall(
-                targetDeviceId: deviceId,
-                request: callRequest
-            )
+            var delivery: IOSCollabDelivery?
+            if tool == "mac_run_task", orchestration == nil, let conversationId, let connection {
+                delivery = try await startDelivery(task: UUID().uuidString.lowercased(), target: deviceId,
+                                                  conversation: conversationId, call: true, client: client,
+                                                  title: arguments["task"]?.stringValue ?? "跨端任务")
+                if let delivery {
+                    var pending = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                    pending[delivery.taskId] = CrossDevicePendingCall(conversationId: conversationId, deviceId: deviceId,
+                        deviceName: deviceName ?? "其他设备", tool: tool, negotiatedDelivery: true, centerOnly: delivery.deliveryMode != "raw")
+                    CrossDevicePendingCall.save(pending, to: defaults, deviceId: connection.deviceId)
+                    watchCollabResults()
+                }
+            }
+            let response: CrossDeviceCallResponse
+            do {
+                response = try await client.invokeDeviceCall(targetDeviceId: deviceId, request: callRequest, delivery: delivery)
+            } catch let rejection as IOSCollabDispatchRejection {
+                if let delivery, self.client === client { await rejectDelivery(delivery) }
+                throw rejection.reason
+            }
+            if let delivery, response.callId != delivery.taskId {
+                if response.callId.isEmpty, response.status == "failed", self.client === client {
+                    await rejectDelivery(delivery)
+                    return .success(response)
+                }
+                throw MacGatewayError.invalidResponse
+            }
             guard self.client === client else { return .failure(MacGatewayError.unauthorized) }
             cloudFeatureAvailability.deviceCallsSupported = true
             CrossDeviceScreenRelay.recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: connection?.deviceId)
             if let conversationId,
                !response.callId.isEmpty,
-               response.status == "pending",
+               response.status == "pending" || (tool == "mac_run_task" && ["completed", "ok"].contains(response.status)
+                    && response.result?.objectValue?["accepted"] == .bool(true)),
                let connection,
                Self.shouldRegisterPendingCallWriteback(tool: tool, orchestration: orchestration) {
                 var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                if delivery != nil, calls[response.callId] == nil { return .success(response) }
                 calls[response.callId] = CrossDevicePendingCall(conversationId: conversationId,
-                    deviceId: deviceId, deviceName: deviceName ?? "其他设备", tool: tool, orchestration: orchestration)
+                    deviceId: deviceId, deviceName: deviceName ?? "其他设备", tool: tool, orchestration: orchestration,
+                    negotiatedDelivery: delivery != nil, centerOnly: delivery.map { $0.deliveryMode != "raw" })
                 CrossDevicePendingCall.save(calls, to: defaults, deviceId: connection.deviceId)
                 if tool == "mac_run_task" {
                     registerOutgoingTask(callId: response.callId, conversationId: conversationId,
@@ -1818,17 +1888,63 @@ extension MacGatewayStore {
     }
 
     @discardableResult
-    func writeBackCrossDeviceCall(_ receipt: CrossDeviceInboxCallReceipt, now: Int64) async -> Bool {
-        finishOutgoingTask(id: receipt.callId, status: receipt.status, at: now)
-        RingReadout.shared.relay(id: receipt.callId, status: receipt.status, result: receipt.result, on: self)
-        guard receipt.status != "pending", let connection,
-              let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[receipt.callId] else { return true }
+    func writeBackCrossDeviceCall(_ incoming: CrossDeviceInboxCallReceipt, now: Int64) async -> Bool {
+        var receipt = incoming
+        guard receipt.status != "pending", let connection else { return true }
+        guard let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[receipt.callId] else {
+            // An early SSE result is retained in recentCallReceipts until POST registers the owner.
+            if crossDeviceTasks[receipt.callId]?.isSettled == true { duplicateSuppressedCount += 1 }
+            return true
+        }
+        guard receipt.targetDeviceId == nil || receipt.targetDeviceId == owner.deviceId else { return false }
         let client = self.client
         guard callWritebacksInFlight.insert(receipt.callId).inserted else { return false }
         defer { callWritebacksInFlight.remove(receipt.callId) }
 
+        let key = "device-call:\(receipt.callId)"
+        let isMacTask = owner.tool == "mac_run_task" && owner.orchestration == nil
+        func settleCall() {
+            var remaining = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+            remaining.removeValue(forKey: receipt.callId)
+            CrossDevicePendingCall.save(remaining, to: defaults, deviceId: connection.deviceId)
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
+        if isMacTask, CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)[key] != nil {
+            settleCall()
+            finishOutgoingTask(id: receipt.callId, status: receipt.status, at: now)
+            duplicateSuppressedCount += 1
+            return true
+        }
+        var ledger: IOSCollabDelivery?
+        var inserted = true
+        if isMacTask, collabModel != nil {
+            do {
+                let negotiated = owner.negotiatedDelivery == true
+                let row = try await resolveDelivery(task: receipt.callId, type: "call_id", source: owner.deviceId,
+                    conversation: owner.conversationId, event: "result:\(receipt.callId)", negotiated: negotiated,
+                    recovery: negotiated ? nil : try IOSCollabDelivery.recoveryRef(receipt))
+                if negotiated {
+                    guard let payload = row.result else { return false }
+                    receipt = try JSONDecoder().decode(CrossDeviceInboxCallReceipt.self, from: JSONEncoder().encode(payload))
+                    guard receipt.callId == incoming.callId,
+                          receipt.targetDeviceId == nil || receipt.targetDeviceId == owner.deviceId else { return false }
+                }
+                ledger = row
+            } catch { return false }
+        } else if owner.negotiatedDelivery == true { return false }
+        let attachments = CrossDeviceCardAttachment.deviceCallAttachments(from: receipt.result?.objectValue) ?? []
+        let delivery = CrossDeviceDelivery.resolve(status: receipt.status, result: receipt.result,
+            hasAttachments: !attachments.isEmpty, error: receipt.resolvedErrorMessage ?? receipt.summary)
+        if delivery.status == .running && (owner.tool == "mac_run_task" || receipt.status != "completed") {
+            // Neither an acceptance nor transport-only metadata owns the final message.
+            guard isMacTask, let inserter = activeCrossDeviceCardInserter else { return true }
+            var card = owner.card(for: receipt, now: now)
+            card.status = .running
+            card.payload.summary = delivery.text
+            card.payload.detailText = nil
+            return await inserter(card, owner.conversationId)
+        }
         let response = CrossDeviceCallResponse(callId: receipt.callId, status: receipt.status, result: receipt.result, error: receipt.error)
-        var wroteMacAnswer = false
         if owner.tool == "screen.record", receipt.status == "completed" {
             guard let client, let inserter = activeCrossDeviceCardInserter,
                   let video = await IOSRelayToolService.screenRecordingCard(
@@ -1844,35 +1960,61 @@ extension MacGatewayStore {
                   ), await inserter(card, owner.conversationId) else { return false }
         } else if owner.tool != "screen.record" || receipt.status != "completed" {
             let formatted = await Self.formatCrossDeviceCallAssistantMessage(
-                owner: owner,
-                receipt: receipt,
-                client: client
+                text: delivery.text, attachments: attachments, client: client
             )
             guard self.client === client, !Task.isCancelled else { return false }
-            if let assistantInserter = activeCrossDeviceAssistantMessageInserter {
+            if var ledger {
+                guard formatted.files.count + formatted.imageDataURLs.count == attachments.count else {
+                    if formatted.missing { ledger.missingAttachment = true }
+                    _ = try? await collabModel?.conversationStore?.receiveDelivery(ledger, realm: collabRealm,
+                        device: connection.deviceId, source: owner.deviceId, conversation: owner.conversationId)
+                    return false
+                }
+                if !attachments.isEmpty { ledger.missingAttachment = false }
+                guard let projection = try? await commitDelivery(ledger, key: key, source: owner.deviceId,
+                        conversation: owner.conversationId, text: formatted.text, label: owner.deviceName,
+                        images: formatted.imageDataURLs, files: formatted.files, status: delivery.status) else { return false }
+                inserted = projection.inserted == true
+            } else if let assistantInserter = activeCrossDeviceAssistantMessageInserter {
                 guard await assistantInserter(
-                    "device-call:\(receipt.callId)",
+                    key,
                     formatted.text,
                     owner.deviceName,
                     formatted.imageDataURLs,
                     formatted.files,
                     owner.conversationId
                 ) else { return false }
-                wroteMacAnswer = owner.tool == "mac_run_task" && owner.orchestration == nil && formatted.hasAnswer
             } else if let inserter = activeCrossDeviceCardInserter {
-                guard await inserter(owner.card(for: receipt, now: now), owner.conversationId) else { return false }
+                var card = owner.card(for: receipt, now: now)
+                card.status = delivery.status
+                card.payload.detailText = IOSCredentialRedactor.redactCredentials(delivery.text)
+                card.payload.summary = card.payload.detailText.map { String($0.prefix(160)) }
+                guard await inserter(card, owner.conversationId) else { return false }
             } else {
                 return false
             }
         }
         guard self.client === client, !Task.isCancelled else { return false }
-        var remaining = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
-        remaining.removeValue(forKey: receipt.callId)
-        CrossDevicePendingCall.save(remaining, to: defaults, deviceId: connection.deviceId)
-        let reply = CrossDeviceReply(call: receipt, owner: owner)
-        if !VoiceCallSession.appSession.receiveDeviceReply(reply), !wroteMacAnswer,
-           (owner.continuationExpires ?? .distantPast) > Date() {
-            continueDeviceReply?(reply)
+        let wroteMacAnswer = isMacTask && delivery.status != .running
+        if wroteMacAnswer {
+            var history = CrossDeviceInboxCardHistory.load(defaults: defaults, deviceId: connection.deviceId, now: nowMs)
+            history[key] = nowMs + 86_400_000
+            CrossDeviceInboxCardHistory.save(history, defaults: defaults, deviceId: connection.deviceId)
+            if inserted { finalVisibleInsertCount += 1 } else { duplicateSuppressedCount += 1 }
+        }
+        settleCall()
+        let succeeded = delivery.status != .failed
+        finishOutgoingTask(id: receipt.callId, status: receipt.status == "cancelled" ? "cancelled" : (succeeded ? "completed" : "failed"), at: now)
+        // Raw answers and explicit failures both end the writeback. Only the active voice channel can take over.
+        let reply = wroteMacAnswer
+            ? CrossDeviceReply(key: key, conversationId: owner.conversationId,
+                               source: owner.deviceName, succeeded: succeeded, body: delivery.text)
+            : CrossDeviceReply(call: receipt, owner: owner)
+        guard inserted else { return true }
+        if VoiceCallSession.appSession.receiveDeviceReply(reply) {
+            collabModel?.conversationStore?.storage.recordCollabActivity(name: "speak")
+        } else {
+            RingReadout.shared.relay(id: receipt.callId, status: receipt.status, result: receipt.result, on: self)
         }
         return true
     }
@@ -1894,31 +2036,15 @@ extension MacGatewayStore {
         return nil
     }
 
-    static func formatCrossDeviceCallAssistantMessage(
-        owner: CrossDevicePendingCall,
-        receipt: CrossDeviceInboxCallReceipt,
+    private static func formatCrossDeviceCallAssistantMessage(
+        text: String,
+        attachments: [CrossDeviceCardAttachment],
         client: MacGatewayClient?
-    ) async -> (text: String, imageDataURLs: [String], files: [CrossDeviceCardAttachment], hasAnswer: Bool) {
-        let obj = receipt.result?.objectValue
-        let accepted = owner.tool == "mac_run_task" && obj?["accepted"] == .bool(true)
-        var hasAnswer = false
-        var textLines: [String] = []
-        if receipt.status != "completed" {
-            let errText = receipt.resolvedErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
-            textLines.append((errText?.isEmpty == false) ? errText! : "在 \(owner.deviceName) 上未能完成这项操作。")
-        } else {
-            if obj != nil, let humanBody = readableCrossDeviceAnswer(receipt.result) {
-                hasAnswer = !accepted
-                textLines.append(humanBody)
-            } else if accepted {
-                textLines.append("\(owner.deviceName) 已接手这项任务。")
-            } else {
-                textLines.append("已在 \(owner.deviceName) 上完成\(CrossDeviceCapabilityDisplay.humanLabel(for: owner.tool))。")
-            }
-        }
+    ) async -> (text: String, imageDataURLs: [String], files: [CrossDeviceCardAttachment], missing: Bool) {
+        var missing = false
+        var textLines = text.isEmpty ? [] : [text]
         var imageDataURLs: [String] = []
         var files: [CrossDeviceCardAttachment] = []
-        let attachments = CrossDeviceCardAttachment.deviceCallAttachments(from: obj) ?? []
         for var att in attachments {
             if att.mimeType.lowercased().hasPrefix("image/") {
                 if let path = att.localPath, !path.isEmpty,
@@ -1926,18 +2052,22 @@ extension MacGatewayStore {
                     imageDataURLs.append("data:\(att.mimeType);base64,\(data.base64EncodedString())")
                     continue
                 }
-                if let relayId = att.relayId, !relayId.isEmpty, let client,
-                   let full = try? await client.getRelayItem(id: relayId),
-                   let b64 = full.dataBase64, !b64.isEmpty {
-                    let mime = full.mimeType.isEmpty ? att.mimeType : full.mimeType
-                    imageDataURLs.append("data:\(mime);base64,\(b64)")
-                    continue
-                }
             }
-            if (att.localPath?.isEmpty ?? true), let relayId = att.relayId, let client,
-               let full = try? await client.getRelayItem(id: relayId),
-               let data = full.dataBase64.flatMap({ Data(base64Encoded: $0) }) ?? full.text.map({ Data($0.utf8) }) {
-                att.localPath = Self.persistCrossDeviceMedia(data: data, mimeType: att.mimeType, preferredName: att.name)
+            if (att.localPath?.isEmpty ?? true), let relayId = att.relayId, !relayId.isEmpty, let client {
+                do {
+                    let full = try await client.getRelayItem(id: relayId)
+                    guard full.id == relayId, let data = full.attachmentData else { continue }
+                    if att.mimeType.lowercased().hasPrefix("image/") {
+                        let mime = full.mimeType.isEmpty ? att.mimeType : full.mimeType
+                        imageDataURLs.append("data:\(mime);base64,\(data.base64EncodedString())")
+                        continue
+                    }
+                    att.localPath = Self.persistCrossDeviceMedia(data: data, mimeType: att.mimeType, preferredName: att.name)
+                } catch MacGatewayError.notFound {
+                    missing = true
+                } catch {
+                    // Transient transport failure: retain the receipt without marking the relay expired.
+                }
             }
             if let path = att.localPath, !path.isEmpty {
                 files.append(att)
@@ -1946,7 +2076,7 @@ extension MacGatewayStore {
                 textLines.append("[附带文件：\(att.name)]")
             }
         }
-        return (IOSCredentialRedactor.redactCredentials(textLines.joined(separator: "\n\n")), imageDataURLs, files, hasAnswer)
+        return (IOSCredentialRedactor.redactCredentials(textLines.joined(separator: "\n\n")), imageDataURLs, files, missing)
     }
 
     /// §2.3 Create a full-context conversation handoff. Handles HTTP 404 gracefully.
@@ -1957,7 +2087,28 @@ extension MacGatewayStore {
             return nil
         }
         do {
-            let created = try await client.createUnifiedHandoff(request)
+            var delivery: IOSCollabDelivery?
+            if request.autoReturn, request.kind == "continue", let task = request.roundtripId, let target = request.targetDeviceId {
+                delivery = try await startDelivery(task: task, target: target, conversation: request.sourceConversationId,
+                                                   call: false, client: client, title: request.title)
+                if let delivery {
+                    PendingDeviceReply.track(.init(conversationId: request.sourceConversationId,
+                        target: target, negotiatedDelivery: true, centerOnly: delivery.deliveryMode != "raw"), id: task, defaults: defaults)
+                    watchCollabResults()
+                }
+            }
+            let created: IOSHandoffItem
+            do {
+                created = try await client.createUnifiedHandoff(request, delivery: delivery)
+            } catch let rejection as IOSCollabDispatchRejection {
+                if let delivery, self.client === client { await rejectDelivery(delivery) }
+                throw rejection.reason
+            }
+            guard created.supportedDelivery else { retainUnsupported(created, id: created.id); return nil }
+            if let delivery {
+                guard created.deliveryId != nil, created.roundtripId == delivery.taskId,
+                      created.targetDeviceId == delivery.executor else { throw MacGatewayError.invalidResponse }
+            }
             guard self.client === client else { return nil }
             if request.kind == "return_result",
                !created.isReturnResult || created.targetConversationId != request.targetConversationId ||
@@ -1965,7 +2116,7 @@ extension MacGatewayStore {
                 notice = Notice(text: localized("当前云端不支持将结果带回原对话"), isError: true)
                 return nil
             }
-            guard created.messages != nil || !created.recentMessages.isEmpty || created.continuity != nil else {
+            guard delivery != nil || created.messages != nil || !created.recentMessages.isEmpty || created.continuity != nil else {
                 cloudFeatureAvailability.handoffSupported = false
                 return nil
             }
@@ -2273,7 +2424,7 @@ extension MacGatewayStore {
                 CrossDeviceRefreshSingleFlight.shared.recordExternalCompletion(.handoffs, for: self, allowedAutoReply: true)
             }
 
-            let quickTransfers = response.relayItems.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
+            let quickTransfers = response.relayItems.filter { !$0.isTaskAttachment }
             relayInboxItems = CrossDeviceInboxDeduplicator.mergeByID(
                 incoming: quickTransfers,
                 existing: relayInboxItems,

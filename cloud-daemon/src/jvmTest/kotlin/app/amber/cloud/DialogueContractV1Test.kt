@@ -433,4 +433,53 @@ class DialogueContractV1Test {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun rollbackPollingAndSseKeepOnlyOriginallyNegotiatedNativeBindings() = runBlocking {
+        val dir = Files.createTempDirectory("native-rollback").toFile()
+        val kernel = CloudAgentKernel(dir,CloudModelClient { _, _ -> UIMessage.assistant("unused") },
+            masterSecretOverride="native-rollback-test")
+        val state = kernel.gatewayState
+        val pair = state.pairDevice(state.issuePairingTicket(),"ios","fixture") as CloudGatewayState.PairResult.Success
+        val actor = state.loadDevicesStrict().single()
+        val dialogue = kernel.orchestrationStore.dialogue
+        try {
+            val first = DialogueInput("first",actor.id,"req-first","message","original","topic",
+                conversationId="home",collabDelivery=true)
+            dialogue.accept(first,"fp1")
+            state.collabDeliveryEnabled = false
+            val second = first.copy(id="second",requestId="req-second",collabDelivery=false)
+            dialogue.accept(second,"fp2")
+            for (input in listOf(first,second)) {
+                dialogue.append(DialogueEvent("result:${input.id}",DialogueEventKinds.TASK_RESULT,"assistant","text","topic",
+                    workItemId=input.id,conversationId="home",causedByInputId=input.id,causedByRequestId=input.requestId))
+            }
+            testApplication {
+                application { configureCloudGateway(state,agentApi=AgentCentricApi(kernel)) }
+                val response = client.get("/v2/dialogue/events?after=0&limit=100&conversationId=home") {
+                    bearerAuth(pair.token)
+                    header("X-Amber-Dialogue-Version","1")
+                    header("X-Amber-Dialogue-Features",COLLAB_DELIVERY)
+                }
+                assertEquals(200,response.status.value)
+                val rows = json.parseToJsonElement(response.bodyAsText()).jsonObject.getValue("items").jsonArray
+                    .associate { it.jsonObject.getValue("id").jsonPrimitive.content to it.jsonObject }
+                val frames = state.eventBus.replayAfter(actor,0L,setOf(CrossDeviceEventBus.EVENT_DIALOGUE_EVENT))
+                    as EventReplayResult.Events
+                val result = frames.events.mapNotNull { state.resolveSseEvent(it.envelope,actor,wantsReports=true) }
+                    .single { it.payload.jsonObject["id"] == JsonPrimitive("result:first") }
+                val expected = JsonPrimitive(assertNotNull(state.macMergeStore.reports.read("first")).deliveryId)
+                assertEquals(expected,result.payload.jsonObject["deliveryId"])
+                assertEquals(expected,rows.getValue("result:first")["deliveryId"])
+                assertNull(rows.getValue("result:second")["deliveryId"])
+            }
+        } finally {
+            kernel.nativeDialogue.closeAndJoin()
+            kernel.conversationTagger.closeAndJoin()
+            kernel.agentRegistry.close()
+            kernel.orchestrationStore.close()
+            kernel.supertagStore.close()
+            state.close()
+            dir.deleteRecursively()
+        }
+    }
 }

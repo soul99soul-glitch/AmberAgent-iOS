@@ -955,6 +955,106 @@ class DesktopConversationRepository(private val directory: String) {
     suspend fun saveProjection(json: String, recoveryDocument: String?): String =
         saveEnvelope(json, compactProjection = true, recoveryDocument = recoveryDocument)
 
+    fun collabDiagnostics(): String = storage.collabDiagnostics()
+
+    fun recordCollabActivity(name: String) = storage.recordCollabActivity(name)
+
+    @Throws(Throwable::class)
+    suspend fun receiveCollabEvent(json: String, verifiedRealm: String, verifiedSource: String, localDevice: String, verifiedConversation: String) =
+        storage.receiveCollabEvent(json, verifiedRealm, verifiedSource, localDevice, verifiedConversation)
+
+    @Throws(Throwable::class)
+    suspend fun projectCollabDelivery(
+        json: String, verifiedRealm: String, verifiedSource: String, localDevice: String, verifiedConversation: String,
+        finalMessageJson: String?, cardMessageJson: String?,
+    ): String {
+        fun node(value: String?) = value?.let {
+            val message = desktopJson.decodeFromString<DesktopMessage>(it)
+            require(message.state != "streaming")
+            message.toMessage().toMessageNode()
+        }
+        return storage.projectCollabDelivery(json, verifiedRealm, verifiedSource, localDevice, verifiedConversation,
+            node(finalMessageJson), node(cardMessageJson))
+    }
+
+    @Throws(Throwable::class)
+    suspend fun reconcileCollabDelivery(json: String, verifiedRealm: String, verifiedSource: String, localDevice: String, verifiedConversation: String) =
+        storage.reconcileCollabDelivery(json, verifiedRealm, verifiedSource, localDevice, verifiedConversation)
+
+    @Throws(Throwable::class)
+    suspend fun collabProjection(realm: String, taskId: String, resultVersion: Int) =
+        storage.collabProjection(realm, taskId, resultVersion)
+
+    @Throws(Throwable::class)
+    suspend fun pendingCollabDeliveries(realm: String, limit: Int) = storage.pendingCollabDeliveries(realm, limit)
+
+    @Throws(Throwable::class)
+    suspend fun acknowledgeCollabDelivery(realm: String, deliveryId: String) =
+        storage.acknowledgeCollabDelivery(realm, deliveryId)
+
+    // Use the authenticated participant. Offset is local pagination only, never a sync cursor.
+    // Task detail version 0 selects the latest version. View patches support unread, archived,
+    // archivedAtMs and lastViewedAtMs. Null timestamps clear those fields.
+    @Throws(Throwable::class)
+    suspend fun collabCenter(realm: String, participantId: String, limit: Int = 50, offset: Int = 0): String =
+        storage.collabCenter(realm, participantId, limit, offset)
+
+    @Throws(Throwable::class)
+    suspend fun collabTaskDetail(realm: String, participantId: String, taskId: String, resultVersion: Int = 0): String? =
+        storage.collabTaskDetail(realm, participantId, taskId, resultVersion)
+
+    @Throws(Throwable::class)
+    suspend fun collabViewState(realm: String, participantId: String, taskId: String): String? =
+        storage.collabViewState(realm, participantId, taskId)
+
+    @Throws(Throwable::class)
+    suspend fun updateCollabView(realm: String, participantId: String, taskId: String, json: String): String? =
+        storage.updateCollabView(realm, participantId, taskId, json)
+
+    @Throws(Throwable::class)
+    suspend fun collabSyncCursor(realm: String, participantId: String, streamKey: String): Long =
+        storage.collabSyncCursor(realm, participantId, streamKey)
+
+    @Throws(Throwable::class)
+    suspend fun advanceCollabSyncCursor(realm: String, participantId: String, streamKey: String, cursorValue: Long): Long =
+        storage.advanceCollabSyncCursor(realm, participantId, streamKey, cursorValue)
+
+    @Throws(Throwable::class)
+    suspend fun receiveCollabInboxEvent(
+        json: String, verifiedRealm: String, verifiedOrigin: String, localDevice: String,
+        verifiedConversation: String,
+    ): String =
+        storage.receiveCollabInboxEvent(json, verifiedRealm, verifiedOrigin, localDevice, verifiedConversation)
+
+    // Mirror successful authority claim/fail responses only. Only a true claim may start generation.
+    @Throws(Throwable::class)
+    suspend fun recordCollabSummaryClaim(
+        realm: String, taskId: String, resultVersion: Int, deliveryId: String, owner: String,
+        claimEpoch: Long, claimRequestId: String, leaseUntilMs: Long,
+    ): Boolean =
+        storage.recordCollabSummaryClaim(realm, taskId, resultVersion, deliveryId, owner, claimEpoch, claimRequestId, leaseUntilMs)
+
+    @Throws(Throwable::class)
+    suspend fun failCollabSummary(
+        realm: String, taskId: String, resultVersion: Int, deliveryId: String, owner: String,
+        claimEpoch: Long, claimRequestId: String,
+    ): Boolean =
+        storage.failCollabSummary(realm, taskId, resultVersion, deliveryId, owner, claimEpoch, claimRequestId)
+
+    // Pass only expired references confirmed unused by the attachment owner. Never deletes files.
+    @Throws(Throwable::class)
+    suspend fun pruneCollabHistory(
+        realm: String, bodyDays: Int = 30, historyDays: Int = 90, expiredAttachmentRefsJson: String = "[]",
+    ): Int =
+        storage.pruneCollabHistory(realm, bodyDays, historyDays, expiredAttachmentRefsJson)
+
+    @Throws(Throwable::class)
+    suspend fun bindCollabAlias(json: String) = storage.bindCollabAlias(json)
+
+    @Throws(Throwable::class)
+    suspend fun resolveCollabAlias(realm: String, type: String, value: String) =
+        storage.resolveCollabAlias(realm, type, value)
+
     @Throws(Throwable::class)
     suspend fun saveWindowProjection(
         json: String,

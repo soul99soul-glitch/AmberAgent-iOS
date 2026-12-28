@@ -75,6 +75,7 @@ data class PairedDevice(
     val trustedApprovalSurface: Boolean = true,
     val nameCustomized: Boolean = false,
     val peerDirect: PeerDirectIdentityInfo? = null,
+    val features: List<String> = emptyList(),
 ) {
     fun resolvedPushProvider(): String? {
         val explicit = pushProvider?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
@@ -151,6 +152,7 @@ data class DeviceSummaryDto(
     val id: String,
     val name: String,
     val pushRegistered: Boolean,
+    val features: List<String> = emptyList(),
 )
 
 @Serializable
@@ -331,6 +333,7 @@ class CloudGatewayState(
         heartbeatIntervalMs = sseHeartbeatIntervalMs,
     )
     internal val chatSyncStore = ChatSyncStore(dataDir)
+    @Volatile internal var collabDeliveryEnabled = System.getenv("AMBER_COLLAB_DELIVERY_V1") != "0"
     val macMergeStore = MacGatewayMergeStore(dataDir = dataDir)
     internal var dialogueEventById: ((String) -> DialogueEvent?)? = null
     val orchestrationTracker = WorkItemOrchestrationTracker(clockMs = { (clockEpochSeconds() * 1_000.0).toLong() })
@@ -370,6 +373,9 @@ class CloudGatewayState(
         loadSchedulesFromDisk()
         deviceContextStore.purgeExpired()
         healthSyncStore.purgeExpired()
+        macMergeStore.reports.markMissingAttachments()
+        relayStore.isReferenced = macMergeStore.reports::protectsRelay
+        relayStore.onRemoved = { macMergeStore.reports.markMissingAttachments(it) }
         deviceToolMailbox.tasks = crossDeviceTasks
         deviceToolMailbox.onCallQueued = { deviceId, item, conversationId ->
             eventBus.publish(
@@ -414,6 +420,7 @@ class CloudGatewayState(
         event: CrossDeviceEventEnvelope,
         device: PairedDevice,
         wantsStatusSync: Boolean = false,
+        wantsReports: Boolean = false,
     ): CrossDeviceEventEnvelope? {
         val fields = event.payload as? JsonObject
         fun text(key: String) = (fields?.get(key) as? JsonPrimitive)?.contentOrNull
@@ -459,7 +466,23 @@ class CloudGatewayState(
                 buildJsonObject { put("id", text("id") ?: return null) }
             else -> event.payload
         }
-        return event.copy(payload = payload)
+        if (!wantsReports || payload !is JsonObject) return event.copy(payload = payload)
+        val reports = macMergeStore.reports
+        fun field(key: String) = (payload[key] as? JsonPrimitive)?.contentOrNull
+        val decorated = when (event.type) {
+            CrossDeviceEventBus.EVENT_HANDOFF_CREATED -> reports.decorate(payload, field("roundtripId"), device.id,
+                if (field("kind") == HandoffStore.KIND_RETURN_RESULT) "raw_result" else "execute")
+            CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED -> reports.decorate(payload, field("callId"), device.id, "execute")
+            CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED -> {
+                val id = field("callId")
+                val kind = if (id != null && reports.read(id)?.detailOnly == true) "progress" else "raw_result"
+                reports.decorate(payload, id, device.id, kind)
+            }
+            CrossDeviceEventBus.EVENT_DEVICE_CALL_PROGRESS -> reports.decorate(payload, field("taskId"), device.id, "progress")
+            CrossDeviceEventBus.EVENT_DIALOGUE_EVENT -> reports.decorateDialogue(payload, device.id)
+            else -> payload
+        }
+        return event.copy(payload = decorated)
     }
 
     private fun approvalFrameForDevice(
@@ -529,6 +552,7 @@ class CloudGatewayState(
         publishOrchestrationCard(normalized, conversationId, recipient)
         val hasWaitingApproval = normalized.payload.steps.any { it.status == "waiting_approval" }
         val isTerminal = normalized.status in setOf("done", "failed", "expired")
+        if (isTerminal && !hasWaitingApproval && macMergeStore.reports.read(normalized.payload.taskId)?.detailOnly == true) return
         if (hasWaitingApproval || isTerminal) {
             sendToPairedDevices(
                 failureAudit = "orchestration-push-failed",
@@ -619,6 +643,7 @@ class CloudGatewayState(
         nodeRole: String = "hybrid",
         trustedApprovalSurface: Boolean? = null,
         nowSeconds: Double = clockEpochSeconds(),
+        features: List<String> = emptyList(),
         prepareBootstrap: ((PairedDevice) -> PairingBootstrapSnapshot?)? = null,
     ): PairResult = withTicketLock {
         val normalizedPlatform = platform.trim().lowercase()
@@ -647,6 +672,7 @@ class CloudGatewayState(
             name = displayName,
             platform = normalizedPlatform,
             tokenHash = sha256Hex(token),
+            features = normalizedFeatures(features),
             pairedAt = nowSeconds,
             lastSeenAt = nowSeconds,
             protocolVersion = protocolVersion,
@@ -696,7 +722,7 @@ class CloudGatewayState(
     }
 
     @Synchronized
-    fun authenticateBearer(bearerToken: String?): AuthResult {
+    fun authenticateBearer(bearerToken: String?, features: List<String>? = null): AuthResult {
         if (bearerToken.isNullOrBlank()) return AuthResult.Unauthorized
         val devices = try {
             loadDevicesStrict()
@@ -707,13 +733,16 @@ class CloudGatewayState(
         val hash = sha256Hex(bearerToken)
         val matched = devices.firstOrNull { it.tokenHash == hash } ?: return AuthResult.Unauthorized
         val now = nowEpochSeconds()
-        if (now - matched.lastSeenAt > 60.0) {
-            runCatching {
-                val updated = devices.map { if (it.id == matched.id) it.copy(lastSeenAt = now) else it }
-                saveDevicesStrict(updated)
-            }
+        val advertised = features?.let(::normalizedFeatures) ?: matched.features
+        if (now - matched.lastSeenAt <= 60.0 && advertised == matched.features) return AuthResult.Authenticated(matched)
+        val updated = matched.copy(lastSeenAt = now, features = advertised)
+        try {
+            saveDevicesStrict(devices.map { if (it.id == matched.id) updated else it })
+        } catch (_: Exception) {
+            if (advertised != matched.features) return AuthResult.CorruptedStore("device_store_unavailable")
+            return AuthResult.Authenticated(matched)
         }
-        return AuthResult.Authenticated(matched)
+        return AuthResult.Authenticated(updated)
     }
 
     sealed interface AuthResult {
@@ -790,7 +819,10 @@ class CloudGatewayState(
             ?: return CapabilitiesApplyOutcome.Unauthorized
         val sanitizedName = sanitizeDeviceName(request.deviceName)
         val nameChanged = !existing.nameCustomized && sanitizedName != null && sanitizedName != existing.name
-        val candidateDevice = if (nameChanged) existing.copy(name = sanitizedName) else existing
+        val candidateDevice = existing.copy(
+            name = if (nameChanged) requireNotNull(sanitizedName) else existing.name,
+            features = normalizedFeatures(request.features.orEmpty()),
+        )
         val prepared = mailbox.prepareCapabilities(candidateDevice, request).getOrElse { err ->
             return CapabilitiesApplyOutcome.Invalid(err.message ?: "invalid_capabilities_payload")
         }
@@ -809,7 +841,7 @@ class CloudGatewayState(
         } else {
             candidateDevice
         }
-        if (nameChanged || peerDirectChanged) {
+        if (effectiveDevice != existing) {
             try {
                 saveDevicesStrict(devices.map { if (it.id == existing.id) effectiveDevice else it })
             } catch (_: Exception) {
@@ -838,6 +870,7 @@ class CloudGatewayState(
             }
         }
         val snapshot = mailbox.commitCapabilities(prepared).copy(
+            features = effectiveDevice.features,
             pushReachable = isDevicePushReachable(effectiveDevice),
         )
         return CapabilitiesApplyOutcome.Accepted(device = effectiveDevice, snapshot = snapshot)
@@ -1847,6 +1880,7 @@ class CloudGatewayState(
                 id = freshDevice.id,
                 name = freshDevice.name,
                 pushRegistered = freshDevice.pushToken != null,
+                features = freshDevice.features,
             ),
             serverTime = nowSeconds,
             health = HealthSnapshotDto(

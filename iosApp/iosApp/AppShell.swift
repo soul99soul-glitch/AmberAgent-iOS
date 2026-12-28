@@ -255,9 +255,12 @@ struct AppShell: View {
 
     private func bindWave2HandoffProvider() {
         let store = MacGatewayStore.shared
+        store.collabModel = chatViewModel
+        store.macSlot?.collabModel = chatViewModel
         store.activeCrossDeviceCardInserter = { [chatViewModel] card, conversationId in
             await chatViewModel.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: conversationId)
         }
+        store.macSlot?.activeCrossDeviceCardInserter = store.activeCrossDeviceCardInserter
         let assistantInserter: @MainActor (String, String, String, [String], [CrossDeviceCardAttachment], String?) async -> Bool = { [chatViewModel] dedupeKey, text, sourceLabel, imageDataURLs, files, conversationId in
             let images = imageDataURLs.map { UIMessagePart.Image(url: $0, metadata: nil) }
             let documents = files.compactMap { file -> UIMessagePart.Document? in
@@ -368,8 +371,8 @@ struct AppShell: View {
         chatViewModel.onConversationMayBeIdleForReturnResult = { [weak store] conversationId in
             let hex = conversationId.toHexDashString()
             Task { @MainActor [weak store] in
-                await store?.flushPendingReturnResultHandoffs(for: hex)
-                await store?.macSlot?.flushPendingReturnResultHandoffs(for: hex)
+                await store?.resumeIdleCrossDeviceResults(for: hex)
+                await store?.macSlot?.resumeIdleCrossDeviceResults(for: hex)
             }
         }
         for slot in [store, store.mac] {
@@ -1008,6 +1011,12 @@ struct AppShell: View {
         }
         let cloud = MacGatewayStore.shared
         cloud.bindChatSync(model: chatViewModel, store: conversationStore)
+        Task { @MainActor in
+            do { try await cloud.reconcileCollabHistory(store: conversationStore) }
+            catch { if !Task.isCancelled { cloud.notice = .init(text: "跨端历史核对未完成，下次启动会继续", isError: true) } }
+            await cloud.resumeCollabDeliveries()
+            try? await cloud.syncCollabCenter()
+        }
         cloud.chatSync.schedule(cloud)
         sharedSettings.repairCurrentChatModelIfNeeded(settingsStore)
         IOSAmberAppShortcuts.updateAppShortcutParameters()
@@ -2118,6 +2127,8 @@ private extension View {
                 )
             case .macTasks:
                 MacTasksBoardView()
+            case .collabCenter:
+                IOSCollabCenterView(gateway: .shared)
             case .gatewayTasks(let role):
                 MacTasksBoardView(initialRole: role)
             case .phoneControl:

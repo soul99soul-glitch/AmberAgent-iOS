@@ -779,7 +779,8 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         }
 
         var uploadedRelayCalls: [(targetDeviceId: String?, kind: String, mimeType: String, filename: String, size: Int)] = []
-        executor.uploadRelayMedia = { targetDeviceId, kind, mimeType, filename, data in
+        executor.uploadRelayMedia = { targetDeviceId, kind, mimeType, filename, data, taskId in
+            XCTAssertEqual(taskId, "call-mac-42")
             uploadedRelayCalls.append((targetDeviceId, kind, mimeType, filename, data.count))
             return "rly_big_artifact_1"
         }
@@ -1123,7 +1124,8 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
             granted: true, requestResult: false, sizeBytes: Int64(videoBytes.count), videoPath: videoURL.path, posterPath: nil
         ))
         var uploadKind: String?
-        executor.uploadRelayMedia = { targetDeviceId, kind, mimeType, _, data in
+        executor.uploadRelayMedia = { targetDeviceId, kind, mimeType, _, data, taskId in
+            XCTAssertNil(taskId)
             XCTAssertEqual(targetDeviceId, "ios-requester")
             XCTAssertEqual(mimeType, "video/mp4")
             XCTAssertEqual(data, videoBytes)

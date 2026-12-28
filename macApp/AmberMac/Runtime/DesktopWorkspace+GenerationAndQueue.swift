@@ -713,6 +713,12 @@ extension DesktopWorkspace {
         if !generationOrder.contains(conversationID) { generationOrder.append(conversationID) }
         do {
             let relayHop = DesktopBotCollaborationCoordinator.extractRelayHop(from: resolvedUserMessage)
+            // Count the former tool-free receipt turn at the provider boundary, excluding explicit handoffs and wakes.
+            if roundtripId != nil, !generativeUiRepairAttempted { cloudSelf?.recordDeliveryActivity("execute_start") }
+            if disableTools, transientUserPrompt != nil, autoGreetContinuityId == nil, !isPluginWake {
+                cloudSelf?.deliveryCounts.report_start += 1
+                cloudSelf?.recordDeliveryActivity("report_start")
+            }
             let run = try provider.start(
                 configuration: configuration,
                 apiKey: apiKey,
@@ -1096,6 +1102,15 @@ extension DesktopWorkspace {
             }
 
             active.replyTools?.finish(in: &conversations[index], owned: ownedSet, completed: terminal == .complete)
+            if let task = active.roundtripId {
+                for position in conversations[index].messages.indices {
+                    let message = conversations[index].messages[position]
+                    if message.role == .assistant, message.id == active.assistantID || ownedSet.contains(message.id)
+                        || active.roundtripRepairOriginalAssistantIDs.contains(message.id) {
+                        conversations[index].messages[position].markExecutionOutput(task: task, conversation: conversationID)
+                    }
+                }
+            }
             conversations[index].updatedAt = Date()
             persist(conversations[index])
             if !active.isPluginWake, active.roundtripId == nil, let cloudSelf, cloudSelf.cloudChatSyncEnabled {
@@ -2006,25 +2021,7 @@ extension DesktopWorkspace {
         }
     }
 
-    func receiveDeviceReply(_ reply: CrossDeviceReply, expected: Bool) {
-        guard !voiceCall.receiveDeviceReply(reply), expected,
-              let id = UUID(uuidString: reply.conversationId) else { return }
-        pendingDeviceReplies[id, default: []].append(reply)
-        dispatchDeviceReplyIfIdle(for: id)
-    }
-
-    private func dispatchDeviceReplyIfIdle(for id: UUID) {
-        guard let reply = pendingDeviceReplies[id]?.first,
-              !generatingConversationIDs.contains(id), !hasBackgroundWriter(id),
-              let request = try? requestConfiguration(conversationID: id, submission: []) else { return }
-        if startGeneration(conversationID: id, configuration: request.0, apiKey: request.1,
-                           taskTitle: "跨端回执", transientUserPrompt: reply.prompt, disableTools: true) {
-            pendingDeviceReplies[id]?.removeFirst()
-        }
-    }
-
     func dispatchPendingHandoffAutoGreetIfIdle(for conversationID: UUID) {
-        dispatchDeviceReplyIfIdle(for: conversationID)
         guard !generatingConversationIDs.contains(conversationID), !hasBackgroundWriter(conversationID),
               let pending = pendingAutoGreetByConversation.removeValue(forKey: conversationID) else { return }
         triggerHandoffAutoGreet(
@@ -2054,7 +2051,7 @@ extension DesktopWorkspace {
         pendingTask: String? = nil,
         uploadedArtifacts: [HandoffArtifactRef] = []
     ) -> HandoffContinuityPacket {
-        let dialogueMessages = conversation.messages.filter { ($0.role == .user || $0.role == .assistant) && !$0.isHiddenFromTimeline && $0.crossDeviceCard == nil }
+        let dialogueMessages = conversation.messages.ordinaryChat
         let recentSummaryLines = dialogueMessages.suffix(4).compactMap { msg -> String? in
             let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
@@ -2074,7 +2071,7 @@ extension DesktopWorkspace {
 
         // Recent tool execution summaries (up to 6)
         var toolSummaries: [HandoffToolSummary] = []
-        for msg in conversation.messages.suffix(12) {
+        for msg in dialogueMessages.suffix(12) {
             for tool in msg.tools {
                 let status: String = switch tool.status {
                 case .running: "running"
@@ -2175,7 +2172,7 @@ extension DesktopWorkspace {
     }
 
     func buildPassiveCheckpointRequest(for conversation: DesktopConversation) -> DeviceSessionCheckpointPutRequest? {
-        let dialogueMessages = conversation.messages.filter { ($0.role == .user || $0.role == .assistant) && $0.crossDeviceCard == nil && !$0.isHiddenFromTimeline }
+        let dialogueMessages = conversation.messages.ordinaryChat
         let recentMessages: [HandoffRecentMessage] = dialogueMessages.suffix(DeviceCheckpointStore.maxRecentMessages).compactMap { msg in
             let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
@@ -2321,7 +2318,7 @@ extension DesktopWorkspace {
     ) async -> UUID? {
         guard !isStorageReadOnlyLegacyFallback else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        guard !handoff.isReturnResult, handoff.expiresAtMs > nowMs else { return nil }
+        guard handoff.permitsIntake, !handoff.isReturnResult, handoff.expiresAtMs > nowMs else { return nil }
         guard inFlightHandoffAcceptIds.insert(handoff.id).inserted else { return nil }
         defer { inFlightHandoffAcceptIds.remove(handoff.id) }
 
@@ -2606,30 +2603,49 @@ extension DesktopWorkspace {
     /// (e.g. `Amber · Mac` / `Amber · 云端`) in the originating conversation without wrapping in a result card.
     @discardableResult
     func persistRemoteAssistantReply(
-        resultID: String,
+        resultID delivery: DesktopRemoteDelivery,
         sourceLabel: String,
         text: String,
         images: [DesktopMessageImage] = [],
         conversationIdHex: String?
     ) async -> Bool {
         guard !isStorageReadOnlyLegacyFallback else { return false }
+        if case let .committed(row, key, voiceKey, succeeded) = delivery {
+            guard let target = conversationIdHex.flatMap(UUID.init(uuidString:)) else { return false }
+            if !conversations.contains(where: { $0.id == target }) {
+                do {
+                    if let loaded = try await storage.load(target), !conversations.contains(where: { $0.id == target }) {
+                        insertLoadedConversation(loaded)
+                    }
+                } catch { return false }
+            }
+            return await projectDelivery(row, key: key, voiceKey: voiceKey, succeeded: succeeded,
+                                         sourceLabel: sourceLabel, text: text, images: images, target: target)
+        }
         let targetID = conversationIdHex == nil ? selectedID : conversationIdHex.flatMap(UUID.init(uuidString:))
         guard let targetID else { return false }
         if !conversations.contains(where: { $0.id == targetID }) {
             guard let loaded = try? await storage.load(targetID) else { return false }
             if !conversations.contains(where: { $0.id == targetID }) { insertLoadedConversation(loaded) }
         }
+        let resultID = delivery.messageID
+        let receiptID = delivery.receiptID
+        func matches(_ message: DesktopMessage) -> Bool {
+            guard let key = message.remoteResultID else { return false }
+            return key == resultID || key == receiptID
+        }
         // After relaunch the original, partially delivered reply can be older than the hot window.
-        if hasOlderMessages(for: targetID), cloudSelf?.isRetryingDelegation(resultID: resultID) == true,
-           conversations.first(where: { $0.id == targetID })?.messages.contains(where: { $0.remoteResultID == resultID }) == false {
+        if hasOlderMessages(for: targetID), receiptID != nil || cloudSelf?.isRetryingDelegation(resultID: resultID) == true,
+           conversations.first(where: { $0.id == targetID })?.messages.contains(where: matches) == false {
             guard let older = try? await unloadedHistoryPrefix(for: targetID) else { return false }
-            if let prior = older.first(where: { $0.remoteResultID == resultID }),
+            if let prior = older.first(where: matches),
                !(await ensureMessageLoaded(prior.id, in: targetID)) { return false }
         }
         guard let index = conversations.firstIndex(where: { $0.id == targetID }) else { return false }
-        if let position = conversations[index].messages.firstIndex(where: { $0.remoteResultID == resultID }) {
+        if let position = conversations[index].messages.firstIndex(where: matches) {
             var existing = conversations[index].messages[position]
-            if resultID.hasPrefix("result:"), existing.text != text || existing.images != images {
+            if receiptID != nil { cloudSelf?.deliveryCounts.duplicate_suppressed += 1 }
+            if case .delegation = delivery, existing.text != text || existing.images != images {
                 let updated = DesktopMessage.remoteAssistantReply(id: existing.id, resultID: resultID,
                     sourceLabel: sourceLabel, text: text, images: images)
                 existing.text = updated.text
@@ -2659,7 +2675,19 @@ extension DesktopWorkspace {
         conversations[index].updatedAt = Date()
         persist(conversations[index])
         await persistence?.value
-        return !unsavedConversationIDs.contains(targetID)
+        guard !unsavedConversationIDs.contains(targetID) else { return false }
+        if let receiptID {
+            cloudSelf?.deliveryCounts.final_visible_insert += 1
+            // Only a new durable raw message can enter the active call. A replay never queues a spoken turn.
+            let succeeded: Bool
+            switch delivery {
+            case .rawCall(_, let success), .rawReturn(_, let success): succeeded = success
+            default: succeeded = true
+            }
+            _ = voiceCall.receiveDeviceReply(.init(key: receiptID, conversationId: targetID.uuidString,
+                                                   source: sourceLabel, succeeded: succeeded, body: text))
+        }
+        return true
     }
 
     /// Returns `true` when `conversationID` currently has an active local/background generation.
@@ -2690,8 +2718,49 @@ extension DesktopWorkspace {
     @discardableResult
     func applyReturnResultHandoff(_ handoff: DesktopUnifiedHandoffItem) async -> Bool {
         guard !isStorageReadOnlyLegacyFallback else { return false }
-        guard let localDeviceId = cloudSelf?.connection?.deviceId, handoff.targetDeviceId == localDeviceId,
+        guard handoff.isReturnResult, let cloudSelf, let localDeviceId = cloudSelf.connection?.deviceId,
+              handoff.targetDeviceId == localDeviceId,
               let targetHex = handoff.targetConversationId, let targetUUID = UUID(uuidString: targetHex) else { return false }
+        guard cloudSelf.permitsDelivery(handoff), cloudSelf.matchesReturnExpectation(handoff) else { return false }
+        var handoff = handoff
+        var delivery = DesktopRemoteDelivery.rawReturn(handoff.roundtripKey, succeeded: handoff.phase != "failed" && handoff.phase != "cancelled")
+        if let ledger = cloudSelf.collabStorage {
+            let key = handoff.roundtripKey
+            let expected = PendingDeviceReply.load(cloudSelf.defaults)[key]
+            do {
+                var row = try await cloudSelf.resolveDelivery(task: key, type: handoff.roundtripId == nil ? "handoff_id" : "roundtrip_id",
+                    source: handoff.sourceDeviceId, conversation: targetHex, event: "handoff_created:\(handoff.id)",
+                    negotiated: expected?.negotiatedDelivery, hint: handoff.delivery)
+                if row.deliveryMode != "raw" {
+                    guard await cloudSelf.settleSpecialDelivery(row) else { return false }
+                    cloudSelf.settleReturnExpectation(handoff)
+                    return true
+                }
+                if let payload = row.result {
+                    let sealed = try JSONDecoder().decode(DesktopUnifiedHandoffItem.self, from: JSONEncoder().encode(payload))
+                    guard sealed.isReturnResult, sealed.roundtripKey == key, sealed.sourceDeviceId == row.executor,
+                          sealed.targetDeviceId == localDeviceId, sealed.targetConversationId?.lowercased() == targetHex.lowercased(),
+                          cloudSelf.permitsDelivery(sealed) else { return false }
+                    handoff = sealed
+                    handoff.delivery = row
+                }
+                guard !handoff.returnBody.isEmpty || handoff.resolvedMessages.contains(where: { $0.attachments?.isEmpty == false })
+                    || row.deliveryMode == "silent" else { return false }
+                try await ledger.bind(.init(aliasType: "handoff_id", aliasValue: handoff.id, taskId: row.taskId,
+                    originDeviceId: localDeviceId, targetConversationId: targetHex, anchorMessageId: row.origin.anchorMessageId))
+                row.phase = handoff.phase ?? row.phase ?? "completed"
+                row.missingAttachment = nil
+                if !row.isLocal {
+                    _ = try await ledger.receive(row, device: localDeviceId, source: handoff.sourceDeviceId, conversation: targetHex)
+                }
+                let suffix = row.resultVersion == 1 ? "" : ":v\(row.resultVersion)"
+                let messageKey = delivery.messageID + suffix
+                delivery = .committed(row, key: messageKey, receipt: messageKey, succeeded: row.phase != "failed" && row.phase != "cancelled")
+            } catch let unsupported as DesktopUnsupportedDelivery {
+                cloudSelf.retainUnsupported(unsupported.data)
+                return false
+            } catch { return false }
+        } else if handoff.delivery != nil { return false }
         let sourceName = handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "另一台设备"
             : handoff.sourceDeviceName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2711,34 +2780,36 @@ extension DesktopWorkspace {
             return false
         }
         if !conversationExists {
-            return handoff.roundtripId != nil && cloudSelf?.connection?.deviceId == localDeviceId
+            guard handoff.roundtripId != nil, cloudSelf.connection?.deviceId == localDeviceId else { return false }
+            if case .committed(let row, _, _, _) = delivery, let ledger = cloudSelf.collabStorage {
+                let result = try? await ledger.receive(row, device: localDeviceId, source: handoff.sourceDeviceId, conversation: targetHex)
+                guard result?.status == "orphaned" || result?.status == "acked" else { return false }
+            }
+            cloudSelf.settleReturnExpectation(handoff)
+            return true
         }
 
-        let returnKey = "handoff:return:\(handoff.roundtripKey)"
-        func deliver(_ body: String) {
-            let expected = PendingDeviceReply.claim(id: handoff.roundtripKey, conversationId: targetHex,
-                                                    source: handoff.sourceDeviceId, defaults: cloudSelf?.defaults ?? .standard)
-            receiveDeviceReply(.init(key: returnKey, conversationId: targetHex, source: sourceName, body: body), expected: expected)
-        }
         if let existing = conversations.first(where: { $0.id == targetUUID }),
-           let message = existing.messages.first(where: { $0.remoteResultID == returnKey }) {
-            let retryingWrite = unsavedConversationIDs.contains(targetUUID)
+           let message = existing.messages.first(where: { $0.remoteResultID == delivery.messageID }) {
             guard await persistRemoteAssistantReply(
-                resultID: returnKey, sourceLabel: sourceName, text: message.text,
+                resultID: delivery, sourceLabel: sourceName, text: message.text,
                 images: message.images, conversationIdHex: targetHex
             ) else { return false }
-            if retryingWrite { deliver(message.text) }
+            cloudSelf.settleReturnExpectation(handoff)
             return true
         }
 
         var images: [DesktopMessageImage] = []
         var fileLines: [String] = []
+        let receipt: DesktopCollabDelivery?
+        if case .committed(let row, _, _, _) = delivery { receipt = row } else { receipt = nil }
         for msg in handoff.resolvedMessages {
             for reference in msg.attachments ?? [] {
                 var savedPath: String? = nil
                 var resolvedMime = reference.mimeType
-                if let client = cloudSelf?.activeCloudClient,
-                   let item = try? await client.getRelayItem(id: reference.relayId) {
+                if let item = await cloudSelf.downloadDeliveryAttachment(reference.relayId, row: receipt),
+                   item.id == reference.relayId, item.sourceDeviceId == handoff.sourceDeviceId,
+                   item.targetDeviceId == nil || item.targetDeviceId == localDeviceId {
                     resolvedMime = item.mimeType
                     let data = item.dataBase64.flatMap { Data(base64Encoded: $0) } ?? item.text.map { Data($0.utf8) }
                     if let data, !data.isEmpty {
@@ -2751,6 +2822,7 @@ extension DesktopWorkspace {
                     }
                 }
                 guard let savedPath else {
+                    if case .committed = delivery { return false }
                     if handoff.roundtripId != nil {
                         fileLines.append("📎 \(reference.name)")
                         continue
@@ -2765,29 +2837,28 @@ extension DesktopWorkspace {
             }
         }
 
-        let detailLines = handoff.resolvedMessages
-            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let detail = detailLines.isEmpty ? handoff.summary : detailLines.joined(separator: "\n\n")
-        var body = handoff.roundtripId != nil
-            ? IOSCredentialRedactor.redactCredentials(detail)
-            : DesktopToolHumanDetailFormatter.remoteAssistantBody(detail, toolName: DesktopCrossDevicePhase2ToolNames.sendToDevice)
+        if case .committed(var row, let key, let voice, let ok) = delivery, !images.isEmpty || !fileLines.isEmpty {
+            row.missingAttachment = false
+            delivery = .committed(row, key: key, receipt: voice, succeeded: ok)
+        }
+        var body = handoff.returnBody
         if !fileLines.isEmpty {
             let filesSection = fileLines.joined(separator: "\n")
             body = body.isEmpty ? filesSection : "\(body)\n\n\(filesSection)"
         }
         if body.isEmpty {
-            body = images.isEmpty ? "已在 \(sourceName) 完成处理。" : "已在 \(sourceName) 完成处理，附带截图如下。"
+            guard !images.isEmpty else { return false }
+            body = "来自 \(sourceName) 的截图"
         }
 
         guard await persistRemoteAssistantReply(
-            resultID: returnKey,
+            resultID: delivery,
             sourceLabel: sourceName,
             text: body,
             images: images,
             conversationIdHex: targetHex
         ) else { return false }
-        deliver(body)
+        cloudSelf.settleReturnExpectation(handoff)
         return true
     }
 
@@ -2827,8 +2898,7 @@ extension DesktopWorkspace {
             conv = selectedConversation
         }
         guard let conv else { return [] }
-        return conv.messages
-            .filter { ($0.role == .user || $0.role == .assistant) && $0.crossDeviceCard == nil && !$0.isHiddenFromTimeline }
+        return conv.messages.ordinaryChat
             .suffix(max(1, limit))
             .compactMap { msg in
                 let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2853,7 +2923,7 @@ extension DesktopWorkspace {
     ) async -> UUID? {
         guard !isStorageReadOnlyLegacyFallback else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        guard handoff.isUnifiedRoundtrip, handoff.expiresAtMs > nowMs else { return nil }
+        guard handoff.permitsIntake, handoff.isUnifiedRoundtrip, handoff.expiresAtMs > nowMs else { return nil }
         let sourceDeviceId = handoff.sourceDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceConversationId = (handoff.sourceConversationId ?? handoff.conversationId)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2872,6 +2942,19 @@ extension DesktopWorkspace {
 
         // Step 1: Idempotency check across persisted roundtrip store & local transcript.
         let existing = DesktopPendingRoundtripReply.record(for: roundtripId, defaults: defaults, nowMs: nowMs)
+        if let existing {
+            guard existing.pairingDeviceId == deviceID, existing.sourceDeviceId == sourceDeviceId,
+                  existing.sourceConversationId == sourceConversationId else { return nil }
+        } else if let ledger = cloudSelf.collabStorage {
+            do {
+                if let binding = try await ledger.alias(type: "roundtrip_id", value: roundtripId) {
+                    guard binding.originDeviceId == sourceDeviceId, binding.taskId == roundtripId,
+                          binding.anchorMessageId != nil, cloudSelf.activeCloudClient === client else { return nil }
+                    _ = await cloudSelf.dismissUnifiedIncomingHandoff(id: handoff.id)
+                    return UUID(uuidString: binding.targetConversationId)
+                }
+            } catch { return nil }
+        }
         if let existing, existing.state != .persisting {
             _ = await cloudSelf.dismissUnifiedIncomingHandoff(id: handoff.id)
             switch existing.state {
@@ -2890,6 +2973,10 @@ extension DesktopWorkspace {
             conv.messages.contains { $0.remoteResultID == incomingDedupID }
         })
 
+        if existing == nil, let existingOwner, cloudSelf.collabStorage != nil {
+            _ = await cloudSelf.dismissUnifiedIncomingHandoff(id: handoff.id)
+            return existingOwner.id
+        }
         let targetID: UUID
         if let existing {
             guard let owner = UUID(uuidString: existing.conversationId) else { return nil }
@@ -3062,15 +3149,19 @@ extension DesktopWorkspace {
             expiresAtMs: handoff.expiresAtMs,
             updatedAtMs: postDownloadNowMs,
             isFailureNotice: false,
-            continuity: replyContinuity
+            continuity: replyContinuity,
+            delivery: handoff.delivery
         )
         if existing == nil {
             DesktopPendingRoundtripReply.save(pendingRecord, defaults: defaults, nowMs: postDownloadNowMs)
         }
         persist(conversations[currentIndex])
         await persistence?.value
-        guard !unsavedConversationIDs.contains(targetID),
-              conversations.contains(where: { $0.id == targetID }),
+        guard !unsavedConversationIDs.contains(targetID), cloudSelf.activeCloudClient === client else { return nil }
+        if let ledger = cloudSelf.collabStorage {
+            do { try await ledger.bindExecution(pendingRecord) } catch { return nil }
+        }
+        guard conversations.contains(where: { $0.id == targetID }),
               DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, mutate: {
                   $0.anchorMessageId = incomingUserMessage.id.uuidString.lowercased()
                   $0.state = .pendingReply
@@ -3350,7 +3441,7 @@ extension DesktopWorkspace {
                             text: CrossDeviceRoundtripAttachment.relayText,
                             dataBase64: data.base64EncodedString(),
                             ttlSeconds: RelayStore.defaultTTLSeconds
-                        )
+                        ), taskId: roundtripId
                     ) {
                         uploadedAttachments.append(CrossDeviceHandoffAttachment(
                             relayId: meta.id,
@@ -3402,7 +3493,10 @@ extension DesktopWorkspace {
             }
 
             guard !Task.isCancelled, store.activeCloudClient === client else { return }
-            if await store.createPhase2ConversationHandoff(returnReq, silentNotice: true) != nil {
+            var delivery = record.delivery
+            delivery?.messageKind = "raw_result"
+            delivery?.eventId = "result:\(record.roundtripId)"
+            if await store.createPhase2ConversationHandoff(returnReq, delivery: delivery, silentNotice: true) != nil {
                 let doneMs = Int64(Date().timeIntervalSince1970 * 1_000)
                 _ = DesktopPendingRoundtripReply.update(roundtripId: roundtripId, defaults: defaults, nowMs: doneMs) {
                     $0.state = record.isFailureNotice ? .failed : .returned

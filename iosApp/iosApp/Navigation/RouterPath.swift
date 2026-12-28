@@ -133,6 +133,7 @@ enum Route: Hashable {
     case macGateway
     /// Task board of the paired Mac (scheduled tasks, their runs, Claude Code / Codex sessions).
     case macTasks
+    case collabCenter
     case gatewayTasks(MacGatewayEndpointRole)
     /// Cloud configuration of the paired Mac (provider/model/search, local import).
     case cloudConfig

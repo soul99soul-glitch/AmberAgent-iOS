@@ -2,10 +2,12 @@ import Foundation
 @preconcurrency import Shared
 
 actor DesktopKMPConversationStorage: DesktopConversationStorage {
+    private let directory: URL
     private let repository: DesktopConversationRepository
     private let interactionSidecar: DesktopMessageInteractionSidecarStore
 
     init(directory: URL) {
+        self.directory = directory
         DesktopConversationBlobResolver.register(directory: directory)
         repository = DesktopConversationRepository(directory: directory.path)
         interactionSidecar = DesktopMessageInteractionSidecarStore(directory: directory)
@@ -232,5 +234,152 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
         let shell = DesktopConversation(id: conversationID, title: "", updatedAt: Date(), messages: page.messages)
         page.messages = try interactionSidecar.hydrate(shell).messages
         return page
+    }
+}
+
+extension DesktopKMPConversationStorage: DesktopCollabStorage {
+    func bind(_ alias: DesktopCollabAlias) async throws {
+        guard try await repository.bindCollabAlias(json: DesktopJSON.encode(alias)).boolValue
+        else { throw DesktopCloudError.invalidResponse }
+    }
+
+    func alias(type: String, value: String) async throws -> DesktopCollabAlias? {
+        guard let json = try await repository.resolveCollabAlias(realm: "cloud", type: type, value: value) else { return nil }
+        return try DesktopJSON.decode(DesktopCollabAlias.self, from: json)
+    }
+
+    func projection(task: String, version: Int32) async throws -> DesktopCollabProjection? {
+        guard let json = try await repository.collabProjection(realm: "cloud", taskId: task, resultVersion: version) else { return nil }
+        return try DesktopJSON.decode(DesktopCollabProjection.self, from: json)
+    }
+
+    func receive(_ row: DesktopCollabDelivery, device: String, source: String, conversation: String) async throws -> DesktopCollabProjection {
+        let json = try await repository.receiveCollabEvent(json: DesktopJSON.encode(row), verifiedRealm: "cloud",
+            verifiedSource: source, localDevice: device, verifiedConversation: conversation)
+        return try DesktopJSON.decode(DesktopCollabProjection.self, from: json)
+    }
+
+    func project(_ row: DesktopCollabDelivery, message: DesktopMessage?, card: DesktopMessage?,
+                 reconcile: Bool = false) async throws -> DesktopCollabProjection {
+        let json: String
+        if reconcile {
+            json = try await repository.reconcileCollabDelivery(json: DesktopJSON.encode(row), verifiedRealm: "cloud",
+                verifiedSource: row.executor, localDevice: row.owner, verifiedConversation: row.origin.conversationId)
+        } else {
+            json = try await repository.projectCollabDelivery(json: DesktopJSON.encode(row), verifiedRealm: "cloud",
+                verifiedSource: row.executor, localDevice: row.owner, verifiedConversation: row.origin.conversationId,
+                finalMessageJson: message.map(DesktopJSON.encode), cardMessageJson: card.map(DesktopJSON.encode))
+        }
+        return try DesktopJSON.decode(DesktopCollabProjection.self, from: json)
+    }
+
+    func pendingDeliveries() async throws -> [DesktopPendingDelivery] {
+        try DesktopJSON.decode([DesktopPendingDelivery].self, from: await repository.pendingCollabDeliveries(realm: "cloud", limit: 200))
+    }
+
+    func acknowledge(_ id: String) async throws {
+        try await repository.acknowledgeCollabDelivery(realm: "cloud", deliveryId: id)
+    }
+
+    func count(_ activity: String) { repository.recordCollabActivity(name: activity) }
+    func diagnostics() throws -> [String: Int] {
+        try DesktopJSON.decode([String: Int].self, from: repository.collabDiagnostics())
+    }
+}
+
+extension DesktopKMPConversationStorage {
+    func center(_ actor: String) async throws -> [DesktopCollabItem] {
+        var result: [DesktopCollabItem] = []
+        while true {
+            let json = try await repository.collabCenter(realm: "cloud", participantId: actor,
+                limit: 200, offset: Int32(result.count))
+            let page = try DesktopJSON.decode(DesktopCollabPage.self, from: json)
+            result += page.items
+            if !page.hasMore || page.items.isEmpty { return result }
+        }
+    }
+
+    func detail(_ actor: String, task: String, version: Int32) async throws -> DesktopCollabItem? {
+        let json = try await repository.collabTaskDetail(realm: "cloud", participantId: actor, taskId: task, resultVersion: version)
+        return try json.map { try DesktopJSON.decode(DesktopCollabItem.self, from: $0) }
+    }
+
+    func view(_ actor: String, task: String) async throws -> DesktopCollabItem? {
+        let json = try await repository.collabViewState(realm: "cloud", participantId: actor, taskId: task)
+        return try json.map { try DesktopJSON.decode(DesktopCollabItem.self, from: $0) }
+    }
+
+    func changeView(_ actor: String, patch: DesktopCollabViewPatch) async throws -> DesktopCollabItem? {
+        let json = try await repository.updateCollabView(realm: "cloud", participantId: actor,
+            taskId: patch.taskId, json: DesktopJSON.encode(patch))
+        return try json.map { try DesktopJSON.decode(DesktopCollabItem.self, from: $0) }
+    }
+
+    func centerCursor(_ actor: String) async throws -> Int64 {
+        try await repository.collabSyncCursor(realm: "cloud", participantId: actor, streamKey: "tasks").int64Value
+    }
+
+    func advanceCenterCursor(_ actor: String, to next: Int64) async throws {
+        _ = try await repository.advanceCollabSyncCursor(realm: "cloud", participantId: actor, streamKey: "tasks", cursorValue: next)
+    }
+
+    func consumeInbox(_ item: DesktopCollabItem, actor: String) async throws {
+        guard item.realm == "cloud", item.executor == actor, item.owner != actor, item.origin.deviceId == item.owner,
+              let branches = item.branches, !branches.isEmpty else { throw DesktopCloudError.invalidResponse }
+        for branch in branches {
+            let prefix = "inbox:\(item.deliveryId):\(branch.workItemId ?? ""):\(branch.callId ?? "")"
+            var row = DesktopCollabDelivery(taskId: item.taskId, eventId: prefix + ":request",
+                resultVersion: item.resultVersion, origin: item.origin, owner: item.owner, executor: actor,
+                deliveryMode: item.deliveryMode.rawValue, deliveryId: item.deliveryId,
+                // Roundtrip aliases bind the executor's own transcript only after actual intake.
+                aliases: .init(workItemId: branch.workItemId, callId: branch.callId),
+                state: item.state, request: branch.request, phase: item.phase, approvalStatus: item.approvalStatus,
+                attachmentRefs: branch.attachmentRefs, missingAttachment: false, summaryFailed: item.summaryFailed,
+                createdAtMs: item.createdAtMs)
+            func consume(_ receipt: DesktopCollabDelivery) async throws {
+                _ = try await repository.receiveCollabInboxEvent(json: DesktopJSON.encode(receipt), verifiedRealm: "cloud",
+                    verifiedOrigin: item.owner, localDevice: actor, verifiedConversation: item.origin.conversationId)
+            }
+            try await consume(row)
+            row.request = nil
+            for (index, snapshot) in branch.timeline.enumerated() {
+                if case .int(let revision) = snapshot.objectValue?["revision"] { row.revision = revision }
+                else { row.revision = Int64(index) }
+                row.eventId = prefix + ":progress:\(row.revision)"
+                row.snapshot = snapshot
+                row.messageKind = "progress"
+                try await consume(row)
+            }
+            if let result = branch.result {
+                row.eventId = prefix + ":result"
+                row.snapshot = nil
+                row.revision = 0
+                row.result = result
+                row.messageKind = item.deliveryMode == .silent ? "receipt" : "raw_result"
+                try await consume(row)
+            }
+        }
+    }
+
+    func prune(bodyDays: Int32, expired: [String]) async throws {
+        _ = try await repository.pruneCollabHistory(realm: "cloud", bodyDays: bodyDays,
+            historyDays: max(90, bodyDays + 1), expiredAttachmentRefsJson: DesktopJSON.encode(expired))
+    }
+
+    func recordSummaryClaim(_ row: DesktopCollabDelivery) async throws -> Bool {
+        guard let id = row.deliveryId, let epoch = row.claimEpoch, let request = row.claimRequestId,
+              let lease = row.leaseUntilMs else { return false }
+        return try await repository.recordCollabSummaryClaim(realm: "cloud", taskId: row.taskId, resultVersion: row.resultVersion,
+            deliveryId: id, owner: row.owner, claimEpoch: epoch, claimRequestId: request, leaseUntilMs: lease).boolValue
+    }
+
+    func failSummary(_ row: DesktopCollabDelivery) async throws -> Bool {
+        guard let id = row.deliveryId, let epoch = row.claimEpoch, let request = row.claimRequestId else { return false }
+        return try await repository.failCollabSummary(realm: "cloud", taskId: row.taskId, resultVersion: row.resultVersion,
+            deliveryId: id, owner: row.owner, claimEpoch: epoch, claimRequestId: request).boolValue
+    }
+
+    func candidateURL(_ deliveryID: String) -> URL {
+        directory.appendingPathComponent("collab-\(DesktopChatSyncMessage.stableID(deliveryID)).txt")
     }
 }

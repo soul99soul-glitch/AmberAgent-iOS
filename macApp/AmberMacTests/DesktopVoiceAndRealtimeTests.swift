@@ -218,8 +218,9 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         func setRemoteVolume(_ value: Double) {}
         func toggleSpeakerRoute() {}
         func currentAudioRoute() -> VoiceAudioRoute { .speaker }
+        var inputLevel: Float = 0.1
         var outputLevel: Float = 0.2
-        func pollAudioLevels() async -> CodexRealtimeAudioLevels { CodexRealtimeAudioLevels(inputLevel: 0.1, outputLevel: outputLevel) }
+        func pollAudioLevels() async -> CodexRealtimeAudioLevels { CodexRealtimeAudioLevels(inputLevel: inputLevel, outputLevel: outputLevel) }
         func close() { closeCount += 1 }
     }
 
@@ -1491,9 +1492,18 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
                        ["好，我这就去看一下", "稍等", "看完了，没有报错。"])
         let writtenRows = DesktopTranscriptTurnGrouping.projectRows(messages: afterSummary, hidesToolCalls: false)
         XCTAssertEqual(writtenRows.map(\.element.text), ["【主脑回复】没有异常错误。"])
+        // The assistant has finished but the microphone is still active. Wait for both sides to be quiet.
+        XCTAssertGreaterThanOrEqual(session.levelMeter.inputLevel, 0.08)
+        session.pollProactiveVoice()
+        XCTAssertFalse(ws.recordedSent().contains { $0.contains("buffer-test") })
+        peer.inputLevel = 0
         for _ in 0..<100 where !ws.recordedSent().contains(where: { $0.contains("buffer-test") }) {
             try await Task.sleep(for: .milliseconds(20))
         }
+        XCTAssertEqual(session.levelMeter.inputLevel, 0)
+        XCTAssertTrue(session.receiveDeviceReply(receipt))
+        session.pollProactiveVoice()
+        try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(ws.recordedSent().filter { $0.contains("buffer-test") }.count, 1)
 
         // Ordinary chitchat turn persists normally

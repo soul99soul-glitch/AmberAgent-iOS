@@ -269,7 +269,7 @@ struct IOSCrossDeviceCardView: View {
         case .pending: return "等待处理"
         case .running: return "进行中"
         case .done: return "已完成"
-        case .failed: return "未完成"
+        case .failed: return card.statusDisplayText
         case .expired: return "已过期"
         }
     }

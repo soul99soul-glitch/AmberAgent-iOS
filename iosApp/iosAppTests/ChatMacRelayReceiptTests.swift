@@ -14,7 +14,11 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         try await verifyWriteback(receiptFirst: true, failed: true)
     }
 
-    private func verifyWriteback(receiptFirst: Bool, failed: Bool) async throws {
+    func testMacAcceptedKeepsOwnerAndOnlyFinalRawTextReplacesCard() async throws {
+        try await verifyWriteback(receiptFirst: false, failed: false, acceptedFirst: true)
+    }
+
+    private func verifyWriteback(receiptFirst: Bool, failed: Bool, acceptedFirst: Bool = false) async throws {
         let suite = "ChatMacRelayReceiptTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
@@ -28,7 +32,7 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         let owner = id.toHexDashString()
         let question = UIMessage.companion.user(prompt: "检查项目")
         await storage.saveCurrent(messages: [question])
-        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: false)
+        let model = ChatViewModel(settingsStore: SettingsStore(userDefaults: defaults), autoGenerateResponses: true)
         model.conversationStore = storage
         model.reloadFromStore()
 
@@ -57,10 +61,9 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         let expected = failed ? "检查失败" : "检查完成"
         let receipt = CrossDeviceInboxCallReceipt(
             callId: "call-36", status: failed ? "failed" : "completed",
-            errorMessage: failed ? expected : nil, result: failed ? nil : .object(["text": .string(expected)])
+            errorMessage: failed ? expected : nil, result: failed ? nil : (acceptedFirst ? .string(expected) : .object(["text": .string(expected)]))
         )
-        var continuations: [CrossDeviceReply] = []
-        gateway.continueDeviceReply = { continuations.append($0) }
+        let probe = DeviceReportProbe(model: model, store: gateway)
         let completed = CrossDeviceEventEnvelope(
             eventSeq: 1, eventId: "device_call_completed:call-36", type: "device_call.completed",
             occurredAtMs: 101, conversationId: owner,
@@ -83,28 +86,50 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         }
         XCTAssertEqual(model.messages.count, 2)
         let firstID = try XCTUnwrap(model.messages.last?.id)
+        if acceptedFirst {
+            let interim = CrossDeviceEventEnvelope(
+                eventSeq: 1, eventId: "accepted", type: "device_call.completed", occurredAtMs: 100, conversationId: owner,
+                payloadData: Data(#"{"callId":"call-36","status":"completed","phase":"completed","revision":1,"result":{"accepted":true,"summary":"正在检查"}}"#.utf8)
+            )
+            await gateway.handleCrossDeviceStreamEvent(interim)
+            for result: CrossDeviceJSONValue in [.null, .object(["revision": .int(2)]), .object(["phase": .string("running"), "text": .string("进行中")])] {
+                let progress = CrossDeviceInboxCallReceipt(callId: "call-36", status: "completed", result: result)
+                _ = await gateway.writeBackCrossDeviceCall(progress, now: 100)
+            }
+            XCTAssertNotNil(CrossDevicePendingCall.load(from: defaults, deviceId: "ios")["call-36"])
+            XCTAssertFalse(try XCTUnwrap(gateway.crossDeviceTasks["call-36"]).isSettled)
+            XCTAssertEqual(model.messages.last.flatMap { ChatCrossDeviceCardMetadata.card(for: $0) }?.status, .running)
+        }
         // Exercise the off-screen storage path as well as the live conversation.
         if failed {
             await storage.newConversation()
             model.reloadFromStore()
             XCTAssertNil(model.runRegistry.run(for: id))
         }
+        let pending = CrossDevicePendingCall.load(from: defaults, deviceId: "ios")
         let settled = await gateway.writeBackCrossDeviceCall(receipt, now: 101)
         XCTAssertTrue(settled)
-        if !failed { await gateway.handleCrossDeviceStreamEvent(completed) }
+        if !failed && !acceptedFirst { await gateway.handleCrossDeviceStreamEvent(completed) }
         XCTAssertTrue(CrossDevicePendingCall.load(from: defaults, deviceId: "ios").isEmpty)
         let late = await model.appendOrUpdateCrossDeviceCard(placeholder, targetConversationIdHex: owner)
         XCTAssertTrue(late)
-        let replayed = await gateway.writeBackCrossDeviceCall(receipt, now: 102)
-        XCTAssertTrue(replayed)
+        if acceptedFirst {
+            // Simulate interruption after saving the delivery but before removing the call owner.
+            CrossDevicePendingCall.save(pending, to: defaults, deviceId: "ios")
+        }
+        for attempt in 1..<10 {
+            let replayed = await gateway.writeBackCrossDeviceCall(receipt, now: 101 + Int64(attempt))
+            XCTAssertTrue(replayed)
+        }
+        await probe.assertNoReport()
+        XCTAssertEqual(model.deviceReportStartCount, 0)
+        XCTAssertEqual(gateway.finalVisibleInsertCount, 1)
+        XCTAssertTrue(CrossDevicePendingCall.load(from: defaults, deviceId: "ios").isEmpty)
+        if acceptedFirst { XCTAssertEqual(gateway.duplicateSuppressedCount, 9) }
+        else { XCTAssertGreaterThanOrEqual(gateway.duplicateSuppressedCount, 9) }
         if failed {
-            XCTAssertEqual(continuations.map(\.key), ["device-call:call-36"])
-            XCTAssertEqual(continuations.first?.conversationId, owner.lowercased())
-            XCTAssertEqual(continuations.first?.succeeded, false)
-            XCTAssertEqual(continuations.first?.summary, expected)
             XCTAssertTrue(model.messages.isEmpty)
         } else {
-            XCTAssertTrue(continuations.isEmpty, "Mac 正文已写回，不能再次触发本机复述")
             XCTAssertEqual(model.messages.map(\.id), [question.id, firstID])
             XCTAssertEqual(model.messages.last?.toText(), expected)
         }
@@ -116,5 +141,31 @@ final class ChatMacRelayReceiptTests: XCTestCase {
         XCTAssertEqual(ChatCrossDeviceAttributionMetadata.dedupeKey(for: result), placeholder.cardId)
         XCTAssertEqual(ChatCrossDeviceAttributionMetadata.sourceLabel(for: result), "Mac")
         XCTAssertNil(ChatCrossDeviceCardMetadata.card(for: result))
+    }
+}
+
+// Exercise the AppShell binding through the real enqueue and generateResponse entry,
+// stopping at the DEBUG hook before provider selection.
+@MainActor
+final class DeviceReportProbe {
+    private var tasks: [Task<Void, Never>] = []
+    private var starts = 0
+    init(model: ChatViewModel, store: MacGatewayStore) {
+        store.activeCrossDeviceCardInserter = { card, destination in
+            await model.appendOrUpdateCrossDeviceCard(card, targetConversationIdHex: destination)
+        }
+        store.continueDeviceReply = { [weak self] reply in
+            self?.tasks.append(Task {
+                model.generationActiveOverrideForTesting = { _ in self?.starts += 1; return true }
+                defer { model.generationActiveOverrideForTesting = nil }
+                await model.enqueueDeviceReply(reply)
+            })
+        }
+    }
+
+    func assertNoReport(file: StaticString = #filePath, line: UInt = #line) async {
+        for task in tasks { await task.value }
+        XCTAssertEqual(starts, 0, "report_start", file: file, line: line)
+        XCTAssertTrue(tasks.isEmpty, "No automatic continuation may be queued", file: file, line: line)
     }
 }

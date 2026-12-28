@@ -193,11 +193,46 @@ extension MacGatewayStore {
     func finishOutgoingTask(id: String, status: String, at time: Int64) {
         guard status != "pending", var task = crossDeviceTasks[id], !task.isSettled else { return }
         if task.snapshot.phase != .cancelled {
-            task.snapshot.phase = status == "completed" ? .completed : .failed
+            task.snapshot.phase = status == "cancelled" ? .cancelled : (status == "completed" ? .completed : .failed)
         }
         task.snapshot.finishedAtMs = task.snapshot.finishedAtMs ?? time
         task.snapshot.status = status
         crossDeviceTasks[id] = task
+    }
+
+    func receiveTaskProgress(_ snapshot: IOSCrossDeviceTaskSnapshot, now: Date = Date()) async {
+        guard let delivery = snapshot.deliveryId else {
+            if snapshot.scope == nil && snapshot.messageKind == nil { applyTaskProgress(snapshot, now: now) }
+            return
+        }
+        guard let task = snapshot.taskId, let device = connection?.deviceId, snapshot.originDeviceId == device,
+              snapshot.owner == device, let source = snapshot.targetDeviceId, snapshot.executor == source,
+              let target = snapshot.conversationId, let event = snapshot.eventId, let version = snapshot.resultVersion,
+              snapshot.scope == "collaboration", snapshot.messageKind == "progress",
+              let mode = snapshot.deliveryMode, let store = collabModel?.conversationStore else { return }
+        let type = snapshot.callId == nil ? "roundtrip_id" : "call_id"
+        guard let alias = try? await store.alias(realm: collabRealm, type: type, value: task),
+              alias.originDeviceId == device, alias.taskId == task, alias.targetConversationId == target.lowercased(),
+              let expected = crossDeviceTasks[task]?.targetDeviceId ??
+                CrossDevicePendingCall.load(from: defaults, deviceId: device)[task]?.deviceId ??
+                PendingDeviceReply.load(defaults)[task]?.target, expected == source else { return }
+        let origin = snapshot.origin ?? IOSCollabDelivery.Origin(deviceId: device, conversationId: target)
+        guard origin.deviceId == device, origin.conversationId.lowercased() == target.lowercased() else { return }
+        var row = IOSCollabDelivery(taskId: task, eventId: event, origin: origin,
+            executor: source, owner: device, aliases: .init(), revision: snapshot.revision, resultVersion: version,
+            messageKind: "progress", deliveryMode: mode, deliveryId: delivery)
+        row.aliases.workItemId = snapshot.workItemId
+        row.phase = snapshot.phase.rawValue
+        row.snapshot = .object(["phase": .string(snapshot.phase.rawValue),
+                                "revision": .int(snapshot.revision),
+                                "statusLine": .string(snapshot.statusLine ?? "")])
+        guard let result = try? await store.receiveDelivery(row, realm: collabRealm, device: device,
+            source: source, conversation: target), result.status == "progress" || result.status == "waiting",
+              connection?.deviceId == device else { return }
+        applyTaskProgress(snapshot, now: now)
+        if snapshot.phase.isTerminal && mode != "raw" {
+            Task { await resumeCollabDeliveries() }
+        }
     }
 
     func refreshActiveCrossDeviceTasks() async {
@@ -218,7 +253,7 @@ extension MacGatewayStore {
             if retained.count != crossDeviceTasks.count { crossDeviceTasks = retained }
             for var snapshot in response.items {
                 snapshot.serverTimeMs = response.serverTimeMs ?? snapshot.serverTimeMs
-                applyTaskProgress(snapshot, now: now)
+                await receiveTaskProgress(snapshot, now: now)
             }
             guard let device = connection?.deviceId else { return }
             for (id, owner) in CrossDevicePendingCall.load(from: defaults, deviceId: device) {

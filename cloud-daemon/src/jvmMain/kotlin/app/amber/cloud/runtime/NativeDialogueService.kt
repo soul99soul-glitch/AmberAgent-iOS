@@ -134,6 +134,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
         replyToRef: DialogueReplyRefInput? = null,
         attachments: List<DialogueAttachmentInput>? = null,
         legacyClient: Boolean = false,
+        collabDelivery: Boolean = false,
     ): DialogueReceipt {
         require(Regex("[A-Za-z0-9._:-]{1,128}").matches(requestId))
         require(kind == "message" || workItemId != null) { "work_item_required" }
@@ -174,11 +175,13 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
             observedSeq = observedSeq,
             ledgerId = ledgerId,
             replyTo = resolvedReplyTo,
+            collabDelivery = collabDelivery,
             privateAudienceOnly = privateQuote,
             mailConsentReceipt = quoteTarget?.mailConsentReceipt.takeIf { privateQuote },
             historyDeviceId = quoteTarget?.historyDeviceId.takeIf { privateQuote },
         )
-        val (accepted, replayed) = events.accept(input, fp, prepare = { pending ->
+        val (accepted, replayed) = if (!hasAttachments) events.accept(input, fp)
+        else events.accept(input, fp, prepare = { pending ->
             pending.copy(attachments = resolveAttachments(device, attachments))
         })
         if (legacyClient && rejectedForLegacy(accepted)) throw DialogueConflict("task_terminal")

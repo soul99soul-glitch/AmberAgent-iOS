@@ -106,16 +106,16 @@ struct DesktopCommandPaletteView: View {
             })
         }
 
-        let unread = workspace.externalUnreadCount
+        let unread = workspace.collabUnreadCount
         all.append(PaletteItem(
             id: "nav.external_inbox",
             category: "工作区视图",
-            title: "打开外部收件箱",
-            subtitle: "查看来自 CLI 和其他 Agent 的消息",
+            title: "打开协作中心",
+            subtitle: "跨端任务与外部收件箱",
             badge: unread > 0 ? "\(unread) 未读" : nil,
             symbol: "tray"
         ) {
-            workspace.openExternalInbox()
+            workspace.openCollabCenter()
             onDismiss()
         })
 

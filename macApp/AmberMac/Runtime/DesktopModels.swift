@@ -826,6 +826,34 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         return message
     }
 
+    /// Legacy local chat has no envelope. A known non-chat source always wins over wire metadata.
+    var ordinaryChatKind: String? {
+        guard state == .complete, !isHiddenFromTimeline, !isCrossDeviceCard, !isVoiceCallSummary,
+              !isProvisionalVoiceTranscript, botRelay == nil, originRef?.isLocalLedger != false,
+              remoteSourceLabel == nil, remoteResultID == nil,
+              tools.allSatisfy({ $0.status != .pending && $0.status != .running }) else { return nil }
+        let expected: String
+        switch role {
+        case .user: expected = "user_direct"
+        case .assistant: expected = "final"
+        default: return nil
+        }
+        let scope = canonicalTextMetadataValue(forKey: "scope")
+        let kind = canonicalTextMetadataValue(forKey: "messageKind")
+        guard (scope == nil && kind == nil) || (scope == "chat" && kind == expected) else { return nil }
+        return expected
+    }
+
+    mutating func markExecutionOutput(task: String, conversation: UUID) {
+        // Keep legacy media/tool parts intact when there is no canonical document yet.
+        if canonicalJSON != nil {
+            applyCanonicalTextMetadata(["scope": "collaboration", "messageKind": "raw_result"])
+        } else {
+            originRef = .init(conversationId: conversation.uuidString, originLedgerId: "collaboration:\(task)",
+                              eventId: id.uuidString)
+        }
+    }
+
     var remoteSourceLabel: String? {
         guard canonicalFlags.contains(.remote) else { return nil }
         return canonicalTextMetadataValue(forKey: Self.remoteSourceLabelKey)

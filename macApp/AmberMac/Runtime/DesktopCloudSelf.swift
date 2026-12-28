@@ -257,8 +257,26 @@ actor DesktopCloudClient {
     private let slowSession: URLSession
     private let longPollSession: URLSession
     private var preferredAddress: String?
+    private(set) var supportsCollabDelivery = false
+    private var serverFeatures = Set<String>()
+    private var peerFeatures: [String: Set<String>] = [:]
+    var supportsCollabCenter: Bool { supportsCollabDelivery && serverFeatures.contains("collab_center_v1") }
 
-    init(addrs: [String], port: Int, fingerprint: String, token: String?, protocolClasses: [AnyClass]? = nil) {
+    func deliveryMode(for device: String, preference: DesktopCollabMode) async -> DesktopCollabMode {
+        guard preference != .raw, supportsCollabCenter else { return .raw }
+        struct Participant: Decodable { let deviceId: String; let features: [String]? }
+        struct Roster: Decodable { let features: [String]; let items: [Participant] }
+        guard let roster: Roster = try? await collabRequest("participants"),
+              let features = roster.items.first(where: { $0.deviceId == device })?.features else { return .raw }
+        let peer = Set(features)
+        return preference.negotiated(server: serverFeatures.intersection(roster.features),
+            peer: peerFeatures[device]?.intersection(peer) ?? peer)
+    }
+    let onUnsupportedDelivery: (@MainActor @Sendable (Data) -> Void)?
+
+    init(addrs: [String], port: Int, fingerprint: String, token: String?, protocolClasses: [AnyClass]? = nil,
+         onUnsupportedDelivery: (@MainActor @Sendable (Data) -> Void)? = nil) {
+        self.onUnsupportedDelivery = onUnsupportedDelivery
         self.addrs = Self.orderedAddresses(addrs)
         self.port = port
         self.token = token
@@ -472,11 +490,12 @@ actor DesktopCloudClient {
 
     func pollDeviceCalls(waitSeconds: Int = 25) async throws -> [DesktopDeviceCallItem] {
         let clamped = min(max(0, waitSeconds), 25)
-        let data = try await send("GET", "/v2/devices/self/calls?wait=\(clamped)", longPoll: true)
+        let data = try await collabRead("/v2/devices/self/calls?wait=\(clamped)", longPoll: true)
         guard let rawArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             throw DesktopCloudError.invalidResponse
         }
-        return rawArray.compactMap { entry in
+        let calls = await supportedPackets(rawArray)
+        return calls.compactMap { entry in
             guard let callId = entry["callId"] as? String,
                   let tool = entry["tool"] as? String else { return nil }
             let rawArgs = (entry["args"] as? [String: Any]) ?? [:]
@@ -520,6 +539,7 @@ actor DesktopCloudClient {
         var updatedAtMs: Int64
         var toolSpecs: [DesktopDeviceToolSpec]? = nil
         var lanAccel: DesktopLanAccelDescriptor? = nil
+        var features: [String]?
 
         init(
             deviceId: String,
@@ -550,7 +570,7 @@ actor DesktopCloudClient {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, pushReachable, updatedAtMs, toolSpecs, lanAccel
+            case deviceId, deviceName, platform, `protocol`, appVersion, tools, consent, live, pushReachable, updatedAtMs, toolSpecs, lanAccel, features
         }
 
         init(from decoder: Decoder) throws {
@@ -567,6 +587,7 @@ actor DesktopCloudClient {
             updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
             toolSpecs = try c.decodeIfPresent([DesktopDeviceToolSpec].self, forKey: .toolSpecs)
             lanAccel = try c.decodeIfPresent(DesktopLanAccelDescriptor.self, forKey: .lanAccel)
+            features = try c.decodeIfPresent([String].self, forKey: .features)
         }
 
         var id: String { deviceId }
@@ -584,9 +605,18 @@ actor DesktopCloudClient {
 
     static let maxDeviceNameLength = 64
 
-    func fetchDeviceCapabilities(fullRoster: Bool = false) async throws -> [PairedDeviceCapabilitiesSnapshot] {
+    func fetchDeviceCapabilities(fullRoster: Bool = false, negotiate: Bool = true) async throws -> [PairedDeviceCapabilitiesSnapshot] {
         let path = "/v2/devices/capabilities" + (fullRoster ? "?peerDirect=1" : "")
-        return try decode(await send("GET", path))
+        if !negotiate { supportsCollabDelivery = false }
+        let response = try await sendRawWithHeaders("GET", path, headers: negotiate ? DesktopCollabDelivery.headers : [:])
+        if let error = Self.responseError(status: response.status, data: response.data) { throw error }
+        let list: [PairedDeviceCapabilitiesSnapshot] = try decode(response.data)
+        let features = response.headers.first { $0.key.lowercased() == "x-amber-features" }?.value
+        serverFeatures = Set((features ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+        supportsCollabDelivery = negotiate && serverFeatures.contains(DesktopCollabDelivery.feature)
+        peerFeatures.removeAll()
+        for peer in list { peerFeatures[peer.deviceId] = peer.features.map { Set($0) } }
+        return list
     }
 
     func renameDevice(deviceId: String, name: String) async throws -> DeviceRenameResponse {
@@ -615,14 +645,14 @@ actor DesktopCloudClient {
 
     // MARK: - Phase 2 Cross-Device Endpoints
 
-    func createPhase2Handoff(_ request: DesktopPhase2HandoffCreateRequest) async throws -> DesktopUnifiedHandoffItem {
+    func createPhase2Handoff(_ request: DesktopPhase2HandoffCreateRequest, delivery: DesktopCollabDelivery? = nil) async throws -> DesktopUnifiedHandoffItem {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        let body = try encoder.encode(request)
-        let (status, data) = try await sendRaw("POST", "/v2/handoff", rawBody: body)
-        if (200..<300).contains(status) { return try decode(data) }
-        if let err = Self.responseError(status: status, data: data) { throw err }
-        throw DesktopCloudError.invalidResponse
+        let body = try delivery?.merging(request) ?? encoder.encode(request)
+        let response = try await sendRawWithHeaders("POST", "/v2/handoff", rawBody: body,
+            headers: delivery == nil ? [:] : DesktopCollabDelivery.headers, singleAddress: delivery != nil)
+        if let error = Self.responseError(status: response.status, data: response.data) { throw error }
+        return try decode(response.data)
     }
 
     func reportProgress(_ progress: DesktopTaskProgress, route: DesktopTaskRoute) async throws {
@@ -666,10 +696,18 @@ actor DesktopCloudClient {
         return try decode(await send("POST", "/v2/devices/\(encodedId)/lan-ticket", rawBody: body))
     }
 
-    func createRelayItem(_ request: RelayItemCreateRequest) async throws -> RelayItemMetadata {
+    func createRelayItem(_ request: RelayItemCreateRequest, taskId: String? = nil) async throws -> RelayItemMetadata {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        let encoded = try encoder.encode(request)
+        var encoded = try encoder.encode(request)
+        if let taskId {
+            guard !taskId.isEmpty, var fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+            else { throw DesktopCloudError.invalidResponse }
+            fields["scope"] = "collaboration"
+            fields["taskId"] = taskId
+            fields["silent"] = true
+            encoded = try JSONSerialization.data(withJSONObject: fields)
+        }
         let (status, data) = try await sendRaw("POST", "/v2/relay/items", rawBody: encoded)
         if status == 201 || status == 200 {
             return try decode(data)
@@ -681,7 +719,19 @@ actor DesktopCloudClient {
     func listRelayItems(since: Int64 = 0, targetSelf: Bool = false) async throws -> RelayItemListResponse {
         var query = "?since=\(max(0, since))"
         if targetSelf { query += "&targetSelf=true" }
-        return try decode(await send("GET", "/v2/relay/items\(query)"))
+        let data = try await send("GET", "/v2/relay/items\(query)")
+        guard var body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = body["items"] as? [[String: Any]] else { throw DesktopCloudError.invalidResponse }
+        body["items"] = items.filter(Self.isStandaloneRelay)
+        return try decode(JSONSerialization.data(withJSONObject: body))
+    }
+
+    // GatewayCore's generic metadata drops task ownership. Filter before decoding into that DTO.
+    nonisolated static func isStandaloneRelay(_ item: [String: Any]) -> Bool {
+        item["scope"] as? String != "collaboration" && item["purpose"] as? String != "collaboration" &&
+            (item["taskId"] as? String ?? "").isEmpty && item["silent"] as? Bool != true &&
+            item["deliveryMode"] as? String != "silent" &&
+            item["textPreview"] as? String != CrossDeviceRoundtripAttachment.relayText
     }
 
     func getRelayItem(id: String) async throws -> RelayItemFull {
@@ -713,7 +763,9 @@ actor DesktopCloudClient {
         slow: Bool = false,
         longPoll: Bool = false
     ) async throws -> Data {
-        let (status, data) = try await sendRaw(method, path, body: body, rawBody: rawBody, slow: slow, longPoll: longPoll)
+        let advertise = ["/v1/pair", "/v1/status", "/v2/devices/self/capabilities"].contains(path)
+        let (status, data, _) = try await sendRawWithHeaders(method, path, body: body, rawBody: rawBody,
+            headers: advertise ? DesktopCollabDelivery.headers : [:], slow: slow, longPoll: longPoll)
         if let mapped = Self.responseError(status: status, data: data) { throw mapped }
         return data
     }

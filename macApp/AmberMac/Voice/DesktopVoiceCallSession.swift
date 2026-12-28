@@ -1855,7 +1855,9 @@ final class DesktopVoiceCallSession {
     @discardableResult
     private func deliverDeviceReplyIfIdle() -> Bool {
         guard canSpeakProactively, let transport else { return false }
-        return deviceReplies.deliver(to: transport, realtime: isRealtimeFullDuplex, speak: speakCallMessage)
+        let delivered = deviceReplies.deliver(to: transport, realtime: isRealtimeFullDuplex, speak: speakCallMessage)
+        if delivered { boundWorkspace?.cloudSelf?.recordDeliveryActivity("speak") }
+        return delivered
     }
 
     func pollProactiveVoice() {

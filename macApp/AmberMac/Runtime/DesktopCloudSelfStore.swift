@@ -5,6 +5,32 @@ import Foundation
 import Observation
 
 
+/// The caller selects the delivery path before writing. Only a delegated attachment retry can revise a reply.
+enum DesktopRemoteDelivery {
+    case rawReturn(String, succeeded: Bool = true)
+    case rawCall(id: String, succeeded: Bool)
+    case delegation(String)
+    case committed(DesktopCollabDelivery, key: String, receipt: String?, succeeded: Bool)
+
+    var messageID: String {
+        switch self {
+        case .rawReturn(let key, _): "handoff:return:\(key)"
+        case .rawCall(let id, _): "device_call:\(id)"
+        case .delegation(let key): key
+        case .committed(_, let key, _, _): key
+        }
+    }
+
+    var receiptID: String? {
+        switch self {
+        case .rawCall(let id, _): "device-call:\(id)"
+        case .rawReturn: messageID
+        case .delegation: nil
+        case .committed(_, _, let receipt, _): receipt
+        }
+    }
+}
+
 // MARK: - Store
 
 /// Owns the outbound cloud pairing (Mac → cloud host), connection state, and the
@@ -155,7 +181,15 @@ import Observation
     @ObservationIgnored var notifications: DesktopNotifications?
     @ObservationIgnored var activeScreenVideoCardInserter: (@MainActor (CrossDeviceCard, DesktopScreenCardVideoPayload, String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationCardInserter: (@MainActor (DesktopOrchestrationCard, String?) async -> Bool)? = nil
-    @ObservationIgnored var onDeviceCallReply: (@MainActor (CrossDeviceReply, Bool) -> Void)?
+    var unreadCollabTasks = Set<String>()
+    @ObservationIgnored var syncingCollabCenter = false
+    @ObservationIgnored var summarizingDeliveries = Set<String>()
+    @ObservationIgnored var collabSummarizer: (@MainActor (String) async throws -> String)?
+    @ObservationIgnored var collabAnchor: (@MainActor (UUID) -> DesktopMessageOriginRef?)?
+    let collabStorage: (any DesktopCollabStorage)?
+    @ObservationIgnored var recoveringDeliveries = false
+    // Process-local counts only. No message, device or conversation identifiers.
+    @ObservationIgnored var deliveryCounts = (report_start: 0, final_visible_insert: 0, duplicate_suppressed: 0)
     @ObservationIgnored var writingCallIds = Set<String>()
     @ObservationIgnored var activeReturnResultHandoffHandler: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
     @ObservationIgnored var activeReturnResultConversationBusy: (@MainActor (String) -> Bool)? = nil
@@ -163,7 +197,7 @@ import Observation
     @ObservationIgnored var flushingReturnResultConversations: Set<String> = []
     @ObservationIgnored var returnHandoffsInFlight: Set<String> = []
     @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (DesktopUnifiedHandoffItem) async -> Bool)? = nil
-    @ObservationIgnored var activeRemoteAssistantMessageInserter: (@MainActor (_ resultID: String, _ sourceLabel: String, _ text: String, _ images: [DesktopMessageImage], _ conversationId: String?) async -> Bool)? = nil
+    @ObservationIgnored var activeRemoteAssistantMessageInserter: (@MainActor (_ delivery: DesktopRemoteDelivery, _ sourceLabel: String, _ text: String, _ images: [DesktopMessageImage], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationsByConversation: [String: DesktopOrchestrationCard] = [:]
     @ObservationIgnored var localScreenRecorder: DesktopScreenRecorder = DesktopScreenRecorder()
     @ObservationIgnored var activeCloudToken: String? = nil
@@ -289,6 +323,7 @@ import Observation
         makeDeviceToolTransport: (@Sendable (DesktopCloudClient, DesktopCloudConnection) -> (any DesktopCloudDeviceToolTransport)?)? = nil,
         autoStartDeviceToolLoop: Bool = false
     ) {
+        self.collabStorage = conversationStorage as? any DesktopCollabStorage
         self.settings = settings
         self.searchSettings = searchSettings
         self.defaults = defaults
@@ -327,6 +362,7 @@ import Observation
             self?.forget()
             self?.notice = Notice(text: DesktopCloudError.unauthorized.localizedDescription, isError: true)
         })
+        deviceToolLoop?.onTaskAccepted = { [weak self] in self?.recordDeliveryActivity("execute_start") }
         executor.uploadScreen = { [weak self] targetDeviceId, data in
             guard let client = self?.activeCloudClient else { throw DesktopCloudError.invalidResponse }
             let item = try await client.createRelayItem(.init(kind: "image", targetDeviceId: targetDeviceId,
@@ -334,7 +370,7 @@ import Observation
                 dataBase64: data.base64EncodedString(), ttlSeconds: 900))
             return item.id
         }
-        executor.uploadRelayMedia = { [weak self] targetDeviceId, kind, mimeType, filename, data in
+        executor.uploadRelayMedia = { [weak self] targetDeviceId, kind, mimeType, filename, data, taskId in
             guard let client = self?.activeCloudClient else { throw DesktopCloudError.invalidResponse }
             let item = try await client.createRelayItem(.init(
                 kind: kind,
@@ -345,7 +381,7 @@ import Observation
                 text: nil,
                 dataBase64: data.base64EncodedString(),
                 ttlSeconds: 900
-            ))
+            ), taskId: taskId)
             return item.id
         }
         if let data = defaults.data(forKey: Self.connectionKey),
@@ -360,7 +396,10 @@ import Observation
 
     private func install(_ connection: DesktopCloudConnection, token: String) {
         let client = DesktopCloudClient(addrs: connection.addrs, port: connection.port,
-                                        fingerprint: connection.fingerprint, token: token)
+                                        fingerprint: connection.fingerprint, token: token) { [weak self] data in
+            guard self?.connection == connection else { return }
+            self?.retainUnsupported(data)
+        }
         isRefreshing = false
         isRefreshingRules = false
         isMutatingRule = false
@@ -427,6 +466,8 @@ import Observation
         heartbeatError = nil
         isUpdatingHeartbeat = false
         self.client = client
+        unreadCollabTasks.removeAll()
+        Task { [weak self] in await self?.refreshCollabUnread() }
         archiveSyncFailed = false
         fetchingRoster = false
         deviceListState = .idle
@@ -1274,6 +1315,7 @@ import Observation
         heartbeatError = nil
         isUpdatingHeartbeat = false
         connection = nil
+        unreadCollabTasks.removeAll()
         client = nil
         relayInboxItems = []
         pendingCrossDeviceApprovals = []

@@ -35,7 +35,7 @@ internal object ConversationSqlSchema {
 
     /**
      * Ensures schema_version = 2 tables, indexes, and External Content FTS5 exist.
-     * - Cold-start fast path: if `meta.schema_version == "2"`, short-circuits without any write
+     * - Cold-start fast path: if both v2 and the collaboration extension are current, skips any write
      *   transaction or DDL statements.
      * - Lossless in-place v1 -> v2 upgrade: adds `messages.search_text`, backfills all existing
      *   rows, rebuilds External Content FTS5, creates the 3 v2 indexes, and bumps `schema_version`
@@ -45,7 +45,7 @@ internal object ConversationSqlSchema {
      */
     fun initializeSchema(connection: SQLiteConnection): Boolean {
         val fastVersion = runCatching { getMeta(connection, META_SCHEMA_VERSION) }.getOrNull()
-        if (fastVersion == SCHEMA_VERSION) {
+        if (fastVersion == SCHEMA_VERSION && CollabSchema.ready(connection)) {
             return isExternalContentFts5Present(connection)
         }
 
@@ -59,6 +59,7 @@ internal object ConversationSqlSchema {
                 """.trimIndent(),
             )
             val existingVersion = getMeta(connection, META_SCHEMA_VERSION)
+            CollabSchema.install(connection)
             if (existingVersion == SCHEMA_VERSION) {
                 return@inImmediateTransaction isExternalContentFts5Present(connection)
             }

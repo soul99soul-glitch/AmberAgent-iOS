@@ -115,6 +115,9 @@ internal data class StoredTask(
     val workerStepId: String? = null,
     val reportRevision: Long? = null,
     val fixedDeadline: Boolean = false,
+    val report: ReportStart? = null,
+    val handoffId: String? = null,
+    val resultEventId: String? = null,
 ) {
     fun renew(now: Long) = if (fixedDeadline) deadlineMs else minOf(createdMs + MAX_TASK_MS, maxOf(deadlineMs, now + IDLE_MS))
 }
@@ -132,7 +135,7 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
     private val now get() = mailbox.clockMs()
 
     fun restore() {
-        state.handoffStore.restoreReturns(store.pendingReturns(now))
+        state.handoffStore.restorePackets(store.pendingReturns(now))
         if (active.isEmpty()) return
         val devices = state.loadDevicesStrict().associateBy { it.id }
         for (task in active.values.toList()) {
@@ -148,10 +151,12 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
             }
         }
         mailbox.expireStaleCalls()
+        state.handoffStore.restorePackets(store.pendingRequests(now))
     }
 
-    fun begin(task: StoredTask) {
-        store.writeTask(task)
+    fun begin(task: StoredTask, request: JsonElement? = null) {
+        store.writeTask(task, request = request)
+        if (task.report != null && task.snapshot.revision == task.report.revision) DeliveryCounts.add("execute_start")
         active[task.snapshot.taskId] = task
     }
 
@@ -174,6 +179,7 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
 
     fun receipts(requester: PairedDevice, since: Long) =
         store.receipts(requester.id, maxOf(since, now - TASK_RETENTION_MS - 1), now)
+            .filterNot { store.reports.read(it.callId)?.detailOnly == true }
 
     fun accepted(id: String, workId: String, deadline: Long) {
         val task = active[id] ?: return
@@ -183,19 +189,25 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
         begin(task.copy(snapshot = next, deadlineMs = deadline, acceptedWorkId = workId))
     }
 
-    fun handoff(item: HandoffItem, targetName: String): Boolean = synchronized(mailbox.lock) {
+    fun handoff(
+        item: HandoffItem, targetName: String, report: ReportStart? = null, eventId: String? = null,
+    ): Boolean = synchronized(mailbox.lock) {
         val id = item.roundtripId ?: return true
         val target = item.targetDeviceId ?: return true
         mailbox.expireStaleCalls()
         val existing = active[id] ?: store.readTask(id, now)
         if (item.kind == HandoffStore.KIND_RETURN_RESULT) {
-            val snap = existing?.snapshot ?: return true // Legacy return without a tracked outbound message.
-            if (snap.roundtripId != id || snap.targetDeviceId != item.sourceDeviceId ||
-                snap.originDeviceId != target || snap.conversationId != item.targetConversationId) return false
-            val receipt = taskJson.encodeToJsonElement(item)
-            if (snap.status == "pending") finish(existing, item.phase ?: "completed", result = receipt)
-            else if (snap.phase in setOf("completed", "failed", "cancelled")) store.attachResult(id, receipt)
+            // The short-lived snapshot may have expired before the executor returned.
+            val snap = existing?.snapshot
+            if (snap != null && (snap.roundtripId != id || snap.targetDeviceId != item.sourceDeviceId ||
+                snap.originDeviceId != target || snap.conversationId != item.targetConversationId)) return false
+            if (snap?.status == "pending") {
+                finish(existing.copy(resultEventId = eventId), item.phase ?: "completed", result = taskJson.encodeToJsonElement(item))
+            } else {
+                store.attachLateReturn(item, eventId)?.let(::publishProgress)
+            }
         } else if (item.kind == HandoffStore.KIND_CONTINUE && item.sourceConversationId != null) {
+            if (report != null && (existing != null || report.origin.conversationId != item.sourceConversationId)) return false
             // Legacy senders can fan out an ID. Only the first delivery owns progress and approvals.
             if (existing != null) return existing.snapshot.let {
                 it.roundtripId == id && it.originDeviceId == item.sourceDeviceId && it.conversationId == item.sourceConversationId
@@ -203,8 +215,9 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
             begin(StoredTask(TaskSnapshot(
                 taskId = id, roundtripId = id, conversationId = item.sourceConversationId,
                 originDeviceId = item.sourceDeviceId, targetDeviceId = target, targetDeviceName = targetName,
-                startedAtMs = item.createdAtMs, workItemId = item.workItemId,
-            ), item.createdAtMs + IDLE_MS))
+                startedAtMs = item.createdAtMs, workItemId = item.workItemId, revision = report?.revision ?: 0,
+            ), item.createdAtMs + IDLE_MS, report = report, handoffId = item.id),
+                if (report == null) null else taskJson.encodeToJsonElement(item))
         }
         true
     }
@@ -268,7 +281,12 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
         val updated = task.copy(snapshot = next, deadlineMs = deadline)
         if (snap.phase == "cancelled" && snap.callId != null) {
             active[snap.callId] = updated
-            mailbox.cancelCall(snap.callId)
+            try {
+                mailbox.cancelCall(snap.callId)
+            } catch (error: Throwable) {
+                active[snap.callId] = task
+                throw error
+            }
             return requireNotNull(store.readTask(snap.taskId, time)).snapshot
         }
         save(updated)
@@ -276,9 +294,9 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
         return next
     }
 
-    fun settle(response: ClientDeviceCallResponse, phase: String, expired: Boolean, durationMs: Long?) {
+    fun settle(response: ClientDeviceCallResponse, phase: String, expired: Boolean, durationMs: Long?, eventId: String?) {
         val task = active[response.callId] ?: return
-        finish(task, phase, expired, taskJson.encodeToJsonElement(response), durationMs)
+        finish(task.copy(resultEventId = eventId), phase, expired, taskJson.encodeToJsonElement(response), durationMs)
     }
 
     private fun finish(task: StoredTask, phase: String, expired: Boolean = false, result: JsonElement? = null, durationMs: Long? = null) {
@@ -295,7 +313,11 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
         for (item in closed) state.publishApprovalStatusSynced(
             item.id, item.status, "cloud-daemon", item.ownerDeviceId, item.conversationId, item.toolCallId,
         )
-        if (notify) state.eventBus.publish(
+        if (notify) publishProgress(snap)
+    }
+
+    private fun publishProgress(snap: TaskSnapshot) {
+        state.eventBus.publish(
             type = CrossDeviceEventBus.EVENT_DEVICE_CALL_PROGRESS,
             payload = taskJson.encodeToJsonElement(snap), targetDeviceId = snap.originDeviceId, conversationId = snap.conversationId,
         )
@@ -317,12 +339,27 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
         store.readTasks(origin = device.id).map { it.snapshot.copy(serverTimeMs = time) }
     }
 
-    fun payload(device: PairedDevice, id: String, call: Boolean): JsonObject? = synchronized(mailbox.lock) {
+    fun hasTask(id: String) = store.readTask(id, now) != null
+
+    fun knownReport(id: String) = store.reports.read(id)
+
+    fun replayCall(row: ReportRecord): ClientDeviceCallResponse {
+        val stored = store.reports.result(row)?.let { taskJson.decodeFromJsonElement<ClientDeviceCallResponse>(it) }
+        if (stored != null && !row.detailOnly) return stored
+        val status = stored?.status ?: if (row.resultRef == null) "pending" else "completed"
+        return ClientDeviceCallResponse(row.start.taskId, status)
+    }
+
+    fun payload(device: PairedDevice, id: String, call: Boolean, reports: Boolean = false): JsonObject? = synchronized(mailbox.lock) {
         mailbox.expireStaleCalls()
-        val snap = (active[id] ?: store.readTask(id, now))?.snapshot ?: return null
+        val task = active[id] ?: store.readTask(id, now) ?: return null
+        val snap = task.snapshot
         if (snap.originDeviceId != device.id || (snap.callId != null) != call) return null
-        val result = if (snap.status == "pending") null else store.taskResult(id)
-        val fields = taskJson.encodeToJsonElement(snap.copy(serverTimeMs = now)).jsonObject
+        val result = if (snap.status == "pending" || task.report?.deliveryMode?.let { it != "raw" } == true) null
+            else store.taskResult(id)
+        val snapshot = taskJson.encodeToJsonElement(snap.copy(serverTimeMs = now)).jsonObject
+        val fields = if (!reports) snapshot else store.reports.decorate(snapshot, id, device.id,
+            if (result == null) "progress" else "raw_result")
         if (call) JsonObject(mapOf("result" to JsonNull, "error" to JsonNull) + (result as? JsonObject).orEmpty() + fields)
         else if (result != null) JsonObject(fields + ("result" to result)) else fields
     }

@@ -93,13 +93,7 @@ struct DesktopCrossDeviceCardView: View, Equatable {
     }
 
     private var effectiveStatusDisplayText: String {
-        switch effectiveStatus {
-        case .pending: return "等待处理"
-        case .running: return "进行中"
-        case .done: return "已完成"
-        case .failed: return "未完成"
-        case .expired: return "已过期"
-        }
+        effectiveStatus == .expired ? "已过期" : card.statusDisplayText
     }
 
     private var isCompactContinuedHandoffMarker: Bool {
@@ -906,7 +900,7 @@ struct DesktopOrchestrationCardView: View, Equatable {
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: 12.5))
                 .foregroundStyle(DesktopTheme.danger)
-        case .skipped:
+        case .skipped, .cancelled:
             Image(systemName: "minus.circle")
                 .font(.system(size: 12))
                 .foregroundStyle(DesktopTheme.inkTertiary)
@@ -918,7 +912,7 @@ struct DesktopOrchestrationCardView: View, Equatable {
         case .done: DesktopTheme.success
         case .running, .waitingApproval: DesktopTheme.accent
         case .failed: DesktopTheme.danger
-        case .pending, .skipped: DesktopTheme.inkTertiary
+        case .pending, .skipped, .cancelled: DesktopTheme.inkTertiary
         }
     }
 }

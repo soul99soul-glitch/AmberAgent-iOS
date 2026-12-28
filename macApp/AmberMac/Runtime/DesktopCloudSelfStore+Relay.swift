@@ -10,7 +10,7 @@ import Foundation
         do {
             let response = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
             guard self.client === client else { return }
-            relayInboxItems = response.items.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
+            relayInboxItems = response.items
             relayError = nil
         } catch {
             guard self.client === client, !forgetIfRevoked(error) else { return }
@@ -32,7 +32,7 @@ import Foundation
         let previous = deviceListState
         if previous != .loaded { deviceListState = .loading }
         do {
-            let list = try await client.fetchDeviceCapabilities(fullRoster: true)
+            let list = try await client.fetchDeviceCapabilities(fullRoster: true, negotiate: collabEnabled)
             guard self.client === client else { return }
             if pairedDevicesCapabilities != list { pairedDevicesCapabilities = list }
             deviceListState = .loaded
@@ -48,7 +48,7 @@ import Foundation
         // additionally identifies the requester, so recheck pairing against the active gateway.
         guard let peer = call.requesterDeviceId else { return true }
         guard !peer.isEmpty, peer != connection.deviceId,
-              let peers = try? await client.fetchDeviceCapabilities() else { return false }
+              let peers = try? await client.fetchDeviceCapabilities(negotiate: collabEnabled) else { return false }
         return self.client === client && deviceToolConsent.macRunTask && !Task.isCancelled
             && peers.contains(where: { $0.deviceId == peer })
     }
@@ -232,7 +232,7 @@ import Foundation
                 guard let client else {
                     return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前尚未连接 Amber 云端，无法获取设备列表。"])
                 }
-                let snapshots = try await client.fetchDeviceCapabilities(fullRoster: true)
+                let snapshots = try await client.fetchDeviceCapabilities(fullRoster: true, negotiate: collabEnabled)
                 guard self.client === client else {
                     return encodeResult(["ok": false, "error": "connection_changed", "message": "云端连接已变更，请重新获取设备列表。"])
                 }
@@ -309,7 +309,8 @@ import Foundation
                     tool: tool,
                     arguments: jsonArgs,
                     waitSeconds: 20,
-                    conversationId: conversationId
+                    conversationId: conversationId,
+                    step: stepHandle
                 )
                 switch result {
                 case .success(let callResponse):
@@ -569,6 +570,7 @@ import Foundation
                     ])
                 }
                 let includeContext = (args["includeContext"] as? Bool) ?? false
+                let roundtripId = "rt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
                 let rawAttachmentIDs = ((args["attachmentIds"] as? [String]) ?? [])
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -591,7 +593,7 @@ import Foundation
                                     text: CrossDeviceRoundtripAttachment.relayText,
                                     dataBase64: data.base64EncodedString(),
                                     ttlSeconds: RelayStore.defaultTTLSeconds
-                                )
+                                ), taskId: roundtripId
                             ) {
                                 uploadedAttachments.append(CrossDeviceHandoffAttachment(
                                     relayId: meta.id,
@@ -621,9 +623,13 @@ import Foundation
                     text: boundedMessage,
                     attachments: uploadedAttachments.isEmpty ? nil : uploadedAttachments
                 ))
-                let roundtripId = "rt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
-                PendingDeviceReply.track(.init(conversationId: conversationId, target: targetDevice.deviceId),
-                                         id: roundtripId, defaults: defaults)
+                let start: DesktopCollabDelivery?
+                do {
+                    start = try await startDelivery(task: roundtripId, source: targetDevice.deviceId,
+                                                    conversation: conversationId, call: false, client: client)
+                } catch { return encodeResult(["ok": false, "error": "delivery_unavailable"]) }
+                PendingDeviceReply.track(.init(conversationId: conversationId, target: targetDevice.deviceId,
+                                               negotiatedDelivery: start != nil), id: roundtripId, defaults: defaults)
                 let request = DesktopPhase2HandoffCreateRequest(
                     kind: .continue,
                     roundtripId: roundtripId,
@@ -639,7 +645,8 @@ import Foundation
                     pendingTask: String(message.prefix(1_000)),
                     continuity: continuity
                 )
-                guard let created = await createPhase2ConversationHandoff(request) else {
+                guard let created = await createPhase2ConversationHandoff(request, delivery: start) else {
+                    if start != nil { return encodeResult(["ok": false, "error": "outcome_unknown", "message": "正在核对发出状态，请勿重复发送。"]) }
                     _ = PendingDeviceReply.claim(id: roundtripId, conversationId: conversationId,
                                                  source: targetDevice.deviceId, defaults: defaults)
                     return encodeResult(["ok": false, "error": "send_failed", "message": "暂时无法发给 \(targetDevice.deviceName)，请确认已连接 Amber 云端后重试。"])
@@ -652,6 +659,12 @@ import Foundation
                     PendingDeviceReply.track(.init(conversationId: conversationId, target: targetDevice.deviceId),
                                              id: resolvedRoundtripId, defaults: defaults)
                 }
+                if let start, let resolvedInserter, activeCloudClient === client {
+                    let card = CrossDeviceCard(kind: .result, cardId: DesktopRemoteDelivery.rawReturn(start.taskId).messageID,
+                        sourceDeviceId: start.executor, sourceDeviceName: targetDevice.deviceName, title: request.title,
+                        status: .running, createdAt: created.createdAtMs, payload: .init(targetLabel: targetDevice.deviceName))
+                    _ = await resolvedInserter(card, conversationId)
+                }
                 return encodeResult([
                     "ok": true,
                     "roundtripId": resolvedRoundtripId,
@@ -659,7 +672,9 @@ import Foundation
                     "targetDeviceId": targetDevice.deviceId,
                     "targetDeviceName": targetDevice.deviceName,
                     "awaitingReply": true,
-                    "message": VoiceCallRuntimeRegistry.shared.isActive(forConversationId: conversationId)
+                    "message": start?.deliveryMode == "silent" ? "对端正在执行，结果仅在协作中心查看。"
+                        : start?.deliveryMode == "summary" ? "对端正在执行，汇总会返回当前对话。"
+                        : VoiceCallRuntimeRegistry.shared.isActive(forConversationId: conversationId)
                         ? "对端正在执行，回执会自动推送到当前通话。"
                         : "对端正在执行，回执会自动返回当前对话。"
                 ])
@@ -723,6 +738,9 @@ import Foundation
         var workItemIds: [String]
         var cursor: Int64 = 0
         var result: PendingResult?
+        var negotiatedDelivery: Bool?
+        var resultEventId: String?
+        var resultWorkId: String?
     }
 
     /// A retry must not depend on the terminal event still being in the server's history.
@@ -757,6 +775,7 @@ import Foundation
         let key = pendingDelegationsKey
         do {
             let workItemIds: [String]
+            var negotiated = false
             if target == "mac" {
                 guard let localDialogueCoordinator else {
                     throw DesktopCloudError.server("Mac 执行服务暂不可用，请重试")
@@ -768,12 +787,19 @@ import Foundation
                 guard let client = activeCloudClient else {
                     throw DesktopCloudError.server("请先连接 Amber 云端")
                 }
+                let supported = await client.supportsCollabDelivery
+                guard activeCloudClient === client else { throw CancellationError() }
+                let negotiate = supported && collabEnabled && collabStorage != nil
+                storeDelegation(.init(requestId: requestId, conversationId: conversationId, target: target,
+                    title: String(task.prefix(60)), workItemIds: [], negotiatedDelivery: negotiate), requestId: requestId, key: key)
                 let receipt = try await client.submitDialogue(.init(requestId: requestId, conversationId: requestId,
-                    text: task, replyTo: nil))
+                    text: task, replyTo: nil), delegation: negotiate)
+                guard activeCloudClient === client, receipt.requestId == requestId else { throw DesktopCloudError.invalidResponse }
+                negotiated = receipt.negotiatedDelivery == true
                 workItemIds = receipt.workItemIds ?? []
             }
             storeDelegation(.init(requestId: requestId, conversationId: conversationId, target: target,
-                title: String(task.prefix(60)), workItemIds: workItemIds), requestId: requestId, key: key)
+                title: String(task.prefix(60)), workItemIds: workItemIds, negotiatedDelivery: negotiated), requestId: requestId, key: key)
             let label = target == "mac" ? "Mac" : "云端"
             return .success((.running, "已交给\(label)执行，结果会回到这条对话。", task, []))
         } catch {
@@ -801,6 +827,8 @@ import Foundation
             } else if pending.target == "mac" {
                 guard let coordinator = localDialogueCoordinator, let workItemId = pending.workItemIds.first,
                       let event = coordinator.terminalResult(workItemId: workItemId) else { continue }
+                pending.resultEventId = event.id
+                pending.resultWorkId = event.workItemId
                 detail = event.text
                 outcome = event.outcome
                 attachments = (event.attachments ?? []).map {
@@ -820,6 +848,8 @@ import Foundation
                     storeDelegation(pending, requestId: pending.requestId, key: key)
                     continue
                 }
+                pending.resultEventId = event.id
+                pending.resultWorkId = event.workItemId
                 detail = event.text
                 outcome = event.outcome
                 attachments = (event.attachments ?? []).map {
@@ -870,7 +900,42 @@ import Foundation
                 if !fileLines.isEmpty {
                     body += "\n\n" + fileLines.joined(separator: "\n")
                 }
-                inserted = await messageInserter(resultID, label, body, images, pending.conversationId)
+                var route = DesktopRemoteDelivery.delegation(resultID)
+                if let storage = collabStorage, let device = connection?.deviceId {
+                    // Preserve pending attachments until they are durable. The native dialogue uses a
+                    // private request-scoped ledger. Only its recorded local owner can receive the result.
+                    if awaitingDownload {
+                        pending.result = result
+                        storeDelegation(pending, requestId: pending.requestId, key: key)
+                        continue
+                    }
+                    do {
+                        let work = pending.resultWorkId ?? (pending.workItemIds.count == 1 ? pending.workItemIds.first : nil)
+                        let row: DesktopCollabDelivery
+                        if pending.negotiatedDelivery == true, let work {
+                            guard let client = expectedClient else { continue }
+                            row = try await client.delivery(task: work, workItem: true)
+                            try row.validate(owner: device, source: "cloud", conversation: pending.requestId, task: work)
+                            guard row.committed, row.messageKind == "raw_result", row.deliveryMode == "raw",
+                                  row.aliases.requestId == pending.requestId, row.eventId == pending.resultEventId,
+                                  row.resultRef == "dialogue:\(row.eventId)" else { continue }
+                        } else {
+                            row = .local(task: work ?? pending.requestId, event: pending.resultEventId ?? resultID,
+                                device: device, source: pending.target, conversation: pending.conversationId,
+                                aliases: .init(requestId: pending.requestId, workItemId: work))
+                        }
+                        if let work {
+                            try await storage.bind(.init(aliasType: "work_item_id", aliasValue: work, taskId: row.taskId,
+                                originDeviceId: device, targetConversationId: pending.conversationId))
+                        }
+                        guard activeCloudClient === expectedClient else { return }
+                        route = .committed(row, key: resultID, receipt: nil, succeeded: outcome == nil || outcome == "completed")
+                    } catch let unsupported as DesktopUnsupportedDelivery {
+                        retainUnsupported(unsupported.data)
+                        continue
+                    } catch { continue }
+                }
+                inserted = await messageInserter(route, label, body, images, pending.conversationId)
                 if awaitingDownload || (!inserted && !attachments.isEmpty) {
                     pending.result = result
                     storeDelegation(pending, requestId: pending.requestId, key: key)

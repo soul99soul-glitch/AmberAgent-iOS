@@ -14,6 +14,11 @@ data class RelayItemCreateRequest(
     val text: String? = null,
     val dataBase64: String? = null,
     val ttlSeconds: Int? = null,
+    val scope: String? = null,
+    val purpose: String? = null,
+    val taskId: String? = null,
+    val silent: Boolean? = null,
+    val deliveryMode: String? = null,
 )
 
 @Serializable
@@ -31,7 +36,11 @@ data class RelayItemMetadata(
     val textPreview: String? = null,
     val createdAtMs: Long,
     val expiresAtMs: Long,
-)
+    val scope: String? = null,
+    val taskId: String? = null,
+) {
+    val isTaskAttachment get() = scope == "collaboration"
+}
 
 @Serializable
 data class RelayItemFull(
@@ -50,6 +59,8 @@ data class RelayItemFull(
     val expiresAtMs: Long,
     val text: String? = null,
     val dataBase64: String? = null,
+    val scope: String? = null,
+    val taskId: String? = null,
 )
 
 @Serializable
@@ -92,6 +103,10 @@ class RelayStore(
         val text: String?,
         val dataBase64: String?,
     )
+
+    // The collaboration store owns references. Never evict a live edge to make room for an upload.
+    internal var isReferenced: (RelayItemMetadata) -> Boolean = { false }
+    internal var onRemoved: (String) -> Unit = {}
 
     private val items = LinkedHashMap<String, StoredRelayItem>()
     private var totalBytes: Long = 0L
@@ -152,6 +167,12 @@ class RelayStore(
         val preview = text?.takeIf { kind != "clipboard" }?.let(::redactContinuityText)?.take(160)?.trim()
             ?.replace(Regex("\\s+"), " ")?.takeIf { it.isNotEmpty() }
 
+        // Upload precedes the handoff/result. These hints only suppress standalone delivery.
+        // Access and retention still depend on paired participants and accepted relay references.
+        val task = request.taskId?.trim()?.takeIf { it.isNotEmpty() }
+        val attached = request.scope == "collaboration" || request.purpose == "collaboration" ||
+            task != null || request.silent == true || request.deliveryMode == "silent" ||
+            (kind != "clipboard" && text == "随跨端消息送达的附件")
         val id = generateId()
         val metadata = RelayItemMetadata(
             id = id,
@@ -167,6 +188,8 @@ class RelayStore(
             textPreview = preview,
             createdAtMs = now,
             expiresAtMs = expiresAtMs,
+            scope = if (attached) "collaboration" else null,
+            taskId = task?.takeIf { it.length <= 256 && it.none(Char::isISOControl) },
         )
         return StoredRelayItem(
             metadata = metadata,
@@ -191,12 +214,17 @@ class RelayStore(
         }
         synchronized(lock) {
             pruneExpiredLocked(now)
-            val iterator = items.entries.iterator()
-            while (iterator.hasNext() && (items.size + prepared.size > maxItems || totalBytes + bytes > maxTotalBytes)) {
-                val oldest = iterator.next().value
-                iterator.remove()
-                totalBytes = (totalBytes - oldest.metadata.byteSize).coerceAtLeast(0L)
+            var size = totalBytes + bytes
+            val evictions = mutableListOf<String>()
+            for ((id, item) in items) {
+                if (items.size + prepared.size - evictions.size <= maxItems && size <= maxTotalBytes) break
+                if (isReferenced(item.metadata)) continue
+                evictions.add(id)
+                size -= item.metadata.byteSize
             }
+            if (items.size + prepared.size - evictions.size > maxItems || size > maxTotalBytes)
+                throw InvalidPayload(413, "relay_capacity_exceeded")
+            for (id in evictions) totalBytes -= items.remove(id)!!.metadata.byteSize
             prepared.forEach { items[it.metadata.id] = it }
             totalBytes += bytes
         }
@@ -213,7 +241,7 @@ class RelayStore(
         val filtered = items.values
             .asSequence()
             .map { it.metadata }
-            .filter { it.createdAtMs > sinceMs }
+            .filter { !it.isTaskAttachment && it.createdAtMs > sinceMs }
             .filter { meta ->
                 if (targetSelf) meta.isTarget(device) else meta.canAccess(device)
             }
@@ -252,6 +280,8 @@ class RelayStore(
             textPreview = m.textPreview,
             createdAtMs = m.createdAtMs,
             expiresAtMs = m.expiresAtMs,
+            scope = m.scope,
+            taskId = m.taskId,
             text = stored.text,
             dataBase64 = stored.dataBase64,
         )
@@ -259,13 +289,18 @@ class RelayStore(
 
     fun delete(id: String, device: PairedDevice): Boolean = deleteAndReturn(id, device) != null
 
-    fun deleteAndReturn(id: String, device: PairedDevice): RelayItemMetadata? = synchronized(lock) {
-        val now = clockMs()
-        pruneExpiredLocked(now)
-        val removed = items[id.trim()]?.takeIf { it.metadata.canAccess(device) } ?: return@synchronized null
-        items.remove(removed.metadata.id)
-        totalBytes = (totalBytes - removed.metadata.byteSize).coerceAtLeast(0L)
-        removed.metadata
+    fun deleteAndReturn(id: String, device: PairedDevice): RelayItemMetadata? {
+        val (meta, referenced) = synchronized(lock) {
+            pruneExpiredLocked(clockMs())
+            val meta = items[id.trim()]?.metadata?.takeIf { it.canAccess(device) } ?: return null
+            val referenced = isReferenced(meta)
+            items.remove(meta.id)
+            totalBytes = (totalBytes - meta.byteSize).coerceAtLeast(0L)
+            meta to referenced
+        }
+        // This callback takes a SQLite write lock. Never hold the relay monitor across it.
+        if (referenced) onRemoved(meta.id)
+        return meta
     }
 
     private fun RelayItemMetadata.isTarget(device: PairedDevice): Boolean = when {
@@ -281,7 +316,7 @@ class RelayStore(
         val iterator = items.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next().value
-            if (now >= entry.metadata.expiresAtMs) {
+            if (now >= entry.metadata.expiresAtMs && !isReferenced(entry.metadata)) {
                 iterator.remove()
                 totalBytes = (totalBytes - entry.metadata.byteSize).coerceAtLeast(0L)
             }

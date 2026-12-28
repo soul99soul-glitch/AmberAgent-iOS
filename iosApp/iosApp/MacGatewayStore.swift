@@ -491,6 +491,9 @@ final class MacGatewayStore {
     @ObservationIgnored var crossDeviceEventStreamHalfOpenTimeoutSeconds: Double = 45.0
     @ObservationIgnored var writtenBackDelegationKeys: Set<String> = []
     @ObservationIgnored var retryDelegatedResults: [String: MacGatewayCloudDialogueEvent] = [:]
+    // In-memory counters only. Never retain a payload, device or conversation identifier.
+    @ObservationIgnored var finalVisibleInsertCount = 0
+    @ObservationIgnored var duplicateSuppressedCount = 0
     @ObservationIgnored var returnHandoffsInFlight: Set<String> = []
     @ObservationIgnored var pendingReturnResultHandoffsByConversation: [String: [IOSHandoffItem]] = [:]
     @ObservationIgnored var flushingReturnResultConversations: Set<String> = []
@@ -501,6 +504,13 @@ final class MacGatewayStore {
     @ObservationIgnored var activeReturnResultConversationBusy: (@MainActor (String) -> Bool)? = nil
     @ObservationIgnored var continueDeviceReply: (@MainActor (CrossDeviceReply) -> Void)?
     @ObservationIgnored var activeCrossDeviceCardInserter: (@MainActor (CrossDeviceCard, String?) async -> Bool)? = nil
+    @ObservationIgnored weak var collabModel: ChatViewModel?
+    @ObservationIgnored var resumingCollab = false
+    @ObservationIgnored var centerDeliveries = Set<String>()
+    @ObservationIgnored var collabSummaryGenerator: ((String) async -> String?)?
+    @ObservationIgnored var syncingCollab = false
+    @ObservationIgnored var collabWatch: Task<Void, Never>?
+    @ObservationIgnored var reconciledCollabScope: String?
     @ObservationIgnored var activeCrossDeviceAssistantMessageInserter: (@MainActor (_ dedupeKey: String, _ text: String, _ sourceLabel: String, _ imageDataURLs: [String], _ files: [CrossDeviceCardAttachment], _ conversationId: String?) async -> Bool)? = nil
     @ObservationIgnored var activeIncomingHandoffAutoAcceptor: (@MainActor (IOSHandoffItem) async -> Bool)? = nil
     @ObservationIgnored var activeRoundtripMessageIngestor: (@MainActor (IOSHandoffItem, Bool) async -> Bool)? = nil
@@ -1891,7 +1901,7 @@ final class MacGatewayStore {
         do {
             let list = try await client.listRelayItems(since: 0, targetSelf: targetSelf)
             guard !Task.isCancelled, self.client === client, generation == relayRefreshGeneration else { return false }
-            relayInboxItems = list.items.filter { $0.textPreview != CrossDeviceRoundtripAttachment.relayText }
+            relayInboxItems = list.items.filter { !$0.isTaskAttachment }
             relayError = nil
             return true
         } catch {
@@ -1914,7 +1924,7 @@ final class MacGatewayStore {
         let syncGeneration = peerDirectConnectionGeneration
         let domain = currentPeerDirectTrustDomain
         do {
-            let (list, peerDirectHeaderPresent) = try await client.fetchDeviceCapabilitiesWithPeerDirect()
+            let (list, peerDirectHeaderPresent) = try await client.fetchDeviceCapabilitiesWithPeerDirect(collabEnabled: collabEnabled)
             guard self.client === client, syncGeneration == peerDirectConnectionGeneration else { return }
             if pairedDevicesCapabilities != list {
                 pairedDevicesCapabilities = list
