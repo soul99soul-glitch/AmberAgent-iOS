@@ -301,7 +301,7 @@ class DeviceToolInvokeExecutor(
         val stepIdHint = (rawArgs["stepId"] as? JsonPrimitive)?.contentOrNull
         val stepTitleHint = (rawArgs["stepTitle"] as? JsonPrimitive)?.contentOrNull
         val taskTitleHint = (rawArgs["taskTitle"] as? JsonPrimitive)?.contentOrNull
-        val trackedStepId: String? = if (workerAuth != null) {
+        val trackedStepId: String? = if (workerAuth != null && toolName != DeviceToolMailbox.VIDEO_WATCH_TOOL) {
             val (stepId, runningCard) = gatewayState.orchestrationTracker.beginStep(
                 workItemId = workerAuth.workItemId,
                 sourceDeviceId = workerAuth.sourceDeviceId ?: "cloud-daemon",
@@ -333,6 +333,7 @@ class DeviceToolInvokeExecutor(
             arguments
         }
         val defaultTimeout = when {
+            toolName == DeviceToolMailbox.VIDEO_WATCH_TOOL -> DeviceToolMailbox.VIDEO_WATCH_EXECUTION_TIMEOUT_MS
             toolName in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
                 toolName in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
                 toolName == DeviceToolMailbox.MAC_RUN_TASK -> DeviceToolMailbox.DEFAULT_VIRTUAL_SCREEN_TIMEOUT_MS

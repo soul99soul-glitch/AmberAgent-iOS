@@ -286,6 +286,80 @@ struct IOSCollabCenterView<Scheduled: View>: View {
     }
 }
 
+struct IOSCollabStep {
+    enum State: String {
+        case passed = "checkmark.circle.fill"
+        case active = "circle.dotted"
+        case approval = "exclamationmark.circle.fill"
+        case failed = "xmark.circle.fill"
+        case cancelled = "minus.circle.fill"
+
+        static func terminal(_ phase: String) -> Self? {
+            switch phase {
+            case "failed", "error": .failed
+            case "cancelled", "canceled": .cancelled
+            case "completed", "done": .passed
+            default: nil
+            }
+        }
+
+        @MainActor var color: Color {
+            switch self {
+            case .passed: AmberTheme.accentGreen
+            case .active: AmberTheme.accent
+            case .approval: .orange
+            case .failed: .red
+            case .cancelled: .secondary
+            }
+        }
+    }
+
+    let text: String
+    let state: State
+
+    static func groups(_ branches: [IOSCollabItem.Branch], phase: String, approvalStatus: String?) -> [[Self]] {
+        branches.map { branch in
+            var steps = [Self]()
+            for (index, event) in branch.timeline.enumerated() {
+                let fields = event.objectValue
+                let stage = (fields?["phase"]?.stringValue ?? fields?["status"]?.stringValue ?? "").lowercased()
+                let line = (fields?["statusLine"]?.stringValue ?? event.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = line.isEmpty ? title(stage) : line
+                let last = index == branch.timeline.count - 1
+                let state: State
+                if let terminal = State.terminal(stage) {
+                    state = terminal
+                } else if last, let terminal = State.terminal(phase) {
+                    state = terminal
+                } else if stage == "waiting_approval" || (last && (phase == "waiting_approval" ||
+                    (branch.approvalStatus ?? approvalStatus) == "pending")) {
+                    state = .approval
+                } else {
+                    state = last ? .active : .passed
+                }
+                // A repeated line can carry a newer state, including the terminal outcome.
+                if steps.last?.text == text { steps.removeLast() }
+                steps.append(Self(text: text, state: state))
+            }
+            return steps
+        }
+    }
+
+    private static func title(_ stage: String) -> String {
+        switch stage {
+        case "queued", "pending": "等待接手"
+        case "running", "executing": "执行中"
+        case "waiting_approval": "等待审批"
+        case "completed", "done": "已完成"
+        case "failed", "error": "执行失败"
+        case "cancelled", "canceled": "已取消"
+        case "skipped": "已跳过"
+        default: "进度已更新"
+        }
+    }
+}
+
 private struct IOSCollabDetailView: View {
     let gateway: MacGatewayStore
     let item: IOSCollabItem
@@ -317,9 +391,18 @@ private struct IOSCollabDetailView: View {
                 Text(verbatim: row.subtitle(peer: row.peer(actor: actor, peers: gateway.pairedDevicesCapabilities),
                                             actor: actor))
                 if let approval = row.approvalStatus { LabeledContent("审批", value: approvalLabel(approval)) }
-                ForEach(Array(branches.flatMap(\.timeline).enumerated()), id: \.offset) { _, event in
-                    let line = event.objectValue?["statusLine"]?.stringValue ?? ""
-                    Label(line.isEmpty ? "进度已更新" : line, systemImage: "circle.dotted")
+                let groups = IOSCollabStep.groups(branches, phase: row.phase, approvalStatus: row.approvalStatus)
+                ForEach(Array(groups.enumerated()), id: \.offset) { index, steps in
+                    if groups.count > 1, !steps.isEmpty {
+                        Text("分支 \(index + 1)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                        Label {
+                            Text(verbatim: step.text).foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: step.state.rawValue).foregroundStyle(step.state.color)
+                        }
+                    }
                 }
             }.listRowBackground(AmberTheme.card)
             Section("结果") {

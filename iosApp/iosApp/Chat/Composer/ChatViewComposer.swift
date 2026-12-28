@@ -478,6 +478,10 @@ extension ChatView {
                                         gateway: MacGatewayStore.shared,
                                         subAgentStore: activityStore,
                                         hubStore: AmberHubStore.shared,
+                                        onOpenFullTaskBoard: {
+                                            composerState.activeDuetTab = .chat
+                                            router.navigate(to: .macTasks)
+                                        },
                                         onOpenTask: { task in
                                             composerState.activeDuetTab = .chat
                                             openUnifiedTask(task)

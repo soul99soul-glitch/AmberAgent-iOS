@@ -133,6 +133,7 @@ extension DesktopMessage {
     var mediaForValidation: [DesktopMessageAttachment] {
         videos.map {
             DesktopMessageAttachment(name: $0.title ?? "", mimeType: $0.mimeType ?? "video/mp4", kind: .video,
+                                     localPath: IOSConversationBlobResolver.resolvedFileURL(from: $0.url)?.path,
                                      byteCount: $0.fileSizeBytes.map(Int.init))
         } + audios.map {
             DesktopMessageAttachment(name: $0.fileName, mimeType: $0.mimeType ?? "audio/mpeg", kind: .audio,

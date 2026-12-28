@@ -38,6 +38,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
     @ObservationIgnored private var transport: (any DesktopCloudDeviceToolTransport)?
     @ObservationIgnored private var loopTask: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var videoTask: (callId: String, task: Task<DesktopDeviceCallResultPayload, Never>)?
     @ObservationIgnored private var backgroundTask: Task<Void, Never>?
     @ObservationIgnored private var lastAnnouncement: Task<Void, Error>?
     @ObservationIgnored private var announcementId = UUID()
@@ -73,6 +74,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         executor.consentStore.onChanged = { [weak self] in
             if let executor = self?.executor, !executor.consentStore.macRunTask {
                 executor.cancelBlockRuns()
+                self?.videoTask?.task.cancel()
             }
             Task { @MainActor [weak self] in
                 await self?.announceCapabilities()
@@ -110,6 +112,8 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         executor.cancelBlockRuns()
         loopTask?.cancel()
         loopTask = nil
+        videoTask?.task.cancel()
+        videoTask = nil
         backgroundTask?.cancel()
         backgroundTask = nil
         lastAnnouncement?.cancel()
@@ -142,11 +146,24 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         guard !seenCallIds.contains(item.callId) else { return }
         seenCallIds.append(item.callId)
         if seenCallIds.count > 256 { seenCallIds.removeFirst() }
-        let gen = generation
         lastPollAt = Date()
+        schedule(item, transport: transport)
+    }
+
+    func cancelVideoCall(callId: String) {
+        guard let active = videoTask, active.callId == callId else { return }
+        videoTask = nil
+        active.task.cancel()
+    }
+
+    private func schedule(_ item: DesktopDeviceCallItem, transport: any DesktopCloudDeviceToolTransport) {
+        let gen = generation
+        // Reserve synchronously so a following SSE cancellation can see a just-queued call.
+        let video = item.tool == "video.watch" && videoTask == nil ? Task { await executor.execute(item) } : nil
+        if let video { videoTask = (item.callId, video) }
         Task { @MainActor [weak self] in
             guard let self, self.generation == gen else { return }
-            await self.handle(item, transport: transport, generation: gen)
+            await self.handle(item, transport: transport, generation: gen, video: video)
         }
     }
 
@@ -196,7 +213,9 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
                     guard !seenCallIds.contains(item.callId) else { continue }
                     seenCallIds.append(item.callId)
                     if seenCallIds.count > 256 { seenCallIds.removeFirst() }
-                    if item.tool == "local_mail_delta", backgroundTask == nil {
+                    if item.tool == "video.watch" {
+                        schedule(item, transport: transport)
+                    } else if item.tool == "local_mail_delta", backgroundTask == nil {
                         // Continue polling while the only background slot is reading Gmail.
                         backgroundTask = Task { @MainActor in
                             await handle(item, transport: transport, generation: generation)
@@ -218,7 +237,8 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         }
     }
 
-    private func handle(_ item: DesktopDeviceCallItem, transport: any DesktopCloudDeviceToolTransport, generation: UUID, backgroundBusy: Bool = false) async {
+    private func handle(_ item: DesktopDeviceCallItem, transport: any DesktopCloudDeviceToolTransport, generation: UUID,
+                        backgroundBusy: Bool = false, video: Task<DesktopDeviceCallResultPayload, Never>? = nil) async {
         let consentKey = DesktopDeviceToolExecutor.consentKey(for: item.tool)
         let binding = executor.consentStore.gmailAccountBinding
         let destination = executor.consentStore.state.mailModelDestination
@@ -229,8 +249,16 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         if reportsProgress {
             reportingBridge?.start(.call(item.callId), origin: item.originConversationId, workItemId: item.workItemId)
         }
-        if backgroundBusy {
+        if backgroundBusy || (item.tool == "video.watch" && video == nil) {
             payload = .init(status: "error", result: .object(["reason": .string("device_busy")]), durationMs: 0)
+        } else if let task = video {
+            let response = await task.value
+            // Cloud cancellation releases the slot immediately. Consent revocation still sends a denial.
+            guard generation == self.generation, videoTask?.task == task else { return }
+            videoTask = nil
+            payload = task.isCancelled || !executor.consentStore.macRunTask
+                ? .init(status: "denied", result: .object(["reason": .string("consent_disabled")]), durationMs: response.durationMs)
+                : response
         } else {
             payload = await executor.execute(item)
         }

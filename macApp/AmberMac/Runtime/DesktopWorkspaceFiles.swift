@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 struct DesktopWorkspaceFile: Identifiable, Equatable, Sendable {
     let id: String
@@ -87,6 +88,24 @@ actor DesktopWorkspaceFiles {
     func readBotAvatar(conversationID: UUID, path: String) throws -> DesktopAvatarImport {
         let source = try location(conversationID, path: path, createParents: false)
         return try DesktopAvatarImport(url: source)
+    }
+
+    func videoURL(conversationID: UUID, path: String) throws -> URL {
+        var relative = path
+        if path.hasPrefix("/") || path.hasPrefix("file:") {
+            let directory = try ownerDirectory(conversationID, create: false).standardizedFileURL.path + "/"
+            let file = path.hasPrefix("/") ? URL(fileURLWithPath: path) : URL(string: path)
+            guard let file, file.isFileURL, file.standardizedFileURL.path.hasPrefix(directory) else {
+                throw failure("视频路径必须位于当前会话工作区内。")
+            }
+            relative = String(file.standardizedFileURL.path.dropFirst(directory.count))
+        }
+        let file = try location(conversationID, path: relative, createParents: false)
+        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey])
+        guard values.isRegularFile == true, values.contentType?.conforms(to: .movie) == true else {
+            throw failure("请选择视频文件。")
+        }
+        return file
     }
 
     func read(conversationID: UUID, path: String) throws -> Data {

@@ -940,7 +940,8 @@ actor MacGatewayClient {
         _ path: String,
         bodyData: Data? = nil,
         headers: [String: String] = [:],
-        slow: Bool = false
+        slow: Bool = false,
+        requestTimeout: TimeInterval? = nil
     ) async throws -> MacGatewayRawResponse {
         let ordered = preferredAddress.map { [$0] + addrs.filter { $0 != preferredAddress } } ?? addrs
         var sawPinMismatch = false
@@ -948,6 +949,7 @@ actor MacGatewayClient {
             try Task.checkCancellation()
             guard let url = URL(string: "https://\(Self.hostLiteral(address)):\(port)\(path)") else { continue }
             var request = URLRequest(url: url)
+            if let requestTimeout { request.timeoutInterval = requestTimeout }
             request.httpMethod = method
             request.httpBody = bodyData
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

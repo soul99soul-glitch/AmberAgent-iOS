@@ -512,7 +512,7 @@ final class CloudWhisperASRService: VoiceASRServiceProtocol {
         CloudTTSClient.httpEndpoint(baseUrl: baseUrl, appending: "/audio/transcriptions")
     }
 
-    private nonisolated static func transcribe(
+    nonisolated static func transcribe(
         wavData: Data,
         baseUrl: String,
         apiKey: String?,

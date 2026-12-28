@@ -209,6 +209,7 @@ import Foundation
                 bridge.scheduleExternalSessionsPush(delaySeconds: 2.0)
             }
         }
+        cloudSelf?.deviceToolLoop?.executor.videoSettings = settings
         cloudSelf?.deviceToolLoop?.executor.runBlock = { [weak self] call, name, inputs in
             guard let self, let cloud = self.cloudSelf, let client = cloud.activeCloudClient,
                   await cloud.authorizesBlockRequester(call), let provider = self.agentProvider else { return nil }

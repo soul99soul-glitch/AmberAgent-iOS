@@ -42,6 +42,27 @@ class CrossDeviceTaskProgressTest {
             state.deviceToolMailbox.registerSseConnection(mac.deviceId)
         }
 
+        fun enableVideo(consent: Map<String, Boolean> = mapOf("macRunTask" to true)) {
+            val mailbox = state.deviceToolMailbox
+            mailbox.updateCapabilities(executor, DeviceCapabilitiesRequest(
+                protocol = DeviceToolMailbox.PROTOCOL_VERSION, tools = listOf("video.watch"), consent = consent,
+            )).getOrThrow()
+            mailbox.registerSseConnection(mac.deviceId)
+        }
+
+        suspend fun video(args: String, wait: Int = 0, code: Int = 200) = request("devices/${mac.deviceId}/calls",
+            """{"tool":"video.watch","conversationId":"home","arguments":$args,"waitSeconds":$wait}""", code = code)
+
+        suspend fun assertNoVideoTask() {
+            for (token in listOf(phone.token, mac.token)) {
+                for (path in listOf("tasks/active", "center", "sync")) {
+                    assertTrue(request("cross-device/$path", token = token).getValue("items").jsonArray.isEmpty(), path)
+                }
+            }
+            assertTrue(request("cross-device/inbox").getValue("callReceipts").jsonArray.isEmpty())
+            assertTrue(events(origin, CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED).isEmpty())
+        }
+
         fun start(id: String, mode: String = "raw") = """"taskId":"$id","origin":{"deviceId":"${phone.deviceId}",
             "conversationId":"home"},"executor":"${mac.deviceId}","eventId":"execute:$id","deliveryMode":"$mode""""
 
@@ -117,6 +138,217 @@ class CrossDeviceTaskProgressTest {
         override fun close() {
             state.close()
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun videoWatchPollsPastThirtySecondsAndReturnsOnlyToCaller() = Fixture().use { f ->
+        f.server {
+            collab = true
+            val caps = http.put("/v2/devices/self/capabilities") {
+                bearerAuth(mac.token)
+                contentType(ContentType.Application.Json)
+                setBody("""{"protocol":"device-tool/1","tools":["video.watch"],"consent":{"mac_run_task":true}}""")
+            }
+            assertEquals(200, caps.status.value)
+            val devices = http.get("/v2/devices/capabilities") { bearerAuth(phone.token) }
+            val macCaps = Json.parseToJsonElement(devices.bodyAsText()).jsonArray
+                .single { it.jsonObject.text("deviceId") == mac.deviceId }.jsonObject
+            assertEquals("video.watch", macCaps.getValue("tools").jsonArray.single().jsonPrimitive.content)
+            assertTrue(macCaps.getValue("consent").jsonObject.getValue("macRunTask").jsonPrimitive.boolean)
+            state.deviceToolMailbox.registerSseConnection(mac.deviceId)
+            val args = """{"url":"https://youtu.be/example","include_frames":true,"prefetched_subtitles":"字幕"}"""
+            val pending = video(args, wait = 1)
+            assertEquals("pending", pending.text("status"))
+            assertFalse("taskId" in pending)
+            val id = pending.text("callId")
+            val calls = http.get("/v2/devices/self/calls?wait=0") { bearerAuth(mac.token) }
+            val item = Json.parseToJsonElement(calls.bodyAsText()).jsonArray.single().jsonObject
+            assertEquals(id, item.text("callId"))
+            assertEquals(Json.parseToJsonElement(args), item["args"])
+            assertEquals(time + 180_000L, item.text("deadlineAt").toLong())
+            time += 150_000
+            state.deviceToolMailbox.expireStaleCalls()
+            assertEquals("pending", request("devices/calls/$id").text("status"))
+            request("devices/calls/$id/progress", """{"phase":"running"}""", mac.token, 404)
+            assertNoVideoTask()
+            val path = "devices/self/calls/$id/result"
+            request(path, """{"status":"ok","result":{"ok":true,"title":"视频"}}""", mac.token)
+            request("devices/calls/$id", token = other.token, code = 404)
+            val response = request("devices/calls/$id")
+            assertEquals("completed", response.text("status"))
+            assertEquals("视频", response.getValue("result").jsonObject.text("title"))
+            assertNoVideoTask()
+        }
+    }
+
+    @Test
+    fun videoWatchRequiresMacConsentAndExpiresAtThreeMinutes() = Fixture().use { f ->
+        f.server {
+            assertEquals("macRunTask", DeviceToolMailbox.consentKeyForTool("video.watch"))
+            val mailbox = state.deviceToolMailbox
+            val caps = DeviceCapabilitiesRequest(protocol = DeviceToolMailbox.PROTOCOL_VERSION,
+                tools = listOf("video.watch"), consent = mapOf("macRunTask" to true))
+            assertTrue(mailbox.updateCapabilities(origin, caps).getOrThrow().tools.isEmpty())
+            enableVideo(mapOf("macRunTask" to false, "mac_run_task" to true))
+            val args = """{"url":"https://example.org/video"}"""
+            assertEquals("device_denied", video(args).getValue("error").jsonObject.text("code"))
+            mailbox.updateCapabilities(executor, caps).getOrThrow()
+            val cancelled = video(args).text("callId")
+            mailbox.updateCapabilities(executor, caps.copy(consent = emptyMap())).getOrThrow()
+            assertEquals("call_cancelled", request("devices/calls/$cancelled").getValue("error").jsonObject.text("code"))
+            mailbox.updateCapabilities(executor, caps).getOrThrow()
+            mailbox.unregisterSseConnection(mac.deviceId)
+            time += DeviceToolMailbox.LIVE_GRACE_MS + 1
+            mailbox.onWakeStandbyDevice = { target, _ ->
+                time += 5_000
+                mailbox.registerSseConnection(target)
+                true
+            }
+            val started = time
+            val id = video("""{"url":"https://example.org/video","prefetched_subtitles":"字幕"}""").text("callId")
+            val item = mailbox.pollCalls(executor, 0).single()
+            assertEquals(id, item.callId)
+            assertEquals(started + 5_000, time)
+            assertEquals(started + 180_000, item.deadlineAt)
+            time = started + 179_999
+            assertEquals("pending", request("devices/calls/$id").text("status"))
+            time++
+            assertEquals("device_timeout", request("devices/calls/$id").getValue("error").jsonObject.text("code"))
+            request("devices/self/calls/$id/result", """{"status":"ok"}""", mac.token, 410)
+            assertNoVideoTask()
+        }
+    }
+
+    @Test
+    fun videoWatchRejectsInvalidSourcesCredentialsAndOversizedBodies() = Fixture().use { f ->
+        f.server {
+            enableVideo()
+            val url = """"url":"http://example.org/video""""
+            for (args in listOf("{}", """{"url":"file:///clip"}""", """{"url":"https://"}""",
+                """{"prefetched_subtitles":" ","attachment_relay_id":1}""",
+                """{"url":"https://example.org/?SESSDATA=x"}""", """{$url,"Cookie":"x"}""",
+                """{$url,"headers":[{"SeSsDaTa":"x"}]}""", """{$url,"prefetched_subtitles":"${"字".repeat(8193)}"}""")) {
+                assertEquals("invalid_args", video(args).getValue("error").jsonObject.text("code"))
+            }
+            video("{$url}", wait = 26, code = 400)
+            val large = "字".repeat(22_000)
+            video("""{$url,"question":"$large"}""", code = 413)
+            assertTrue(state.deviceToolMailbox.pollCalls(executor, 0).isEmpty())
+            val id = video("{$url}").text("callId")
+            val path = "devices/self/calls/$id/result"
+            request(path, """{"status":"ok","result":{"text":"$large"}}""", mac.token, 400)
+            request(path, """{"status":"ok","result":{"headers":[{"Set-Cookie":"x"}]}}""", mac.token, 400)
+            assertEquals("pending", request("devices/calls/$id").text("status"))
+        }
+    }
+
+    @Test
+    fun videoWatchOnlyAllowsTypedArgumentsAndRequiresUrl() = Fixture().use { f ->
+        f.server {
+            enableVideo()
+            val url = """"url":"https://example.org/video?t=1#chapter""""
+            val fields = listOf(
+                """"attachment_relay_id":"clip"""", """"extra":false""", """"question":null""",
+                """"focus_start_sec":"1"""", """"focus_end_sec":1e999""", """"include_frames":"true"""",
+                """"focus_start_sec":1f""", """"include_frames":TRUE""",
+                """"prefetched_title":123""", """"prefetched_subtitles":["text"]""",
+            )
+            for (args in fields.map { "{$url,$it}" } + listOf(
+                """{"attachment_relay_id":"clip"}""", """{"prefetched_subtitles":"字幕"}""",
+                """{"url":" ","prefetched_subtitles":"字幕"}""", """{"url":true}""",
+            )) {
+                val response = video(args)
+                assertEquals("failed", response.text("status"), args)
+                assertEquals("invalid_args", response.getValue("error").jsonObject.text("code"), args)
+            }
+            val args = """{$url,"question":"What is a cookie?","focus_start_sec":1.5,"focus_end_sec":2e1,
+                "include_frames":false,"prefetched_title":"Cookie 教程","prefetched_subtitles":"${"字".repeat(8192)}"}"""
+            assertEquals("pending", video(args).text("status"))
+            assertEquals(Json.parseToJsonElement(args), state.deviceToolMailbox.pollCalls(executor, 0).single().args)
+        }
+    }
+
+    @Test
+    fun videoWatchRejectsCredentialKeysAndTextInRequestsAndResults() = Fixture().use { f ->
+        f.server {
+            enableVideo()
+            val url = "https://example.org/video"
+            val secrets = listOf("字幕 SESSDATA=x", "bili_jct=x", "DedeUserID=123", "Cookie: id=x",
+                "Set-Cookie: id=x", "Header\nAuthorization: Bearer test", "authorization: basic test", "access_token=x")
+            for (value in secrets) {
+                val args = """{"url":"$url","prefetched_subtitles":${JsonPrimitive(value)}}"""
+                assertEquals("invalid_args", (video(args)["error"] as? JsonObject)?.text("code"), value)
+            }
+            for (suffix in listOf("?Access-Token=x", "#t=1&bili%5Fjct=x", "#%41uthorization=x", "#SeSsDaTa=x")) {
+                val response = video("""{"url":"$url$suffix"}""")
+                assertEquals("invalid_args", (response["error"] as? JsonObject)?.text("code"), suffix)
+            }
+            val id = video("""{"url":"$url","prefetched_subtitles":"讲解 cookie 和缓存"}""").text("callId")
+            val path = "devices/self/calls/$id/result"
+            for (key in listOf("AUTHORIZATION", "bili-Jct", "access_token", "DedeUserID")) {
+                request(path, """{"status":"ok","result":{"items":[{"$key":"x"}]}}""", mac.token, 400)
+            }
+            for (value in secrets) {
+                val body = """{"status":"error","result":{"details":[${JsonPrimitive(value)}]}}"""
+                assertEquals("invalid_result_payload", request(path, body, mac.token, 400).text("error"))
+            }
+            assertEquals("pending", request("devices/calls/$id").text("status"))
+            request(path, """{"status":"ok","result":{"text":"浏览器保存 Cookie 的方式"}}""", mac.token)
+            assertEquals("completed", request("devices/calls/$id").text("status"))
+        }
+    }
+
+    @Test
+    fun videoWatchInitiatorCanCancelDeliveredCallWithoutTaskOrInbox() = Fixture().use { f ->
+        f.server {
+            collab = true
+            enableVideo()
+            val args = """{"url":"https://example.org/video"}"""
+            val id = video(args).text("callId")
+            val queued = events(executor, CrossDeviceEventBus.EVENT_DEVICE_CALL_QUEUED).single()
+            assertEquals(id, state.resolveSseEvent(queued, executor)!!.payload.jsonObject.text("callId"))
+            val path = "devices/calls/$id"
+            for (token in listOf(other.token, mac.token)) request("$path/cancel", "{}", token, 404)
+            assertEquals(DeviceCallState.DELIVERED, state.deviceToolMailbox.getCallState(id))
+            val cancelled = request("$path/cancel", "{}")
+            assertEquals("call_cancelled", cancelled.getValue("error").jsonObject.text("code"))
+            assertEquals(DeviceCallState.CANCELLED, state.deviceToolMailbox.getCallState(id))
+            assertEquals(cancelled, request(path))
+            assertEquals(cancelled, request("$path/cancel", "{}"))
+            val event = events(executor, "device_call.cancelled").single()
+            assertEquals(buildJsonObject { put("callId", id) }, state.resolveSseEvent(event, executor)!!.payload)
+            assertTrue(events(origin, event.type).isEmpty())
+            assertNull(state.resolveSseEvent(queued, executor))
+            val late = request("devices/self/calls/$id/result", """{"status":"ok"}""", mac.token, 409)
+            assertEquals("call_cancelled", late.text("error"))
+            assertNoVideoTask()
+            val next = video(args).text("callId")
+            assertEquals(next, state.deviceToolMailbox.pollCalls(executor, 0).single().callId)
+            request("devices/self/calls/$next/result", """{"status":"ok"}""", mac.token)
+            assertEquals("completed", request("devices/calls/$next/cancel", "{}").text("status"))
+            assertEquals(listOf(event), events(executor, event.type))
+            assertNoVideoTask()
+        }
+    }
+
+    @Test
+    fun videoWorkerUsesFullBudgetWithoutOrchestrationCard() = Fixture().use { f ->
+        f.server {
+            enableVideo()
+            val tool = DeviceToolInvokeExecutor(state, CloudMemoryStore(dir.resolve("memory")))
+            coroutineScope {
+                val worker = async(WorkerDeviceCallAuthContext("work:video", true, "home", phone.deviceId, "iPhone", "视频")) {
+                    tool.executeDeviceCall(Json.parseToJsonElement("""{"deviceId":"${mac.deviceId}","tool":"video.watch",
+                        "arguments":{"url":"https://b23.tv/example"}}""").jsonObject)
+                }
+                val item = state.deviceToolMailbox.pollCalls(executor, 2).single()
+                assertEquals(time + 180_000L, item.deadlineAt)
+                request("devices/self/calls/${item.callId}/result", """{"status":"ok","result":{"ok":true}}""", mac.token)
+                assertEquals("completed", withTimeout(2_000) { worker.await() }.text("status"))
+                assertTrue(events(origin, "orchestration.step_updated").isEmpty())
+                assertNoVideoTask()
+            }
         }
     }
 
@@ -286,6 +518,7 @@ class CrossDeviceTaskProgressTest {
             roundtrip()
             approval("callId", id)
             approval("roundtripId", "rt1", approvalId = "a2")
+            request("devices/calls/$id/cancel", "{}", code = 404) // mac_run_task has its own cancellation flow.
             assertEquals("waiting_approval", request("devices/calls/$id").text("phase"))
             assertTrue(state.deviceToolMailbox.cancelCall(id))
             assertEquals("cancelled", request("devices/calls/$id").text("phase"))

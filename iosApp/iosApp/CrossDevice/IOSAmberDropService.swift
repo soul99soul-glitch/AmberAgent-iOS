@@ -1242,6 +1242,10 @@ enum IOSRelayToolService {
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
                     return encodeJSON(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "缺少 deviceId 或 tool 参数"]])
                 }
+                if tool == IOSWatchVideo.rpc {
+                    return encodeJSON(["callId": "", "status": "failed", "result": NSNull(),
+                                       "error": ["code": "use_watch_video", "message": "请直接使用 watch_video 查看视频。"]])
+                }
                 if tool == "mac_run_task" || tool == "block_run",
                    egressAuthorization?.consume(name: name, arguments: arguments, conversationId: conversationId, target: deviceId, pairingDeviceId: store.connection?.deviceId) != true {
                     return encodeJSON(["ok": false, "status": tool == "block_run" ? "denied" : "pending_confirmation",

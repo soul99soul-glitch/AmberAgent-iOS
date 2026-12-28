@@ -21,6 +21,7 @@ struct PersonalTasksInboxPanel: View {
     var todoStore: PersonalTodoStore = .shared
     var specialistBotStore: SpecialistBotStore = .shared
     var isEmbeddedInModalSheet: Bool = false
+    var onOpenFullTaskBoard: () -> Void
     var onOpenTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onFollowupTask: ((AmberUnifiedTaskItem) -> Void)? = nil
     var onOpenConversation: ((String) -> Void)? = nil
@@ -29,6 +30,7 @@ struct PersonalTasksInboxPanel: View {
     var onHeaderDragChanged: ((DragGesture.Value) -> Void)? = nil
     var onHeaderDragEnded: ((DragGesture.Value) -> Void)? = nil
 
+    @State private var markedActor: String?
     @State private var isDoneExpanded = false
     @State private var selectedCloudTaskId: String? = nil
     @State private var isDelegatingSuggestion = false
@@ -164,6 +166,32 @@ struct PersonalTasksInboxPanel: View {
 
     @ViewBuilder
     private func inboxBody(_ current: TaskInboxProjection) -> some View {
+        let actor = gateway.connection?.deviceId
+        let marked = !gateway.activeBoardSlots.isEmpty || (actor != nil && markedActor == actor)
+        Button(action: onOpenFullTaskBoard) {
+            HStack(spacing: 10) {
+                Image(systemName: "checklist").foregroundStyle(AmberTheme.accent)
+                Text("跨端任务看板").font(.subheadline.weight(.medium))
+                Spacer()
+                if marked { Circle().fill(Color.red).frame(width: 7, height: 7) }
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(AmberTheme.muted)
+            }
+            .foregroundStyle(AmberTheme.foreground)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 46)
+            .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("tasks.crossDeviceBoard")
+        .accessibilityValue(marked ? "有进行中或未读任务" : "")
+        .task(id: "\(actor ?? ""):\(gateway.collabBoardRevision)") {
+            guard let actor, let store = gateway.collabModel?.conversationStore,
+                  let items = try? await store.localCollabItems(actor: actor), !Task.isCancelled else { return }
+            let next = items.contains { $0.showsUnread(actor: actor) || $0.needsAttention } ? actor : nil
+            if markedActor != next { markedActor = next }
+        }
+
         if current.isEmpty && !current.hasCompletedToClear {
             emptyState
         } else {

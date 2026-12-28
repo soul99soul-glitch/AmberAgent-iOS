@@ -36,6 +36,9 @@ final class ChatToolRuntime {
     /// 测试注入隔离 store）。
     let conversationStoreProvider: (() -> IOSConversationStore?)?
     var quoteReply: IOSQuoteReply?
+    // Foreground and the adopted background job share this runtime. Tool batches run serially per run.
+    lazy var videoGateway = MacGatewayStore.shared
+    var videoCalls: [String: IOSWatchVideo.Call] = [:]
     var agentSoulStore: AgentSoulStore? = nil
     /// P2-a: harness 拥有的记忆污染置位回调（conversationId, toolName）。由接线方
     /// 注入持久化（storage 写 + baseline 守卫）；nil = 不置位（零行为变化）。置位

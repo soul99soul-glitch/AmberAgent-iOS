@@ -86,6 +86,8 @@ struct DesktopToolActivity: Equatable {
             detail = string("query")
         case "search_web", "exa_search":
             action = ("正在搜索网页", "已搜索网页"); detail = string("query")
+        case "watch_video":
+            action = ("正在看视频", "已核对视频内容")
         case "scrape_web":
             action = ("正在读取网页", "已读取网页"); detail = string("url").map(Self.host)
         case "exa_contents":
@@ -561,6 +563,7 @@ enum DesktopHumanStatusPhrase {
             if hidesDetails { return "正帮你去网上查着呢…" }
             if let detail { return "去网上翻翻「\(detail)」…" }
             return "去网上翻翻最新消息…"
+        case "watch_video": return DesktopVideoWatchService.subtitleStatus
         case "scrape_web", "exa_contents":
             if hidesDetails { return "正点开网页细看呢…" }
             if let detail { return "点开 \(detail) 细看一眼…" }
@@ -638,6 +641,7 @@ enum DesktopHumanStatusPhrase {
         case "search_web", "exa_search":
             if let detail { return "网上查好了 · \(detail)" }
             return "网上查好了"
+        case "watch_video": return "视频检查完了"
         case "scrape_web", "exa_contents":
             if let detail { return "网页看完了 · \(detail)" }
             return "网页看完了"

@@ -52,8 +52,15 @@ import Foundation
         media: [DesktopMessageAttachment],
         provider: DesktopProviderConfiguration
     ) throws {
-        let hasVideo = media.contains { $0.kind == .video }
-        let hasAudio = media.contains { $0.kind == .audio }
+        try validateMediaCapabilities(hasVideo: media.contains { $0.kind == .video },
+                                      hasAudio: media.contains { $0.kind == .audio }, provider: provider)
+    }
+
+    static func canSendVideoDirectly(_ provider: DesktopProviderConfiguration) -> Bool {
+        (try? validateMediaCapabilities(hasVideo: true, hasAudio: false, provider: provider)) != nil
+    }
+
+    private static func validateMediaCapabilities(hasVideo: Bool, hasAudio: Bool, provider: DesktopProviderConfiguration) throws {
         guard hasVideo || hasAudio else { return }
         guard let model = provider.selectedModel else {
             throw DesktopRuntimeError.message("请先在服务商设置中选择模型。")

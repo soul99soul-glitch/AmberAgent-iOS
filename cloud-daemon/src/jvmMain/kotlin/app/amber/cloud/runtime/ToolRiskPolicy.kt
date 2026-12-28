@@ -54,7 +54,9 @@ object ToolRiskPolicy {
         "screen.record",
     )
 
+    const val VIDEO_WATCH_TOOL = "video.watch"
     val P3_MAC_DELEGATED_TOOLS = setOf(
+        VIDEO_WATCH_TOOL,
         "mac_run_task",
         "mac_open_url",
         "mac_schedule_control",

@@ -145,7 +145,7 @@ final class AppAudioFocus {
 
 enum MediaPlaybackTool {
     static let name = "media_playback"
-    static let guidance = "用户要听或重播刚发的语音条时，直接调用 media_playback(action=play, media_type=voice)，无需 URL，不要再发一条。用户想听歌、播客或看视频时，找到可播放来源后可直接调用 media_playback 播放、暂停、继续或停止。锁屏仅支持原生音频，网页视频需亮屏观看。以状态回执为准，加载中不等于已播放。"
+    static let guidance = "用户要听或重播刚发的语音条时，直接调用 media_playback(action=play, media_type=voice)，无需 URL，不要再发一条。用户要求分析或总结视频时用 watch_video。用户想听歌、播客或播放视频时，找到可播放来源后可直接调用 media_playback 播放、暂停、继续或停止。锁屏仅支持原生音频，网页视频需亮屏观看。以状态回执为准，加载中不等于已播放。"
     static var declaration: Tool {
         let tool = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(toolId: name, version: "1",
             description: guidance + " play 可用 http(s) 直链、YouTube 链接或沙盒音频文件，省略 url 时取最近的媒体卡片。",

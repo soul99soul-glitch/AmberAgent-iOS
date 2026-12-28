@@ -947,6 +947,7 @@ private struct AmberDuetTaskCenterEquatableBody: View, Equatable {
             intentInboxStore: intentInboxStore,
             todoStore: todoStore,
             isEmbeddedInModalSheet: isEmbeddedInModalSheetFlag != 0,
+            onOpenFullTaskBoard: { actions.onOpenFullTaskBoard() },
             onOpenTask: actions.onOpenTask,
             onFollowupTask: actions.onFollowupTask,
             onOpenConversation: actions.onOpenConversation,

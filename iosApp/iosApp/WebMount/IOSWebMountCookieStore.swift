@@ -78,6 +78,26 @@ final class IOSWebMountCookieStore: IOSWebMountCookieStoreProtocol {
         )
     }
 
+    /// Only the video host can request this session. Never return a cookie to a tool.
+    func biliSession(for url: URL, registry: IOSWebMountRegistry) async -> HTTPCookie? {
+        guard registry.site(id: "bilibili")?.enabled == true else { return nil }
+        let cookies = await allCookies()
+        guard registry.site(id: "bilibili")?.enabled == true else { return nil }
+        return cookies.first { Self.matchesBiliSession($0, url: url) }
+    }
+
+    static func matchesBiliSession(_ cookie: HTTPCookie, url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host?.lowercased(),
+              ["bilibili.com", "api.bilibili.com", "www.bilibili.com"].contains(host),
+              url.port == nil || url.port == 443, url.user == nil, url.password == nil,
+              cookie.name == "SESSDATA", !cookie.value.isEmpty,
+              cookie.expiresDate.map({ $0 > Date() }) ?? true else { return false }
+        let domain = cookie.domain.lowercased()
+        let path = cookie.path
+        return (domain == host || domain == ".bilibili.com" || domain == "." + host)
+            && (url.path == path || url.path.hasPrefix(path.hasSuffix("/") ? path : path + "/"))
+    }
+
     private func allCookies() async -> [HTTPCookie] {
         await withCheckedContinuation { continuation in
             dataStore.httpCookieStore.getAllCookies { cookies in

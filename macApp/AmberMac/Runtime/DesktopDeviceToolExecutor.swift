@@ -282,6 +282,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             "screen.snapshot": state.screenSnapshot,
             "screen.record": state.screenRecord,
             "mac_run_task": state.macRunTask,
+            "macRunTask": state.macRunTask,
             "block_run": state.macRunTask,
             "mac_open_url": state.macOpenUrl,
         ]
@@ -361,6 +362,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
 
     var uploadScreen: (@MainActor (String, Data) async throws -> String)?
     var uploadRelayMedia: (@MainActor (_ targetDeviceId: String?, _ kind: String, _ mimeType: String, _ filename: String, _ data: Data, _ taskId: String?) async throws -> String)?
+    weak var videoSettings: DesktopSettings?
     var runMacTask: (@MainActor (String, String, [String]) async throws -> String?)?
     // Only the live workspace can resolve a local, enabled, explicitly shared block.
     var runBlock: (@MainActor @Sendable (DesktopDeviceCallItem, String, String) async throws -> String?)?
@@ -435,6 +437,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         if consentStore.screenRecord { tools.insert("screen.record") }
         if consentStore.macRunTask {
             tools.insert("mac_run_task")
+            tools.insert("video.watch")
             tools.insert("mac_schedule_control")
             if runBlock != nil { tools.insert("block_run") }
         }
@@ -498,6 +501,14 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         }
     }
 
+    static func executionBudget(tool: String, remaining: TimeInterval) -> TimeInterval {
+        switch tool {
+        case "video.watch": min(DesktopVideoWatchService.timeout, remaining)
+        case "screen.record", "block_run": remaining
+        default: min(DesktopGWSGmailAdapter.maxTimeoutSeconds, remaining)
+        }
+    }
+
     func execute(_ call: DesktopDeviceCallItem) async -> DesktopDeviceCallResultPayload {
         let startedAt = nowProvider()
         let startedMs = Int64(startedAt.timeIntervalSince1970 * 1_000)
@@ -511,6 +522,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             || call.tool == "mac_open_url"
             || call.tool == "block_run"
             || call.tool == "mac_run_task"
+            || call.tool == "video.watch"
             || call.tool == "mac_schedule_control"
             || call.tool == "screen.snapshot"
             || call.tool == "screen.record"
@@ -525,8 +537,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         }
 
         let timeUntilDeadline = (Double(call.deadlineAt) - Double(startedMs)) / 1_000
-        let remainingSec = call.tool == "screen.record" || call.tool == "block_run"
-            ? timeUntilDeadline : min(DesktopGWSGmailAdapter.maxTimeoutSeconds, timeUntilDeadline)
+        let remainingSec = Self.executionBudget(tool: call.tool, remaining: timeUntilDeadline)
         guard remainingSec > 0, !Task.isCancelled else {
             return finish(status: "error", result: ["reason": "timeout"])
         }
@@ -564,6 +575,14 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
     ) async -> DesktopDeviceCallResultPayload {
 
         switch call.tool {
+        case "video.watch":
+            let service = DesktopVideoWatchService.configured(videoSettings)
+            let report = await service.watch(call.args, remote: true, timeout: remainingSec)
+            guard let data = try? report.encoded(),
+                  let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return finish("error", ["reason": "invalid_video_result"])
+            }
+            return finish("ok", result)
         case "local_mail_search":
             return await executeMailSearch(args: call.args, timeoutSec: remainingSec, finish: finish)
         case "local_mail_read":
@@ -1192,6 +1211,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         case "device_clipboard_read", "device_clipboard_write": "clipboard"
         case "screen.snapshot": "screen.snapshot"
         case "screen.record": "screen.record"
+        case "video.watch": "macRunTask"
         case "mac_run_task", "mac_schedule_control": "mac_run_task"
         case "block_run": "block_run"
         case "mac_open_url": "mac_open_url"
@@ -1275,6 +1295,16 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             name: "screen.record",
             description: "录制这台 Mac 屏幕短视频（1-30 秒，H.264 MP4，不超过 8 MB）。",
             parameters: .object(["type": .string("object"), "properties": .object(["seconds": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(30)])])])
+        ),
+        "video.watch": DesktopDeviceToolSpec(
+            name: "video.watch", description: "阅读公开视频字幕，必要时转写并按时间段观察画面。",
+            parameters: .object(["type": .string("object"), "required": .array([.string("url")]),
+                "properties": .object([
+                    "url": .object(["type": .string("string")]), "question": .object(["type": .string("string")]),
+                    "focus_start_sec": .object(["type": .string("integer")]), "focus_end_sec": .object(["type": .string("integer")]),
+                    "include_frames": .object(["type": .string("boolean")]), "prefetched_title": .object(["type": .string("string")]),
+                    "prefetched_subtitles": .object(["type": .string("string")])
+                ])])
         ),
         "mac_run_task": DesktopDeviceToolSpec(
             name: "mac_run_task",

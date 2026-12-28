@@ -904,7 +904,8 @@ enum IOSToolEffectClassMapping {
             // 也保证生成中在途 tools_list 允许后台交接重放。
             return .pure
         }
-        if IOSSearchExecutor.supportedToolNames.contains(toolName) {
+        // Video handoff keeps the original poll alive and replays its committed result by toolCallId.
+        if toolName == IOSWatchVideo.name || IOSSearchExecutor.supportedToolNames.contains(toolName) {
             // search_web / scrape_web: replay-safe (no local write) but egress
             // query/URL/API key to third parties — tier above pure.
             return .networkRead

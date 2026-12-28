@@ -139,6 +139,18 @@ struct CrossDeviceCallError: Codable, Equatable, Hashable, Sendable {
     var message: String
 }
 
+extension CrossDeviceCallError {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        code = try fields.decode(String.self, forKey: .code)
+        if code == "call_cancelled" {
+            message = try fields.decodeIfPresent(String.self, forKey: .message) ?? "已取消"
+        } else {
+            message = try fields.decode(String.self, forKey: .message)
+        }
+    }
+}
+
 /// Shared wire format for call responses, progress events and active-task recovery.
 struct CrossDeviceTaskSnapshot: Decodable, Equatable, Sendable {
     enum Phase: String, Decodable, Sendable {
@@ -200,6 +212,8 @@ struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
 }
 
 extension CrossDeviceCallResponse {
+    var isCallCancelled: Bool { status == "failed" && error?.code == "call_cancelled" }
+
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         self.init(callId: try fields.decode(String.self, forKey: .callId),

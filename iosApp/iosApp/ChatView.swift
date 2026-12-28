@@ -1679,6 +1679,7 @@ private struct ChatSideRailModifier: ViewModifier {
 
 private struct ChatSheetsAndPickersModifier: ViewModifier {
     let owner: ChatView
+    @State private var openBoardAfterDismiss = false
 
     func body(content: Content) -> some View {
         @Bindable var composerState = owner.composerState
@@ -1809,10 +1810,18 @@ private struct ChatSheetsAndPickersModifier: ViewModifier {
                 }
                 .ignoresSafeArea()
             }
-            .sheet(isPresented: $shellState.isPresentingDuetTasks) {
+            .sheet(isPresented: $shellState.isPresentingDuetTasks, onDismiss: {
+                guard openBoardAfterDismiss else { return }
+                openBoardAfterDismiss = false
+                owner.router.navigate(to: .macTasks)
+            }) {
                 AmberDuetTaskCenterSheet(
                     gateway: MacGatewayStore.shared,
                     subAgentStore: owner.activityStore,
+                    onOpenFullTaskBoard: {
+                        openBoardAfterDismiss = true
+                        shellState.isPresentingDuetTasks = false
+                    },
                     onOpenTask: { task in owner.openUnifiedTask(task) },
                     onFollowupTask: { task in owner.followupTaskInChat(task) },
                     onOpenConversation: { convId in

@@ -66,6 +66,7 @@ private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds"
  * - `POST /v2/devices/self/calls/{callId}/result`
  * - `POST /v2/devices/{targetDeviceId}/calls`
  * - `GET /v2/devices/calls/{callId}`
+ * - `POST /v2/devices/calls/{callId}/cancel` (initiator of video.watch only)
  * - `POST /v2/devices/screen-peek`
  *
  * Device identity is derived exclusively from the Bearer token.
@@ -573,6 +574,14 @@ internal fun Application.configureDeviceToolRoutes(
                 ContentType.Application.Json,
                 HttpStatusCode.OK,
             )
+        }
+
+        post("/v2/devices/calls/{callId}/cancel") {
+            val requester = call.authenticateDevice() ?: return@post
+            val callId = call.parameters["callId"].orEmpty().trim()
+            val response = mailbox.cancelClientVideoCall(requester, callId)
+                ?: return@post call.respondError(404, "call_not_found")
+            call.respondText(clientCallJson.encodeToString(response), ContentType.Application.Json, HttpStatusCode.OK)
         }
 
         // §2.2 Remote Screen Peek: invoke `screen.snapshot` (or legacy Android virtual screen) on any live capable device.

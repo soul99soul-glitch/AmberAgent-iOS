@@ -167,7 +167,9 @@ extension IOSChatBackgroundGenerationCoordinator {
             }
         }
 
-        if checkCloudOnStart, !reportsPhoneWorkProgress, await continueInCloudIfEligible(
+        if let handoff = job.toolRuntime.videoCalls[job.runId]?.handoff {
+            await handoff.value
+        } else if checkCloudOnStart, !reportsPhoneWorkProgress, await continueInCloudIfEligible(
             job: job, execution: backgroundTask, runState: runState, fromForeground: true
         ) { return }
         guard runState.allowsRunningPresentation else { return }

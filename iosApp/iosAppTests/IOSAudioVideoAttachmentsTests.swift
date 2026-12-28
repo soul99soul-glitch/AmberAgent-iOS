@@ -239,6 +239,8 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: textOnly, provider: geminiProvider)?.contains("视频输入能力") == true)
         XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [mp3], model: textOnly, provider: geminiProvider)?.contains("音频输入能力") == true)
 
+        XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video], model: textOnly, provider: claudeProvider, allowVideoTool: true))
+        XCTAssertNotNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, mp3], model: textOnly, provider: geminiProvider, allowVideoTool: true))
         // Layer B: protocol checks
         XCTAssertNil(ChatViewModel.validateVideoAudioCapabilities(media: [video, m4a], model: fullMultimodal, provider: geminiProvider))
         XCTAssertTrue(ChatViewModel.validateVideoAudioCapabilities(media: [mp3], model: fullMultimodal, provider: claudeProvider)?.contains("Claude") == true)
@@ -395,6 +397,12 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         }
         XCTAssertEqual(imported.fileName, "相册视频.mp4")
         let source = user(UIMessagePart.Video(url: video.absoluteString, mime: "video/mp4", metadata: nil))
+        let clips = IOSWatchVideo.attachments([source])
+        XCTAssertEqual(clips.first?.id, source.id.toHexDashString() + ":0")
+        let inspection = try await OutboundMedia.inspectVideo(source: video.absoluteString, mime: "video/mp4",
+            start: 0, end: 1, frames: true, audio: true)
+        XCTAssertEqual(inspection.samples.count, 6)
+        XCTAssertEqual(inspection.wav?.prefix(4), Data("RIFF".utf8))
         let model = makeModel(id: "gpt-6.3-astra", modalities: [.text, .image, .video, .audio])
         let prepared = try await ChatViewModel.prepareOutboundMediaAttachments([source], model: model, provider: login(.chatgptSiwc))
         let parts = try XCTUnwrap(prepared.first?.parts)
@@ -404,6 +412,34 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
         XCTAssertGreaterThan(Set(frames).count, 1)
         XCTAssertEqual(parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.filter { $0.hasSuffix(" 秒") }.count, 6)
         XCTAssertTrue(parts.allSatisfy { $0 is UIMessagePart.Text || $0 is UIMessagePart.Image })
+        // The provider projection has frames only. Background tools must resolve the original ID.
+        let suite = "watch-background-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let credentials = IOSSearchTestCredentialStore()
+        let settings = IOSSharedSettingsStore(userDefaults: defaults, loadCredential: credentials.load,
+            storeCredential: credentials.store, deleteCredential: credentials.delete)
+        let runtime = ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults), sharedSettings: settings,
+            localToolExecutor: nil, searchTransport: IOSForegroundNoopSearchTransport(),
+            mcpManager: IOSMcpManager(sharedSettings: settings, configStore: .shared))
+        let tools = runtime.backgroundToolExecutors(providerSetting: login(.chatgptSiwc),
+            params: IOSChatForegroundFixtures.makeParams(toolNames: [], tools: [IOSWatchVideo.declaration]),
+            runId: suite, messages: [source], mediaSnapshot: IOSChatBackgroundMessagesSnapshot(prepared))
+        struct VideoExecutor: @unchecked Sendable {
+            let tool: any IOSToolExecutor
+            nonisolated func run(_ input: String) async -> IOSAgentToolOutcome {
+                await tool.execute(name: IOSWatchVideo.name, arguments: input, isUserInitiated: false)
+            }
+        }
+        let executor = VideoExecutor(tool: try XCTUnwrap(tools[IOSWatchVideo.name]))
+        let id = try XCTUnwrap(clips.first?.id)
+        let result = await executor.run(#"{"attachment_id":"\#(id)"}"#)
+        guard case .filled(let json) = result else { return XCTFail("未返回附件分析结果") }
+        let report = try JSONDecoder().decode(IOSWatchVideo.Report.self, from: Data(json.utf8))
+        XCTAssertTrue(report.evidence.contains("metadata"))
+        XCTAssertNotNil(report.duration_seconds)
+        XCTAssertTrue(report.limitations.contains("尚未配置云端语音转写。"))
+        XCTAssertTrue(runtime.videoCalls.isEmpty)
         let header = try XCTUnwrap((parts.first as? UIMessagePart.Text)?.text)
         XCTAssertTrue(header.contains("相册视频.mp4") && header.contains("不含声音"))
         let codex = try await ChatViewModel.prepareOutboundMediaAttachments([source], model: model, provider: login(.codexOauth))

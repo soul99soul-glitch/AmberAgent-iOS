@@ -13,8 +13,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.net.URI
 import java.security.SecureRandom
 import java.util.ArrayDeque
 
@@ -207,6 +209,9 @@ class DeviceToolMailbox(
     var onCallQueued: ((deviceId: String, item: DeviceCallPollItem, conversationId: String?) -> Unit)? = null
 
     @Volatile
+    internal var onVideoCallCancelled: ((deviceId: String, callId: String) -> Unit)? = null
+
+    @Volatile
     var onCallSettled: ((requesterDeviceId: String, response: ClientDeviceCallResponse, conversationId: String?) -> Unit)? = null
     internal var onScreenRecordingApproval: (suspend (PendingApprovalItem) -> Unit)? = null
 
@@ -239,6 +244,9 @@ class DeviceToolMailbox(
         var macWorkItemId: String? = null,
         val completion: CompletableDeferred<DeviceInvokeOutcome> = CompletableDeferred(),
     ) {
+        // Video results belong only to the invoking tool. Keep requester for RPC access checks.
+        val taskRequester get() = requester.takeUnless { tool == VIDEO_WATCH_TOOL }
+
         fun toPollItem(): DeviceCallPollItem = DeviceCallPollItem(
             callId = callId,
             tool = tool,
@@ -253,7 +261,7 @@ class DeviceToolMailbox(
     }
 
     private fun registerCall(record: CallRecord, name: String, workerStep: TaskStep? = null, report: ReportStart? = null) {
-        val requester = record.requester
+        val requester = record.taskRequester
         if (requester != null) {
             val recording = record.state == DeviceCallState.AWAITING_APPROVAL
             val snap = TaskSnapshot(
@@ -306,7 +314,7 @@ class DeviceToolMailbox(
     }
 
     private fun persistTerminal(record: CallRecord, eventId: String? = null) {
-        if (record.requester == null) return
+        if (record.taskRequester == null) return
         val phase = when (record.state) {
             DeviceCallState.COMPLETED -> "completed"
             DeviceCallState.CANCELLED -> "cancelled"
@@ -367,6 +375,10 @@ class DeviceToolMailbox(
             for ((k, v) in request.consent) {
                 val key = k.trim()
                 if (key in ALLOWED_CONSENT_KEYS) put(key, v)
+            }
+            // Existing Mac builds serialize the macRunTask switch as mac_run_task.
+            if (VIDEO_WATCH_TOOL in filteredTools && MAC_RUN_TASK in this) {
+                put("macRunTask", get(MAC_RUN_TASK) == true && get("macRunTask") != false)
             }
         }
         val safeBinding = request.accountBinding
@@ -747,6 +759,9 @@ class DeviceToolMailbox(
                             return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_payload")
                         }
                     }
+                    if (record.tool == VIDEO_WATCH_TOOL && hasVideoCredentials(request.result)) {
+                        return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_payload")
+                    }
                     val requester = record.requester
                     if (record.tool == SCREEN_RECORD_TOOL && status == "ok" &&
                         (requester == null || !screenRecordingResultValid(request.result, device.id, requester))
@@ -777,8 +792,8 @@ class DeviceToolMailbox(
                         capturedAtMs = now,
                     )
                     toComplete = record.completion to invokeOutcome
-                    if (requester != null) {
-                        settledNotify = Triple(requester.id, toClientCallResponseLocked(record), record.conversationId)
+                    record.taskRequester?.let { req ->
+                        settledNotify = Triple(req.id, toClientCallResponseLocked(record), record.conversationId)
                     }
                     DeviceCallSubmitOutcome.Accepted(replayed = false, status = status)
                 }
@@ -863,34 +878,34 @@ class DeviceToolMailbox(
     /**
      * Explicitly cancels an in-flight call (e.g. turn stop/cancel). Late results will receive HTTP 409.
      */
-    fun cancelCall(callId: String): Boolean {
-        var toComplete: CompletableDeferred<DeviceInvokeOutcome>? = null
-        var targetDeviceId: String? = null
-        var settledNotify: Triple<String, ClientDeviceCallResponse, String?>? = null
-        val cancelled = synchronized(lock) {
+    fun cancelCall(callId: String): Boolean = cancelCall(callId, videoRequester = null) != null
+
+    internal fun cancelClientVideoCall(requester: PairedDevice, callId: String): ClientDeviceCallResponse? =
+        cancelCall(callId, videoRequester = requester)
+
+    private fun cancelCall(callId: String, videoRequester: PairedDevice?): ClientDeviceCallResponse? {
+        val notifyExecutor: Boolean
+        val response: ClientDeviceCallResponse
+        val record = synchronized(lock) {
+            val call = callsById[callId] ?: return null
             val now = clockMs()
-            val record = callsById[callId] ?: return@synchronized false
-            if (record.state.isTerminal) return@synchronized false
-            finishLocked(record, DeviceCallState.CANCELLED, now)
-            toComplete = record.completion
-            targetDeviceId = record.deviceId
-            record.requester?.let { req ->
-                settledNotify = Triple(req.id, toClientCallResponseLocked(record), record.conversationId)
+            if (videoRequester != null) {
+                if (call.tool != VIDEO_WATCH_TOOL || call.requester?.id != videoRequester.id) return null
+                if (now >= call.deadlineAtMs) markExpiredLocked(call, now)
             }
-            true
+            // Client retries return the winning terminal response. Internal callers track transitions only.
+            if (call.state.isTerminal) return if (videoRequester == null) null else toClientCallResponseLocked(call)
+            notifyExecutor = call.tool == VIDEO_WATCH_TOOL && call.state == DeviceCallState.DELIVERED
+            finishLocked(call, DeviceCallState.CANCELLED, now)
+            response = toClientCallResponseLocked(call)
+            call
         }
-        if (cancelled) {
-            toComplete?.complete(
-                DeviceInvokeOutcome.Error(
-                    code = "call_cancelled",
-                    message = "设备调用已取消",
-                    deviceId = targetDeviceId,
-                    callId = callId,
-                )
-            )
-            settledNotify?.let { (reqId, resp, convId) -> runCatching { onCallSettled?.invoke(reqId, resp, convId) } }
+        record.completion.complete(DeviceInvokeOutcome.Error("call_cancelled", "设备调用已取消", record.deviceId, callId))
+        if (notifyExecutor) runCatching { onVideoCallCancelled?.invoke(record.deviceId, callId) }
+        record.taskRequester?.let { req ->
+            runCatching { onCallSettled?.invoke(req.id, response, record.conversationId) }
         }
-        return cancelled
+        return response
     }
 
     fun getCallState(callId: String): DeviceCallState? = synchronized(lock) {
@@ -1072,7 +1087,7 @@ class DeviceToolMailbox(
         deviceId: String,
         tool: String,
         args: JsonObject,
-        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        timeoutMs: Long = if (tool == VIDEO_WATCH_TOOL) VIDEO_WATCH_EXECUTION_TIMEOUT_MS else DEFAULT_TIMEOUT_MS,
         background: Boolean = false,
         requiredAccountBinding: String? = null,
         requiredMailDestination: String? = null,
@@ -1082,7 +1097,11 @@ class DeviceToolMailbox(
         workerStepId: String? = null,
         workerStepTitle: String? = null,
     ): DeviceInvokeOutcome {
+        if (tool == VIDEO_WATCH_TOOL && !validVideoArguments(args)) {
+            return DeviceInvokeOutcome.Error("invalid_args", "视频参数无效", deviceId)
+        }
         val maxAllowedTimeout = when {
+            tool == VIDEO_WATCH_TOOL -> VIDEO_WATCH_EXECUTION_TIMEOUT_MS
             tool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
                 tool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
                 tool == "mac_run_task" -> MAX_VIRTUAL_SCREEN_TIMEOUT_MS
@@ -1274,14 +1293,15 @@ class DeviceToolMailbox(
             screenRecordingArgs(arguments, requester.id)
                 ?: return clientCallFailed("", "invalid_args", "录屏时长必须为 1–30 秒")
         } else null
-        val executionTimeoutMs = if (
+        if (normalizedTool == VIDEO_WATCH_TOOL && !validVideoArguments(arguments)) {
+            return clientCallFailed("", "invalid_args", "视频参数无效")
+        }
+        val executionTimeoutMs = when {
+            normalizedTool == VIDEO_WATCH_TOOL -> VIDEO_WATCH_EXECUTION_TIMEOUT_MS
             normalizedTool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
-            normalizedTool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
-            normalizedTool == "mac_run_task"
-        ) {
-            MAX_VIRTUAL_SCREEN_TIMEOUT_MS
-        } else {
-            CLIENT_CALL_EXECUTION_TIMEOUT_MS
+                normalizedTool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
+                normalizedTool == MAC_RUN_TASK -> MAX_VIRTUAL_SCREEN_TIMEOUT_MS
+            else -> CLIENT_CALL_EXECUTION_TIMEOUT_MS
         }
         val effectiveArgs = recordingArgs ?: when (normalizedTool) {
             ToolRiskPolicy.BLOCK_RUN -> blockArguments(arguments)
@@ -1442,7 +1462,10 @@ class DeviceToolMailbox(
                 accountBinding = null,
                 mailModelDestination = null,
                 createdAtMs = now,
-                deadlineAtMs = deadlineAtMs ?: (now + executionTimeoutMs),
+                deadlineAtMs = if (normalizedTool == VIDEO_WATCH_TOOL) {
+                    // Waking a standby Mac consumes part of the caller's three-minute budget.
+                    minOf(startedAtMs + executionTimeoutMs, deadlineAtMs ?: Long.MAX_VALUE)
+                } else deadlineAtMs ?: (now + executionTimeoutMs),
                 requester = requester,
                 conversationId = conversationId,
                 invocationId = invocationId,
@@ -1515,7 +1538,7 @@ class DeviceToolMailbox(
         tasks?.let { return@synchronized it.receipts(requester, sinceMs) }
         callsById.values
             .asSequence()
-            .filter { it.requester?.id == requester.id && it.state.isTerminal }
+            .filter { it.taskRequester?.id == requester.id && it.state.isTerminal }
             .filter { (it.terminalAtMs ?: it.createdAtMs) > sinceMs }
             .sortedByDescending { it.terminalAtMs ?: it.createdAtMs }
             .map { toClientCallResponseLocked(it) }
@@ -1740,6 +1763,8 @@ class DeviceToolMailbox(
         const val DEVICE_WAKE_TOOL = "device_wake"
         const val SCREEN_SNAPSHOT_TOOL = "screen.snapshot"
         const val SCREEN_RECORD_TOOL = "screen.record"
+        const val VIDEO_WATCH_TOOL = ToolRiskPolicy.VIDEO_WATCH_TOOL
+        const val VIDEO_WATCH_EXECUTION_TIMEOUT_MS = 180_000L
         internal const val MAC_RUN_TASK = "mac_run_task"
         private const val MAC_TASK_TIMEOUT_MESSAGE = "Mac 没有在 30 分钟内返回结果"
         internal const val SCREEN_RECORD_APPROVAL_PREFIX = "screen_record:"
@@ -1795,6 +1820,7 @@ class DeviceToolMailbox(
             "screenRecord",
             ToolRiskPolicy.BLOCK_RUN,
             "mac_run_task",
+            "macRunTask",
             "mac_open_url",
         )
         val VALID_RESULT_STATUSES = setOf("ok", "error", "denied", "unsupported", "device_locked")
@@ -1808,6 +1834,60 @@ class DeviceToolMailbox(
                 (args["depth"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull ?: return null
             if (actualDepth !in 1..4) return null
             return JsonObject(args + ("depth" to JsonPrimitive(actualDepth)))
+        }
+
+        // JsonPrimitive.doubleOrNull also accepts JVM literals such as 1f.
+        private val JSON_NUMBER = Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+        private val VIDEO_CREDENTIAL_KEYS = listOf("cookie", "sessdata", "authorization", "bilijct", "accesstoken", "dedeuserid")
+        private val VIDEO_CREDENTIAL_TEXT = Regex(
+            """(?:sessdata|bili[_-]?jct|dedeuserid|access[_-]?token|authorization|cookie)\s*=""" +
+                """|(?:set-)?cookie\s*:|authorization\s*:\s*(?:bearer|basic)\s+\S+""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private fun videoCredentialKey(key: String): Boolean {
+            val normalized = key.filter(Char::isLetterOrDigit).lowercase()
+            return VIDEO_CREDENTIAL_KEYS.any { it in normalized }
+        }
+
+        private fun hasVideoCredentials(payload: JsonElement): Boolean {
+            val pending = ArrayDeque<JsonElement>()
+            pending.add(payload)
+            while (pending.isNotEmpty()) {
+                when (val value = pending.removeLast()) {
+                    is JsonObject -> {
+                        if (value.keys.any(::videoCredentialKey)) return true
+                        pending.addAll(value.values)
+                    }
+                    is JsonArray -> pending.addAll(value)
+                    is JsonPrimitive -> if (value.isString && VIDEO_CREDENTIAL_TEXT.containsMatchIn(value.content)) return true
+                }
+            }
+            return false
+        }
+
+        private fun validVideoArguments(args: JsonObject): Boolean {
+            for ((key, value) in args) {
+                if (value !is JsonPrimitive) return false
+                val valid = when (key) {
+                    "url", "question", "prefetched_title" -> value.isString
+                    "prefetched_subtitles" -> value.isString && value.content.toByteArray(Charsets.UTF_8).size <= 24 * 1024
+                    "focus_start_sec", "focus_end_sec" ->
+                        !value.isString && JSON_NUMBER.matches(value.content) && value.doubleOrNull?.isFinite() == true
+                    "include_frames" -> !value.isString && value.content.toBooleanStrictOrNull() != null
+                    else -> false
+                }
+                if (!valid) return false
+            }
+            val url = (args["url"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: return false
+            if (hasVideoCredentials(args) || args.toString().toByteArray().size > MAX_CLIENT_CALL_BODY_BYTES) return false
+            val uri = runCatching { URI(url) }.getOrNull() ?: return false
+            return (uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) &&
+                !uri.host.isNullOrBlank() && uri.userInfo == null &&
+                listOfNotNull(uri.query, uri.fragment).none { part ->
+                    VIDEO_CREDENTIAL_TEXT.containsMatchIn(part) ||
+                        part.split('&', ';', '?').any { videoCredentialKey(it.substringBefore('=')) }
+                }
         }
 
         private fun screenRecordingArgs(args: JsonObject, requesterId: String): JsonObject? {
@@ -1844,6 +1924,7 @@ class DeviceToolMailbox(
             in ToolRiskPolicy.P3_MINIAPP_TOOLS -> "miniApps"
             ToolRiskPolicy.BLOCK_RUN, "mac_run_task", "mac_open_url" -> tool
             "mac_schedule_control" -> "mac_run_task"
+            VIDEO_WATCH_TOOL -> "macRunTask"
             else -> null
         }
 

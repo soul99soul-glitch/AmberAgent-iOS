@@ -168,7 +168,7 @@ private extension DesktopRunContext {
         let exposure = IosToolExposureBridge(tools: tools)
         if context.executeVoiceCall != nil { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
         if context.toolsEnabled {
-            var residentTools = ["agent_soul_get", DesktopMessageReactionTool.toolName,
+            var residentTools = ["watch_video", "agent_soul_get", DesktopMessageReactionTool.toolName,
                                  DesktopCurrentTime.toolName, CurrentLocationTool.name,
                                  DesktopPersonalTodoTools.addToolName,
                                  DesktopPersonalTodoTools.completeToolName,
@@ -250,6 +250,9 @@ private extension DesktopRunContext {
                     sourceMessageIDs: latestUserMessage.map { [$0.id.uuidString.lowercased()] } ?? [],
                     prompt: latestUserMessage?.plainDisplayText ?? "", responseID: responseID.uuidString.lowercased(),
                     genUiTurnArbiter: turnArbiter)
+                if context.toolsEnabled && model.supportsToolCall != false {
+                    input = Self.projectWatchAttachments(input, executor: executor, direct: DesktopAuxiliaryRouting.canSendVideoDirectly(configuration))
+                }
                 let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider)
                 try Task.checkCancellation()
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
@@ -294,6 +297,24 @@ private extension DesktopRunContext {
         runTaskHandle.install(task)
         generation.installCancellation { task.cancel(); watchdog.cancel() }
         return generation
+    }
+
+    // Project only the provider request. Keep the original user message and file in the conversation.
+    static func projectWatchAttachments(_ messages: [UIMessage], executor: DesktopAgentExecutor, direct: Bool) -> [UIMessage] {
+        messages.map { message in
+            guard message.role == .user, message.parts.contains(where: { $0 is UIMessagePart.Video }) else { return message }
+            let parts = message.parts.enumerated().flatMap { index, part -> [UIMessagePart] in
+                guard let video = part as? UIMessagePart.Video, let url = URL(string: video.url), url.isFileURL else { return [part] }
+                let id = "\(message.id.description.lowercased())-\(index)"
+                executor.videoAttachments[id] = url
+                let hint = direct ? "需要精看时可调用" : "请调用"
+                let reference = UIMessagePart.Text(text: "[本地视频，\(hint) watch_video，attachment_id=\(id)]", metadata: nil)
+                return direct ? [part, reference] : [reference]
+            }
+            return UIMessage(id: message.id, role: message.role, parts: parts, annotations: message.annotations,
+                             createdAt: message.createdAt, finishedAt: message.finishedAt, modelId: message.modelId,
+                             usage: message.usage, translation: message.translation)
+        }
     }
 
     /// 四种引擎终态各自对应一条可读原因：先判输出上限（它也带 providerFailureMessage），再判轮数。
@@ -392,6 +413,7 @@ private extension DesktopRunContext {
             assistantResponseID: responseID,
             genUIPolicy: context.genUIPolicy,
             genUiTurnArbiter: genUiTurnArbiter)
+        executor.videoSettings = controlWorkspace?.settings
         if context.approvalPolicy == nil {
             executor.scheduler = scheduler
             if !context.isSpecialistBot && !context.isDeviceToolTask && !context.isRoundtripTurn {
@@ -766,6 +788,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
     let searchSettings: DesktopSearchSettings
     let plugins: DesktopPluginStore?
     let blocks: DesktopBlockCatalog?
+    @MainActor weak var videoSettings: DesktopSettings?
+    @MainActor var videoAttachments: [String: URL] = [:]
     @MainActor var pendingBlockVersions: [String: [DesktopBlockStack.Frame]] = [:]
     @MainActor var remoteAuthorization: (@MainActor @Sendable () -> Bool)?
     private let scopeLock = NSLock()
@@ -1168,6 +1192,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     return .denied("此操作仅限本机主助手。")
                 }
                 output = try await controlWorkspace.runControlTool(tool.toolName, input: tool.input, owner: owner)
+            case "watch_video":
+                output = try await watchVideo(args.mapValues(AnySendableValue.from(jsonObject:)), callID: tool.toolCallId)
             case "workspace_file_list":
                 let listing = try await files.listing(conversationID: owner)
                 let paths = listing.files.map { ["path": $0.id, "bytes": $0.byteCount] as [String: Any] }
@@ -1513,6 +1539,24 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
             let preservesMessage = error is DesktopRuntimeError || error is DesktopCalendarError
             return .failed(preservesMessage ? error.localizedDescription : "工具执行失败，请检查目标文件、网络或权限。")
         }
+    }
+
+    @MainActor private func watchVideo(_ args: DesktopVideoWatchService.Arguments, callID: String) async throws -> String {
+        var local: URL?
+        if let id = args["attachment_id"]?.stringValue {
+            guard args["url"] == nil, let file = videoAttachments[id] else {
+                throw DesktopRuntimeError.message("请使用当前会话中的视频附件 ID，链接与附件二选一。")
+            }
+            local = file
+        } else if let path = args["url"]?.stringValue, URL(string: path)?.scheme == nil || path.hasPrefix("file:") {
+            local = try await files.videoURL(conversationID: owner, path: path)
+        }
+        var service = DesktopVideoWatchService.configured(videoSettings)
+        service.progress = { DesktopVideoWatchProgress.shared.phrases[callID] = $0 }
+        defer { DesktopVideoWatchProgress.shared.phrases[callID] = nil }
+        let report = await service.watch(args, remote: false, localFile: local)
+        try Task.checkCancellation()
+        return String(decoding: try report.encoded(), as: UTF8.self)
     }
 
     private static func string(_ key: String, _ arguments: [String: Any], allowEmpty: Bool = false) throws -> String {

@@ -158,6 +158,13 @@ private struct AmberMacSlotSettingsContent: View {
                     cloudRequiredBanner
                 }
 
+                AmberFormGroup {
+                    MacGatewayRow(icon: "checklist", title: macGatewayL("打开任务看板"), detail: "",
+                                  action: { presentingBoardSheet = true }) { MacGatewayChevron() }
+                        .accessibilityIdentifier("mac.openTaskBoard")
+                }
+                .padding(.top, 8)
+
                 if let pending = macStore.pendingPairing {
                     confirmSection(pending)
                 } else if let connection = macStore.connection {
@@ -213,13 +220,6 @@ private struct AmberMacSlotSettingsContent: View {
                                 title: macGatewayL("手动刷新状态"),
                                 detail: macGatewayL("立即重新检查 Mac 连接与设备状态"),
                                 action: { Task { await macStore.refresh(role: .mac) } }
-                            ) { MacGatewayChevron() }
-                            MacGatewayRowDivider()
-                            MacGatewayRow(
-                                icon: "checklist",
-                                title: macGatewayL("打开任务看板"),
-                                detail: macGatewayL("查看 Mac 会话、定时任务与历史审批"),
-                                action: { presentingBoardSheet = true }
                             ) { MacGatewayChevron() }
                             MacGatewayRowDivider()
                             MacGatewayRow(
@@ -347,7 +347,7 @@ private struct AmberMacSlotSettingsContent: View {
         }
         .sheet(isPresented: $presentingBoardSheet) {
             NavigationStack {
-                MacTasksBoardView(store: macStore)
+                MacTasksBoardView(store: cloudStore)
             }
             .amberFloatingSheet(detents: [.large])
         }

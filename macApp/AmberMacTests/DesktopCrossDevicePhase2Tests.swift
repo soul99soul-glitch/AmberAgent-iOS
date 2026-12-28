@@ -730,6 +730,40 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(ids, [call.callId])
     }
 
+    func testSSEVideoCancellationFreesSlotWithoutPostingReceipt() async throws {
+        let suite = "amber.xdev2.cancel-video.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = DesktopCloudSelfStore(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: MemoryCloudTokens())
+        let loop = try XCTUnwrap(store.deviceToolLoop)
+        let transport = MockDeviceToolLoopTransport()
+        store.deviceToolConsent.macRunTask = true
+        loop.attach(transport: transport)
+        loop.setSSEConnected(true)
+        defer { loop.detach() }
+        func queued(_ id: String) -> DesktopCloudSSEFrame {
+            .init(event: "device_call.queued", data: #"{"payload":{"callId":"\#(id)","tool":"video.watch","args":{"url":"https://youtu.be/example","prefetched_subtitles":"ready"}}}"#)
+        }
+        let cancel = DesktopCloudSSEFrame(event: "message", data: #"{"type":"device_call.cancelled","payload":{"callId":"old"}}"#)
+        // Consecutive frames can arrive before the executor gets its first turn.
+        await store.handleSSEFrame(queued("old"))
+        await store.handleSSEFrame(cancel)
+        await store.handleSSEFrame(queued("next"))
+        await store.handleSSEFrame(cancel)
+        await store.handleSSEFrame(queued("old"))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await transport.submissions.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let submissions = await transport.submissions
+        XCTAssertEqual(submissions.map(\.callId), ["next"])
+        XCTAssertEqual(submissions.first?.payload.status, "ok")
+        XCTAssertEqual(loop.handledCallsCount, 1)
+        XCTAssertTrue(store.recentCallReceipts.isEmpty)
+        XCTAssertTrue(store.activeOrchestrationsByConversation.isEmpty)
+    }
+
     func testSSEConnectedPausesLongPollAndDispatchesQueuedDeviceCall() async throws {
         let suite = "amber.xdev2.loop.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

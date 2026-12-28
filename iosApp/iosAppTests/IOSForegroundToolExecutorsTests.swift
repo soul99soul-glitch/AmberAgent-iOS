@@ -347,6 +347,71 @@ final class IOSForegroundToolExecutorsTests: XCTestCase {
 }
 
 extension IOSForegroundToolExecutorsTests {
+    func testVideoRequiresExplicitASRAndUsesAvailableVisionTarget() throws {
+        let (_, _, settings) = makeRuntime()
+        let provider = settings.addProvider(F.makeProviderSetting())
+        let providerID = provider.id.description()
+        var voice = settings.voiceSettings
+        voice.cloudAsrBaseUrl = ""
+        voice.cloudAsrLinkedProviderId = nil
+        settings.voiceSettings = voice
+        XCTAssertNotNil(settings.resolvedCloudAsrConfiguration().apiKey)
+        XCTAssertNil(settings.resolvedCloudAsrConfiguration(allowChatProviderFallback: false).apiKey)
+        voice.cloudAsrLinkedProviderId = providerID
+        settings.voiceSettings = voice
+        XCTAssertEqual(settings.resolvedCloudAsrConfiguration(allowChatProviderFallback: false).baseUrl, "https://example.test")
+        func addModel(_ id: String, _ modalities: [Modality]) throws -> String {
+            let updated = settings.upsertProviderChatModel(providerId: providerID, modelUuid: nil,
+                modelId: id, displayName: id, contextWindowTokens: nil, modelType: .chat,
+                inputModalities: modalities, headers: [])
+            return try XCTUnwrap(updated?.models.first { $0.modelId == id }).id.description()
+        }
+        let text = try addModel("text", [.text])
+        let image = try addModel("image", [.text, .image])
+        let ocr = try addModel("ocr", [.text, .image])
+        settings.setCurrentChatModelId(text)
+        settings.setOcrModelId(text)
+        XCTAssertNil(IOSWatchVideo.visionTarget(settings.snapshot))
+        settings.setCurrentChatModelId(image)
+        XCTAssertEqual(IOSWatchVideo.visionTarget(settings.snapshot)?.0.modelId, "image")
+        settings.setOcrModelId(ocr)
+        XCTAssertEqual(IOSWatchVideo.visionTarget(settings.snapshot)?.0.modelId, "ocr")
+    }
+
+    func testWatchVideoEscalatesProtectedEgressInSameBatch() async {
+        XCTAssertTrue(IOSTaintEgressGate.isUntrustedSource(IOSWatchVideo.name))
+        let read = IOSClosureToolExecutor { _, _, _ in .filled("字幕") }
+        let send = IOSClosureToolExecutor { _, _, _ in
+            IOSTaintEgressGate.requiresHumanApproval ? .needsApproval(IOSTaintEgressGate.reasonLabel) : .filled("sent")
+        }
+        let executor = IOSAgentToolBatchExecutor(executors: [IOSWatchVideo.name: read, "wm_type": send],
+                                               ledger: nil, ledgerRunId: nil)
+        let tools = [makeToolCall(id: "read", name: IOSWatchVideo.name), makeToolCall(id: "send", name: "wm_type")]
+        var guardState = IOSToolLoopGuard()
+        let result = await executor.executePreExistingPendingTools(in: [F.assistantMessage(parts: tools)],
+            loopGuard: &guardState, onToolExecutionStarted: nil)
+        XCTAssertEqual(result.pendingApproval?.toolCallId, "send")
+    }
+
+    func testWatchVideoUsesRunOwnedAttachmentsInBothModes() async throws {
+        let (runtime, _, _) = makeRuntime()
+        let params = F.makeParams(toolNames: [], tools: [IOSWatchVideo.declaration])
+        let provider = F.makeProviderSetting()
+        let foreground = runtime.foregroundToolExecutors(
+            providerSetting: provider, params: params, runId: "video", startedAt: 1, inputDigest: "digest",
+            conversationId: nil, toolExposureBridge: nil, baseMessagesProvider: { [] },
+            approvalPromptBox: ChatToolRuntime.IOSForegroundApprovalPromptBox())
+        let background = runtime.backgroundToolExecutors(providerSetting: provider, params: params, runId: "video")
+        for executors in [foreground, background] {
+            let executor = try XCTUnwrap(executors["watch_video"])
+            let outcome = await Self.executeOffMainActor(UncheckedExecuteInput(
+                executor: executor, tool: makeToolCall(id: UUID().uuidString, name: "watch_video",
+                                                       input: #"{"attachment_id":"file:///not-a-message.mp4"}"#)))
+            guard case .filled(let json) = outcome else { return XCTFail() }
+            XCTAssertTrue(json.contains("找不到这个视频附件"))
+        }
+    }
+
     func testStorylineUsesDedicatedExecutorInBothRunModes() async throws {
         let (runtime, _, _) = makeRuntime()
         let params = F.makeParams(toolNames: [], tools: [CloudStorylineTool.declaration])

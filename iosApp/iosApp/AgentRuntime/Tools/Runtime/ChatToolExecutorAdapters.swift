@@ -55,6 +55,13 @@ extension ChatToolRuntime {
         if availableToolNames.contains(CloudStorylineTool.name) {
             executors[CloudStorylineTool.name] = storylineExecutor(conversationId: conversationId) { messages }
         }
+        if availableToolNames.contains(IOSWatchVideo.name) {
+            // Only the original display messages retain the video and its part index after upload projection.
+            executors[IOSWatchVideo.name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [self] _, input, _ in
+                .filled(await IOSWatchVideo.execute(input, messages: messages, runtime: self,
+                                                   runId: runId, progress: { _ in }))
+            }
+        }
         if availableToolNames.contains(MediaPlaybackTool.name) {
             executors[MediaPlaybackTool.name] = IOSClosureToolExecutor { _, input, _ in
                 .filled(AgentMediaPlayback.shared.execute(input, messages: mediaSnapshot?.messages ?? messages))
@@ -894,6 +901,7 @@ extension ChatToolRuntime {
         conversationId: KotlinUuid?,
         toolExposureBridge: IosToolExposureBridge?,
         baseMessagesProvider: @escaping @MainActor @Sendable () -> [UIMessage],
+        videoProgress: @escaping @MainActor (IOSWatchVideo.Stage) -> Void = { _ in },
         approvalPromptBox: IOSForegroundApprovalPromptBox,
         nestedToolRunner: IosExecNestedToolRunner? = nil,
         nestedOutcomeUnknownProvider: (@MainActor () -> IOSToolOutcomeUnknownSignal?)? = nil,
@@ -907,6 +915,13 @@ extension ChatToolRuntime {
             let name = tool.name
             if name == CloudStorylineTool.name {
                 executors[name] = storylineExecutor(conversationId: conversationId, messages: baseMessagesProvider)
+                continue
+            }
+            if name == IOSWatchVideo.name {
+                executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [self] _, input, _ in
+                    .filled(await IOSWatchVideo.execute(input, messages: baseMessagesProvider(), runtime: self,
+                                                       runId: runId, progress: videoProgress))
+                }
                 continue
             }
             if name == MediaPlaybackTool.name {

@@ -964,12 +964,15 @@ final class IOSChatBackgroundGenerationCoordinator {
               runState.finalizeTerminal(as: .cancellation) else {
             return false
         }
+        let videoCall = job.toolRuntime.videoCalls[job.runId]
+        videoCall?.cancel()
         IOSPhoneControlController.shared.revoke(runID: job.runId)
         subAgentTimeoutTasks.removeValue(forKey: requestId)?.cancel()
         cancelDetachedResponseTransport(requestId: requestId, job: job)
         keepAlive.abandonSystemAssertion(chatBackgroundAudioLeaseId(for: requestId), preservingAdoptedTask: true)
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: requestId)
         Task { @MainActor [originalJob = job] in
+            await videoCall?.handoff?.value
             await expiredRunState?.waitForExpiredOperationExit()
             await runState.waitForExpiredOperationExit()
             await IOSPhoneControlController.shared.stop(runID: originalJob.runId)
@@ -1145,7 +1148,7 @@ final class IOSChatBackgroundGenerationCoordinator {
                 + PersonalTodoToolCatalog.declarations
                 + [LeaveNoteToolCatalog.declaration, CloudStorylineTool.declaration]
                 + IOSRelayToolCatalog.declarations
-                + [VoiceCallSession.toolDeclaration, VoiceMessageTool.declaration, MediaPlaybackTool.declaration]
+                + [VoiceCallSession.toolDeclaration, VoiceMessageTool.declaration, MediaPlaybackTool.declaration, IOSWatchVideo.declaration]
                 + VoiceCallSession.activeCallToolDeclarations
             if !IOSMiniAppTools.names.isDisjoint(with: fullToolNames) {
                 rebuilt = rebuilt.map(IOSMiniAppTools.addTargetParameter)

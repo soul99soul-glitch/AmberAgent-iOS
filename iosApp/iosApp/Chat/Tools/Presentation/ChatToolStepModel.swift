@@ -478,6 +478,7 @@ struct ChatToolStepModel: Identifiable {
         VoiceCallTool.name: "语音通话",
         VoiceCompanionRequest.name: "调整语音陪伴",
         VoiceCompanionRequest.statusToolName: "查看陪伴状态",
+        IOSWatchVideo.name: "看视频",
         CurrentLocationTool.name: "获取当前位置",
         IOSCurrentTimeToolCatalog.toolName: "获取当前时间",
         IOSCurrentTimeToolCatalog.aliasToolName: "获取当前时间",
@@ -593,6 +594,7 @@ struct ChatToolStepModel: Identifiable {
         let raw: String?
         let verb: String
         switch toolName {
+        case IOSWatchVideo.name: return IOSWatchVideo.Stage(rawValue: input)?.rawValue ?? IOSWatchVideo.Stage.subtitles.rawValue
         case "lan_discover": return "正在找局域网里的设备"
         case "lan_request": return "正在访问局域网设备"
         case "lan_socket": return "正在给设备发指令"

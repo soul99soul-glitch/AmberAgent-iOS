@@ -1578,8 +1578,17 @@ final class DesktopWorkspace {
                 }
                 configuration = selected
             } else {
+                // An enabled Agent can address preserved videos by ID even on a text-only model.
+                var direct = media
+                #if !AMBER_MAC_PREVIEW && canImport(Shared)
+                if agentProvider != nil && agentTasks.toolsEnabled,
+                   let selected = settings.selectedProvider, selected.selectedModel?.supportsToolCall != false,
+                   !DesktopAuxiliaryRouting.canSendVideoDirectly(selected) {
+                    direct.removeAll { $0.kind == .video && $0.localPath != nil }
+                }
+                #endif
                 configuration = try DesktopAuxiliaryRouting.chatConfiguration(
-                    settings: settings, hasImages: hasImages, pendingMedia: media)
+                    settings: settings, hasImages: hasImages, pendingMedia: direct)
             }
         }
         guard let config = configuration else { throw DesktopRuntimeError.message("请先在设置中添加并选择服务商。") }

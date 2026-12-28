@@ -386,6 +386,14 @@ class CloudGatewayState(
                 eventId = "device_call_queued:${item.callId}",
             )
         }
+        deviceToolMailbox.onVideoCallCancelled = { deviceId, callId ->
+            eventBus.publish(
+                type = CrossDeviceEventBus.EVENT_DEVICE_CALL_CANCELLED,
+                payload = buildJsonObject { put("callId", callId) },
+                targetDeviceId = deviceId,
+                eventId = "device_call_cancelled:$callId",
+            )
+        }
         deviceToolMailbox.onCallSettled = { requesterDeviceId, response, conversationId ->
             eventBus.publish(
                 type = CrossDeviceEventBus.EVENT_DEVICE_CALL_COMPLETED,

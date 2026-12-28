@@ -108,6 +108,9 @@ final class ChatRunRequestFactory {
             conversationId: conversationId,
             initialMessages: initialMessages,
             toolExposureBridge: effectiveBridge,
+            videoProgress: { [record = bindings.recordTaskToolActivity] stage in
+                record(IOSWatchVideo.name, stage.rawValue)
+            },
             recipeCatalogSnapshot: recipeCatalogSnapshot,
             recipeCatalogRefresh: {
                 await IOSDynamicToolRegistry.shared.refresh()

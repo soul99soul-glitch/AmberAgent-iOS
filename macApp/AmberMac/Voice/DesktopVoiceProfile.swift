@@ -195,7 +195,7 @@ extension DesktopSettings {
         return true
     }
 
-    func resolvedCloudAsrConfiguration() -> (baseUrl: String, apiKey: String?, model: String) {
+    func resolvedCloudAsrConfiguration(allowChatProviderFallback: Bool = true) -> (baseUrl: String, apiKey: String?, model: String) {
         let settings = voiceSettings
         let model = settings.cloudAsrModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "whisper-1"
@@ -216,7 +216,7 @@ extension DesktopSettings {
         }
 
         let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        if url.isEmpty, let fallback = firstOpenAICompatibleChatProviderWithKey() {
+        if allowChatProviderFallback, url.isEmpty, let fallback = firstOpenAICompatibleChatProviderWithKey() {
             return (fallback.baseURL, fallback.apiKey, model)
         }
 

@@ -767,6 +767,7 @@ final class ChatKernelRunHost {
             return
         }
         cancelCause = cause
+        toolRuntime.videoCalls[runId]?.cancel()
         preambleTask?.cancel()
         phoneControl.revoke(runID: runId)
         toolRuntime.discardPreparedThemeImport()
@@ -911,7 +912,7 @@ final class ChatKernelRunHost {
             isDurableResponse: false
         )
 
-        adapter?.detachForBackgroundHandoff()
+        adapter?.detachForBackgroundHandoff(videoRunId: activeToolExecutionName == IOSWatchVideo.name ? runId : nil)
         runTask?.cancel()
         runTask = nil
         ChatStreamRecorder.shared.finish(runId: runId)
@@ -1284,9 +1285,15 @@ final class ChatKernelRunHost {
         }
         callbacks.onAssistantTurnCompleted = { [weak self] messages in
             guard let self, self.currentRunId == runId, self.cancelCause == nil else { return false }
+            guard let handoff = self.backgroundHandoff else { return true }
             guard let session = self.durableResponseSession,
-                  session.hasPersistedOwner || session.hasCheckpointInFlight,
-                  let handoff = self.backgroundHandoff else { return true }
+                  session.hasPersistedOwner || session.hasCheckpointInFlight else {
+                // Carry the actual pending tool ID even for providers without a durable response cursor.
+                if messages.last?.parts.contains(where: { ($0 as? UIMessagePart.Tool)?.toolName == IOSWatchVideo.name }) == true {
+                    self.backgroundHandoff = ChatRunBackgroundHandoffBuilder.continuingAfterResponse(handoff, messages: messages)
+                }
+                return true
+            }
             let continuation = ChatRunBackgroundHandoffBuilder.continuingAfterResponse(handoff, messages: messages)
             guard await session.persistContinuation(continuation),
                   self.currentRunId == runId, self.cancelCause == nil, !self.didFinalizeTerminal else { return false }

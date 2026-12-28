@@ -1232,6 +1232,51 @@ final class AmberDuetTaskRedesignTests: XCTestCase {
         )
     }
 
+    func testWorkspaceRowsReflectPairingReachabilityAndUnreadNotes() throws {
+        try withTaskProjectionStores { gateway, _, _, _, _ in
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let notes = AgentNotesStore(storageFileURL: nil)
+            let drawer = AmberDuetWorkspaceDrawerSheet(
+                conversationStore: IOSConversationStore(baseDirectory: directory, subagentConversationIDsProvider: { [] }),
+                gateway: gateway, notesStore: notes,
+                onSelectConversation: { _ in }, onNewConversation: {}, onOpenAllHistory: {}, onNavigate: { _ in }
+            )
+            let rows = drawer.primarySpaces
+            XCTAssertEqual(rows.map(\.title), ["手机自动化", "任务看板", "主动任务", "多终端与连接"])
+            XCTAssertEqual(rows.map(\.destination), [.phoneAutomations, .macTasks, .cloudProactiveCenter, .multiDevice])
+            XCTAssertEqual(rows.map(\.subtitle), ["连续任务与运行记录", "跨端动态与后台任务", "未配对", "未配对"])
+            XCTAssertTrue(rows.allSatisfy { $0.badge == nil })
+
+            gateway.mac.loadBoardFixture()
+            XCTAssertEqual(drawer.primarySpaces.filter(\.attention).map(\.destination), [.macTasks])
+            XCTAssertEqual(drawer.primarySpaces.last?.subtitle, "已连 Mac")
+            XCTAssertEqual(drawer.primarySpaces[2].subtitle, "未配对")
+            gateway.loadCloudConfigFixture()
+            XCTAssertEqual(drawer.primarySpaces.last?.subtitle, "已连接")
+            gateway.mac.isReachable = false
+            XCTAssertEqual(drawer.primarySpaces.last?.subtitle, "已连云端")
+            XCTAssertEqual(drawer.primarySpaces[2].subtitle, "云端提醒与监控")
+            gateway.isReachable = nil
+            XCTAssertEqual(drawer.primarySpaces.last?.subtitle, "已配对")
+            gateway.isReachable = false
+            XCTAssertEqual(drawer.primarySpaces.last?.subtitle, "暂时离线")
+
+            let note = try notes.add(title: "提醒", body: "查看日程", authorName: "Amber")
+            XCTAssertEqual(drawer.primarySpaces.map(\.badge), [nil, nil, "1", nil])
+            XCTAssertTrue(notes.markRead(note.id))
+            XCTAssertNil(drawer.primarySpaces[2].badge)
+        }
+    }
+
+    func testWorkspaceUnreadBadgeCapsAt99() {
+        XCTAssertNil(AmberDuetWorkspaceDrawerSheet.unreadBadgeText(0))
+        for count in 1...99 {
+            XCTAssertEqual(AmberDuetWorkspaceDrawerSheet.unreadBadgeText(count), String(count))
+        }
+        XCTAssertEqual(AmberDuetWorkspaceDrawerSheet.unreadBadgeText(100), "99+")
+    }
+
     @MainActor
     func testFloatingSheetSwipeDownSmoothnessPolicyAndScrollBridge() {
         let initialSize = CGSize(width: 402, height: 874)

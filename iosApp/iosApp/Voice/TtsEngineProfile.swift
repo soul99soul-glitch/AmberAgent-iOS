@@ -652,7 +652,7 @@ extension IOSSharedSettingsStore {
         return voiceSettings.cloudAsrApiKeyRef == settings.cloudAsrApiKeyRef
     }
 
-    func resolvedCloudAsrConfiguration() -> (baseUrl: String, apiKey: String?, model: String) {
+    func resolvedCloudAsrConfiguration(allowChatProviderFallback: Bool = true) -> (baseUrl: String, apiKey: String?, model: String) {
         let settings = voiceSettings
         let model = settings.cloudAsrModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "whisper-1"
@@ -675,7 +675,7 @@ extension IOSSharedSettingsStore {
 
         // 3. Opportunistically reuse the first enabled OpenAI-compatible provider with a key
         let url = settings.cloudAsrBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        if url.isEmpty, let fallback = firstOpenAICompatibleProviderWithKey() {
+        if allowChatProviderFallback, url.isEmpty, let fallback = firstOpenAICompatibleProviderWithKey() {
             return (fallback.baseUrl, fallback.apiKey, model)
         }
 

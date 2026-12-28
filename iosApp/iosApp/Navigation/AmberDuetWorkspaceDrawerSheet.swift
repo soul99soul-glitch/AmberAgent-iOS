@@ -8,6 +8,7 @@ struct AmberDuetWorkspaceDrawerSheet: View {
     let gateway: MacGatewayStore
     var sharedSettings: IOSSharedSettingsStore? = nil
     var specialistBotStore: SpecialistBotStore = .shared
+    var notesStore: AgentNotesStore = .shared
     var runningConversationIds: Set<String> = []
     let onSelectConversation: (KotlinUuid) -> Void
     let onNewConversation: () -> Void
@@ -42,6 +43,12 @@ struct AmberDuetWorkspaceDrawerSheet: View {
 
     private var isMainSelected: Bool {
         activeSpecialistBot == nil
+    }
+
+    private var isMainRunning: Bool {
+        let id = isMainSelected ? currentIdString : specialistBotStore.mainConversationId
+        guard let id else { return false }
+        return runningConversationIds.contains(id.lowercased())
     }
 
     private var mainDisplayName: String {
@@ -136,7 +143,7 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                         .font(.system(size: 8.5, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 16, height: 16)
-                        .background(AmberTheme.accent, in: Circle())
+                        .background(isMainRunning ? AmberTheme.accentGreen : AmberTheme.accent, in: Circle())
                         .overlay { Circle().stroke(AmberTheme.surface, lineWidth: 1.5) }
                 }
             }
@@ -147,6 +154,7 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                 .font(.system(size: 15.5, weight: .semibold))
                 .foregroundStyle(AmberTheme.foreground)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
@@ -323,14 +331,8 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                if bot.unreadCount > 0 && !isCurrent {
-                    Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
-                        .font(.system(size: 11, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .frame(minWidth: 18, minHeight: 18)
-                        .background(AmberTheme.accentRed, in: Capsule(style: .continuous))
+                if !isCurrent, let badge = Self.unreadBadgeText(bot.unreadCount) {
+                    unreadBadge(badge)
                 } else if isRunning {
                     Text(IOSAppLocalization.string("运行中", defaultValue: "运行中"))
                         .font(.system(size: 11, weight: .medium))
@@ -351,6 +353,55 @@ struct AmberDuetWorkspaceDrawerSheet: View {
         .accessibilityIdentifier("chat.duet.specialistBot.\(bot.id)")
     }
 
+    static func unreadBadgeText(_ count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return count > 99 ? "99+" : String(count)
+    }
+
+    private func unreadBadge(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 11, weight: .bold))
+            .monospacedDigit()
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(AmberTheme.accentRed, in: Capsule(style: .continuous))
+            .fixedSize()
+    }
+
+    private var connectionSubtitle: String {
+        guard gateway.hasAnyPairedEndpoint else { return "未配对" }
+        let cloud = gateway.hasCloudConnection && gateway.isReachable == true
+        let mac = gateway.hasMacConnection && gateway.mac.isReachable == true
+        if cloud && mac { return "已连接" }
+        if cloud { return "已连云端" }
+        if mac { return "已连 Mac" }
+        if (gateway.hasCloudConnection && gateway.isReachable == nil)
+            || (gateway.hasMacConnection && gateway.mac.isReachable == nil) { return "已配对" }
+        return "暂时离线"
+    }
+
+    struct PrimarySpace {
+        let title: String
+        let subtitle: String
+        let icon: String
+        let destination: Route
+        var attention = false
+        var badge: String? = nil
+    }
+
+    var primarySpaces: [PrimarySpace] {
+        let unread = AgentNotesWallBuilder.liveProjection(notesStore: notesStore, gateway: gateway).unreadCount
+        return [
+            PrimarySpace(title: "手机自动化", subtitle: "连续任务与运行记录", icon: "iphone.gen3", destination: .phoneAutomations),
+            PrimarySpace(title: "任务看板", subtitle: "跨端动态与后台任务", icon: "checklist", destination: .macTasks,
+                         attention: collabAttention || !gateway.activeBoardSlots.isEmpty),
+            PrimarySpace(title: "主动任务", subtitle: gateway.hasCloudConnection ? "云端提醒与监控" : "未配对",
+                         icon: "bell.badge", destination: .cloudProactiveCenter, badge: Self.unreadBadgeText(unread)),
+            PrimarySpace(title: "多终端与连接", subtitle: connectionSubtitle, icon: "link", destination: .multiDevice)
+        ]
+    }
+
     private var primarySpacesListSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(IOSAppLocalization.string("常用功能与设置", defaultValue: "常用功能与设置"))
@@ -359,21 +410,20 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                 .padding(.horizontal, 4)
 
             VStack(spacing: 0) {
-                spaceListRow(title: "手机自动化", subtitle: "连续任务与运行记录", icon: "iphone.gen3", destination: .phoneAutomations)
-                Divider().padding(.leading, 48)
-                spaceListRow(title: "任务看板", subtitle: "跨端动态与后台任务", icon: "checklist", destination: .macTasks,
-                             attention: collabAttention || !gateway.activeBoardSlots.isEmpty)
-                    .task(id: "\(gateway.connection?.deviceId ?? ""):\(gateway.collabBoardRevision)") {
-                        collabAttention = false
-                        guard let actor = gateway.connection?.deviceId,
-                              let items = try? await conversationStore.localCollabItems(actor: actor),
-                              !Task.isCancelled, actor == gateway.connection?.deviceId else { return }
-                        collabAttention = items.contains { $0.needsAttention || $0.showsUnread(actor: actor) }
+                ForEach(primarySpaces, id: \.destination) { space in
+                    if space.destination != .phoneAutomations {
+                        Divider().padding(.leading, 48)
                     }
-                Divider().padding(.leading, 48)
-                spaceListRow(title: "主动任务", subtitle: "云端提醒与监控", icon: "bell.badge", destination: .cloudProactiveCenter)
-                Divider().padding(.leading, 48)
-                spaceListRow(title: "设置", subtitle: "连接、模型与历史存档", icon: "gearshape", destination: .settings)
+                    spaceListRow(title: space.title, subtitle: space.subtitle, icon: space.icon,
+                                 destination: space.destination, attention: space.attention, badge: space.badge)
+                }
+            }
+            .task(id: "\(gateway.connection?.deviceId ?? ""):\(gateway.collabBoardRevision)") {
+                collabAttention = false
+                guard let actor = gateway.connection?.deviceId,
+                      let items = try? await conversationStore.localCollabItems(actor: actor),
+                      !Task.isCancelled, actor == gateway.connection?.deviceId else { return }
+                collabAttention = items.contains { $0.needsAttention || $0.showsUnread(actor: actor) }
             }
             .background(AmberTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
@@ -466,7 +516,8 @@ struct AmberDuetWorkspaceDrawerSheet: View {
         subtitle: String,
         icon: String,
         destination: Route,
-        attention: Bool = false
+        attention: Bool = false,
+        badge: String? = nil
     ) -> some View {
         Button {
             dismiss()
@@ -480,20 +531,35 @@ struct AmberDuetWorkspaceDrawerSheet: View {
                     .foregroundStyle(AmberTheme.foreground2)
                     .frame(width: 24)
 
-                Text(IOSAppLocalization.string(title, defaultValue: title))
+                let heading = Text(IOSAppLocalization.string(title, defaultValue: title))
                     .font(.body)
                     .foregroundStyle(AmberTheme.foreground)
-
-                if attention {
-                    Circle().fill(AmberTheme.accent).frame(width: 6, height: 6)
-                        .accessibilityLabel("有待查看的任务")
-                }
-
-                Spacer()
-
-                Text(IOSAppLocalization.string(subtitle, defaultValue: subtitle))
+                let detail = Text(IOSAppLocalization.string(subtitle, defaultValue: subtitle))
                     .font(.footnote)
                     .foregroundStyle(AmberTheme.muted)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        heading
+                        Spacer(minLength: 0)
+                        detail
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        heading
+                        detail
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if attention {
+                    Circle().fill(AmberTheme.accentRed).frame(width: 6, height: 6)
+                        .accessibilityLabel("有待查看的任务")
+                }
+                if let badge {
+                    unreadBadge(badge)
+                        .accessibilityLabel("未读 \(badge)")
+                }
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 12, weight: .medium))

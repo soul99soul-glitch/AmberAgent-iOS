@@ -375,6 +375,10 @@ extension DesktopCloudSelfStore {
             )
             deviceToolLoop?.enqueueFromSSE(item)
 
+        case "device_call.cancelled":
+            guard let callId = (payloadAny as? [String: Any])?["callId"] as? String, !callId.isEmpty else { return true }
+            deviceToolLoop?.cancelVideoCall(callId: callId)
+
         case "device_call.completed":
             guard let callResp = try? decoder.decode(CrossDeviceCallResponse.self, from: payloadData) else { return true }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1_000)

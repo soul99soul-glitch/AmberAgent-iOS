@@ -263,6 +263,11 @@ import Foundation
                       let tool = (args["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !tool.isEmpty else {
                     return encodeResult(["callId": "", "status": "failed", "result": NSNull(), "error": ["code": "invalid_args", "message": "请选择要调用的设备和能力"]])
                 }
+                // Only watch_video owns this query. Do not start a card or register a pending receipt.
+                if tool == "video.watch" {
+                    return encodeResult(["ok": false, "callId": "", "status": "failed", "result": NSNull(),
+                        "error": ["code": "use_watch_video", "message": "请直接使用 watch_video 查看视频。"]])
+                }
                 if tool == "mac_run_task" || tool == "block_run",
                    egressAuthorization?.consume(name: name, arguments: argumentsJSON, conversationId: conversationId, target: deviceId, pairingDeviceId: connection?.deviceId) != true {
                     return encodeResult(["ok": false, "status": tool == "block_run" ? "denied" : "pending_confirmation", "error": "egress_authorization_required"])

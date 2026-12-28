@@ -710,12 +710,14 @@ extension ChatViewModel {
         }
         let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
 
-        // Mixed attachment AND rule: every present modality MUST pass Layer A + Layer B + size.
+        // A tool-capable local turn can read the video via its attachment ID.
+        // Still validate audio and images independently on mixed turns.
         if !mediaItems.isEmpty {
             if let mediaBlock = Self.validateVideoAudioCapabilities(
                 media: mediaItems,
                 model: model,
-                provider: provider
+                provider: provider,
+                allowVideoTool: !currentRun.state.isOrchestratedChild
             ) {
                 return .blocked(mediaBlock)
             }
@@ -758,10 +760,11 @@ extension ChatViewModel {
     static func validateVideoAudioCapabilities(
         media: [PendingChatMedia],
         model: Model,
-        provider: ProviderSetting?
+        provider: ProviderSetting?,
+        allowVideoTool: Bool = false
     ) -> String? {
         validateVideoAudioCapabilities(
-            hasVideo: media.contains { $0.kind == .video },
+            hasVideo: media.contains { $0.kind == .video } && !(allowVideoTool && model.resolvingTaskAbilities.abilities.contains(.tool)),
             hasAudio: media.contains { $0.kind == .audio },
             model: model, provider: provider
         )
@@ -777,7 +780,7 @@ extension ChatViewModel {
         if let model = attachmentModel(in: snapshot) {
             let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
             reason = Self.validateVideoAudioCapabilities(
-                hasVideo: !videos.isEmpty,
+                hasVideo: !videos.isEmpty && (currentRun.state.isOrchestratedChild || !model.resolvingTaskAbilities.abilities.contains(.tool)),
                 hasAudio: !audios.isEmpty,
                 model: model, provider: provider
             )

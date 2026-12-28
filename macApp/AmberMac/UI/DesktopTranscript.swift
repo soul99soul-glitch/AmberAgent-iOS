@@ -1113,6 +1113,10 @@ private struct DesktopMessageRow: View, Equatable {
 
     private var inlineStatusPlacement: DesktopHumanStatusPhrase.Placement {
         guard message.state == .streaming else { return .none }
+        if !isTaskStopping, let tool = activeTools.last(where: { $0.status == .running }),
+           tool.name == "watch_video", let phrase = DesktopVideoWatchProgress.shared.phrases[tool.id] {
+            return .header(phrase)
+        }
         let bufferingFirstSegment = isSegmentedMode
             && !hasVisibleAssistantText
             && !message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

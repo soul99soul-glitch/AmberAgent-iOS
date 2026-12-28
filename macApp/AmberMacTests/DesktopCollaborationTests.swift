@@ -1,6 +1,56 @@
 import XCTest
 @testable import AmberMac
 
+@MainActor
+final class DesktopCollabStepTests: XCTestCase {
+    private func branch(_ events: [CrossDeviceJSONValue], approval: String? = nil) -> DesktopCollabBranch {
+        .init(timeline: events, approvalStatus: approval)
+    }
+
+    func testCompletedTimelineUsesGreenChecks() {
+        let lines = ["等待设备接手", "正在琢磨…", "已完成"]
+        let events = zip(["queued", "running", "completed"], lines).map { phase, text in
+            CrossDeviceJSONValue.object(["phase": .string(phase), "statusLine": .string(text)])
+        }
+        let steps = DesktopCollabStep.groups([branch(events)], phase: "completed", approvalStatus: nil)[0]
+        XCTAssertEqual(steps.map(\.text), lines)
+        XCTAssertEqual(steps.map(\.state.rawValue), Array(repeating: "checkmark.circle.fill", count: 3))
+        XCTAssertEqual(steps.first?.state.color, DesktopTheme.success)
+    }
+
+    func testLastStepReflectsTaskAndApproval() {
+        let pending = branch([.object(["phase": .string("queued")]),
+                              .object(["phase": .string("executing"), "statusLine": .string(" ")])])
+        func states(_ phase: String, approval: String? = nil) -> [DesktopCollabStep.State] {
+            DesktopCollabStep.groups([pending], phase: phase, approvalStatus: approval)[0].map(\.state)
+        }
+        XCTAssertEqual(states("running"), [.passed, .active])
+        XCTAssertEqual(states("completed"), [.passed, .passed])
+        XCTAssertEqual(states("waiting_approval"), [.passed, .approval])
+        XCTAssertEqual(states("running", approval: "pending"), [.passed, .approval])
+        XCTAssertEqual(states("failed"), [.passed, .failed])
+        XCTAssertEqual(states("cancelled"), [.passed, .cancelled])
+        XCTAssertEqual(DesktopCollabStep.groups([pending], phase: "running", approvalStatus: nil)[0].map(\.text),
+                       ["等待接手", "执行中"])
+    }
+
+    func testOnlyAdjacentDuplicatesCollapseWithinEachBranch() {
+        let running = CrossDeviceJSONValue.object(["phase": .string("running")])
+        let branches = [
+            branch([running, .object(["phase": .string("queued")]), running, running]),
+            branch([running], approval: "pending"),
+            branch([.object(["status": .string("waiting_approval")]), .object(["status": .string("error")])]),
+            branch([.object(["phase": .string("cancelled"), "status": .string("failed")])]),
+            branch([running, .object(["status": .string("done"), "statusLine": .string("执行中")])])
+        ]
+        let groups = DesktopCollabStep.groups(branches, phase: "running", approvalStatus: nil)
+        XCTAssertEqual(groups[0].map(\.text), ["执行中", "等待接手", "执行中"])
+        XCTAssertEqual(groups.map { $0.map(\.state) }, [
+            [.passed, .passed, .active], [.approval], [.approval, .failed], [.cancelled], [.passed]
+        ])
+    }
+}
+
 @MainActor final class DesktopCollaborationTests: XCTestCase {
     private final class Notifications: DesktopNotificationDelivery {
         var sent: [[String: String]] = []

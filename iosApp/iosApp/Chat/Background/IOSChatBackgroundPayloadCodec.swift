@@ -376,7 +376,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             + PersonalTodoToolCatalog.declarations.filter { names.contains($0.name) }
             + ([LeaveNoteToolCatalog.declaration, CloudStorylineTool.declaration].filter { names.contains($0.name) })
             + IOSRelayToolCatalog.declarations.filter { names.contains($0.name) }
-            + ([VoiceCallSession.toolDeclaration, VoiceMessageTool.declaration, MediaPlaybackTool.declaration].filter { names.contains($0.name) })
+            + ([VoiceCallSession.toolDeclaration, VoiceMessageTool.declaration, MediaPlaybackTool.declaration, IOSWatchVideo.declaration].filter { names.contains($0.name) })
             + VoiceCallSession.activeCallToolDeclarations.filter { names.contains($0.name) }
             + additionalDeclarations
         let byName = Dictionary(declarations.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })

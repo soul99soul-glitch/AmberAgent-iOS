@@ -100,13 +100,13 @@ struct OutboundMedia: Sendable {
 
     private func inline(_ source: String, mime: String) throws -> String {
         if source.hasPrefix("data:") || source.hasPrefix("https://") || source.hasPrefix("http://") { return source }
-        let url = try localFile(source)
+        let url = try Self.localFile(source)
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         guard !data.isEmpty, data.count <= Self.maxBytes else { throw MediaError("媒体文件为空或超过 15 MB。") }
         return "data:\(mime.prefix { $0 != ";" });base64,\(data.base64EncodedString())"
     }
 
-    private func localFile(_ source: String) throws -> URL {
+    private static func localFile(_ source: String) throws -> URL {
         guard let url = URL(string: source), url.isFileURL else { throw MediaError("无法读取本地媒体附件。") }
         if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > Self.maxBytes {
             throw MediaError("媒体附件超过 15 MB 上限，请压缩后再发送。")
@@ -114,8 +114,8 @@ struct OutboundMedia: Sendable {
         return url
     }
 
-    private func assetFile(_ source: String, extension ext: String) throws -> URL {
-        guard source.hasPrefix("data:") else { return try localFile(source) }
+    private static func assetFile(_ source: String, extension ext: String) throws -> URL {
+        guard source.hasPrefix("data:") else { return try Self.localFile(source) }
         guard let marker = source.range(of: ";base64,"),
               let data = Data(base64Encoded: String(source[marker.upperBound...])),
               !data.isEmpty, data.count <= Self.maxBytes else { throw MediaError("媒体附件损坏或超过 15 MB。") }
@@ -130,7 +130,7 @@ struct OutboundMedia: Sendable {
         let isWav = ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"].contains(mime)
         let isMP3 = mime == "audio/mp3" || mime == "audio/mpeg"
         if convertAudio && !isWav && !isMP3 && !["wav", "mp3"].contains(ext) {
-            let url = try assetFile(part.url, extension: ext.isEmpty ? "m4a" : ext)
+            let url = try Self.assetFile(part.url, extension: ext.isEmpty ? "m4a" : ext)
             defer { if part.url.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
             guard let wav = try await wavAudio(AVURLAsset(url: url)) else {
                 throw MediaError("未找到音轨或音频超过 3 分钟，请剪短后再发送。")
@@ -142,29 +142,17 @@ struct OutboundMedia: Sendable {
     }
 
     private func frames(_ video: UIMessagePart.Video) async throws -> [UIMessagePart] {
-        let url = try assetFile(video.url, extension: video.mime == "video/quicktime" ? "mov" : "mp4")
+        let url = try Self.assetFile(video.url, extension: video.mime == "video/quicktime" ? "mov" : "mp4")
         defer { if video.url.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
         let asset = AVURLAsset(url: url)
         let seconds = try await asset.load(.duration).seconds
         guard seconds.isFinite, seconds > 0 else { throw MediaError("无法读取视频时长。") }
-        let count = Int(min(12, max(6, ceil(seconds / 8))))
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 1024, height: 1024)
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
+        let samples = try await sampleFrames(asset, start: 0, seconds: seconds)
+        let count = samples.count
         var parts: [UIMessagePart] = []
-        for i in 0..<count {
-            try Task.checkCancellation()
-            let time = CMTime(seconds: seconds * (Double(i) + 0.5) / Double(count), preferredTimescale: 600)
-            let (image, actual) = try await generator.image(at: time)
-            let jpeg = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)
-            else { throw MediaError("无法编码视频画面。") }
-            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { throw MediaError("无法编码视频画面。") }
-            parts.append(UIMessagePart.Text(text: String(format: "%.2f 秒", actual.seconds), metadata: nil))
-            parts.append(UIMessagePart.Image(url: "data:image/jpeg;base64," + jpeg.base64EncodedString(), metadata: nil))
+        for sample in samples {
+            parts.append(UIMessagePart.Text(text: String(format: "%.2f 秒", sample.time), metadata: nil))
+            parts.append(UIMessagePart.Image(url: sample.image, metadata: nil))
         }
         let track = audio ? try await wavAudio(asset) : nil
         let summary = "视频「\(Self.videoName(video.displayFileName()))」，共 \(String(format: "%.1f", seconds)) 秒，按时间采样 \(count) 帧，"
@@ -174,7 +162,61 @@ struct OutboundMedia: Sendable {
         return parts
     }
 
+    struct Sample: Sendable {
+        let time: Double
+        let image: String
+    }
+
+    private func sampleFrames(_ asset: AVAsset, start: Double, seconds: Double) async throws -> [Sample] {
+        let count = Int(min(12, max(6, ceil(seconds / 8))))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1024, height: 1024)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        var samples: [Sample] = []
+        for i in 0..<count {
+            try Task.checkCancellation()
+            let time = CMTime(seconds: start + seconds * (Double(i) + 0.5) / Double(count), preferredTimescale: 600)
+            let (image, actual) = try await generator.image(at: time)
+            let jpeg = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)
+            else { throw MediaError("无法编码视频画面。") }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { throw MediaError("无法编码视频画面。") }
+            samples.append(Sample(time: actual.seconds, image: "data:image/jpeg;base64," + jpeg.base64EncodedString()))
+        }
+        return samples
+    }
+
+    static func inspectVideo(source: String, mime: String, start: Int?, end: Int?, frames: Bool, audio: Bool)
+        async throws -> (seconds: Double, samples: [Sample], wav: Data?) {
+        let media = OutboundMedia(video: true, audio: audio, extractFrames: frames, convertAudio: true)
+        let resolved = IOSConversationBlobResolver.resolvedFileURL(from: source)?.absoluteString ?? source
+        let url = try assetFile(resolved, extension: mime == "video/quicktime" ? "mov" : "mp4")
+        defer { if resolved.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
+        let asset = AVURLAsset(url: url)
+        let seconds = try await asset.load(.duration).seconds
+        guard seconds.isFinite, seconds > 0 else { throw MediaError("无法读取视频时长。") }
+        let from = Double(start ?? 0)
+        let until = min(seconds, end.map(Double.init) ?? (start == nil ? seconds : from + 60))
+        let wav = audio ? try? await media.wavData(asset) : nil
+        try Task.checkCancellation()
+        var samples: [Sample] = []
+        if frames && until > from {
+            samples = (try? await media.sampleFrames(asset, start: from, seconds: until - from)) ?? []
+        }
+        try Task.checkCancellation()
+        return (seconds, samples, wav)
+    }
+
     private func wavAudio(_ asset: AVAsset) async throws -> UIMessagePart.Audio? {
+        guard let wav = try await wavData(asset) else { return nil }
+        return UIMessagePart.Audio(url: "data:audio/wav;base64," + wav.base64EncodedString(),
+                                   fileName: "audio.wav", mime: "audio/wav", metadata: nil)
+    }
+
+    private func wavData(_ asset: AVAsset) async throws -> Data? {
         guard let track = try await asset.loadTracks(withMediaType: .audio).first,
               try await track.load(.timeRange).duration.seconds <= 180 else { return nil }
         let reader = try AVAssetReader(asset: asset)
@@ -218,8 +260,7 @@ struct OutboundMedia: Sendable {
         wav.append(contentsOf: "data".utf8)
         append(UInt32(pcm.count))
         wav.append(pcm)
-        return UIMessagePart.Audio(url: "data:audio/wav;base64," + wav.base64EncodedString(),
-                                   fileName: "audio.wav", mime: "audio/wav", metadata: nil)
+        return wav
     }
 
     private struct MediaError: LocalizedError {

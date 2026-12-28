@@ -493,12 +493,13 @@ extension MacGatewayClient {
         bodyData: Data? = nil,
         headers: [String: String] = [:],
         slow: Bool = false,
+        requestTimeout: TimeInterval? = nil,
         negotiatedDispatch: Bool = false,
         map404: Bool = true,
         forbiddenMessage: String? = nil,
         fallbackError: String? = nil
     ) async throws -> Response {
-        let response = try await requestData(method, path, bodyData: bodyData, headers: headers, slow: slow)
+        let response = try await requestData(method, path, bodyData: bodyData, headers: headers, slow: slow, requestTimeout: requestTimeout)
         if negotiatedDispatch, (400..<500).contains(response.status), response.status != 408 {
             throw IOSCollabDispatchRejection(reason: response.status == 404 ? .notFound : Self.mappedHTTPError(from: response))
         }
@@ -637,6 +638,8 @@ extension MacGatewayClient {
             bodyData: try delivery?.encoding(request) ?? Self.encodeWave2JSON(request),
             headers: delivery == nil ? [:] : IOSCollabDelivery.headers,
             slow: true,
+            // Allow the full 25s long poll plus delivery of the pending receipt.
+            requestTimeout: request.tool == IOSWatchVideo.rpc ? 30 : nil,
             negotiatedDispatch: delivery != nil,
             fallbackError: "暂时无法调用目标设备，请重试"
         )
@@ -645,6 +648,19 @@ extension MacGatewayClient {
     func fetchActiveCrossDeviceTasks() async throws -> IOSActiveCrossDeviceTasks {
         try await sendWave2JSON("GET", "/v2/cross-device/tasks/active",
                                 headers: supportsCollabDelivery ? IOSCollabDelivery.headers : [:])
+    }
+
+    /// A completed call can win the race with Stop. Never retry or replace its result.
+    @discardableResult
+    func cancelVideoCall(callId: String) async throws -> Bool {
+        guard !callId.isEmpty, let id = callId.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        else { throw MacGatewayError.invalidResponse }
+        let response = try await requestData("POST", "/v2/devices/calls/\(id)/cancel")
+        if response.status == 409 { return false }
+        guard response.status == 200 else { throw Self.mappedHTTPError(from: response) }
+        let reply = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: response.data)
+        guard reply.callId == callId, reply.isCallCancelled else { throw MacGatewayError.invalidResponse }
+        return true
     }
 
     /// §2.1 Poll client-initiated cross-device tool call status.
@@ -1614,7 +1630,7 @@ extension MacGatewayStore {
         tool: String,
         orchestration: CrossDevicePendingCall.Orchestration?
     ) -> Bool {
-        orchestration != nil || tool == "mac_run_task" || tool == "screen.record"
+        tool != IOSWatchVideo.rpc && (orchestration != nil || tool == "mac_run_task" || tool == "screen.record")
     }
 
     /// §2.1 & Peer Direct §5.1 Invoke a tool on another paired device (Peer Direct first, transparent Cloud fallback/redelivery).
@@ -1626,6 +1642,9 @@ extension MacGatewayStore {
         conversationId: String? = nil,
         orchestration: CrossDevicePendingCall.Orchestration? = nil
     ) async -> Result<CrossDeviceCallResponse, Error> {
+        guard tool != IOSWatchVideo.rpc else {
+            return .failure(MacGatewayError.server("请直接使用 watch_video 查看视频。"))
+        }
         guard endpointRole == .cloud else {
             return .failure(MacGatewayError.server(localized("请先连接 Amber 云端后再调用其他设备")))
         }

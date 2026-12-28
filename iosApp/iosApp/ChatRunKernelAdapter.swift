@@ -91,6 +91,7 @@ final class ChatRunKernelAdapter {
         let conversationId: KotlinUuid?
         let initialMessages: [UIMessage]
         let toolExposureBridge: IosToolExposureBridge
+        var videoProgress: @MainActor (IOSWatchVideo.Stage) -> Void = { _ in }
         /// 当前 run 开始时与 recipe declarations 同源的不可变目录快照。
         /// 执行器只从该快照解析 `recipe__*`，不回读 live store。
         var recipeCatalogSnapshot: IOSDynamicToolCatalogSnapshot? = nil
@@ -792,10 +793,20 @@ final class ChatRunKernelAdapter {
 
     /// 后台协调器成功接管后只停止前台 driver，不发布 cancelled/failed，
     /// durable run 与可见 transcript 的终态所有权同时转移给后台。
-    func detachForBackgroundHandoff() {
+    func detachForBackgroundHandoff(videoRunId: String? = nil) {
         if let sshArgumentsRunId { runtime.dynamicToolLifecycle.sshArguments.discard(runId: sshArgumentsRunId) }
         guard !didReportTerminal, !isStoppedByHost else { return }
         isDetachedByHost = true
+        if let runId = videoRunId, let driver = driverTask {
+            // The current driver owns STARTED. Let it commit the pending video result before
+            // the background engine replays that same transaction, even during the first POST.
+            let call = runtime.videoCalls[runId] ?? IOSWatchVideo.Call()
+            runtime.videoCalls[runId] = call
+            call.handoff = Task { [runtime] in
+                _ = await driver.value
+                if runtime.videoCalls[runId] === call { runtime.videoCalls[runId] = nil }
+            }
+        }
         lastAppliedSnapshotSeq = .max
         cancelGraceTask?.cancel()
         cancelGraceTask = nil
@@ -830,6 +841,7 @@ final class ChatRunKernelAdapter {
             conversationId: request.conversationId,
             toolExposureBridge: request.toolExposureBridge,
             baseMessagesProvider: baseMessagesProvider,
+            videoProgress: request.videoProgress,
             approvalPromptBox: promptBox,
             nestedToolRunner: nestedToolRunner,
             nestedOutcomeUnknownProvider: nestedOutcomeUnknownProvider,

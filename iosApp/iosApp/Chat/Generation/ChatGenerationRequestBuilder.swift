@@ -245,6 +245,13 @@ extension ChatViewModel {
            let hint = RingReadout.shared.hint(for: messages[index]) {
             uploadableWithGuidance.insert(UIMessage.companion.system(prompt: hint), at: 0)
         }
+        if visibleBridgeNames.contains(IOSWatchVideo.name) {
+            let ids = IOSWatchVideo.attachments(uploadableMessages).suffix(8).map { $0.id }
+            if !ids.isEmpty {
+                uploadableWithGuidance.insert(UIMessage.companion.system(
+                    prompt: "当前会话视频 attachment_id（从早到晚）：" + ids.joined(separator: "、")), at: 0)
+            }
+        }
         if visibleBridgeNames.contains(MediaPlaybackTool.name) {
             uploadableWithGuidance.insert(UIMessage.companion.system(prompt: MediaPlaybackTool.guidance), at: 0)
         }
@@ -908,6 +915,9 @@ extension ChatViewModel {
         }
         if modelAbilities.contains(.tool), !state.isOrchestratedChild, !excludedToolNames.contains(MediaPlaybackTool.name) {
             extraVoiceCallTools.append(MediaPlaybackTool.declaration)
+        }
+        if modelAbilities.contains(.tool), !state.isOrchestratedChild, !excludedToolNames.contains(IOSWatchVideo.name) {
+            extraVoiceCallTools.append(IOSWatchVideo.declaration)
         }
         // Pairing can change independently of the static catalog revision.
         let offersStorylines = !isSpecialistBot && !state.isOrchestratedChild && conversationIdHex != nil

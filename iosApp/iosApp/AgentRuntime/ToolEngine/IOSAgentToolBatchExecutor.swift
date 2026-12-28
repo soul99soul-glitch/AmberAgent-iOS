@@ -55,7 +55,7 @@ enum IOSTaintEgressGate {
     }
 
     private static let untrustedSourceToolNames: Set<String> = [
-        "search_web", "scrape_web",
+        "search_web", "scrape_web", "watch_video",
         "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
         "mcp_call", "mcp_test", "mcp_call_tool", "mcp_describe_tool",
         "phone_observe", "phone_act", "phone_run_goal", "phone_run_flow",
@@ -530,6 +530,14 @@ struct IOSAgentToolBatchExecutor {
                 }
                 if IOSTaintEgressGate.isUntrustedSource(tool.toolName) { turnIsTainted = true }
                 outputs.append((tool, parts))
+                #if os(iOS)
+                // After a video handoff the background driver owns the rest of this batch.
+                if tool.toolName == IOSWatchVideo.name && Task.isCancelled {
+                    return BatchExecutionResult(outputs: outputs, pendingApproval: firstApproval,
+                                                guardStopped: guardStopped, wasCancelled: true,
+                                                durabilityFailureMessage: nil, toolOutcomeUnknown: nil)
+                }
+                #endif
             }
         }
 
