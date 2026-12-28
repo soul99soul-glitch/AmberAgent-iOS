@@ -61,19 +61,16 @@ struct DesktopWorkspaceView: View {
             let docked = inspectorVisible && canDock && workspace.activeSurface == .chat
             HStack(alignment: .top, spacing: 0) {
                 navigationRail
-                if workspace.activeSurface == .externalInbox {
-                    DesktopCollabCenterView(workspace: workspace) { target in
-                        transcriptFocus = target
-                        workspace.select(target.conversationID)
-                        workspace.cloudDialoguePresented = false
-                    }
-                        .id(workspace.cloudSelf?.connection?.deviceId)
-                        .transition(.opacity)
-                } else if workspace.activeSurface == .personalTasks {
+                if workspace.activeSurface == .personalTasks {
                     DesktopPersonalTasksView(
                         workspace: workspace,
                         onOpenConversation: { conversation in
                             workspace.select(conversation)
+                        },
+                        onJump: { target in
+                            transcriptFocus = target
+                            workspace.select(target.conversationID)
+                            workspace.cloudDialoguePresented = false
                         },
                         onFocusComposer: { composerFocusRequest += 1 },
                         onOpenScheduleBoard: (workspace.scheduler != nil && workspace.plugins.isCoreEnabled(.taskBoard))
@@ -325,17 +322,13 @@ struct DesktopWorkspaceView: View {
             }
 
             railDivider
-            railButton("协作中心", symbol: "tray", selected: workspace.activeSurface == .externalInbox,
-                       badge: workspace.collabUnreadCount) {
-                workspace.openCollabCenter()
-            }
             railButton("动态", symbol: "note.text", selected: workspace.activeSurface == .notesWall,
                        badge: workspace.notesWallUnreadCount) {
                 workspace.openNotesWallSurface()
             }
             railButton("任务", symbol: "checklist",
                        selected: workspace.activeSurface == .personalTasks || workspace.activeSurface == .taskBoard,
-                       badge: workspace.personalTasksBadgeCount) {
+                       badge: workspace.tasksBadgeCount) {
                 workspace.openPersonalTasksSurface()
             }
             if !pinnedViews.isEmpty {
@@ -1049,8 +1042,6 @@ struct DesktopWorkspaceView: View {
         switch workspace.activeSurface {
         case .chat:
             workspace.selectedConversationTitle
-        case .externalInbox:
-            "协作中心"
         case .personalTasks:
             "任务"
         case .notesWall:

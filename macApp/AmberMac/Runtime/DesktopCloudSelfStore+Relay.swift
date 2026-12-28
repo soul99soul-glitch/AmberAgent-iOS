@@ -672,7 +672,7 @@ import Foundation
                     "targetDeviceId": targetDevice.deviceId,
                     "targetDeviceName": targetDevice.deviceName,
                     "awaitingReply": true,
-                    "message": start?.deliveryMode == "silent" ? "对端正在执行，结果仅在协作中心查看。"
+                    "message": start?.deliveryMode == "silent" ? "对端正在执行，结果可在「任务 → 跨端与来信」查看。"
                         : start?.deliveryMode == "summary" ? "对端正在执行，汇总会返回当前对话。"
                         : VoiceCallRuntimeRegistry.shared.isActive(forConversationId: conversationId)
                         ? "对端正在执行，回执会自动推送到当前通话。"

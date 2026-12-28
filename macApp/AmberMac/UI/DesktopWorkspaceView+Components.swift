@@ -227,7 +227,7 @@ struct DesktopExternalLetterDetail: View {
                 Label(letter.sender + " · 外部来信", systemImage: "arrow.down.left")
                     .foregroundStyle(DesktopTheme.accent)
                 Spacer()
-                if let date = letter.date { Text(date, style: .relative).foregroundStyle(.secondary) }
+                if let date = letter.date { Text(DesktopCollabDay.timestamp(date, now: Date())).foregroundStyle(.secondary) }
             }.font(.caption)
             Text(verbatim: letter.text).textSelection(.enabled)
             HStack {

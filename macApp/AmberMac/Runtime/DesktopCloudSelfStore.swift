@@ -182,6 +182,7 @@ enum DesktopRemoteDelivery {
     @ObservationIgnored var activeScreenVideoCardInserter: (@MainActor (CrossDeviceCard, DesktopScreenCardVideoPayload, String?) async -> Bool)? = nil
     @ObservationIgnored var activeOrchestrationCardInserter: (@MainActor (DesktopOrchestrationCard, String?) async -> Bool)? = nil
     var unreadCollabTasks = Set<String>()
+    var pendingCollabTasks = Set<String>()
     @ObservationIgnored var syncingCollabCenter = false
     @ObservationIgnored var summarizingDeliveries = Set<String>()
     @ObservationIgnored var collabSummarizer: (@MainActor (String) async throws -> String)?
@@ -467,6 +468,7 @@ enum DesktopRemoteDelivery {
         isUpdatingHeartbeat = false
         self.client = client
         unreadCollabTasks.removeAll()
+        pendingCollabTasks.removeAll()
         Task { [weak self] in await self?.refreshCollabUnread() }
         archiveSyncFailed = false
         fetchingRoster = false
@@ -1316,6 +1318,7 @@ enum DesktopRemoteDelivery {
         isUpdatingHeartbeat = false
         connection = nil
         unreadCollabTasks.removeAll()
+        pendingCollabTasks.removeAll()
         client = nil
         relayInboxItems = []
         pendingCrossDeviceApprovals = []

@@ -15,15 +15,40 @@ enum DesktopCollabMode: String, CaseIterable, Codable, Sendable {
     }
 }
 
-enum DesktopCollabBucket: String, Codable, CaseIterable, Sendable {
+// These are wire values from the original center API, not navigation tabs.
+enum DesktopCollabBucket: String, Codable, Sendable {
     case inbox, sent, running, pending, archive
-    var title: String {
-        switch self {
-        case .inbox: "收件箱"
-        case .sent: "已发送"
-        case .running: "执行中"
-        case .pending: "待处理"
-        case .archive: "历史归档"
+}
+
+enum DesktopCollabFilter: String, CaseIterable {
+    case active = "进行中 / 待处理"
+    case mail = "静默与来信"
+    case all = "全部记录"
+}
+
+enum DesktopCollabDay: String, CaseIterable {
+    case today = "今天"
+    case yesterday = "昨天"
+    case earlier = "更早"
+
+    init(_ date: Date?, now: Date, calendar: Calendar = .current) {
+        guard let date else { self = .earlier; return }
+        if calendar.isDate(date, inSameDayAs: now) { self = .today }
+        else if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+                calendar.isDate(date, inSameDayAs: yesterday) { self = .yesterday }
+        else { self = .earlier }
+    }
+
+    static func timestamp(_ date: Date?, now: Date, calendar: Calendar = .current) -> String {
+        guard let date else { return "" }
+        switch Self(date, now: now, calendar: calendar) {
+        case .today:
+            let minutes = Int(now.timeIntervalSince(date) / 60)
+            if minutes < 1 { return "刚刚" }
+            if minutes < 60 { return "\(minutes) 分钟前" }
+            return String(format: "%02d:%02d", calendar.component(.hour, from: date), calendar.component(.minute, from: date))
+        case .yesterday: return "昨天"
+        case .earlier: return String(format: "%02d-%02d", calendar.component(.month, from: date), calendar.component(.day, from: date))
         }
     }
 }
@@ -63,6 +88,32 @@ extension CrossDeviceJSONValue {
     }
 }
 
+extension String {
+    var nonblank: String? {
+        let text = trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+}
+
+extension CrossDeviceJSONValue {
+    // Keep opaque references and unknown payloads out of user-facing summaries.
+    var displayText: String? {
+        switch self {
+        case .string(let raw):
+            guard let text = raw.nonblank, !["task:", "dialogue:", "relay:"].contains(where: text.hasPrefix) else { return nil }
+            return text
+        case .object(let fields):
+            for key in ["pendingTask", "prompt", "instruction", "task", "query", "text", "messages", "result", "detailText",
+                        "reply", "answer", "body", "content", "output", "message", "summary", "title"] {
+                if let text = fields[key]?.displayText { return text }
+            }
+            return nil
+        case .array(let values): return values.compactMap(\.displayText).joined(separator: "\n").nonblank
+        default: return nil
+        }
+    }
+}
+
 struct DesktopCollabItem: Decodable, Sendable {
     let realm: String
     let taskId: String
@@ -91,6 +142,67 @@ struct DesktopCollabItem: Decodable, Sendable {
     var cursor: Int64?
     var branches: [DesktopCollabBranch]?
 
+    var requestPreview: String?
+    var resultPreview: String?
+
+    var isArchived: Bool { archivedAtMs != nil || buckets.contains(.archive) }
+
+    var needsAction: Bool {
+        guard !isArchived, historyOnly != true, state != "orphaned", phase != "cancelled" else { return false }
+        if aliasConflict == true { return true }
+        return summaryFailed == true || missingAttachment == true || approvalStatus == "pending"
+            || phase == "failed" || phase == "pending" || (phase == "waiting_approval" && approvalStatus == nil)
+            || (buckets.contains(.pending) && phase != "completed")
+    }
+
+    var isRunning: Bool {
+        !isArchived && historyOnly != true && state != "orphaned" && phase != "cancelled"
+            && !needsAction && (buckets.contains(.running) || phase == "running" || phase == "queued")
+            && !["acked", "projected", "committed"].contains(state)
+    }
+
+    var isSilentResult: Bool {
+        participantId == owner && deliveryMode == .silent && !isArchived && historyOnly != true && !isRunning
+            && state != "orphaned" && phase != "cancelled"
+            && (phase == "completed" || ["committed", "projected", "acked"].contains(state))
+    }
+
+    var statusText: String {
+        if aliasConflict == true { return "待核对来源" }
+        if state == "orphaned" { return "原对话不可用" }
+        if summaryFailed == true { return retryable == true ? "汇总失败 · 可重试" : "汇总失败" }
+        if missingAttachment == true { return "附件待补齐" }
+        if approvalStatus == "pending" || (phase == "waiting_approval" && approvalStatus == nil) { return "待审批" }
+        if phase == "failed" { return retryable == true ? "待重试" : "执行失败" }
+        if phase == "cancelled" { return "已取消" }
+        if needsAction { return "待处理" }
+        if isRunning { return "执行中" }
+        return historyOnly == true ? "历史记录" : "已完成"
+    }
+
+    func roleText(local: String?, name: (String) -> String?) -> String {
+        func label(_ id: String?) -> String {
+            guard let id, !id.isEmpty, id != "legacy" else { return "其他设备" }
+            if id == "cloud" { return "云端" }
+            return name(id)?.nonblank ?? "其他设备"
+        }
+        if owner == (local ?? participantId) {
+            if executor == owner || executor == "mac" { return "本机处理" }
+            if executor == "cloud" { return "云端处理" }
+            let device = label(executor)
+            return device == "其他设备" ? "其他设备处理" : device + " 处理"
+        }
+        let device = label(owner)
+        return "帮" + device + (device == "其他设备" || device == "云端" ? "处理" : " 处理")
+    }
+
+    var preview: String? {
+        guard prunedAtMs == nil else { return nil }
+        return requestPreview?.nonblank ?? resultPreview?.nonblank
+            ?? branches?.lazy.compactMap { $0.request?.displayText }.first
+            ?? branches?.lazy.compactMap { $0.result?.displayText }.first
+    }
+
     func matches(_ other: Self) -> Bool {
         realm == other.realm && taskId == other.taskId && deliveryId == other.deliveryId &&
             resultVersion == other.resultVersion && owner == other.owner && deliveryMode == other.deliveryMode
@@ -111,6 +223,11 @@ struct DesktopCollabItem: Decodable, Sendable {
             return conflict
         }
         var value = self
+        if value.prunedAtMs == nil, local.prunedAtMs == nil {
+            if value.requestPreview?.nonblank == nil { value.requestPreview = local.requestPreview }
+            if value.resultPreview?.nonblank == nil { value.resultPreview = local.resultPreview }
+        }
+        if value.createdAtMs <= 0 { value.createdAtMs = local.createdAtMs }
         if local.buckets.contains(.pending) && !buckets.contains(.archive) { value.buckets.insert(.pending) }
         let executorMirror = local.participantId != nil && local.participantId == local.executor && local.participantId != owner
         if executorMirror || local.state == "acked" || state == "acked" {
@@ -138,7 +255,7 @@ struct DesktopCollabItem: Decodable, Sendable {
         if value.phase == "cancelled" || value.phase == "failed" { value.buckets.remove(.running) }
         if local.approvalStatus == "pending" { value.approvalStatus = "pending" }
         if local.origin.anchorMessageId != nil { value.origin = local.origin }
-        if value.branches?.isEmpty != false { value.branches = local.branches }
+        if value.prunedAtMs == nil, value.branches?.isEmpty != false { value.branches = local.branches }
         return value
     }
 }
@@ -152,12 +269,24 @@ enum DesktopCollabEntry: Identifiable {
     }
     var date: Date? {
         switch self {
-        case .task(let t): Date(timeIntervalSince1970: Double(t.updatedAtMs) / 1000)
-        case .letter(let l): l.date
+        case .task(let item):
+            let ms = item.createdAtMs > 0 ? item.createdAtMs : item.updatedAtMs
+            return ms > 0 ? Date(timeIntervalSince1970: Double(ms) / 1000) : nil
+        case .letter(let letter): return letter.date
         }
     }
     var unread: Bool {
-        switch self { case .task(let t): t.unread; case .letter(let l): !l.isRead }
+        switch self { case .task(let t): t.isSilentResult && t.unread; case .letter(let l): !l.archived && !l.isRead }
+    }
+
+    func belongs(to filter: DesktopCollabFilter) -> Bool {
+        switch (filter, self) {
+        case (.all, _): true
+        case (.active, .task(let item)): item.isRunning || item.needsAction
+        case (.active, .letter(let letter)): letter.pending && !letter.archived
+        case (.mail, .task(let item)): item.isSilentResult
+        case (.mail, .letter(let letter)): !letter.archived
+        }
     }
     var buckets: Set<DesktopCollabBucket> {
         switch self {
@@ -166,13 +295,18 @@ enum DesktopCollabEntry: Identifiable {
         }
     }
 
-    static func merge(local: [DesktopCollabItem], cloud: [DesktopCollabItem],
-                      letters: [DesktopExternalLetter]) -> [Self] {
+    static func mergedTasks(local: [DesktopCollabItem], cloud: [DesktopCollabItem]) -> [DesktopCollabItem] {
         var tasks = Dictionary(local.map { ($0.taskId, $0) }, uniquingKeysWith: { _, last in last })
         for remote in cloud {
             tasks[remote.taskId] = tasks[remote.taskId].map { remote.merging(local: $0) } ?? remote
         }
-        return (tasks.values.map(Self.task) + letters.map(Self.letter)).sorted {
+        return Array(tasks.values)
+    }
+
+    static func merge(local: [DesktopCollabItem], cloud: [DesktopCollabItem],
+                      letters: [DesktopExternalLetter]) -> [Self] {
+        let tasks = cloud.isEmpty ? local : mergedTasks(local: local, cloud: cloud)
+        return (tasks.map(Self.task) + letters.map(Self.letter)).sorted {
             if $0.date == $1.date { return $0.id < $1.id }
             return ($0.date ?? .distantPast) > ($1.date ?? .distantPast)
         }
@@ -208,21 +342,42 @@ extension DesktopCloudClient {
 }
 
 extension DesktopCloudSelfStore {
-    func refreshCollabUnread() async {
+    func refreshCollabUnread(afterDeleting conversation: UUID? = nil) async {
+        if conversation != nil && pendingCollabTasks.isEmpty && unreadCollabTasks.isEmpty { return }
+        let expected = client
         guard let actor = connection?.deviceId, let items = try? await collabStorage?.center(actor),
-              connection?.deviceId == actor else { return }
-        unreadCollabTasks = Set(items.filter { $0.unread && !$0.buckets.contains(.archive) }.map(\.taskId))
+              client === expected, connection?.deviceId == actor else { return }
+        // Local hydration can finish after cloud sync. Only a complete list can replace the sets.
+        for item in items {
+            if let conversation {
+                guard item.state == "orphaned", UUID(uuidString: item.origin.conversationId) == conversation else { continue }
+            }
+            updateCollabUnread(item)
+        }
+    }
+
+    private func replaceCollabAttention(_ items: [DesktopCollabItem]) {
+        unreadCollabTasks = Set(items.lazy.filter { $0.isSilentResult && $0.unread }.map(\.taskId))
+        pendingCollabTasks = Set(items.lazy.filter(\.needsAction).map(\.taskId))
     }
 
     func updateCollabUnread(_ item: DesktopCollabItem) {
-        if item.unread && !item.buckets.contains(.archive) { unreadCollabTasks.insert(item.taskId) }
+        if item.isSilentResult && item.unread { unreadCollabTasks.insert(item.taskId) }
         else { unreadCollabTasks.remove(item.taskId) }
+        if item.needsAction { pendingCollabTasks.insert(item.taskId) }
+        else { pendingCollabTasks.remove(item.taskId) }
     }
 
-    func centerItems() async throws -> (local: [DesktopCollabItem], remote: [DesktopCollabItem]) {
-        guard let actor = connection?.deviceId, let storage = collabStorage else { return ([], []) }
+    func centerItems() async throws -> [DesktopCollabItem] {
+        guard let actor = connection?.deviceId, let storage = collabStorage else { return [] }
+        let expected = client
         let local = try await storage.center(actor)
-        guard collabEnabled, let client, await client.supportsCollabCenter else { return (local, []) }
+        guard client === expected, connection?.deviceId == actor, !Task.isCancelled else { throw CancellationError() }
+        guard collabEnabled, let client, await client.supportsCollabCenter else {
+            guard self.client === expected, !Task.isCancelled else { throw CancellationError() }
+            replaceCollabAttention(local)
+            return local
+        }
         var remote: [DesktopCollabItem] = []
         var after: Int64 = 0
         repeat {
@@ -230,21 +385,32 @@ extension DesktopCloudSelfStore {
             do { page = try await client.collabRequest("center?after=\(after)&limit=200") }
             catch { break }
             guard activeCloudClient === client, !Task.isCancelled else { throw CancellationError() }
-            remote += page.items.filter { $0.realm == "cloud" && ($0.owner == actor || $0.executor == actor) }
+            // Older servers omit participantId. Use the authenticated viewer for both roles.
+            for var item in page.items where item.realm == "cloud" && (item.owner == actor || item.executor == actor) {
+                item.participantId = actor
+                remote.append(item)
+            }
             guard page.hasMore, let next = page.nextCursor, next > after else { break }
             after = next
         } while true
-        return (local, remote)
+        guard activeCloudClient === client, !Task.isCancelled else { throw CancellationError() }
+        let items = DesktopCollabEntry.mergedTasks(local: local, cloud: remote)
+        replaceCollabAttention(items)
+        return items
     }
 
     func centerDetail(_ item: DesktopCollabItem) async throws -> DesktopCollabItem {
         guard let actor = connection?.deviceId, item.owner == actor || item.executor == actor
         else { throw DesktopCloudError.unauthorized }
+        let expected = client
         let local = try await collabStorage?.detail(actor, task: item.taskId, version: item.resultVersion)
-        if item.cursor != nil, let client, let remote = try? await client.centerDetail(item.taskId),
+        guard activeCloudClient === expected, !Task.isCancelled else { throw CancellationError() }
+        if item.cursor != nil, let client, var remote = try? await client.centerDetail(item.taskId),
            activeCloudClient === client, item.matches(remote) {
+            remote.participantId = actor
             return local.map { remote.merging(local: $0) } ?? remote
         }
+        guard activeCloudClient === expected, !Task.isCancelled else { throw CancellationError() }
         guard let local, item.matches(local) else { throw DesktopCloudError.invalidResponse }
         return local
     }
@@ -253,15 +419,20 @@ extension DesktopCloudSelfStore {
         guard let actor = connection?.deviceId, let storage = collabStorage, item.owner == actor || item.executor == actor
         else { throw DesktopCloudError.unauthorized }
         let patch = DesktopCollabViewPatch(taskId: item.taskId, unread: unread, archived: archived)
+        var remote: DesktopCollabItem?
         if item.cursor != nil {
             guard let client else { throw DesktopCloudError.unauthorized }
-            let result: DesktopCollabItem = try await client.collabRequest("tasks/view", body: JSONEncoder().encode(patch))
+            var result: DesktopCollabItem = try await client.collabRequest("tasks/view", body: JSONEncoder().encode(patch))
             guard activeCloudClient === client, item.matches(result) else { throw DesktopCloudError.invalidResponse }
+            result.participantId = actor
+            remote = result
         }
         guard connection?.deviceId == actor else { throw CancellationError() }
-        if let updated = try await storage.changeView(actor, patch: patch), connection?.deviceId == actor {
-            updateCollabUnread(updated)
-        } else if item.cursor == nil { throw DesktopCloudError.invalidResponse }
+        let updated = try await storage.changeView(actor, patch: patch)
+        guard connection?.deviceId == actor else { throw CancellationError() }
+        if let updated { updateCollabUnread(remote?.merging(local: updated) ?? updated) }
+        else if let remote { updateCollabUnread(remote) }
+        else { throw DesktopCloudError.invalidResponse }
     }
 
     /// Feed consumption is view-only. Owner results are settled exclusively by the outstanding delivery loop.
@@ -282,13 +453,14 @@ extension DesktopCloudSelfStore {
             guard page.streamKey == "tasks", let next = page.nextCursor, next >= after,
                   next == (page.items.last?.cursor ?? after), activeCloudClient === client else { throw DesktopCloudError.invalidResponse }
             var previous = after
-            for item in page.items {
+            for var item in page.items {
                 try Task.checkCancellation()
                 guard let seq = item.cursor, seq > previous, item.realm == "cloud",
                       activeCloudClient === client, actor == item.owner || actor == item.executor else {
                     throw DesktopCloudError.invalidResponse
                 }
                 previous = seq
+                item.participantId = actor
                 if item.executor == actor, item.owner != actor, item.prunedAtMs == nil {
                     let detail = try await client.centerDetail(item.taskId)
                     guard activeCloudClient === client, item.matches(detail), detail.executor == actor else {
@@ -296,14 +468,16 @@ extension DesktopCloudSelfStore {
                     }
                     try await storage.consumeInbox(detail, actor: actor)
                 }
-                if let local = try await storage.view(actor, task: item.taskId), item.matches(local) {
+                let existing = try await storage.view(actor, task: item.taskId)
+                guard activeCloudClient === client, !Task.isCancelled else { throw CancellationError() }
+                if let local = existing, item.matches(local) {
                     if item.unread != local.unread || item.archivedAtMs != local.archivedAtMs {
                         _ = try await storage.changeView(actor, patch: .init(taskId: item.taskId,
                             unread: item.unread, archived: item.archivedAtMs != nil))
                     }
-                    guard activeCloudClient === client else { throw CancellationError() }
-                    updateCollabUnread(item)
+                    guard activeCloudClient === client, !Task.isCancelled else { throw CancellationError() }
                 }
+                updateCollabUnread(existing.map { item.merging(local: $0) } ?? item)
             }
             guard next > after, activeCloudClient === client else { return }
             struct Cursor: Codable { let streamKey: String; let cursor: Int64 }
@@ -321,7 +495,9 @@ extension DesktopCloudSelfStore {
 
 extension DesktopWorkspace {
     func openCollabCenter() {
-        activeSurface = .externalInbox
+        activeSurface = .personalTasks
+        taskSection = .crossDevice
+        collabFilter = .active
         refreshExternalInbox()
     }
 

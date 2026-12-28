@@ -106,20 +106,20 @@ struct DesktopCommandPaletteView: View {
             })
         }
 
-        let unread = workspace.collabUnreadCount
+        let attention = workspace.collabBadgeCount
         all.append(PaletteItem(
             id: "nav.external_inbox",
             category: "工作区视图",
-            title: "打开协作中心",
-            subtitle: "跨端任务与外部收件箱",
-            badge: unread > 0 ? "\(unread) 未读" : nil,
+            title: "跨端与来信",
+            subtitle: "任务 · 跨端协作与外部来信",
+            badge: attention > 0 ? "\(attention) 项" : nil,
             symbol: "tray"
         ) {
             workspace.openCollabCenter()
             onDismiss()
         })
 
-        let taskBadge = workspace.personalTasksBadgeCount
+        let taskBadge = workspace.tasksBadgeCount
         all.append(PaletteItem(
             id: "nav.personal_tasks",
             category: "工作区视图",
@@ -196,7 +196,8 @@ struct DesktopCommandPaletteView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return all }
         return all.filter { item in
-            item.title.lowercased().contains(q)
+            (item.id == "nav.external_inbox" && "打开协作中心 外部收件箱".contains(q))
+                || item.title.lowercased().contains(q)
                 || item.subtitle.lowercased().contains(q)
                 || (item.badge?.lowercased().contains(q) ?? false)
                 || item.category.lowercased().contains(q)

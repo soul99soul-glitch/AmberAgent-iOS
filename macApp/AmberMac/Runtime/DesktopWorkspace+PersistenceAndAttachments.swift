@@ -110,6 +110,7 @@ extension DesktopWorkspace {
                 self.pendingAutoGreetByConversation[id] = nil
                 self.insights.remove(id)
                 self.boost.forget(id)
+                await self.cloudSelf?.refreshCollabUnread(afterDeleting: id)
                 await self.intelligentUIHost.removeConversation(id)
                 if !self.artifactShelf.removeConversation(id) { cleanupFailed = true }
                 do { try await self.files.removeConversation(id) }

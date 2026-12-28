@@ -144,6 +144,9 @@ extension DesktopCloudSelfStore {
                         throw CancellationError()
                     }
                     guard try await storage.failSummary(row) else { throw DesktopCloudError.invalidResponse }
+                    if let item = try? await storage.view(row.owner, task: row.taskId), activeCloudClient === client {
+                        updateCollabUnread(item)
+                    }
                     guard activeCloudClient === client, !Task.isCancelled else { throw CancellationError() }
                     _ = try await client.transition(.fail, row: row, requestID: request)
                     throw error

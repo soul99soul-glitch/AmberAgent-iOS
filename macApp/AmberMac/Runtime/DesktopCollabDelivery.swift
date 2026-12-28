@@ -259,7 +259,9 @@ extension DesktopCloudSelfStore {
         guard let device = connection?.deviceId, let storage = collabStorage,
               activeCloudClient === client, UUID(uuidString: conversation) != nil,
               !source.isEmpty, source != device, !task.isEmpty else { throw DesktopCloudError.invalidResponse }
-        let preference = DesktopCollabMode(rawValue: defaults.string(forKey: DesktopCollabMode.key) ?? "") ?? .raw
+        // A saved summary preference is legacy. Keep existing deliveries on their negotiated mode.
+        let preference: DesktopCollabMode = defaults.string(forKey: DesktopCollabMode.key) == DesktopCollabMode.silent.rawValue
+            ? .silent : .raw
         let mode = await client.deliveryMode(for: source, preference: preference)
         guard activeCloudClient === client, !Task.isCancelled else { throw CancellationError() }
         let anchor = UUID(uuidString: conversation).flatMap { collabAnchor?($0) }
@@ -321,6 +323,9 @@ extension DesktopCloudSelfStore {
                 row.missingAttachment = true
                 _ = try? await collabStorage?.receive(row, device: row.owner, source: row.executor,
                                                      conversation: row.origin.conversationId)
+                if let item = try? await collabStorage?.view(row.owner, task: row.taskId), activeCloudClient === client {
+                    updateCollabUnread(item)
+                }
             }
             return nil
         } catch { return nil }
@@ -452,10 +457,11 @@ extension DesktopWorkspace {
         }
         await persistence?.value
         guard let outcome, outcome.complete, cloudSelf.activeCloudClient === client else { return false }
-        if outcome.status == "orphaned" || outcome.status == "superseded" { return true }
+        // The latest version may still need attention even when this receipt was superseded.
         if let item = try? await ledger.view(device, task: receipt.taskId), cloudSelf.activeCloudClient === client {
             cloudSelf.updateCollabUnread(item)
         }
+        if outcome.status == "orphaned" || outcome.status == "superseded" { return true }
         if outcome.inserted == true {
             await ledger.count("delivery_commit")
             cloudSelf.deliveryCounts.final_visible_insert += 1
@@ -501,11 +507,15 @@ extension DesktopCloudSelfStore {
         } else {
             row = .local(task: task, event: "", device: device, source: source, conversation: conversation, aliases: .init())
         }
+        row.createdAtMs = row.createdAtMs ?? snap.startedAtMs ?? snap.updatedAtMs
         row.eventId = "progress:\(row.deliveryId ?? task):\(snap.revision)"
         row.revision = snap.revision
         row.messageKind = "progress"
         row.snapshot = try? JSONDecoder().decode(CrossDeviceJSONValue.self, from: data)
         _ = try? await storage.receive(row, device: device, source: source, conversation: conversation)
+        if let item = try? await storage.view(device, task: row.taskId), connection?.deviceId == device {
+            updateCollabUnread(item)
+        }
     }
 
     /// Only outstanding owner deliveries may resume here. Feed and progress handlers never start a report.
@@ -621,9 +631,12 @@ extension DesktopWorkspace {
                     var row = DesktopCollabDelivery.local(task: task, event: "history:\(message.id.uuidString)",
                         device: device, source: pending[task]?.target ?? calls[task]?.deviceId ?? "legacy",
                         conversation: conversation, aliases: .init())
+                    row.createdAtMs = Int64((message.effectiveCreatedAt ?? summary.updatedAt).timeIntervalSince1970 * 1000)
                     row.visibleMessageId = message.id
                     let reconciled = try await ledger.project(row, message: nil, card: nil, reconcile: true)
                     if reconciled.status == "projected" { try await ledger.acknowledge(reconciled.deliveryId) }
+                    // The result already appeared in chat. Backfill only this participant's view.
+                    _ = try await ledger.changeView(device, patch: .init(taskId: task, unread: false))
                 }
                 guard page.hasOlder, page.firstSeq < before else { break }
                 before = page.firstSeq

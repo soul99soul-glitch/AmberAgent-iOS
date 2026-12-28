@@ -9,7 +9,6 @@ enum DesktopWorkspaceSurface: Equatable, Sendable {
     case chat
     case personalTasks
     case notesWall
-    case externalInbox
     case taskBoard
     case pluginView(pluginID: String, viewID: String)
 }
@@ -252,12 +251,21 @@ final class DesktopWorkspace {
     var externalConversationIDs = Set<UUID>()
     var externalLetters: [DesktopExternalLetter] = []
     var archivedExternalLetters: [DesktopExternalLetter] = []
+    enum TaskSection { case todos, crossDevice }
+    var taskSection: TaskSection = .todos
+    var collabFilter: DesktopCollabFilter = .active
     var collabUnreadCount: Int { externalUnreadCount + (cloudSelf?.unreadCollabTasks.count ?? 0) }
+    var collabBadgeCount: Int {
+        let tasks = cloudSelf.map { $0.unreadCollabTasks.union($0.pendingCollabTasks).count } ?? 0
+        return tasks + externalLetters.count { !$0.archived && ($0.pending || !$0.isRead) }
+    }
+    var tasksBadgeCount: Int { personalTasksBadgeCount + collabBadgeCount }
     var externalUnreadCount: Int { externalLetters.count { !$0.isRead } }
 
     func openExternalInbox() {
         macDialogue?.markExternalRead()
         openCollabCenter()
+        collabFilter = .mail
     }
 
     func refreshExternalInbox() {
@@ -337,6 +345,8 @@ final class DesktopWorkspace {
     }
 
     func openPersonalTasksSurface() {
+        taskSection = .todos
+        collabFilter = .active
         activeSurface = .personalTasks
     }
 
@@ -485,7 +495,7 @@ final class DesktopWorkspace {
     func reconcilePluginState() {
         recipes.store.registeredTools = plugins.activeRecipeRegisteredTools()
         switch activeSurface {
-        case .chat, .personalTasks, .notesWall, .externalInbox:
+        case .chat, .personalTasks, .notesWall:
             break
         case .taskBoard:
             if !plugins.isCoreEnabled(.taskBoard) { activeSurface = .chat }

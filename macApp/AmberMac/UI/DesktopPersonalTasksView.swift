@@ -9,6 +9,7 @@ import SwiftUI
 struct DesktopPersonalTasksView: View {
     @Bindable var workspace: DesktopWorkspace
     var onOpenConversation: (UUID) -> Void
+    var onJump: (DesktopTranscriptFocus) -> Void
     var onFocusComposer: () -> Void = {}
     var onOpenScheduleBoard: (() -> Void)? = nil
 
@@ -20,11 +21,28 @@ struct DesktopPersonalTasksView: View {
     }
 
     var body: some View {
-        let current = projection
         VStack(alignment: .leading, spacing: 0) {
             header
             Rectangle().fill(DesktopTheme.hairline).frame(height: 1)
 
+            if workspace.taskSection == .crossDevice {
+                DesktopCollabCenterView(workspace: workspace, jump: onJump)
+                    .id(workspace.cloudSelf?.connection.map { [$0.gatewayId, $0.deviceId] })
+            } else {
+                todoContent
+            }
+        }
+        .background(DesktopTheme.paper)
+        .alert("无法保存任务更改", isPresented: $showsSaveError) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text("请检查本机任务数据文件与磁盘空间后重试。")
+        }
+    }
+
+    private var todoContent: some View {
+        let current = projection
+        return Group {
             if current.isEmpty {
                 emptyState
             } else {
@@ -137,23 +155,23 @@ struct DesktopPersonalTasksView: View {
                 }
             }
         }
-        .background(DesktopTheme.paper)
-        .alert("无法保存任务更改", isPresented: $showsSaveError) {
-            Button("确定", role: .cancel) {}
-        } message: {
-            Text("请检查本机任务数据文件与磁盘空间后重试。")
-        }
     }
 
     private var header: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("任务")
-                    .font(DesktopTheme.serif(size: 22, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.ink)
-                Text("待办、建议与回顾")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(DesktopTheme.inkTertiary)
+            Text("任务")
+                .font(DesktopTheme.serif(size: 22, weight: .semibold))
+                .foregroundStyle(DesktopTheme.ink)
+            Picker("任务类别", selection: $workspace.taskSection) {
+                Text("待办").tag(DesktopWorkspace.TaskSection.todos)
+                Text("跨端与来信").tag(DesktopWorkspace.TaskSection.crossDevice)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+            .overlay(alignment: .topTrailing) {
+                if workspace.collabBadgeCount > 0 {
+                    Circle().fill(DesktopTheme.accent).frame(width: 6, height: 6)
+                        .accessibilityLabel("有待处理任务或未读来信").allowsHitTesting(false)
+                }
             }
             Spacer()
             if let onOpenScheduleBoard {

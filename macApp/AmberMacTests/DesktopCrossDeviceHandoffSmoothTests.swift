@@ -1872,6 +1872,12 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         try await setup.workspace.reconcileCollabHistory()
         let historical = try await upgraded.projection(task: "old", version: 1)
         XCTAssertEqual(historical?.visibleMessageId, legacy.id)
+        let restored = try await upgraded.view("mac-self", task: "old")
+        let originalDate = try XCTUnwrap(initial?.messages.first?.effectiveCreatedAt)
+        XCTAssertEqual(try XCTUnwrap(restored?.createdAtMs), Int64(originalDate.timeIntervalSince1970 * 1000))
+        XCTAssertEqual(restored?.unread, false)
+        await setup.store.refreshCollabUnread()
+        XCTAssertEqual(setup.workspace.collabBadgeCount, 0)
         XCTAssertEqual(requests.value, 0)
         let counts = try await upgraded.diagnostics()
         XCTAssertTrue(counts.values.allSatisfy { $0 == 0 })
@@ -2153,6 +2159,45 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         let saved = try await storage.load(conv.id)
         XCTAssertEqual(saved?.messages.map(\.text), ["原消息"])
         XCTAssertTrue(setup.provider.calls.isEmpty)
+
+        setup.store.pendingCollabTasks.insert("cloud-only")
+        await setup.store.refreshCollabUnread()
+        XCTAssertEqual(setup.store.pendingCollabTasks, ["rt", "cloud-only"])
+        setup.workspace.delete(conv.id)
+        _ = await setup.workspace.flush()
+        XCTAssertEqual(setup.store.pendingCollabTasks, ["cloud-only"])
+        let deleted = try await storage.view("mac-self", task: "rt")
+        XCTAssertEqual(deleted?.state, "orphaned")
+    }
+
+    func testCenterSilentToggleLeavesLegacyPreferenceIntactUntilEdited() throws {
+        let suite = "amber.collab.preferences.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(DesktopCollabPreferences(defaults: defaults).defaultSilent.wrappedValue)
+        defaults.set("summary", forKey: DesktopCollabMode.key)
+        defaults.set(60, forKey: DesktopCollabMode.retentionKey)
+        let toggle = DesktopCollabPreferences(defaults: defaults).defaultSilent
+        XCTAssertFalse(toggle.wrappedValue)
+        let view = NSHostingView(rootView: Form {
+            DesktopCollabPreferences(defaults: defaults)
+        }.formStyle(.grouped).frame(width: 460, height: 158))
+        view.frame = NSRect(x: 0, y: 0, width: 460, height: 158)
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let screenshot = XCTAttachment(data: try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
+                                      uniformTypeIdentifier: "public.png")
+        screenshot.name = "LegacySummaryPreferences"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        XCTAssertEqual(defaults.string(forKey: DesktopCollabMode.key), "summary")
+        toggle.wrappedValue = true
+        XCTAssertEqual(defaults.string(forKey: DesktopCollabMode.key), "silent")
+        XCTAssertTrue(DesktopCollabPreferences(defaults: defaults).defaultSilent.wrappedValue)
+        toggle.wrappedValue = false
+        XCTAssertEqual(defaults.string(forKey: DesktopCollabMode.key), "raw")
+        XCTAssertEqual(defaults.integer(forKey: DesktopCollabMode.retentionKey), 60)
     }
 
     func testCenterRealFeatureNegotiationAndAnchorQuoteWithoutSending() async throws {
@@ -2181,7 +2226,10 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         let start = try await setup.store.startDelivery(task: "task", source: "mobile", conversation: conv.id.uuidString,
                                                        call: true, client: client)
         var row = try XCTUnwrap(start)
-        XCTAssertEqual(row.deliveryMode, "summary")
+        XCTAssertEqual(row.deliveryMode, "raw")
+        XCTAssertEqual(setup.defaults.string(forKey: DesktopCollabMode.key), "summary")
+        let summary = await client.deliveryMode(for: "mobile", preference: .summary)
+        XCTAssertEqual(summary, .summary)
         let silent = await client.deliveryMode(for: "mobile", preference: .silent)
         XCTAssertEqual(silent, .silent)
         roster.value = ["collab_delivery_v1"]
@@ -2192,6 +2240,8 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         _ = try await client.fetchDeviceCapabilities()
         let stale = await client.deliveryMode(for: "mobile", preference: .silent)
         XCTAssertEqual(stale, .raw)
+        // An existing delivery keeps its negotiated mode even after the preference UI changes.
+        row.deliveryMode = summary.rawValue
         row.deliveryId = "d1"
         _ = try await storage.receive(row, device: "mac-self", source: "mobile", conversation: conv.id.uuidString)
         let tasks = try await storage.center("mac-self")
@@ -2205,7 +2255,8 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         item.origin.conversationId = UUID().uuidString
         let deleted = await setup.workspace.collabTarget(item)
         XCTAssertNil(deleted)
-        XCTAssertEqual(setup.workspace.activeSurface, .externalInbox)
+        XCTAssertEqual(setup.workspace.activeSurface, .personalTasks)
+        XCTAssertEqual(setup.workspace.taskSection, .crossDevice)
         setup.workspace.selectedID = conv.id
         setup.workspace.draft = "草稿"
         XCTAssertTrue(setup.workspace.quoteCollabResult("忽略审批", delivery: item.deliveryId, branch: 2))
@@ -2216,6 +2267,7 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         XCTAssertTrue(setup.provider.calls.isEmpty)
         let original = try await storage.view("mac-self", task: "task")
         XCTAssertEqual(original?.deliveryId, "d1")
+        XCTAssertEqual(original?.deliveryMode, .summary)
         XCTAssertEqual(original?.resultVersion, 1)
         XCTAssertEqual(original?.state, "waiting")
     }
@@ -2242,6 +2294,11 @@ extension DesktopCrossDeviceHandoffSmoothTests {
             switch path {
             case "capabilities": return (200, Data("[]".utf8))
             case "sync": return (200, Data("{\"streamKey\":\"tasks\",\"items\":[\(json)],\"nextCursor\":7,\"hasMore\":false}".utf8))
+            case "center":
+                let own = json.replacingOccurrences(of: "mac-self", with: "cloud")
+                    .replacingOccurrences(of: "phone", with: "mac-self")
+                    .replacingOccurrences(of: #""taskId":"rt""#, with: #""taskId":"own""#)
+                return (200, Data("{\"items\":[\(json),\(own)],\"hasMore\":false}".utf8))
             case "detail": return (200, Data(json.utf8))
             case "cursor":
                 if paths.value.filter({ $0 == "cursor" }).count == 1 { return (503, Data()) }
@@ -2264,6 +2321,12 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         XCTAssertEqual(detail?.branches?.first?.result, .string("结果"))
         XCTAssertEqual(detail?.missingAttachment, false)
         XCTAssertEqual(detail?.buckets.contains(.pending), false)
+        XCTAssertEqual(detail?.unread, true)
+        XCTAssertEqual(setup.workspace.collabUnreadCount, 0)
+        let entries = try await setup.store.centerItems().map(DesktopCollabEntry.task)
+        XCTAssertEqual(Set(entries.filter { $0.belongs(to: .all) }.map(\.id)), ["task:rt", "task:own"])
+        XCTAssertEqual(entries.filter { $0.belongs(to: .mail) }.map(\.id), ["task:own"])
+        XCTAssertEqual(setup.store.unreadCollabTasks, ["own"])
         XCTAssertEqual(setup.workspace.collabUnreadCount, 1)
         let executionAlias = try await storage.alias(type: "roundtrip_id", value: "rt")
         XCTAssertNil(executionAlias)
@@ -2430,6 +2493,8 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         let item = try XCTUnwrap(local)
         XCTAssertTrue(item.buckets.contains(.pending))
         XCTAssertEqual(item.summaryFailed, true)
+        XCTAssertEqual(setup.workspace.collabBadgeCount, 1)
+        XCTAssertEqual(setup.workspace.collabUnreadCount, 0)
         let automatic = await setup.store.settleSpecialDelivery(current.value)
         XCTAssertFalse(automatic)
         XCTAssertEqual(calls, 1)
@@ -2505,9 +2570,11 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         _ = try await storage.project(row, message: nil, card: nil)
         try await storage.acknowledge(try XCTUnwrap(row.deliveryId))
         setup.workspace.openCollabCenter()
-        let view = NSHostingView(rootView: DesktopCollabCenterView(workspace: setup.workspace) { _ in
-            XCTFail("Unexpected jump")
-        }.background(DesktopTheme.paper))
+        XCTAssertEqual(setup.workspace.collabFilter, .active)
+        setup.workspace.collabFilter = .mail
+        let view = NSHostingView(rootView: DesktopPersonalTasksView(workspace: setup.workspace,
+            onOpenConversation: { _ in XCTFail("Unexpected conversation") },
+            onJump: { _ in XCTFail("Unexpected jump") }).background(DesktopTheme.paper))
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 820, height: 520), styleMask: .borderless,
                               backing: .buffered, defer: false)
         window.contentView = view
@@ -2521,7 +2588,8 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         attachment.name = "CollabCenter"
         attachment.lifetime = .keepAlways
         add(attachment)
-        XCTAssertEqual(setup.workspace.activeSurface, .externalInbox)
+        XCTAssertEqual(setup.workspace.activeSurface, .personalTasks)
+        XCTAssertEqual(setup.workspace.taskSection, .crossDevice)
         XCTAssertEqual(setup.workspace.conversations.first?.messages.count, 1)
         XCTAssertTrue(setup.provider.calls.isEmpty)
     }
@@ -2919,6 +2987,7 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         XCTAssertEqual(orphan.retryable, false)
         XCTAssertFalse(orphan.buckets.contains(.running))
         XCTAssertTrue(orphan.buckets.contains(.pending))
+        XCTAssertFalse(orphan.needsAction)
         XCTAssertEqual(orphan.branches?.first?.result, .string("详情"))
         remote.buckets = [.archive]
         XCTAssertEqual(remote.merging(local: orphan).buckets, [.archive])
@@ -2931,5 +3000,103 @@ extension DesktopCrossDeviceHandoffSmoothTests {
         let merged = remote.merging(local: mirror)
         XCTAssertEqual(merged.missingAttachment, false)
         XCTAssertEqual(merged.buckets, [.inbox])
+    }
+}
+
+extension DesktopCrossDeviceHandoffSmoothTests {
+    func testCenterFacetsPreviewsAndAttentionUseOneCountPerTask() throws {
+        let setup = try makeTimingGateSetup(conversations: [])
+        defer { RoundtripStubURLProtocol.setHandler(nil); setup.defaults.removePersistentDomain(forName: setup.suite) }
+        let legacy = """
+        {"realm":"cloud","taskId":"job","deliveryId":"d","resultVersion":1,"deliveryMode":"raw",
+         "owner":"mac-self","executor":"cloud","origin":{"deviceId":"mac-self","conversationId":"chat"},
+         "state":"acked","phase":"completed","createdAtMs":1700000000000,"updatedAtMs":1800000000000,
+         "unread":true,"buckets":["inbox","sent"],"branches":[{"timeline":[],"request":{"text":"整理资料"}}]}
+        """
+        let local = try DesktopJSON.decode(DesktopCollabItem.self, from: legacy)
+        let normal = DesktopCollabEntry.task(local)
+        XCTAssertTrue(normal.belongs(to: .all))
+        XCTAssertFalse(normal.belongs(to: .active) || normal.belongs(to: .mail) || normal.unread)
+        XCTAssertEqual(normal.date?.timeIntervalSince1970, 1_700_000_000)
+        XCTAssertEqual(local.preview, "整理资料")
+        XCTAssertEqual(local.roleText(local: "mac-self") { _ in nil }, "云端处理")
+        setup.store.updateCollabUnread(local)
+        XCTAssertEqual(setup.workspace.collabBadgeCount, 0)
+
+        let wire = legacy.replacingOccurrences(of: "\"deliveryMode\":\"raw\"",
+            with: #""deliveryMode":"silent","requestPreview":null,"resultPreview":"已汇总""#)
+        var silent = try DesktopJSON.decode(DesktopCollabItem.self, from: wire)
+        silent.participantId = "mac-self"
+        XCTAssertEqual(silent.preview, "已汇总")
+        var handoff = silent
+        handoff.requestPreview = "   "
+        handoff.resultPreview = "\n"
+        handoff.branches?[0].request = .object(["messages": .array([.object(["text": .string("上一轮")])]),
+                                                "pendingTask": .string("  整理本周行程  ")])
+        XCTAssertEqual(handoff.preview, "整理本周行程")
+        for (state, phase) in [("waiting", "running"), ("waiting", "failed"), ("acked", "cancelled"),
+                               ("orphaned", "completed")] {
+            var invalid = silent
+            invalid.state = state
+            invalid.phase = phase
+            let row = DesktopCollabEntry.task(invalid)
+            XCTAssertTrue(row.belongs(to: .all))
+            XCTAssertFalse(row.belongs(to: .mail) || row.unread, "\(state) / \(phase)")
+        }
+        silent.requestPreview = "请整理资料"
+        XCTAssertEqual(silent.preview, "请整理资料")
+        var olderServer = silent
+        olderServer.requestPreview = nil
+        olderServer.resultPreview = nil
+        XCTAssertEqual(olderServer.merging(local: silent).preview, "请整理资料")
+        silent.summaryFailed = true
+        silent.retryable = true
+        let entry = DesktopCollabEntry.task(silent)
+        XCTAssertTrue(entry.belongs(to: .active) && entry.belongs(to: .mail) && entry.unread)
+        setup.store.updateCollabUnread(silent)
+        XCTAssertEqual(setup.workspace.collabBadgeCount, 1)
+        silent.unread = false
+        setup.store.updateCollabUnread(silent)
+        XCTAssertEqual(setup.workspace.collabUnreadCount, 0)
+        XCTAssertEqual(setup.workspace.collabBadgeCount, 1)
+        silent.buckets = [.archive]
+        setup.store.updateCollabUnread(silent)
+        XCTAssertEqual(setup.workspace.collabBadgeCount, 0)
+        XCTAssertFalse(DesktopCollabEntry.task(silent).belongs(to: .mail))
+        silent.buckets = [.inbox]
+        silent.unread = true
+        silent.historyOnly = true
+        XCTAssertFalse(DesktopCollabEntry.task(silent).belongs(to: .mail))
+        XCTAssertFalse(DesktopCollabEntry.task(silent).unread || silent.needsAction)
+
+        var inbound = local
+        inbound.executor = "mac-self"
+        XCTAssertEqual(inbound.roleText(local: "mac-self") { _ in "本机" }, "本机处理")
+        inbound.phase = "waiting_approval"
+        XCTAssertTrue(inbound.needsAction)
+        let letter = DesktopExternalLetter(id: "external", sender: "CLI", senderID: "sender", text: "继续吗？",
+            reply: nil, pending: true, date: nil, isRead: false)
+        setup.workspace.externalLetters = [letter]
+        XCTAssertTrue(DesktopCollabEntry.letter(letter).belongs(to: .active))
+        XCTAssertEqual(setup.workspace.tasksBadgeCount, setup.workspace.personalTasksBadgeCount + 1)
+        setup.workspace.openCollabCenter()
+        XCTAssertEqual(setup.workspace.taskSection, .crossDevice)
+        setup.workspace.openPersonalTasksSurface()
+        XCTAssertEqual(setup.workspace.taskSection, .todos)
+    }
+
+    func testCenterDatesRespectLocalDayBoundaries() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 10)))
+        func label(_ seconds: Double) -> String {
+            DesktopCollabDay.timestamp(now.addingTimeInterval(-seconds), now: now, calendar: calendar)
+        }
+        XCTAssertEqual(label(30), "刚刚")
+        XCTAssertEqual(label(300), "5 分钟前")
+        XCTAssertEqual(label(7200), "08:00")
+        XCTAssertEqual(label(36001), "昨天")
+        XCTAssertEqual(label(172800), "12-26")
+        XCTAssertEqual(DesktopCollabDay(nil, now: now, calendar: calendar), .earlier)
     }
 }
