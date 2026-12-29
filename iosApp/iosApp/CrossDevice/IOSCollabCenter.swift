@@ -60,6 +60,7 @@ struct IOSCollabItem: Decodable, Identifiable, Equatable, Sendable {
         let timeline: [CrossDeviceJSONValue]
         let attachmentRefs: [String]?
         let errorCode, approvalStatus: String?
+        var lastRevision: Int64? { timeline.last?.objectValue?["revision"]?.intValue.map(Int64.init) }
     }
     let realm, taskId, deliveryId, owner: String
     var executor: String?
@@ -81,6 +82,9 @@ struct IOSCollabItem: Decodable, Identifiable, Equatable, Sendable {
     var id: String { deliveryId }
     var archived: Bool { archivedAtMs != nil }
     var remote: Bool { cursor != nil }
+    var progressBranch: Branch? {
+        branches?.max { ($0.lastRevision ?? -1) < ($1.lastRevision ?? -1) }
+    }
 
     func belongs(to actor: String) -> Bool {
         realm == "cloud" && owner == origin.deviceId && (actor == owner || actor == executor) &&
@@ -234,13 +238,14 @@ extension IOSConversationStore {
     }
 
     /// A sync receipt only updates the ledger. Only a live, locally issued request may start delivery.
-    func consumeCollab(_ item: IOSCollabItem, actor: String) async throws {
+    @discardableResult
+    func consumeCollab(_ item: IOSCollabItem, actor: String) async throws -> IOSCollabProjection? {
         guard item.belongs(to: actor) else { throw MacGatewayError.invalidResponse }
-        guard let source = item.executor, item.cursor != nil else { return }
+        guard let source = item.executor, item.cursor != nil else { return nil }
         let inbox = actor != item.owner
-        let branch = item.branches?.last { $0.result != nil } ?? item.branches?.first
+        let branch = inbox ? (item.branches?.last { $0.result != nil } ?? item.branches?.first) : item.progressBranch
         let terminal = inbox && ["committed", "projected", "acked"].contains(item.state)
-        let revision = branch?.timeline.last?.objectValue?["revision"]?.intValue.map(Int64.init) ?? 0
+        let revision = branch?.lastRevision ?? 0
         // A read/archive mutation gets a new feed cursor, but no new business event.
         let kind = terminal ? "raw_result" : "progress"
         let eventID = "center:\(actor):\(item.deliveryId):\(kind):\(revision):\(item.phase):\(item.approvalStatus ?? "")"
@@ -260,16 +265,69 @@ extension IOSConversationStore {
         } else if UUID(uuidString: item.origin.conversationId) != nil,
                   let binding = try await alias(realm: "cloud", type: branch?.callId == nil ? "roundtrip_id" : "call_id",
                                                value: item.taskId), binding.taskId == item.taskId,
-                  binding.originDeviceId == actor, binding.targetConversationId == item.origin.conversationId.lowercased() {
-            _ = try await receiveDelivery(event, realm: "cloud", device: actor, source: source,
-                                          conversation: item.origin.conversationId)
+                  binding.originDeviceId == actor, binding.targetConversationId == item.origin.conversationId.lowercased(),
+                  binding.anchorMessageId == item.origin.anchorMessageId {
+            return try await receiveDelivery(event, realm: "cloud", device: actor, source: source,
+                                              conversation: item.origin.conversationId)
         }
-        let patch = try IOSCollabDelivery.recoveryRef(["unread": item.unread, "archived": item.archived])
-        _ = try await storage.updateCollabView(realm: "cloud", participantId: actor, taskId: item.taskId, json: patch)
+        return nil
     }
 }
 
+extension IOSCollabProjection {
+    var acceptsTaskProgress: Bool { status == "progress" || status == "waiting" || status == "stale" }
+}
+
 extension MacGatewayStore {
+    func consumeCollabDetail(_ item: IOSCollabItem, actor: String, store: IOSConversationStore) async throws {
+        guard let client, endpointRole == .cloud, connection?.deviceId == actor else { throw CancellationError() }
+        let branch = item.progressBranch
+        if item.owner == actor, let branch {
+            guard (branch.callId == nil) != (branch.roundtripId == nil),
+                  (branch.callId ?? branch.roundtripId) == item.taskId else { return }
+            if let expected = expectedProgressSource(task: item.taskId, call: branch.callId != nil, device: actor),
+               expected != item.executor { return }
+        }
+        let projection = try await store.consumeCollab(item, actor: actor)
+        guard self.client === client, !Task.isCancelled, item.owner == actor, let projection,
+              !item.aliasConflict, item.historyOnly != true, let branch, let source = item.executor,
+              expectedProgressSource(task: item.taskId, call: branch.callId != nil, device: actor) == source,
+              let phase = IOSCrossDeviceTaskSnapshot.Phase(rawValue: item.phase) else { return }
+        let current = crossDeviceTasks[item.taskId]
+        guard current?.isSettled != true,
+              current == nil || current?.conversationId.lowercased() == item.origin.conversationId.lowercased() else { return }
+        if ["committed", "projected", "acked"].contains(item.state) || projection.complete {
+            let status = projection.status == "orphaned" ? "cancelled" : (phase.isTerminal ? item.phase : "completed")
+            finishOutgoingTask(id: item.taskId, status: status, at: item.updatedAtMs)
+            return
+        }
+        guard projection.acceptsTaskProgress, item.prunedAtMs == nil else { return }
+        if let revision = branch.lastRevision, let current, revision < current.snapshot.revision { return }
+        guard let last = branch.timeline.last, last.objectValue?["phase"] == .string(item.phase) else {
+            // A sealed outcome can precede the final timeline entry.
+            if phase.isTerminal { finishOutgoingTask(id: item.taskId, status: item.phase, at: item.updatedAtMs) }
+            return
+        }
+        guard let data = try? JSONEncoder().encode(last),
+              var snapshot = try? JSONDecoder().decode(IOSCrossDeviceTaskSnapshot.self, from: data),
+              snapshot.revision >= 0,
+              last.objectValue?["taskId"] == nil || last.objectValue?["taskId"] == .string(item.taskId),
+              snapshot.callId == nil || snapshot.callId == branch.callId,
+              snapshot.roundtripId == nil || snapshot.roundtripId == branch.roundtripId,
+              snapshot.originDeviceId == nil || snapshot.originDeviceId == actor,
+              snapshot.targetDeviceId == nil || snapshot.targetDeviceId == source,
+              snapshot.conversationId == nil || snapshot.conversationId?.lowercased() == item.origin.conversationId.lowercased()
+        else { return }
+        snapshot.callId = branch.callId
+        snapshot.roundtripId = branch.roundtripId
+        snapshot.originDeviceId = actor
+        snapshot.targetDeviceId = source
+        snapshot.conversationId = item.origin.conversationId
+        // Stored event time isn't a sample of the server clock at the time of this GET.
+        snapshot.serverTimeMs = nil
+        applyTaskProgress(snapshot)
+    }
+
     func syncCollabCenter() async throws {
         guard !syncingCollab, collabEnabled, let client, let actor = connection?.deviceId,
               let store = collabModel?.conversationStore else { return }
@@ -289,7 +347,11 @@ extension MacGatewayStore {
                 let detail = try await client.collabDetail(task: item.taskId, actor: actor)
                 guard self.client === client, item.deliveryId == detail.deliveryId, item.resultVersion == detail.resultVersion
                 else { throw MacGatewayError.invalidResponse }
-                try await store.consumeCollab(detail, actor: actor)
+                try await consumeCollabDetail(detail, actor: actor, store: store)
+                // Only feed sync mirrors read/archive state. Opening a detail has its own read action.
+                let patch = try IOSCollabDelivery.recoveryRef(["unread": detail.unread, "archived": detail.archived])
+                _ = try await store.storage.updateCollabView(realm: "cloud", participantId: actor,
+                    taskId: detail.taskId, json: patch)
             }
             guard self.client === client else { throw CancellationError() }
             struct Cursor: Decodable { let cursor: Int64, streamKey: String }

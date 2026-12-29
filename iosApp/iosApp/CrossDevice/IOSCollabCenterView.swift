@@ -473,6 +473,10 @@ private struct IOSCollabDetailView: View {
                 guard gateway.client === client, fresh.deliveryId == item.deliveryId,
                       fresh.resultVersion == item.resultVersion else { throw MacGatewayError.invalidResponse }
                 detail = fresh.merging(local: local, actor: actor)
+                if fresh.owner == actor {
+                    try await gateway.consumeCollabDetail(fresh, actor: actor, store: store)
+                    guard gateway.client === client, !Task.isCancelled else { return }
+                }
             }
             let current = detail ?? item
             if current.showsUnread(actor: actor) {

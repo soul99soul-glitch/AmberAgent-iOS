@@ -199,3 +199,72 @@ final class Wave2CrossDeviceTests: XCTestCase {
         XCTAssertTrue(store.allPendingCrossDeviceApprovals.isEmpty)
     }
 }
+
+extension IOSCollabDeliveryTests {
+    private func runningRoundtrip() async throws -> IOSCollabDelivery {
+        let row = try await centerRow("rt", mode: "silent", snapshot: .object([
+            "phase": .string("running"), "revision": .int(4), "startedAtMs": .int(1000),
+            "statusLine": .string("正在使用外部服务")
+        ]))
+        gateway.registerOutgoingTask(roundtripId: row.taskId, conversationId: conversation, target: "mac", name: nil)
+        return row
+    }
+
+    func testSameRevisionProgressCatchesUpAfterCenterReceipt() async throws {
+        let row = try await runningRoundtrip()
+        let detail = try await XCTUnwrap(gateway.client).collabDetail(task: row.taskId, actor: "ios")
+        try await store.consumeCollab(detail, actor: "ios")
+        let snapshot = IOSCrossDeviceTaskSnapshot(roundtripId: row.taskId, conversationId: conversation,
+            originDeviceId: "ios", targetDeviceId: "mac", phase: .running, revision: 4,
+            eventId: "progress:rt:4", deliveryId: row.deliveryId, resultVersion: 1,
+            deliveryMode: "silent", owner: "ios", executor: "mac", scope: "collaboration", messageKind: "progress")
+        await gateway.receiveTaskProgress(snapshot)
+        let task = try XCTUnwrap(gateway.tasksForDock(conversationId: conversation).first)
+        XCTAssertEqual(task.snapshot.revision, 4)
+        XCTAssertEqual(task.elapsedLabel(at: Date()), "处理中")
+        var older = snapshot
+        older.eventId = "progress:rt:3"
+        older.revision = 3
+        older.phase = .queued
+        await gateway.receiveTaskProgress(older)
+        XCTAssertEqual(gateway.crossDeviceTasks[row.taskId], task)
+    }
+
+    func testCenterSyncAdvancesDockWithoutEventStream() async throws {
+        _ = try await runningRoundtrip()
+        try await gateway.syncCollabCenter()
+        let task = try XCTUnwrap(gateway.tasksForDock(conversationId: conversation).first)
+        XCTAssertEqual(task.snapshot.revision, 4)
+        XCTAssertEqual(task.statusLine, "正在使用外部服务")
+        XCTAssertEqual(task.snapshot.startedAtMs, 1000)
+    }
+
+    func testTerminalDetailClosesDockWithoutWaitingForAnotherPush() async throws {
+        _ = try await centerRow("failed", mode: "silent", snapshot: .object([
+            "phase": .string("failed"), "revision": .int(6), "status": .string("failed")
+        ]))
+        gateway.registerOutgoingTask(roundtripId: "failed", conversationId: conversation, target: "mac", name: nil)
+        try await gateway.syncCollabCenter()
+        XCTAssertTrue(gateway.tasksForDock(conversationId: conversation).isEmpty)
+        XCTAssertEqual(gateway.crossDeviceTasks["failed"]?.snapshot.phase, .failed)
+    }
+
+    func testDetailRejectsWrongExecutorAndKeepsSettledTaskClosed() async throws {
+        let row = try await runningRoundtrip()
+        let client = try XCTUnwrap(gateway.client)
+        let detail = try await client.collabDetail(task: row.taskId, actor: "ios")
+        var other = detail
+        other.executor = "another-mac"
+        try await gateway.consumeCollabDetail(other, actor: "ios", store: store)
+        XCTAssertEqual(gateway.crossDeviceTasks[row.taskId]?.snapshot.phase, .queued)
+
+        try await gateway.consumeCollabDetail(detail, actor: "ios", store: store)
+        XCTAssertEqual(gateway.crossDeviceTasks[row.taskId]?.snapshot.phase, .running)
+        var settled = detail
+        settled.state = "acked"
+        try await gateway.consumeCollabDetail(settled, actor: "ios", store: store)
+        try await gateway.consumeCollabDetail(detail, actor: "ios", store: store)
+        XCTAssertTrue(gateway.tasksForDock(conversationId: conversation).isEmpty)
+        XCTAssertEqual(gateway.crossDeviceTasks[row.taskId]?.snapshot.phase, .completed)
+    }
+}

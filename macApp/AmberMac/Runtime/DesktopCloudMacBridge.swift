@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 @preconcurrency import GatewayCore
 @preconcurrency import GatewayTransport
 @preconcurrency import SessionWatch
@@ -27,6 +28,7 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
 ///   `POST /v2/devices/self/external-sessions` (<= 64 KiB).
 /// - All endpoints degrade silently on HTTP 404.
 @MainActor final class DesktopCloudMacBridge {
+    private static let progressLog = Logger(subsystem: "app.amber.macos", category: "TaskProgress")
     static let maxTasksSnapshotBytes = 128 * 1024
     static let maxExternalSessionsBytes = 64 * 1024
 
@@ -166,14 +168,23 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         // Order requests per task, never across independent runs. The executor does not wait on HTTP.
         progress[route]?.sending = Task { @MainActor [weak self, previous = state.sending, device = state.deviceId] in
             await previous?.value
-            guard let self, device == self.deviceIdProvider?(), let transport = self.transportProvider?() else { return }
+            guard let self, device == self.deviceIdProvider?() else { return }
             do {
+                guard let transport = self.transportProvider?() else { throw DesktopCloudError.unreachable }
                 try await transport.reportProgress(next, route: route)
             } catch {
-                // The next snapshot or heartbeat supersedes a missed phase.
-                if next.finishedAtMs == nil { return }
+                // The next snapshot or heartbeat supersedes a miss. Keep payloads and server text private.
+                let reason: String
+                switch error {
+                case DesktopCloudError.unreachable: reason = "unreachable"
+                case DesktopCloudError.unauthorized: reason = "unauthorized"
+                case DesktopCloudError.notFound, DesktopCloudError.taskNotFound: reason = "not found"
+                case DesktopCloudError.server: reason = "server error"
+                default: reason = String(describing: type(of: error))
+                }
+                Self.progressLog.error("Progress POST failed, revision \(next.revision), phase \(next.phase, privacy: .public), error \(reason, privacy: .public)")
             }
-            if next.finishedAtMs != nil { self.progress[route] = nil }
+            if next.finishedAtMs != nil, self.progress[route]?.deviceId == device { self.progress[route] = nil }
         }
     }
 
@@ -268,12 +279,12 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         return await tasks?.decide(runID: run.id, toolID: toolID, allow: allow, answer: answer)?.value == true
     }
 
-    func reconcile() async {
+    func reconcile(at date: Date = Date()) async {
         guard !reconciling, let transport = transportProvider?() else { return }
         reconciling = true
         defer { reconciling = false }
         let device = deviceIdProvider?()
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let now = Int64(date.timeIntervalSince1970 * 1000)
         for (route, state) in progress {
             if state.deviceId != device { progress[route] = nil }
             else if state.snapshot.finishedAtMs == nil && now - state.snapshot.updatedAtMs >= 60_000 {

@@ -1,5 +1,6 @@
 import CryptoKit
 import Security
+import os
 import XCTest
 @testable import AmberMac
 
@@ -208,6 +209,49 @@ final class DesktopCloudSelfTests: XCTestCase {
     }
 
     // MARK: response mapping
+
+    @MainActor
+    func testRoundtripPostsStepsAfterFailedFirstProgress() async throws {
+        let client = DesktopCloudClient(addrs: ["cloud.invalid"], port: 443, fingerprint: "test", token: "test",
+                                        protocolClasses: [ApprovalStubURLProtocol.self])
+        let posted = expectation(description: "接手、工具运行、心跳、完成")
+        posted.expectedFulfillmentCount = 4
+        let frames = OSAllocatedUnfairLock(initialState: [DesktopTaskProgress]())
+        ApprovalStubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/v2/handoffs/rt-test/progress")
+            let stream = request.httpBodyStream ?? InputStream(data: request.httpBody ?? Data())
+            stream.open()
+            defer { stream.close() }
+            do {
+                let json = try JSONSerialization.jsonObject(with: stream)
+                let data = try JSONSerialization.data(withJSONObject: json)
+                let frame = try JSONDecoder().decode(DesktopTaskProgress.self, from: data)
+                frames.withLock { $0.append(frame) }
+                posted.fulfill()
+                return (frame.revision == 1 ? 503 : 200, Data("{}".utf8))
+            } catch {
+                XCTFail("无法解析进度请求")
+                return (400, Data())
+            }
+        }
+        defer { ApprovalStubURLProtocol.setHandler(nil) }
+        let bridge = DesktopCloudMacBridge(transportProvider: { client }, deviceIdProvider: { "mac" })
+        let route = DesktopTaskRoute.roundtrip("rt-test")
+        bridge.start(route, origin: "home")
+        var run = DesktopAgentTask(id: UUID(), conversationID: UUID(), title: "回复", status: .running,
+            createdAt: Date(), updatedAt: Date(), route: route)
+        run.transactions = [.init(id: "tool", name: "mcp_call_tool", argsDigest: "digest", effect: "networkRead", state: "started")]
+        bridge.reportExecution(run)
+        await bridge.reconcile(at: Date().addingTimeInterval(61))
+        bridge.finish(route, phase: "completed")
+        await fulfillment(of: [posted], timeout: 3)
+        let snapshots = frames.withLock { $0 }
+        XCTAssertEqual(snapshots.map(\.revision), [1, 2, 3, 4])
+        XCTAssertEqual(snapshots.map(\.phase), ["running", "running", "running", "completed"])
+        XCTAssertEqual(snapshots.compactMap { $0.steps.first?.status }, ["running", "running", "done"])
+        XCTAssertNotNil(snapshots.last?.finishedAtMs)
+    }
 
     func testResponseErrorMapping() {
         XCTAssertNil(DesktopCloudClient.responseError(status: 200, data: Data()))

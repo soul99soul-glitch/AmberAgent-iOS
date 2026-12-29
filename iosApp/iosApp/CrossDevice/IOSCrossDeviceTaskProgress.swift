@@ -33,7 +33,11 @@ struct IOSCrossDeviceTask: Equatable, Identifiable {
     }
 
     func elapsedLabel(at date: Date) -> String {
-        guard snapshot.phase != .queued, let start = snapshot.startedAtMs else { return "等待接手" }
+        guard snapshot.phase != .queued else { return "等待接手" }
+        guard let start = snapshot.startedAtMs else {
+            if snapshot.phase.isTerminal { return statusLine }
+            return waiting ? "待确认" : "处理中"
+        }
         let now = Int64(date.timeIntervalSince1970 * 1_000) + clockOffsetMs
         let end = snapshot.finishedAtMs ?? now
         let seconds = max(0, end - start) / 1_000
@@ -200,6 +204,14 @@ extension MacGatewayStore {
         crossDeviceTasks[id] = task
     }
 
+    func expectedProgressSource(task: String, call: Bool, device: String) -> String? {
+        if let current = crossDeviceTasks[task] {
+            return (current.snapshot.callId != nil) == call ? current.targetDeviceId : nil
+        }
+        if call { return CrossDevicePendingCall.load(from: defaults, deviceId: device)[task]?.deviceId }
+        return PendingDeviceReply.load(defaults)[task]?.target
+    }
+
     func receiveTaskProgress(_ snapshot: IOSCrossDeviceTaskSnapshot, now: Date = Date()) async {
         guard let delivery = snapshot.deliveryId else {
             if snapshot.scope == nil && snapshot.messageKind == nil { applyTaskProgress(snapshot, now: now) }
@@ -213,9 +225,7 @@ extension MacGatewayStore {
         let type = snapshot.callId == nil ? "roundtrip_id" : "call_id"
         guard let alias = try? await store.alias(realm: collabRealm, type: type, value: task),
               alias.originDeviceId == device, alias.taskId == task, alias.targetConversationId == target.lowercased(),
-              let expected = crossDeviceTasks[task]?.targetDeviceId ??
-                CrossDevicePendingCall.load(from: defaults, deviceId: device)[task]?.deviceId ??
-                PendingDeviceReply.load(defaults)[task]?.target, expected == source else { return }
+              expectedProgressSource(task: task, call: snapshot.callId != nil, device: device) == source else { return }
         let origin = snapshot.origin ?? IOSCollabDelivery.Origin(deviceId: device, conversationId: target)
         guard origin.deviceId == device, origin.conversationId.lowercased() == target.lowercased() else { return }
         var row = IOSCollabDelivery(taskId: task, eventId: event, origin: origin,
@@ -229,7 +239,8 @@ extension MacGatewayStore {
         guard let result = try? await store.receiveDelivery(row, realm: collabRealm, device: device,
             source: source, conversation: target), connection?.deviceId == device else { return }
         if result.status == "progress" || result.status == "orphaned" { collabBoardRevision &+= 1 }
-        guard result.status == "progress" || result.status == "waiting" else { return }
+        // The center can persist this revision before the live frame reaches the dock.
+        guard result.acceptsTaskProgress else { return }
         applyTaskProgress(snapshot, now: now)
         if snapshot.phase.isTerminal && mode != "raw" {
             Task { await resumeCollabDeliveries() }

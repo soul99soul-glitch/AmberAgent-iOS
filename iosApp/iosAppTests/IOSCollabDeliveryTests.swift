@@ -61,12 +61,12 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
     private let suite = "collab-" + UUID().uuidString
     private var defaults: UserDefaults!
     private var root: URL!
-    private var store: IOSConversationStore!
-    private var gateway: MacGatewayStore!
+    private(set) var store: IOSConversationStore!
+    private(set) var gateway: MacGatewayStore!
     private var model: ChatViewModel!
     private var probe: DeviceReportProbe!
     private var provider: HostScriptedProvider!
-    private var conversation: String!
+    private(set) var conversation: String!
     private let server = DeliveryServer()
 
     override func setUp() async throws {
@@ -886,11 +886,15 @@ final class IOSCollabDeliveryTests: IOSChatKernelRunHostTestCase {
         XCTAssertEqual(transport, [false, true])
     }
 
-    private func centerRow(_ task: String, mode: String) async throws -> IOSCollabDelivery {
+    func centerRow(_ task: String, mode: String, snapshot: CrossDeviceJSONValue? = nil) async throws -> IOSCollabDelivery {
         var record = row(task)
         record.deliveryMode = mode
         record.messageKind = mode == "silent" ? "receipt" : "raw_result"
-        record.state = mode == "silent" ? "committed" : "ready"
+        if let snapshot {
+            record.phase = snapshot.objectValue?["phase"]?.stringValue
+            record.snapshot = snapshot
+        }
+        record.state = snapshot != nil ? "waiting" : (mode == "silent" ? "committed" : "ready")
         record.result = mode == "silent" ? nil : .string("原始结果")
         try await store.bindAlias(.init(realm: "cloud", aliasType: "roundtrip_id", aliasValue: task,
             taskId: task, originDeviceId: "ios", targetConversationId: conversation))
@@ -1333,7 +1337,8 @@ private actor DeliveryServer {
 
     private func centerItem() throws -> [String: Any] {
         let row = try XCTUnwrap(delivery)
-        let branch: [String: Any] = ["request": "原始请求", "result": "原始结果", "timeline": [],
+        let timeline = try row.snapshot.map { [try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))] } ?? []
+        let branch: [String: Any] = ["request": "原始请求", "result": "原始结果", "timeline": timeline,
                                      "roundtripId": row.taskId, "attachmentRefs": ["relay"]]
         return ["realm": "cloud", "taskId": row.taskId, "deliveryId": try XCTUnwrap(row.deliveryId),
                 "origin": try JSONSerialization.jsonObject(with: JSONEncoder().encode(row.origin)),

@@ -1869,7 +1869,7 @@ private final class VoiceTTSURLProtocol: ApprovalStubURLProtocol, @unchecked Sen
     }
 }
 
-private class ApprovalStubURLProtocol: URLProtocol, @unchecked Sendable {
+class ApprovalStubURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) -> (Int, Data))?
 
