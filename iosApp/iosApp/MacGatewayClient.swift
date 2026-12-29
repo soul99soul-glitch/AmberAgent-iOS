@@ -941,7 +941,8 @@ actor MacGatewayClient {
         bodyData: Data? = nil,
         headers: [String: String] = [:],
         slow: Bool = false,
-        requestTimeout: TimeInterval? = nil
+        requestTimeout: TimeInterval? = nil,
+        retryAddresses: Bool = true
     ) async throws -> MacGatewayRawResponse {
         let ordered = preferredAddress.map { [$0] + addrs.filter { $0 != preferredAddress } } ?? addrs
         var sawPinMismatch = false
@@ -969,6 +970,7 @@ actor MacGatewayClient {
                 if Task.isCancelled { throw CancellationError() }
                 // The pinning delegate cancels the challenge on mismatch, which surfaces as `.cancelled`.
                 if (error as? URLError)?.code == .cancelled { sawPinMismatch = true }
+                if !retryAddresses { break }
                 continue
             }
             try Task.checkCancellation()

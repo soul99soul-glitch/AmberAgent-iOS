@@ -1058,3 +1058,46 @@ enum IOSWebMountBridgeScripts {
     }
 }
 
+
+extension IOSWebMountBridgeScripts {
+    // This host-only projection reads static article disclosures without firing a click or toggle event.
+    static let readingSections = """
+    (function(){
+      \(semanticPrelude)
+      const bridge = amberBridge(), root = document.querySelector("article,main") || document.body;
+      const blocked = Array.from(document.querySelectorAll("input[type=password],iframe[src*='captcha'],.g-recaptcha,[id*='captcha']")).some(amberVisible);
+      if (blocked || !root) return JSON.stringify({blocked:blocked});
+      const rows = [], media = [];
+      let chars = 0;
+      const nodes = root.querySelectorAll("h1,h2,h3,h4,p,li,blockquote,pre,figcaption,img,video,iframe,details");
+      for (const node of nodes) {
+        if (chars >= 80000 || rows.length >= 1200) break;
+        if (node.closest("form,nav,footer,script,style,[hidden],[aria-hidden=true],[contenteditable=true]") || !amberVisible(node)) continue;
+        const tag = node.tagName.toLowerCase();
+        if (tag === "video" || tag === "iframe") {
+          const url = node.currentSrc || node.src;
+          if (url && media.length < 8 && url.length < 2048) media.push(url);
+          continue;
+        }
+        let text = "";
+        if (tag === "details") {
+          if (node.open || !node.closest("main,article") ||
+              node.querySelector("form,input,button,select,textarea,a,[onclick],[role=button],script,iframe,details,[hidden],[aria-hidden=true]")) continue;
+          text = Array.from(node.querySelectorAll("p,li,pre")).map(p => p.textContent).join(" ");
+        } else if (tag === "img") {
+          text = node.alt || node.title || "";
+        } else {
+          if (node.closest("details:not([open])") || node.querySelector("p,pre,blockquote,li")) continue;
+          text = node.innerText || "";
+        }
+        text = text.trim().slice(0,80000-chars);
+        if (!text && tag !== "img") continue;
+        chars += text.length;
+        rows.push({tag:tag,text:text,ref:bridge.refFor(node)});
+      }
+      return JSON.stringify({snapshot_id:bridge.snapshotId(),rows:rows,media:media,
+        more:window.scrollY+window.innerHeight+8<document.documentElement.scrollHeight,
+        truncated:chars>=80000 || rows.length>=1200});
+    })();
+    """
+}

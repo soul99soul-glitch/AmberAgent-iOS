@@ -10,7 +10,7 @@ enum IOSPublicURLPolicyError: Error, Equatable {
 /// Shared strict-public URL and address policy. Verified-scrape Fake-IP
 /// handling stays in its own transport preflight, outside this policy.
 enum IOSPublicURLPolicy {
-    static func allowedPublicHTTPURL(from rawURL: String) throws -> URL {
+    static func allowedPublicHTTPURL(from rawURL: String, preserveFragment: Bool = false) throws -> URL {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw IOSPublicURLPolicyError.missingURL }
         guard var components = URLComponents(string: trimmed),
@@ -26,7 +26,7 @@ enum IOSPublicURLPolicy {
         guard publicHostAllowed(host) else {
             throw IOSPublicURLPolicyError.disallowedURL("local, loopback, link-local, and private hosts are blocked")
         }
-        components.fragment = nil
+        if !preserveFragment { components.fragment = nil }
         guard let url = components.url else { throw IOSPublicURLPolicyError.invalidURL }
         return url
     }

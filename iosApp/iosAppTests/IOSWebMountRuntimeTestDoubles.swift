@@ -40,11 +40,12 @@ final class MockWebMountRuntime: IOSWebMountRuntimeServicing {
     static func resetSessionCounter() { nextId = 0 }
 
     var snapshot: IOSWebMountRuntimeSnapshot
-    var webView: WKWebView? { nil }
+    var webView: WKWebView?
     var openedURLs: [URL] = []
     var lastInteraction: (method: String, selector: String?, text: String?, options: [String: Any])?
     var pageRevision = 0
     var waitMatched = false
+    var pageExtraction: ((String) -> [String: Any])?
     private(set) var observeCallCount = 0
     private(set) var interactionCallCount = 0
     var openResultOverride: IOSWebMountRuntimeSnapshot?
@@ -122,7 +123,8 @@ final class MockWebMountRuntime: IOSWebMountRuntimeServicing {
     }
 
     func extract(mode: String, maxChars: Int, maxLinks: Int) async throws -> [String: Any] {
-        [
+        if let pageExtraction { return pageExtraction(mode) }
+        return [
             "mode": mode,
             "text": "Hello from mock",
             "nodes": [

@@ -113,6 +113,7 @@ class CrossDeviceTaskProgressTest {
             val response = request("devices/${mac.deviceId}/calls",
                 """{"tool":"mac_run_task","conversationId":"home","arguments":{"task":"整理资料"}}""")
             assertEquals("pending", response.text("status"))
+            assertFalse("originToolOnly" in response)
             assertEquals("queued", response.text("phase"))
             assertEquals(response["callId"], response["taskId"])
             val id = response.text("callId")
@@ -160,10 +161,13 @@ class CrossDeviceTaskProgressTest {
             val args = """{"url":"https://youtu.be/example","include_frames":true,"prefetched_subtitles":"字幕"}"""
             val pending = video(args, wait = 1)
             assertEquals("pending", pending.text("status"))
-            assertFalse("taskId" in pending)
+            assertTrue(pending.getValue("originToolOnly").jsonPrimitive.boolean)
+            assertFalse("taskId" in pending || "phase" in pending)
             val id = pending.text("callId")
             val calls = http.get("/v2/devices/self/calls?wait=0") { bearerAuth(mac.token) }
             val item = Json.parseToJsonElement(calls.bodyAsText()).jsonArray.single().jsonObject
+            assertEquals(phone.deviceId, item.text("requesterDeviceId"))
+            assertEquals("home", item.text("originConversationId"))
             assertEquals(id, item.text("callId"))
             assertEquals(Json.parseToJsonElement(args), item["args"])
             assertEquals(time + 180_000L, item.text("deadlineAt").toLong())
@@ -176,8 +180,25 @@ class CrossDeviceTaskProgressTest {
             request(path, """{"status":"ok","result":{"ok":true,"title":"视频"}}""", mac.token)
             request("devices/calls/$id", token = other.token, code = 404)
             val response = request("devices/calls/$id")
+            assertTrue(response.getValue("originToolOnly").jsonPrimitive.boolean)
             assertEquals("completed", response.text("status"))
             assertEquals("视频", response.getValue("result").jsonObject.text("title"))
+            assertNoVideoTask()
+        }
+    }
+
+    @Test
+    fun videoWatchMarksImmediateFailuresButOmitsFlagForOrdinaryCalls() = Fixture().use { f ->
+        f.server {
+            enableVideo()
+            val denied = video("""{"url":"file:///tmp/no"}""")
+            assertTrue(denied.getValue("originToolOnly").jsonPrimitive.boolean)
+            assertEquals("", denied.text("callId"))
+            assertFalse("taskId" in denied || "phase" in denied)
+            val ordinary = request("devices/${mac.deviceId}/calls",
+                """{"tool":"mac_run_task","conversationId":"home","arguments":{"task":"整理资料"}}""")
+            assertEquals("failed", ordinary.text("status"))
+            assertEquals(setOf("callId", "status", "result", "error"), ordinary.keys)
             assertNoVideoTask()
         }
     }
@@ -214,6 +235,7 @@ class CrossDeviceTaskProgressTest {
             time = started + 179_999
             assertEquals("pending", request("devices/calls/$id").text("status"))
             time++
+            assertTrue(request("devices/calls/$id").getValue("originToolOnly").jsonPrimitive.boolean)
             assertEquals("device_timeout", request("devices/calls/$id").getValue("error").jsonObject.text("code"))
             request("devices/self/calls/$id/result", """{"status":"ok"}""", mac.token, 410)
             assertNoVideoTask()
@@ -249,6 +271,8 @@ class CrossDeviceTaskProgressTest {
             enableVideo()
             val url = """"url":"https://example.org/video?t=1#chapter""""
             val fields = listOf(
+                """"source_ref":null""", """"source_ref":"3be59251-3744-1013-8fe6-81afd77ce12a"""",
+                """"source_ref":"3be59251-3744-4013-1fe6-81afd77ce12a"""", """"focus":"time:1-2"""",
                 """"attachment_relay_id":"clip"""", """"extra":false""", """"question":null""",
                 """"focus_start_sec":"1"""", """"focus_end_sec":1e999""", """"include_frames":"true"""",
                 """"focus_start_sec":1f""", """"include_frames":TRUE""",
@@ -259,10 +283,11 @@ class CrossDeviceTaskProgressTest {
                 """{"url":" ","prefetched_subtitles":"字幕"}""", """{"url":true}""",
             )) {
                 val response = video(args)
+                assertTrue(response.getValue("originToolOnly").jsonPrimitive.boolean)
                 assertEquals("failed", response.text("status"), args)
                 assertEquals("invalid_args", response.getValue("error").jsonObject.text("code"), args)
             }
-            val args = """{$url,"question":"What is a cookie?","focus_start_sec":1.5,"focus_end_sec":2e1,
+            val args = """{$url,"source_ref":"3be59251-3744-4013-8fe6-81afd77ce12a","question":"What is a cookie?","focus_start_sec":1.5,"focus_end_sec":2e1,
                 "include_frames":false,"prefetched_title":"Cookie 教程","prefetched_subtitles":"${"字".repeat(8192)}"}"""
             assertEquals("pending", video(args).text("status"))
             assertEquals(Json.parseToJsonElement(args), state.deviceToolMailbox.pollCalls(executor, 0).single().args)
@@ -274,19 +299,23 @@ class CrossDeviceTaskProgressTest {
         f.server {
             enableVideo()
             val url = "https://example.org/video"
-            val secrets = listOf("字幕 SESSDATA=x", "bili_jct=x", "DedeUserID=123", "Cookie: id=x",
-                "Set-Cookie: id=x", "Header\nAuthorization: Bearer test", "authorization: basic test", "access_token=x")
+            val secrets = listOf("字幕 SESSDATA%3Dx", "字幕 SESSDATA=x", "bili_jct=x", "DedeUserID=123", "Cookie: id=x",
+                "Set-Cookie: id=x", "Header\nAuthorization: Bearer test", "authorization: basic test", "access_token=x",
+                "90% 完成 sig%253Dabc", "session_id=x", "session-id: abc", "sessionid=x", "xsec_token=x",
+                "xsec-token=x", "auth_key=x", "auth-key=x", """{"sig":"test"}""", "https://example.org/#%2573ig=x")
             for (value in secrets) {
                 val args = """{"url":"$url","prefetched_subtitles":${JsonPrimitive(value)}}"""
                 assertEquals("invalid_args", (video(args)["error"] as? JsonObject)?.text("code"), value)
             }
-            for (suffix in listOf("?Access-Token=x", "#t=1&bili%5Fjct=x", "#%41uthorization=x", "#SeSsDaTa=x")) {
+            for (suffix in listOf("?Access-Token=x", "#t=1&bili%5Fjct=x", "#%41uthorization=x", "#SeSsDaTa=x",
+                "?%2573ig=x", "#path?xsec%255Ftoken=abc", "#auth%252Dkey", "?session_id")) {
                 val response = video("""{"url":"$url$suffix"}""")
                 assertEquals("invalid_args", (response["error"] as? JsonObject)?.text("code"), suffix)
             }
             val id = video("""{"url":"$url","prefetched_subtitles":"讲解 cookie 和缓存"}""").text("callId")
             val path = "devices/self/calls/$id/result"
-            for (key in listOf("AUTHORIZATION", "bili-Jct", "access_token", "DedeUserID")) {
+            for (key in listOf("AUTHORIZATION", "bili-Jct", "access_token", "DedeUserID", "%2573ig",
+                "sessionId", "SESSION_ID", "xsec-token", "auth_key", "rawCookieHeader")) {
                 request(path, """{"status":"ok","result":{"items":[{"$key":"x"}]}}""", mac.token, 400)
             }
             for (value in secrets) {
@@ -294,7 +323,7 @@ class CrossDeviceTaskProgressTest {
                 assertEquals("invalid_result_payload", request(path, body, mac.token, 400).text("error"))
             }
             assertEquals("pending", request("devices/calls/$id").text("status"))
-            request(path, """{"status":"ok","result":{"text":"浏览器保存 Cookie 的方式"}}""", mac.token)
+            request(path, """{"status":"ok","result":{"design":"Cookie 教程 design=ok"}}""", mac.token)
             assertEquals("completed", request("devices/calls/$id").text("status"))
         }
     }
@@ -312,6 +341,7 @@ class CrossDeviceTaskProgressTest {
             for (token in listOf(other.token, mac.token)) request("$path/cancel", "{}", token, 404)
             assertEquals(DeviceCallState.DELIVERED, state.deviceToolMailbox.getCallState(id))
             val cancelled = request("$path/cancel", "{}")
+            assertTrue(cancelled.getValue("originToolOnly").jsonPrimitive.boolean)
             assertEquals("call_cancelled", cancelled.getValue("error").jsonObject.text("code"))
             assertEquals(DeviceCallState.CANCELLED, state.deviceToolMailbox.getCallState(id))
             assertEquals(cancelled, request(path))

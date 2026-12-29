@@ -75,8 +75,10 @@ enum DesktopToolRegistry {
         declaration("workspace_file_read", "读取当前会话工作区中的UTF8文本文件。", properties: ["path": "string"], required: ["path"]),
         declaration("workspace_file_write", "把UTF8成果写入当前会话工作区；需要用户批准，覆盖已有文件须overwrite=true。", properties: ["path": "string", "content": "string", "overwrite": "boolean"], required: ["path", "content"], approval: true),
         declaration("workspace_artifact_delete", "删除当前会话工作区的文件，需要用户批准。", properties: ["path": "string"], required: ["path"], approval: true),
-        declaration("watch_video", "阅读视频字幕或转写，按需观察画面。url 填公开链接或当前工作区视频路径，与当前会话 attachment_id 二选一。传入用户原问题，精看时指定秒数。按 evidence 回答并说明 limitations，不能仅凭标题推测。",
-            properties: ["url": "string", "attachment_id": "string", "question": "string", "focus_start_sec": "integer",
+        declaration("read_page", PageReading.help, properties: ["url": "string", "question": "string", "focus": "string", "source_ref": "string"],
+                    required: ["url"]),
+        declaration("watch_video", "理解视频、播客或音频。url 填公开链接或当前工作区路径，与当前会话 attachment_id 二选一。传入原问题，复读仍带原来源和 source_ref，focus 可填 time:120-180 或 chapter:2，与秒数互斥。按 evidence 回答并说明 limitations，不能仅凭标题推测。",
+            properties: ["url": "string", "attachment_id": "string", "question": "string", "focus": "string", "source_ref": "string", "focus_start_sec": "integer",
                          "focus_end_sec": "integer", "include_frames": "boolean"]),
         searchWebDeclaration,
         scrapeWebDeclaration,
@@ -604,7 +606,7 @@ enum DesktopToolRegistry {
             return args?["action"] as? String == "status" ? .pure : .sideEffect
         case "agent_soul_update", "react_to_message", "bot_create", "bot_set_avatar", "bot_send_message",
              "todo_add", "todo_complete", "leave_note": return .idempotent
-        case "watch_video", "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
+        case "read_page", "watch_video", "search_web", "scrape_web", "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
              CrossDeviceToolNames.deviceList,
              DesktopCloudHealthTools.summaryToolName,
              DesktopCloudHealthTools.detailToolName: return .networkRead

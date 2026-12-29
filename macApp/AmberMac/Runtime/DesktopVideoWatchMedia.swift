@@ -119,25 +119,36 @@ extension DesktopVideoWatchService {
             return text.isEmpty ? nil : text
         }
 
-        func audio() async throws -> URL {
+        func audio(range: Range<Int>? = nil) async throws -> URL {
             let audio = folder.appendingPathComponent("audio.m4a")
             if url.isFileURL {
                 if let ffmpeg = binaries.ffmpeg {
-                    _ = try await command(ffmpeg, ["-nostdin", "-protocol_whitelist", "file", "-i", url.path,
-                                                   "-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", audio.path],
-                                          timeout: 45)
+                    var args = ["-nostdin", "-protocol_whitelist", "file"]
+                    if let range { args += ["-ss", String(range.lowerBound)] }
+                    args += ["-i", url.path]
+                    if let range { args += ["-t", String(range.count)] }
+                    args += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", audio.path]
+                    _ = try await command(ffmpeg, args, timeout: 45)
                 } else {
                     let asset = AVURLAsset(url: url)
                     guard try await !asset.loadTracks(withMediaType: .audio).isEmpty,
                           let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
                         throw Failure.unavailable
                     }
+                    if let range {
+                        session.timeRange = CMTimeRange(start: CMTime(seconds: Double(range.lowerBound), preferredTimescale: 600),
+                                                        duration: CMTime(seconds: Double(range.count), preferredTimescale: 600))
+                    }
                     session.fileLengthLimit = Int64(mediaLimit)
                     try await session.export(to: audio, as: .m4a)
                 }
             } else {
-                _ = try await download(["-f", "ba[ext=m4a]/ba/worstaudio", "--max-filesize", "25M",
-                                        "-o", "audio.%(ext)s"])
+                var options = ["-f", "ba[ext=m4a]/ba/worstaudio"]
+                if let range {
+                    guard binaries.ffmpeg != nil else { throw Failure.unavailable }
+                    options += ["--download-sections", "*\(range.lowerBound)-\(range.upperBound)"]
+                }
+                _ = try await download(options + ["--max-filesize", "25M", "-o", "audio.%(ext)s"])
             }
             return try outputFile("audio")
         }

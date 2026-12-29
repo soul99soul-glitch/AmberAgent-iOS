@@ -177,7 +177,8 @@ extension ChatToolRuntime {
                 isUserInitiated: true,
                 executionPolicy: pending.executionPolicy,
                 runId: pending.runId,
-                conversationId: pending.conversationId
+                conversationId: pending.conversationId,
+                allowPageVideo: pending.params.tools.contains { $0.name == IOSWatchVideo.name }
             )
             resultText = ChatToolOutputFormatter.webMountResultText(for: pending.toolCall, output: output)
         } else {

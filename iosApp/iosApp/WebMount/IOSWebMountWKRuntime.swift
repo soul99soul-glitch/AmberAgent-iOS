@@ -167,6 +167,7 @@ final class IOSWebMountWKRuntime: NSObject, ObservableObject, IOSWebMountRuntime
             || navigationPolicy?.allowedHosts != policy.allowedHosts
             || navigationPolicy?.allowUnlistedHosts != policy.allowUnlistedHosts
             || navigationPolicy?.allowFakeIPFallback != policy.allowFakeIPFallback
+            || navigationPolicy?.readingHosts != policy.readingHosts
             || navigationSite != site
         navigationPolicy = policy
         navigationSite = site
@@ -1202,6 +1203,10 @@ final class IOSWebMountWKRuntime: NSObject, ObservableObject, IOSWebMountRuntime
         self.pendingLoad = nil
         fragmentNavigationTarget = nil
         pendingLoad.continuation.resume(returning: snapshot)
+    }
+
+    func readingSections() async throws -> [String: Any] {
+        try await evaluateJSON(IOSWebMountBridgeScripts.readingSections)
     }
 
     private func evaluateJSON(_ script: String) async throws -> [String: Any] {

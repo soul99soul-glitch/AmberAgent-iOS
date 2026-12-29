@@ -132,7 +132,8 @@ extension ChatToolRuntime {
             pending.toolCall,
             isUserInitiated: false,
             runId: pending.runId,
-            conversationId: pending.conversationId
+            conversationId: pending.conversationId,
+            allowPageVideo: pending.params.tools.contains { $0.name == IOSWatchVideo.name }
         )
         if case .needsUserAction(let reason) = output,
            let request = ChatToolApprovalRequestBuilder.webMount(
@@ -343,7 +344,8 @@ extension ChatToolRuntime {
         isUserInitiated: Bool,
         executionPolicy: IOSExecutionPolicySnapshot? = nil,
         runId: String = "",
-        conversationId: KotlinUuid? = nil
+        conversationId: KotlinUuid? = nil,
+        allowPageVideo: Bool = false
     ) async -> IOSLocalToolExecutionOutput {
         // Jev Phase 3：wm_run_goal 是本地编排工具（不是远端后端操作），
         // 先于后端映射分支；每个内层动作仍走下方既有 WebMount 执行链。
@@ -365,7 +367,18 @@ extension ChatToolRuntime {
             runId: runId,
             conversationId: conversationId?.toHexDashString() ?? "",
             executionPolicy: executionPolicy ?? IOSExecutionPolicyContext.snapshot
-        ), visualRead: { [sharedSettings, conversationId] capture, question in
+        ), pageVideo: { [weak self] url, question, focus in
+            guard allowPageVideo, let self else { return nil }
+            let gateway = self.videoGateway
+            let client = gateway.client
+            let call = IOSWatchVideo.Call()
+            let report = try? await call.perform {
+                await IOSWatchVideo.link(.init(url: url.absoluteString, question: question, focus: focus), url: url, client: client,
+                    collabEnabled: gateway.collabEnabled, conversationId: conversationId?.toHexDashString(), call: call,
+                    prefetch: { _ in nil }, progress: { _ in })
+            }
+            return gateway.client === client ? report : nil
+        }, visualRead: { [sharedSettings, conversationId] capture, question in
             try await IOSWebMountVisionReader().read(
                 capture: capture,
                 question: question,

@@ -143,7 +143,9 @@ extension CrossDeviceCallError {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         code = try fields.decode(String.self, forKey: .code)
-        if code == "call_cancelled" {
+        if code == "invalid_args" {
+            message = try fields.decodeIfPresent(String.self, forKey: .message) ?? "参数无效"
+        } else if code == "call_cancelled" {
             message = try fields.decodeIfPresent(String.self, forKey: .message) ?? "已取消"
         } else {
             message = try fields.decode(String.self, forKey: .message)
@@ -195,12 +197,13 @@ struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
     var status: String
     var result: CrossDeviceJSONValue? = nil
     var error: CrossDeviceCallError? = nil
+    var originToolOnly: Bool? = nil
 
     var progress: CrossDeviceTaskSnapshot? = nil
 
     // Set only from a committed receipt. Neither HTTP nor wire decoding can supply a local path.
     var localScreenshotPath: String? = nil
-    private enum CodingKeys: String, CodingKey { case callId, status, result, error }
+    private enum CodingKeys: String, CodingKey { case callId, status, result, error, originToolOnly }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -208,6 +211,7 @@ struct CrossDeviceCallResponse: Codable, Equatable, Sendable {
         try container.encode(status, forKey: .status)
         try container.encode(result, forKey: .result)
         try container.encode(error, forKey: .error)
+        try container.encodeIfPresent(originToolOnly, forKey: .originToolOnly)
     }
 }
 
@@ -220,7 +224,8 @@ extension CrossDeviceCallResponse {
                   status: try fields.decode(String.self, forKey: .status),
                   result: try fields.decodeIfPresent(CrossDeviceJSONValue.self, forKey: .result),
                   error: try fields.decodeIfPresent(CrossDeviceCallError.self, forKey: .error))
-        progress = try? CrossDeviceTaskSnapshot(from: decoder)
+        originToolOnly = try fields.decodeIfPresent(Bool.self, forKey: .originToolOnly)
+        if originToolOnly != true { progress = try? CrossDeviceTaskSnapshot(from: decoder) }
     }
 }
 
@@ -576,6 +581,7 @@ struct CrossDeviceInboxCallReceipt: Codable, Equatable, Hashable, Identifiable, 
     var result: CrossDeviceJSONValue? = nil
     var createdAtMs: Int64? = nil
 
+    var originToolOnly: Bool? = nil
     var id: String { callId }
     var resolvedErrorMessage: String? { errorMessage ?? error?.message }
 }

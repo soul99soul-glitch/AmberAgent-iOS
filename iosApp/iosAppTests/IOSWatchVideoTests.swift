@@ -1,4 +1,5 @@
 import XCTest
+@preconcurrency import AVFoundation
 import WebKit
 import SwiftUI
 @preconcurrency import Shared
@@ -110,7 +111,8 @@ final class IOSWatchVideoTests: XCTestCase {
     func testCredentialPatternsAreRejectedInBothDirections() throws {
         let url = URL(string: "https://youtu.be/123")!
         for field in ["SESSDATA=abc", "bili_jct=a", "DedeUserID=2", "Cookie: x=2", "Set-Cookie: x=3",
-                      "Authorization:  Bearer xyz", "authorization:\tBasic xyz", "access_token%3Dabc"] {
+                      "Authorization:  Bearer xyz", "authorization:\tBasic xyz", "access_token%3Dabc",
+                      "50% sig%253Dx", "sessionid=x", "session_id=x", "xsec-token=x", "auth%255Fkey%253Dx"] {
             let site = Video.Report(source: "bilibili", executor: "ios_site_only", title: field, transcript_excerpt: field)
             let args = Video.Request().call(url: url, site: site).arguments
             XCTAssertNil(args["prefetched_title"])
@@ -122,6 +124,24 @@ final class IOSWatchVideoTests: XCTestCase {
         let site = Video.Report(source: "web", executor: "mac_remote", transcript_excerpt: natural)
         XCTAssertFalse(site.containsCredentials)
         XCTAssertEqual(Video.Request().call(url: url, site: site).arguments["prefetched_subtitles"], .string(natural))
+    }
+
+    func testSafeFragmentAndExplicitFrameOptOutStayOnSite() async throws {
+        let raw = "https://b23.tv/demo#part%202"
+        let url = try XCTUnwrap(PageReading.safeURL(raw))
+        XCTAssertEqual(url.absoluteString, raw)
+        XCTAssertNil(PageReading.safeURL("https://b23.tv/demo#%2573ig=x"))
+        XCTAssertFalse(PageReading.sensitive("Cookie 教程 design=ok 50%"))
+        XCTAssertTrue(PageReading.sensitive("50% token%253Dx"))
+        let request = Video.Request(url: raw, question: "画面", include_frames: false, focus: "time:1-5")
+        XCTAssertFalse(request.needsFrames)
+        let report = Video.Report(ok: true, source: "bilibili", executor: "ios_site_only",
+                                  transcript_excerpt: "[00:02] 片段", evidence: ["subtitles"])
+        let result = await Video.link(request, url: url, client: nil, collabEnabled: true, prefetch: { _ in report },
+                                      progress: { _ in XCTFail("不应启动远端读取") })
+        XCTAssertTrue(result.ok)
+        XCTAssertTrue(result.limitations.isEmpty)
+        XCTAssertEqual(request.call(url: url, site: report).arguments["url"], .string(raw))
     }
 
     func testRemoteCredentialInDecodedNestedStringNeverReachesModel() async {
@@ -295,6 +315,8 @@ final class IOSWatchVideoTests: XCTestCase {
         defer { if host.isRunning { host.cancel() } }
         for _ in 0..<300 where runtime.videoCalls[suite]?.pending == nil { try await Task.sleep(for: .milliseconds(10)) }
         let call = try XCTUnwrap(runtime.videoCalls[suite])
+        let sentConversation = await probe.conversation
+        XCTAssertEqual(sentConversation, harness.conversationId.toHexDashString())
         XCTAssertEqual(call.pending?.callId, "job")
         let deadline = call.deadline
         XCTAssertTrue(host.handoffCurrentGenerationToBackground(conversationStore: IOSConversationStore(baseDirectory: directory)))
@@ -396,7 +418,8 @@ final class IOSWatchVideoTests: XCTestCase {
         let text = try XCTUnwrap(call.arguments["prefetched_subtitles"]?.stringValue)
         XCTAssertLessThanOrEqual(text.utf8.count, 24 * 1024)
         XCTAssertFalse(text.contains("�"))
-        XCTAssertLessThanOrEqual(site.json().utf8.count, 48 * 1024)
+        XCTAssertLessThanOrEqual(site.json().utf8.count, 10 * 1024)
+        XCTAssertLessThanOrEqual(site.json(focused: true).utf8.count, 48 * 1024)
         XCTAssertNoThrow(try JSONDecoder().decode(Video.Report.self, from: Data(site.json().utf8)))
         for stage in Video.Stage.allCases {
             XCTAssertEqual(ChatToolStepModel.activeProgressTitle(toolName: Video.name, input: stage.rawValue), stage.rawValue)
@@ -409,6 +432,7 @@ private actor WatchVideoProbe {
     private let cancelledOnPoll: Bool
     init(cancelledOnPoll: Bool = false) { self.cancelledOnPoll = cancelledOnPoll }
     private(set) var paths = [String]()
+    private(set) var conversation: String?
     func respond(_ request: URLRequest) throws -> (Data, URLResponse) {
         let url = try XCTUnwrap(request.url)
         paths.append(url.path)
@@ -427,7 +451,7 @@ private actor WatchVideoProbe {
             XCTAssertEqual(call.tool, "video.watch")
             XCTAssertEqual(call.waitSeconds, 25)
             XCTAssertEqual(call.arguments["include_frames"], .bool(true))
-            XCTAssertNil(call.conversationId)
+            conversation = call.conversationId
             data = Data(#"{"callId":"job","status":"pending"}"#.utf8)
         case "/v2/devices/calls/job/cancel":
             XCTAssertEqual(request.httpMethod, "POST")
@@ -438,5 +462,119 @@ private actor WatchVideoProbe {
         default: throw URLError(.badURL)
         }
         return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+extension IOSWatchVideoTests {
+    func testHandleRequiresBothCapabilitiesAndMatchingOriginWithOneRollback() async throws {
+        let ref = UUID().uuidString
+        let url = URL(string: "https://example.org/v?p=2")!
+        let probe = ReadingProbe(ref: ref)
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "", token: nil,
+                                      transport: { request, _ in try await probe.respond(request) })
+        func read(_ owner: String, _ handle: String?) async -> Video.Report {
+            await Video.link(.init(url: url.absoluteString, focus: "time:120-180", source_ref: handle),
+                             url: url, client: client, collabEnabled: true, conversationId: owner,
+                             prefetch: { _ in nil }, progress: { _ in })
+        }
+        let first = await read("home", ref)
+        XCTAssertEqual(first.source_ref, ref)
+        XCTAssertEqual(first.excerpt, "[02:05] 结论")
+        XCTAssertEqual(first.outline?.first?.anchor, "time:1-61")
+        let alternate = await read("other", ref)
+        XCTAssertNil(alternate.source_ref)
+        let rollback = await read("home", ref)
+        XCTAssertNil(rollback.source_ref)
+        XCTAssertEqual(rollback.excerpt, "[02:05] 结论")
+        let requests = await probe.requests
+        XCTAssertEqual(requests.map(\.conversationId), ["home", "other", "home", "home"])
+        XCTAssertEqual(requests.map { $0.arguments["source_ref"]?.stringValue }, [nil, nil, ref, nil])
+        for wire in requests {
+            XCTAssertNil(wire.arguments["focus"])
+            XCTAssertEqual(wire.arguments["focus_start_sec"], .int(120))
+            XCTAssertEqual(wire.arguments["focus_end_sec"], .int(180))
+        }
+    }
+
+    func testNoResubmitOnAmbiguousTransportAndNoHandleOnLegacyCloud() async throws {
+        let probe = ReadingProbe(ref: UUID().uuidString, fail: true)
+        let client = MacGatewayClient(addrs: ["one.invalid", "two.invalid"], port: 443, fingerprint: "", token: nil,
+            transport: { request, _ in try await probe.respond(request) })
+        do {
+            _ = try await Video.remote(client: client, target: "mac", request: .init(tool: Video.rpc),
+                                       call: Video.Call())
+            XCTFail("传输中断")
+        } catch {}
+        let requests = await probe.requests
+        XCTAssertEqual(requests.count, 1)
+        let plain = CrossDeviceCallResponse(callId: "x", status: "pending")
+        let data = try JSONEncoder().encode(plain)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("originToolOnly"))
+        XCTAssertNil(try JSONDecoder().decode(CrossDeviceCallResponse.self, from: data).originToolOnly)
+    }
+
+    func testBiliQuestionSelectsTailAndTimeFocusExcludesOpening() async throws {
+        let url = URL(string: "https://b23.tv/demo")!
+        let text = String(repeating: "[00:01] 开场中文⚡️\"\\\n", count: 2000) + "[02:05] 通关口令红色\n[03:00] 结尾"
+        let info = Video.Report(ok: true, source: "bilibili", executor: "ios_site_only", transcript_excerpt: text, evidence: ["subtitles"])
+        let first = await Video.link(.init(url: url.absoluteString, question: "通关口令是什么？"), url: url,
+                                     client: nil, collabEnabled: true, prefetch: { _ in info }, progress: { _ in })
+        XCTAssertTrue(first.json().contains("红色"))
+        XCTAssertLessThanOrEqual(first.json().utf8.count, 10240)
+        let focused = await Video.link(.init(focus: "time:120-180"), url: url, client: nil,
+                                       collabEnabled: true, prefetch: { _ in info }, progress: { _ in })
+        XCTAssertEqual(focused.transcript_excerpt, "[02:05] 通关口令红色")
+        XCTAssertEqual(Video.Request(focus_end_sec: 30, focus: "time:1-2").selection, .invalid)
+    }
+
+    func testWavUsesOnlySelectedSecondOfLongAudio() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000))
+        buffer.frameLength = 16000
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            for index in 0..<181 {
+                buffer.floatChannelData?[0].update(repeating: index == 120 ? 0 : 0.5, count: 16000)
+                try file.write(from: buffer)
+            }
+        }
+        let full = try await OutboundMedia.inspectVideo(source: url.absoluteString, mime: "audio/wav", start: nil,
+                                                        end: nil, frames: false, audio: true)
+        XCTAssertNil(full.wav)
+        let selected = try await OutboundMedia.inspectVideo(source: url.absoluteString, mime: "audio/wav", start: 120,
+                                                            end: 121, frames: false, audio: true)
+        let wav = try XCTUnwrap(selected.wav)
+        XCTAssertEqual(wav.count, 32044)
+        XCTAssertTrue(wav.dropFirst(44).allSatisfy { $0 == 0 })
+    }
+}
+
+private actor ReadingProbe {
+    let ref: String
+    let fail: Bool
+    var requests = [CrossDeviceCallRequest]()
+    init(ref: String, fail: Bool = false) { self.ref = ref; self.fail = fail }
+
+    func respond(_ request: URLRequest) throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url)
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        if request.httpMethod == "GET" {
+            let mac = IOSPairedDeviceCapabilitiesSnapshot(deviceId: "mac", deviceName: "Mac", platform: "macos",
+                protocol: "1", appVersion: "1", tools: ["video.watch"], consent: ["macRunTask": true], live: true, updatedAtMs: 1)
+            return (try JSONEncoder().encode([mac]), response)
+        }
+        requests.append(try JSONDecoder().decode(CrossDeviceCallRequest.self, from: XCTUnwrap(request.httpBody)))
+        if fail { throw URLError(.networkConnectionLost) }
+        if requests.count == 3 {
+            return (Data(#"{"callId":"","status":"failed","error":{"code":"invalid_args"}}"#.utf8), response)
+        }
+        let result = VideoReading.Report(ok: true, source: "web", executor: "mac_remote",
+            transcript_excerpt: "[00:01] 开场\n[02:05] 结论", evidence: ["subtitles"], source_ref: ref)
+        let value = try JSONDecoder().decode(CrossDeviceJSONValue.self, from: JSONEncoder().encode(result))
+        let reply = CrossDeviceCallResponse(callId: "job", status: "completed", result: value,
+                                            originToolOnly: requests.count == 1 ? true : nil)
+        return (try JSONEncoder().encode(reply), response)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import Shared
 import Darwin
 import CryptoKit
 import Combine
@@ -18,7 +19,21 @@ struct IOSWebMountToolDescriptor: Equatable, Identifiable {
 }
 
 enum IOSWebMountToolCatalog {
+    static func requiresPluginAction(_ tool: String) -> Bool {
+        tool.hasPrefix("wm_") || tool == PageReading.name
+    }
+
+    static var readPageDeclaration: Tool {
+        IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+            toolId: PageReading.name, version: "1", description: PageReading.help,
+            inputsJson: """
+            {"type":"object","properties":{"url":{"type":"string"},"question":{"type":"string"},
+             "focus":{"type":"string"},"source_ref":{"type":"string"}},"required":["url"],"additionalProperties":false}
+            """, effectClass: "networkRead")
+    }
+
     static let descriptors: [IOSWebMountToolDescriptor] = [
+        .init(name: PageReading.name, description: PageReading.help, requiresUserAction: false),
         .init(name: "wm_stations", description: "List configured WebMount stations without exposing cookie values.", requiresUserAction: false),
         .init(name: "wm_tab_list", description: "List up to three foreground iOS WebMount sessions.", requiresUserAction: false),
         .init(name: "wm_tab_new", description: "Create a new foreground iOS WebMount session, bounded to three sessions.", requiresUserAction: false),

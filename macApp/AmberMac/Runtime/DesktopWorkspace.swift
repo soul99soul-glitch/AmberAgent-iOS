@@ -1582,9 +1582,11 @@ final class DesktopWorkspace {
                 var direct = media
                 #if !AMBER_MAC_PREVIEW && canImport(Shared)
                 if agentProvider != nil && agentTasks.toolsEnabled,
-                   let selected = settings.selectedProvider, selected.selectedModel?.supportsToolCall != false,
-                   !DesktopAuxiliaryRouting.canSendVideoDirectly(selected) {
-                    direct.removeAll { $0.kind == .video && $0.localPath != nil }
+                   let selected = settings.selectedProvider, selected.selectedModel?.supportsToolCall != false {
+                    direct.removeAll { item in
+                        item.localPath != nil && ((item.kind == .video && !DesktopAuxiliaryRouting.canSendVideoDirectly(selected))
+                            || (item.kind == .audio && !DesktopAuxiliaryRouting.canSendAudioDirectly(selected)))
+                    }
                 }
                 #endif
                 configuration = try DesktopAuxiliaryRouting.chatConfiguration(

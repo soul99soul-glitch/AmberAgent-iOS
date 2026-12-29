@@ -577,7 +577,8 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
         switch call.tool {
         case "video.watch":
             let service = DesktopVideoWatchService.configured(videoSettings)
-            let report = await service.watch(call.args, remote: true, timeout: remainingSec)
+            let report = await service.watch(call.args, remote: true, timeout: remainingSec,
+                                             requesterDeviceId: call.requesterDeviceId, conversationId: call.originConversationId)
             guard let data = try? report.encoded(),
                   let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return finish("error", ["reason": "invalid_video_result"])
@@ -1297,12 +1298,13 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             parameters: .object(["type": .string("object"), "properties": .object(["seconds": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(30)])])])
         ),
         "video.watch": DesktopDeviceToolSpec(
-            name: "video.watch", description: "阅读公开视频字幕，必要时转写并按时间段观察画面。",
+            name: "video.watch", description: "阅读公开视频、播客和音频，按时间段转写或观察画面。",
             parameters: .object(["type": .string("object"), "required": .array([.string("url")]),
                 "properties": .object([
                     "url": .object(["type": .string("string")]), "question": .object(["type": .string("string")]),
                     "focus_start_sec": .object(["type": .string("integer")]), "focus_end_sec": .object(["type": .string("integer")]),
                     "include_frames": .object(["type": .string("boolean")]), "prefetched_title": .object(["type": .string("string")]),
+                    "source_ref": .object(["type": .string("string")]),
                     "prefetched_subtitles": .object(["type": .string("string")])
                 ])])
         ),

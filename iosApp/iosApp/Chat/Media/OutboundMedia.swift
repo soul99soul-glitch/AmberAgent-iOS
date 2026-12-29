@@ -193,18 +193,24 @@ struct OutboundMedia: Sendable {
         async throws -> (seconds: Double, samples: [Sample], wav: Data?) {
         let media = OutboundMedia(video: true, audio: audio, extractFrames: frames, convertAudio: true)
         let resolved = IOSConversationBlobResolver.resolvedFileURL(from: source)?.absoluteString ?? source
-        let url = try assetFile(resolved, extension: mime == "video/quicktime" ? "mov" : "mp4")
+        let ext = UTType(mimeType: mime)?.preferredFilenameExtension ?? "mp4"
+        let url = try assetFile(resolved, extension: ext)
         defer { if resolved.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
         let asset = AVURLAsset(url: url)
         let seconds = try await asset.load(.duration).seconds
         guard seconds.isFinite, seconds > 0 else { throw MediaError("无法读取视频时长。") }
-        let from = Double(start ?? 0)
-        let until = min(seconds, end.map(Double.init) ?? (start == nil ? seconds : from + 60))
-        let wav = audio ? try? await media.wavData(asset) : nil
+        let focus = VideoReading.Focus.parse(nil, start: start, end: end)
+        let section = focus.extraction(duration: nil)
+        let from = Double(section?.lowerBound ?? 0)
+        let until = min(seconds, section.map { Double($0.upperBound) } ?? seconds)
+        guard focus != .invalid, until > from else { throw MediaError("音视频时间范围无效。") }
+        let range = CMTimeRange(start: CMTime(seconds: from, preferredTimescale: 600),
+                                duration: CMTime(seconds: until - from, preferredTimescale: 600))
+        let wav = audio ? try? await media.wavData(asset, range: section == nil ? nil : range) : nil
         try Task.checkCancellation()
         var samples: [Sample] = []
         if frames && until > from {
-            samples = (try? await media.sampleFrames(asset, start: from, seconds: until - from)) ?? []
+            samples = (try? await media.sampleFrames(asset, start: from, seconds: min(60, until - from))) ?? []
         }
         try Task.checkCancellation()
         return (seconds, samples, wav)
@@ -216,10 +222,13 @@ struct OutboundMedia: Sendable {
                                    fileName: "audio.wav", mime: "audio/wav", metadata: nil)
     }
 
-    private func wavData(_ asset: AVAsset) async throws -> Data? {
-        guard let track = try await asset.loadTracks(withMediaType: .audio).first,
-              try await track.load(.timeRange).duration.seconds <= 180 else { return nil }
+    private func wavData(_ asset: AVAsset, range: CMTimeRange? = nil) async throws -> Data? {
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return nil }
+        let trackRange = try await track.load(.timeRange)
+        let selected = range.map { CMTimeRangeGetIntersection($0, otherRange: trackRange) } ?? trackRange
+        guard selected.duration.seconds > 0, selected.duration.seconds <= 180 else { return nil }
         let reader = try AVAssetReader(asset: asset)
+        if range != nil { reader.timeRange = selected }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,

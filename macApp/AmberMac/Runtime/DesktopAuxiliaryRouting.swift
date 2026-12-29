@@ -56,6 +56,10 @@ import Foundation
                                       hasAudio: media.contains { $0.kind == .audio }, provider: provider)
     }
 
+    static func canSendAudioDirectly(_ provider: DesktopProviderConfiguration) -> Bool {
+        (try? validateMediaCapabilities(hasVideo: false, hasAudio: true, provider: provider)) != nil
+    }
+
     static func canSendVideoDirectly(_ provider: DesktopProviderConfiguration) -> Bool {
         (try? validateMediaCapabilities(hasVideo: true, hasAudio: false, provider: provider)) != nil
     }

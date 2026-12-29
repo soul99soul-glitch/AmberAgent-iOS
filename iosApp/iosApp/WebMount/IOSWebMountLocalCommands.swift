@@ -28,7 +28,8 @@ final class IOSWebMountLocalCommands {
     func openResult(
         args: [String: Any],
         context: IOSWebMountExecutionContext?,
-        allowUnlistedHosts: Bool
+        allowUnlistedHosts: Bool,
+        readingHosts: [String]? = nil
     ) async throws -> String {
         let requestedSiteId = (args["site_id"] as? String)?.nilIfBlank
         let resolvedSite = controller.siteFromArgs(args)
@@ -65,12 +66,13 @@ final class IOSWebMountLocalCommands {
                 "reason": "wm_open requires url when no WebMount station is selected."
             ])
         }
-        let policy = IOSWebMountURLPolicy(
+        var policy = IOSWebMountURLPolicy(
             settings: settings,
             extraAllowedHosts: registry.sites.flatMap(\.allowedHosts),
             allowUnlistedHosts: allowUnlistedHosts,
             allowFakeIPFallback: true
         )
+        policy.readingHosts = readingHosts
         switch await policy.validateResolvedPublicHost(
             rawURL,
             site: site,

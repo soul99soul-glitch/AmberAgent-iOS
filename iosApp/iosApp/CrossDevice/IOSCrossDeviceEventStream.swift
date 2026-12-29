@@ -180,6 +180,7 @@ private struct CrossDeviceDeviceCallCompletedPayload: Decodable, Sendable {
     var targetDeviceId: String? = nil
     var targetDeviceName: String? = nil
     var tool: String? = nil
+    var originToolOnly: Bool? = nil
     var createdAtMs: Int64? = nil
 }
 
@@ -647,22 +648,16 @@ extension MacGatewayStore {
             }
 
         case "device_call.progress":
+            struct ProgressRouting: Decodable { let originToolOnly: Bool?; let tool: String? }
+            guard let routing = try? decoder.decode(ProgressRouting.self, from: envelope.payloadData),
+                  routing.originToolOnly != true, routing.tool != IOSWatchVideo.rpc else { return }
             guard var snapshot = try? decoder.decode(IOSCrossDeviceTaskSnapshot.self, from: envelope.payloadData) else { return }
             snapshot.conversationId = snapshot.conversationId ?? envelope.conversationId
             await receiveTaskProgress(snapshot)
 
         case "device_call.completed":
             guard let completed = try? decoder.decode(CrossDeviceDeviceCallCompletedPayload.self, from: envelope.payloadData) else { return }
-            if var snapshot = try? decoder.decode(IOSCrossDeviceTaskSnapshot.self, from: envelope.payloadData) {
-                // The transport can report completion before the executor finishes or persistence succeeds.
-                if completed.result?.objectValue?["accepted"] == .bool(true) { snapshot.phase = .running }
-                snapshot.status = "pending"
-                applyTaskProgress(snapshot)
-            }
             let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[completed.callId]
-            if let tool = completed.tool ?? owner?.tool {
-                CrossDeviceScreenRelay.recordCallResult(completed.result, tool: tool, defaults: defaults, deviceId: connection.deviceId)
-            }
             let receipt = CrossDeviceInboxCallReceipt(
                 callId: completed.callId,
                 targetDeviceId: completed.targetDeviceId ?? owner?.deviceId,
@@ -673,8 +668,19 @@ extension MacGatewayStore {
                 errorMessage: completed.error?.message,
                 error: completed.error,
                 result: completed.result,
-                createdAtMs: completed.createdAtMs ?? envelope.occurredAtMs
+                createdAtMs: completed.createdAtMs ?? envelope.occurredAtMs,
+                originToolOnly: completed.originToolOnly
             )
+            guard !receipt.returnsOnlyToTool else { return }
+            if var snapshot = try? decoder.decode(IOSCrossDeviceTaskSnapshot.self, from: envelope.payloadData) {
+                // The transport can report completion before the executor finishes or persistence succeeds.
+                if completed.result?.objectValue?["accepted"] == .bool(true) { snapshot.phase = .running }
+                snapshot.status = "pending"
+                applyTaskProgress(snapshot)
+            }
+            if let tool = completed.tool ?? owner?.tool {
+                CrossDeviceScreenRelay.recordCallResult(completed.result, tool: tool, defaults: defaults, deviceId: connection.deviceId)
+            }
             recentCallReceipts = Array(
                 CrossDeviceInboxDeduplicator.mergeByID(
                     incoming: [receipt],

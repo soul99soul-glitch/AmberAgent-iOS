@@ -55,7 +55,7 @@ enum IOSTaintEgressGate {
     }
 
     private static let untrustedSourceToolNames: Set<String> = [
-        "search_web", "scrape_web", "watch_video",
+        "search_web", "scrape_web", "watch_video", "read_page",
         "exa_search", "exa_contents", "exa_answer", "exa_find_similar",
         "mcp_call", "mcp_test", "mcp_call_tool", "mcp_describe_tool",
         "phone_observe", "phone_act", "phone_run_goal", "phone_run_flow",

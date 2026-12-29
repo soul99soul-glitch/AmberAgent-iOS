@@ -102,8 +102,8 @@ actor DesktopWorkspaceFiles {
         }
         let file = try location(conversationID, path: relative, createParents: false)
         let values = try file.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey])
-        guard values.isRegularFile == true, values.contentType?.conforms(to: .movie) == true else {
-            throw failure("请选择视频文件。")
+        guard values.isRegularFile == true, values.contentType?.conforms(to: .movie) == true || values.contentType?.conforms(to: .audio) == true else {
+            throw failure("请选择音视频文件。")
         }
         return file
     }

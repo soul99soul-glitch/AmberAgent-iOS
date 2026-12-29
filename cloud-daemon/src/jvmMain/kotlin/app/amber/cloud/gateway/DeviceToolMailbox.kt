@@ -5,6 +5,7 @@ import app.amber.cloud.security.CredentialRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -118,6 +119,9 @@ data class ClientDeviceCallResponse(
     val status: String,
     val result: JsonElement? = null,
     val error: ClientDeviceCallError? = null,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val originToolOnly: Boolean? = null,
 )
 
 enum class DeviceCallState {
@@ -244,8 +248,8 @@ class DeviceToolMailbox(
         var macWorkItemId: String? = null,
         val completion: CompletableDeferred<DeviceInvokeOutcome> = CompletableDeferred(),
     ) {
-        // Video results belong only to the invoking tool. Keep requester for RPC access checks.
-        val taskRequester get() = requester.takeUnless { tool == VIDEO_WATCH_TOOL }
+        val policy get() = RPC_POLICIES[tool]
+        val taskRequester get() = requester.takeUnless { policy?.originToolOnly == true }
 
         fun toPollItem(): DeviceCallPollItem = DeviceCallPollItem(
             callId = callId,
@@ -364,6 +368,7 @@ class DeviceToolMailbox(
                 it in ToolRiskPolicy.P3_CLIENT_CALLABLE_TOOLS &&
                     (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS) &&
                     (normalizedPlatform == "macos" || it !in ToolRiskPolicy.P3_MAC_DELEGATED_TOOLS) &&
+                    (RPC_POLICIES[it]?.platform ?: normalizedPlatform) == normalizedPlatform &&
                     (normalizedPlatform == "android" || it !in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS) &&
                     (normalizedPlatform == "android" || it != DEVICE_WAKE_TOOL) &&
                     (normalizedPlatform == "ios" || it !in ToolRiskPolicy.P3_HEALTH_TOOLS) &&
@@ -377,7 +382,7 @@ class DeviceToolMailbox(
                 if (key in ALLOWED_CONSENT_KEYS) put(key, v)
             }
             // Existing Mac builds serialize the macRunTask switch as mac_run_task.
-            if (VIDEO_WATCH_TOOL in filteredTools && MAC_RUN_TASK in this) {
+            if (MAC_RUN_TASK in this && filteredTools.any { RPC_POLICIES[it]?.consent == "macRunTask" }) {
                 put("macRunTask", get(MAC_RUN_TASK) == true && get("macRunTask") != false)
             }
         }
@@ -759,7 +764,7 @@ class DeviceToolMailbox(
                             return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_payload")
                         }
                     }
-                    if (record.tool == VIDEO_WATCH_TOOL && hasVideoCredentials(request.result)) {
+                    if (record.policy?.hasCredentials?.invoke(request.result) == true) {
                         return@synchronized DeviceCallSubmitOutcome.Invalid("invalid_result_payload")
                     }
                     val requester = record.requester
@@ -878,24 +883,24 @@ class DeviceToolMailbox(
     /**
      * Explicitly cancels an in-flight call (e.g. turn stop/cancel). Late results will receive HTTP 409.
      */
-    fun cancelCall(callId: String): Boolean = cancelCall(callId, videoRequester = null) != null
+    fun cancelCall(callId: String): Boolean = cancelCall(callId, clientRequester = null) != null
 
     internal fun cancelClientVideoCall(requester: PairedDevice, callId: String): ClientDeviceCallResponse? =
-        cancelCall(callId, videoRequester = requester)
+        cancelCall(callId, clientRequester = requester)
 
-    private fun cancelCall(callId: String, videoRequester: PairedDevice?): ClientDeviceCallResponse? {
+    private fun cancelCall(callId: String, clientRequester: PairedDevice?): ClientDeviceCallResponse? {
         val notifyExecutor: Boolean
         val response: ClientDeviceCallResponse
         val record = synchronized(lock) {
             val call = callsById[callId] ?: return null
             val now = clockMs()
-            if (videoRequester != null) {
-                if (call.tool != VIDEO_WATCH_TOOL || call.requester?.id != videoRequester.id) return null
+            if (clientRequester != null) {
+                if (call.policy?.originToolOnly != true || call.requester?.id != clientRequester.id) return null
                 if (now >= call.deadlineAtMs) markExpiredLocked(call, now)
             }
             // Client retries return the winning terminal response. Internal callers track transitions only.
-            if (call.state.isTerminal) return if (videoRequester == null) null else toClientCallResponseLocked(call)
-            notifyExecutor = call.tool == VIDEO_WATCH_TOOL && call.state == DeviceCallState.DELIVERED
+            if (call.state.isTerminal) return if (clientRequester == null) null else toClientCallResponseLocked(call)
+            notifyExecutor = call.policy?.originToolOnly == true && call.state == DeviceCallState.DELIVERED
             finishLocked(call, DeviceCallState.CANCELLED, now)
             response = toClientCallResponseLocked(call)
             call
@@ -1087,7 +1092,7 @@ class DeviceToolMailbox(
         deviceId: String,
         tool: String,
         args: JsonObject,
-        timeoutMs: Long = if (tool == VIDEO_WATCH_TOOL) VIDEO_WATCH_EXECUTION_TIMEOUT_MS else DEFAULT_TIMEOUT_MS,
+        timeoutMs: Long = RPC_POLICIES[tool.trim()]?.timeoutMs ?: DEFAULT_TIMEOUT_MS,
         background: Boolean = false,
         requiredAccountBinding: String? = null,
         requiredMailDestination: String? = null,
@@ -1097,23 +1102,25 @@ class DeviceToolMailbox(
         workerStepId: String? = null,
         workerStepTitle: String? = null,
     ): DeviceInvokeOutcome {
-        if (tool == VIDEO_WATCH_TOOL && !validVideoArguments(args)) {
+        val normalizedTool = tool.trim()
+        val policy = RPC_POLICIES[normalizedTool]
+        if (policy != null && !policy.accepts(args)) {
             return DeviceInvokeOutcome.Error("invalid_args", "视频参数无效", deviceId)
         }
         val maxAllowedTimeout = when {
-            tool == VIDEO_WATCH_TOOL -> VIDEO_WATCH_EXECUTION_TIMEOUT_MS
-            tool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
-                tool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
-                tool == "mac_run_task" -> MAX_VIRTUAL_SCREEN_TIMEOUT_MS
-            tool == DEVICE_WAKE_TOOL -> MAX_WAKE_TIMEOUT_MS
+            policy != null -> policy.timeoutMs
+            normalizedTool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
+                normalizedTool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
+                normalizedTool == "mac_run_task" -> MAX_VIRTUAL_SCREEN_TIMEOUT_MS
+            normalizedTool == DEVICE_WAKE_TOOL -> MAX_WAKE_TIMEOUT_MS
             else -> MAX_TIMEOUT_MS
         }
         val clampedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, maxAllowedTimeout)
-        val consentKey = consentKeyForTool(tool)
-        val isMailTool = tool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
-        if (tool == ToolRiskPolicy.BLOCK_RUN && blockArguments(args) == null)
+        val consentKey = consentKeyForTool(normalizedTool)
+        val isMailTool = normalizedTool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
+        if (normalizedTool == ToolRiskPolicy.BLOCK_RUN && blockArguments(args) == null)
             return DeviceInvokeOutcome.Error("invalid_args", "积木名称、输入或深度无效", deviceId)
-        val recordingArgs = if (tool == SCREEN_RECORD_TOOL) {
+        val recordingArgs = if (normalizedTool == SCREEN_RECORD_TOOL) {
             val recordingDevice = requester
                 ?: return DeviceInvokeOutcome.Error("device_tool_forbidden", "录屏需要从已配对的设备发起", deviceId)
             screenRecordingArgs(args, recordingDevice.id)
@@ -1134,11 +1141,11 @@ class DeviceToolMailbox(
                     message = "目标设备未上报能力或当前离线",
                     deviceId = deviceId,
                 )
-            if (tool !in caps.tools) {
-                return@synchronized DeviceInvokeOutcome.Error("device_unsupported", "目标设备不支持 $tool", deviceId = deviceId)
+            if (normalizedTool !in caps.tools) {
+                return@synchronized DeviceInvokeOutcome.Error("device_unsupported", "目标设备不支持 $normalizedTool", deviceId = deviceId)
             }
-            if (!isToolConsentSatisfied(tool, caps.consent)) {
-                return@synchronized DeviceInvokeOutcome.Error("device_denied", "目标设备未开启 ${consentKey ?: tool} 授权开关", deviceId = deviceId)
+            if (!isToolConsentSatisfied(normalizedTool, caps.consent)) {
+                return@synchronized DeviceInvokeOutcome.Error("device_denied", "目标设备未开启 ${consentKey ?: normalizedTool} 授权开关", deviceId = deviceId)
             }
             if (isMailTool && (caps.accountBinding == null || (requiredAccountBinding != null && caps.accountBinding != requiredAccountBinding))) {
                 return@synchronized DeviceInvokeOutcome.Error("device_denied", "目标设备邮件账号绑定不一致", deviceId = deviceId)
@@ -1147,7 +1154,7 @@ class DeviceToolMailbox(
                 return@synchronized DeviceInvokeOutcome.Error("mail_destination_unconfirmed", "请在已配对 Mac 确认当前主模型的邮件接收地址", deviceId = deviceId)
             }
             if (!isLiveLocked(deviceId, now)) {
-                if (allowWakeup && !isWakeupForbiddenTool(tool) && onWakeStandbyDevice != null) {
+                if (allowWakeup && !isWakeupForbiddenTool(normalizedTool) && onWakeStandbyDevice != null) {
                     return@synchronized WakeAttemptResult.NOT_ATTEMPTED
                 }
                 return@synchronized DeviceInvokeOutcome.Error("device_offline", offlineMessage, deviceId = deviceId)
@@ -1170,7 +1177,7 @@ class DeviceToolMailbox(
             }
 
             // Rate limit per device & tool bucket (default 6/min; interactive virtual screen & wake/status 30/min).
-            val rateBucket = rateLimitBucketForTool(tool)
+            val rateBucket = rateLimitBucketForTool(normalizedTool)
             val maxCallsPerMinute = rateBucket.maxCallsPerMinute
             val window = rateWindowByDevice.getOrPut(deviceId to rateBucket) { ArrayDeque() }
             while (window.isNotEmpty() && now - window.first() >= RATE_LIMIT_WINDOW_MS) {
@@ -1192,8 +1199,8 @@ class DeviceToolMailbox(
             val record = CallRecord(
                 callId = callId,
                 deviceId = deviceId,
-                tool = tool,
-                args = recordingArgs ?: if (tool == ToolRiskPolicy.BLOCK_RUN) requireNotNull(blockArguments(args)) else if (isMailTool) JsonObject(args + mapOf(
+                tool = normalizedTool,
+                args = recordingArgs ?: if (normalizedTool == ToolRiskPolicy.BLOCK_RUN) requireNotNull(blockArguments(args)) else if (isMailTool) JsonObject(args + mapOf(
                     "accountBinding" to JsonPrimitive(caps.accountBinding),
                     "mailModelDestination" to JsonPrimitive(requiredMailDestination),
                 )) else args,
@@ -1216,7 +1223,7 @@ class DeviceToolMailbox(
         val created: CallRecord = when (val first = tryCreateInvokeCall(allowWakeup = true, offlineMessage = "目标设备当前离线")) {
             is CallRecord -> first
             is DeviceInvokeOutcome.Error -> return first
-            else -> when (attemptWakeStandbyDevice(deviceId, tool, overallDeadlineAtMs)) {
+            else -> when (attemptWakeStandbyDevice(deviceId, normalizedTool, overallDeadlineAtMs)) {
                 WakeAttemptResult.NOT_ATTEMPTED ->
                     return DeviceInvokeOutcome.Error("device_offline", "目标设备当前离线", deviceId = deviceId)
                 WakeAttemptResult.TIMED_OUT ->
@@ -1287,17 +1294,20 @@ class DeviceToolMailbox(
         }
         require(waitSeconds in 0..MAX_LONG_POLL_SECONDS) { "invalid_wait_seconds" }
         val normalizedTool = tool.trim()
+        val policy = RPC_POLICIES[normalizedTool]
+        fun reject(code: String, message: String) =
+            clientCallFailed("", code, message).withPolicy(policy)
         val consentKey = consentKeyForTool(normalizedTool)
         val isMailTool = normalizedTool in ToolRiskPolicy.P3_PERSONAL_MAIL_TOOLS
         val recordingArgs = if (normalizedTool == SCREEN_RECORD_TOOL) {
             screenRecordingArgs(arguments, requester.id)
-                ?: return clientCallFailed("", "invalid_args", "录屏时长必须为 1–30 秒")
+                ?: return reject("invalid_args", "录屏时长必须为 1–30 秒")
         } else null
-        if (normalizedTool == VIDEO_WATCH_TOOL && !validVideoArguments(arguments)) {
-            return clientCallFailed("", "invalid_args", "视频参数无效")
+        if (policy != null && !policy.accepts(arguments)) {
+            return reject("invalid_args", "视频参数无效")
         }
         val executionTimeoutMs = when {
-            normalizedTool == VIDEO_WATCH_TOOL -> VIDEO_WATCH_EXECUTION_TIMEOUT_MS
+            policy != null -> policy.timeoutMs
             normalizedTool in ToolRiskPolicy.P3_VIRTUAL_SCREEN_TOOLS ||
                 normalizedTool in ToolRiskPolicy.P3_CROSS_DEVICE_SCREEN_TOOLS ||
                 normalizedTool == MAC_RUN_TASK -> MAX_VIRTUAL_SCREEN_TIMEOUT_MS
@@ -1305,7 +1315,7 @@ class DeviceToolMailbox(
         }
         val effectiveArgs = recordingArgs ?: when (normalizedTool) {
             ToolRiskPolicy.BLOCK_RUN -> blockArguments(arguments)
-                ?: return clientCallFailed("", "invalid_args", "积木名称、输入或深度无效")
+                ?: return reject("invalid_args", "积木名称、输入或深度无效")
             SCREEN_SNAPSHOT_TOOL, "mac_run_task" -> JsonObject(arguments + ("targetDeviceId" to JsonPrimitive(requester.id)))
             LEGACY_SCREEN_SNAPSHOT_TOOL -> JsonObject(arguments + ("uploadToRelay" to JsonPrimitive(false)))
             else -> arguments
@@ -1326,7 +1336,7 @@ class DeviceToolMailbox(
 
             if (pairedDevices.none { it.id == requester.id } || pairedDevices.none { it.id == targetDeviceId }) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "device_not_found", "目标设备未配对或不存在")
+                    reject("device_not_found", "目标设备未配对或不存在")
                 )
             }
 
@@ -1351,26 +1361,27 @@ class DeviceToolMailbox(
                 if (existing != null) {
                     val requestedDeadline = deadlineAtMs
                     if (existing.tool != normalizedTool || existing.args != effectiveArgs ||
+                        (policy != null && existing.conversationId != conversationId) ||
                         (requestedDeadline != null && existing.deadlineAtMs != requestedDeadline)
                     ) {
                         return@synchronized ClientCallAttempt.ImmediateResponse(
-                            clientCallFailed("", "invocation_conflict", "同一调用标识对应的请求参数或截止时间不一致")
+                            reject("invocation_conflict", "同一调用标识对应的请求参数或截止时间不一致")
                         )
                     }
                     return@synchronized ClientCallAttempt.Reused(existing)
                 }
                 val requestedDeadline = deadlineAtMs
                     ?: return@synchronized ClientCallAttempt.ImmediateResponse(
-                        clientCallFailed("", "invalid_deadline_at", "缺少有效的调用截止时间")
+                        reject("invalid_deadline_at", "缺少有效的调用截止时间")
                     )
                 if (requestedDeadline <= now) {
                     return@synchronized ClientCallAttempt.ImmediateResponse(
-                        clientCallFailed("", "device_timeout", "调用已超过截止时间")
+                        reject("device_timeout", "调用已超过截止时间")
                     )
                 }
                 if (requestedDeadline > now + executionTimeoutMs) {
                     return@synchronized ClientCallAttempt.ImmediateResponse(
-                        clientCallFailed("", "invalid_deadline_at", "调用截止时间超出该工具允许上限")
+                        reject("invalid_deadline_at", "调用截止时间超出该工具允许上限")
                     )
                 }
             }
@@ -1378,7 +1389,7 @@ class DeviceToolMailbox(
             val caps = capabilitiesByDevice[targetDeviceId]
             if (invocationId != null && caps != null && caps.peerDirect?.v != PeerDirectIdentityInfo.SUPPORTED_VERSION) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "peer_direct_unsupported", "目标设备当前版本不支持去重重投")
+                    reject("peer_direct_unsupported", "目标设备当前版本不支持去重重投")
                 )
             }
             if (!isLiveLocked(targetDeviceId, now)) {
@@ -1394,33 +1405,33 @@ class DeviceToolMailbox(
                     return@synchronized ClientCallAttempt.NeedsWakeup
                 }
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "device_offline", offlineMessage)
+                    reject("device_offline", offlineMessage)
                 )
             }
             if (invocationId != null && (caps == null || caps.peerDirect?.v != PeerDirectIdentityInfo.SUPPORTED_VERSION)) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "peer_direct_unsupported", "目标设备当前版本不支持去重重投")
+                    reject("peer_direct_unsupported", "目标设备当前版本不支持去重重投")
                 )
             }
             if (caps == null || normalizedTool !in caps.tools) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "device_unsupported", "目标设备未开放该能力：$normalizedTool")
+                    reject("device_unsupported", "目标设备未开放该能力：$normalizedTool")
                 )
             }
             if (!isToolConsentSatisfied(normalizedTool, caps.consent)) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "device_denied", "目标设备未开启 ${consentKey ?: normalizedTool} 授权开关")
+                    reject("device_denied", "目标设备未开启 ${consentKey ?: normalizedTool} 授权开关")
                 )
             }
             if (isMailTool) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "device_denied", "私人邮件能力暂不支持从其他设备直接调用")
+                    reject("device_denied", "私人邮件能力暂不支持从其他设备直接调用")
                 )
             }
             val inflight = callsById.values.filter { it.deviceId == targetDeviceId && !it.state.isTerminal }
             if (inflight.size >= MAX_CONCURRENT_PER_DEVICE) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
+                    reject("rate_limited", "目标设备当前并发调用已达上限（≤$MAX_CONCURRENT_PER_DEVICE）")
                 )
             }
 
@@ -1432,7 +1443,7 @@ class DeviceToolMailbox(
             }
             if (window.size >= maxCallsPerMinute) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "rate_limited", "目标设备调用频率超限（每分钟最多 $maxCallsPerMinute 次）")
+                    reject("rate_limited", "目标设备调用频率超限（每分钟最多 $maxCallsPerMinute 次）")
                 )
             }
             val requesterWindow = clientRateWindowByRequester.getOrPut(requester.id to rateBucket) { ArrayDeque() }
@@ -1441,12 +1452,12 @@ class DeviceToolMailbox(
             }
             if (requesterWindow.size >= maxCallsPerMinute) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "rate_limited", "跨设备调用过于频繁（每分钟最多 $maxCallsPerMinute 次），请稍后再试")
+                    reject("rate_limited", "跨设备调用过于频繁（每分钟最多 $maxCallsPerMinute 次），请稍后再试")
                 )
             }
             if (!makeRoomForCallLocked()) {
                 return@synchronized ClientCallAttempt.ImmediateResponse(
-                    clientCallFailed("", "rate_limited", "设备调用队列已满")
+                    reject("rate_limited", "设备调用队列已满")
                 )
             }
             window.addLast(now)
@@ -1462,7 +1473,7 @@ class DeviceToolMailbox(
                 accountBinding = null,
                 mailModelDestination = null,
                 createdAtMs = now,
-                deadlineAtMs = if (normalizedTool == VIDEO_WATCH_TOOL) {
+                deadlineAtMs = if (policy != null) {
                     // Waking a standby Mac consumes part of the caller's three-minute budget.
                     minOf(startedAtMs + executionTimeoutMs, deadlineAtMs ?: Long.MAX_VALUE)
                 } else deadlineAtMs ?: (now + executionTimeoutMs),
@@ -1481,14 +1492,14 @@ class DeviceToolMailbox(
             is ClientCallAttempt.ImmediateResponse -> return first.response
             ClientCallAttempt.NeedsWakeup -> when (attemptWakeStandbyDevice(targetDeviceId, normalizedTool, wakeupDeadlineAtMs)) {
                 WakeAttemptResult.NOT_ATTEMPTED ->
-                    return clientCallFailed("", "device_offline", "目标设备当前不在线")
+                    return reject("device_offline", "目标设备当前不在线")
                 WakeAttemptResult.TIMED_OUT ->
-                    return clientCallFailed("", "device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
+                    return reject("device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
                 WakeAttemptResult.WOKE_UP -> when (val retry = tryCreateClientCall(allowWakeup = false, offlineMessage = STANDBY_WAKEUP_TIMEOUT_MESSAGE)) {
                     is ClientCallAttempt.Created -> retry.record to true
                     is ClientCallAttempt.Reused -> retry.record to false
                     is ClientCallAttempt.ImmediateResponse -> return retry.response
-                    ClientCallAttempt.NeedsWakeup -> return clientCallFailed("", "device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
+                    ClientCallAttempt.NeedsWakeup -> return reject("device_offline", STANDBY_WAKEUP_TIMEOUT_MESSAGE)
                 }
             }
         }
@@ -1590,7 +1601,10 @@ class DeviceToolMailbox(
             code = "call_cancelled",
             message = "设备调用已取消",
         )
-    }
+    }.withPolicy(record.policy)
+
+    private fun ClientDeviceCallResponse.withPolicy(policy: RpcPolicy?) =
+        if (policy?.originToolOnly == true) copy(originToolOnly = true) else this
 
     private fun clientCallFailed(callId: String, code: String, message: String): ClientDeviceCallResponse =
         ClientDeviceCallResponse(
@@ -1725,7 +1739,7 @@ class DeviceToolMailbox(
             )
         )
         if (record.macWorkItemId != null) {
-            record.requester?.let { requester ->
+            record.taskRequester?.let { requester ->
                 runCatching { onCallSettled?.invoke(requester.id, toClientCallResponseLocked(record), record.conversationId) }
             }
         }
@@ -1765,6 +1779,24 @@ class DeviceToolMailbox(
         const val SCREEN_RECORD_TOOL = "screen.record"
         const val VIDEO_WATCH_TOOL = ToolRiskPolicy.VIDEO_WATCH_TOOL
         const val VIDEO_WATCH_EXECUTION_TIMEOUT_MS = 180_000L
+
+        // Server-owned read-only RPCs. Device capabilities never supply execution policy.
+        private data class RpcPolicy(
+            val platform: String,
+            val consent: String,
+            val timeoutMs: Long,
+            val validArguments: (JsonObject) -> Boolean,
+            val hasCredentials: (JsonElement) -> Boolean,
+            val originToolOnly: Boolean,
+        ) {
+            fun accepts(args: JsonObject) = validArguments(args) && !hasCredentials(args)
+        }
+
+        private val RPC_POLICIES = mapOf(
+            VIDEO_WATCH_TOOL to RpcPolicy("macos", "macRunTask", VIDEO_WATCH_EXECUTION_TIMEOUT_MS,
+                ::validVideoArguments, ::hasVideoCredentials, originToolOnly = true),
+        )
+        private val SOURCE_REF = Regex("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", RegexOption.IGNORE_CASE)
         internal const val MAC_RUN_TASK = "mac_run_task"
         private const val MAC_TASK_TIMEOUT_MESSAGE = "Mac 没有在 30 分钟内返回结果"
         internal const val SCREEN_RECORD_APPROVAL_PREFIX = "screen_record:"
@@ -1838,16 +1870,28 @@ class DeviceToolMailbox(
 
         // JsonPrimitive.doubleOrNull also accepts JVM literals such as 1f.
         private val JSON_NUMBER = Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+        private const val VIDEO_SECRET = """(?:sessdata|bili[_-]?jct|dedeuserid|access[_-]?token|authorization|(?:set-)?cookie|sig|session[_-]?id|xsec[_-]?token|auth[_-]?key)"""
         private val VIDEO_CREDENTIAL_KEYS = listOf("cookie", "sessdata", "authorization", "bilijct", "accesstoken", "dedeuserid")
+        private val VIDEO_CREDENTIAL_KEY = Regex(VIDEO_SECRET, RegexOption.IGNORE_CASE)
         private val VIDEO_CREDENTIAL_TEXT = Regex(
-            """(?:sessdata|bili[_-]?jct|dedeuserid|access[_-]?token|authorization|cookie)\s*=""" +
-                """|(?:set-)?cookie\s*:|authorization\s*:\s*(?:bearer|basic)\s+\S+""",
+            """(?<![a-z0-9_])$VIDEO_SECRET["']?\s*[:=]|[?&#;]$VIDEO_SECRET(?=[&#;]|$)""",
             RegexOption.IGNORE_CASE,
         )
+        private val BARE_PERCENT = Regex("""%(?![0-9a-fA-F]{2})""")
 
-        private fun videoCredentialKey(key: String): Boolean {
-            val normalized = key.filter(Char::isLetterOrDigit).lowercase()
-            return VIDEO_CREDENTIAL_KEYS.any { it in normalized }
+        private fun videoCredential(value: String, key: Boolean = false): Boolean {
+            var text = value
+            for (round in 0..2) {
+                if (VIDEO_CREDENTIAL_TEXT.containsMatchIn(text)) return true
+                if (key) {
+                    // Preserve compound header keys, but never match a short name like sig inside design.
+                    val normalized = text.filter(Char::isLetterOrDigit).lowercase()
+                    if (VIDEO_CREDENTIAL_KEYS.any { it in normalized } || VIDEO_CREDENTIAL_KEY.matches(text.trim())) return true
+                }
+                if (round == 2 || '%' !in text) break
+                text = java.net.URLDecoder.decode(BARE_PERCENT.replace(text, "%25"), Charsets.UTF_8)
+            }
+            return false
         }
 
         private fun hasVideoCredentials(payload: JsonElement): Boolean {
@@ -1856,11 +1900,11 @@ class DeviceToolMailbox(
             while (pending.isNotEmpty()) {
                 when (val value = pending.removeLast()) {
                     is JsonObject -> {
-                        if (value.keys.any(::videoCredentialKey)) return true
+                        if (value.keys.any { videoCredential(it, key = true) }) return true
                         pending.addAll(value.values)
                     }
                     is JsonArray -> pending.addAll(value)
-                    is JsonPrimitive -> if (value.isString && VIDEO_CREDENTIAL_TEXT.containsMatchIn(value.content)) return true
+                    is JsonPrimitive -> if (value.isString && videoCredential(value.content)) return true
                 }
             }
             return false
@@ -1871,6 +1915,7 @@ class DeviceToolMailbox(
                 if (value !is JsonPrimitive) return false
                 val valid = when (key) {
                     "url", "question", "prefetched_title" -> value.isString
+                    "source_ref" -> value.isString && SOURCE_REF.matches(value.content)
                     "prefetched_subtitles" -> value.isString && value.content.toByteArray(Charsets.UTF_8).size <= 24 * 1024
                     "focus_start_sec", "focus_end_sec" ->
                         !value.isString && JSON_NUMBER.matches(value.content) && value.doubleOrNull?.isFinite() == true
@@ -1880,13 +1925,12 @@ class DeviceToolMailbox(
                 if (!valid) return false
             }
             val url = (args["url"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: return false
-            if (hasVideoCredentials(args) || args.toString().toByteArray().size > MAX_CLIENT_CALL_BODY_BYTES) return false
+            if (args.toString().toByteArray().size > MAX_CLIENT_CALL_BODY_BYTES) return false
             val uri = runCatching { URI(url) }.getOrNull() ?: return false
             return (uri.scheme.equals("https", true) || uri.scheme.equals("http", true)) &&
                 !uri.host.isNullOrBlank() && uri.userInfo == null &&
-                listOfNotNull(uri.query, uri.fragment).none { part ->
-                    VIDEO_CREDENTIAL_TEXT.containsMatchIn(part) ||
-                        part.split('&', ';', '?').any { videoCredentialKey(it.substringBefore('=')) }
+                listOfNotNull(uri.rawQuery, uri.rawFragment).none { part ->
+                    part.split('&', ';', '?').any { videoCredential(it.substringBefore('='), key = true) }
                 }
         }
 
@@ -1924,8 +1968,7 @@ class DeviceToolMailbox(
             in ToolRiskPolicy.P3_MINIAPP_TOOLS -> "miniApps"
             ToolRiskPolicy.BLOCK_RUN, "mac_run_task", "mac_open_url" -> tool
             "mac_schedule_control" -> "mac_run_task"
-            VIDEO_WATCH_TOOL -> "macRunTask"
-            else -> null
+            else -> RPC_POLICIES[tool]?.consent
         }
 
         fun isToolConsentSatisfied(tool: String, consent: Map<String, Boolean>): Boolean {

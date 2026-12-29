@@ -88,6 +88,8 @@ import Foundation
 // The original search executor and free-engine parsers are shared with iOS.
 // Mac uses URLSession directly; no WebMount browser or private-address fallback.
 @MainActor struct IOSURLSessionSearchHTTPTransport: IOSSearchHTTPTransport {
+    var readingPage = false
+
     func send(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
         try await sendPublic(request, maximumResponseBytes: 8 * 1_024 * 1_024)
     }
@@ -95,7 +97,13 @@ import Foundation
     func sendPublic(_ request: URLRequest, maximumResponseBytes: Int) async throws -> (HTTPURLResponse, Data) {
         guard let url = request.url else { throw IOSSearchExecutorError.invalidURL }
         _ = try await DesktopPublicSearchURL.validate(url)
-        let session = URLSession(configuration: .ephemeral, delegate: DesktopPublicSearchRedirect(), delegateQueue: nil)
+        let config = URLSessionConfiguration.ephemeral
+        if readingPage {
+            config.httpCookieStorage = nil
+            config.urlCredentialStorage = nil
+            config.urlCache = nil
+        }
+        let session = URLSession(configuration: config, delegate: DesktopPublicSearchRedirect(readingPage: readingPage), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse else { throw IOSSearchExecutorError.invalidHTTPResponse }
@@ -123,9 +131,19 @@ import Foundation
 }
 
 final class DesktopPublicSearchRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let readingPage: Bool
+
+    init(readingPage: Bool = false) { self.readingPage = readingPage }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
         guard let url = request.url, (try? await DesktopPublicSearchURL.validate(url)) != nil else { return nil }
+        if readingPage {
+            guard PageReading.safeURL(url.absoluteString) != nil, !PageReading.blockedPath(url) else { return nil }
+            var next = URLRequest(url: url)
+            next.httpShouldHandleCookies = false
+            return next
+        }
         return request
     }
 }

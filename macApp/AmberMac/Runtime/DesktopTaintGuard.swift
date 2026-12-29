@@ -9,6 +9,7 @@ enum DesktopTaintGuard {
     static let untrustedWebAndRemoteSources: Set<String> = [
         "search_web",
         "scrape_web",
+        "read_page",
         "watch_video",
         "exa_search",
         "exa_contents",

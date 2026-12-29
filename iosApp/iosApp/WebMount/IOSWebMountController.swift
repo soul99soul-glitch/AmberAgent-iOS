@@ -201,8 +201,13 @@ final class IOSWebMountController {
         isUserInitiated: Bool,
         context: IOSWebMountExecutionContext? = nil,
         allowUnlistedHosts: Bool = false,
+        pageVideo: IOSPageVideoReader? = nil,
         visualRead: IOSWebMountVisualReadHandler? = nil
     ) async -> String {
+        if toolName == PageReading.name {
+            return await IOSPageReader(controller: self, commands: localCommands).read(input, context: context,
+                allowUnlistedHosts: allowUnlistedHosts, visualRead: isUserInitiated ? visualRead : nil, video: pageVideo)
+        }
         let output = await executeResult(
             toolName: toolName, input: input, isUserInitiated: isUserInitiated,
             context: context, allowUnlistedHosts: allowUnlistedHosts, visualRead: visualRead

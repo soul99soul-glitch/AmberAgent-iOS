@@ -49,13 +49,20 @@ enum IOSWebMountRedactor {
                 continue
             }
             let start = index
-            while index < lines.count && looksLikeCredentialLine(lines[index], credentialHeading: credentialHeading) { index += 1 }
-            let count = index - start
+            var count = 0
+            while index < lines.count {
+                if looksLikeCredentialLine(lines[index], credentialHeading: credentialHeading) {
+                    count += 1
+                } else if !lines[index].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    break
+                }
+                index += 1
+            }
             if count >= 2 {
                 output.append("[已隐去 \(count) 行疑似凭据]")
                 redacted = true
             } else {
-                output.append(lines[start])
+                output.append(contentsOf: lines[start..<index])
             }
             credentialHeading = false
         }

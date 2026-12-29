@@ -759,6 +759,37 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertFalse(revokedPayload.tools.contains("screen.snapshot"))
     }
 
+    func testOriginToolReceiptsNeverProjectFromStreamOrInbox() async throws {
+        let suite = "test.xdev.silent.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults, endpointRole: .cloud)
+        store.loadBoardFixture()
+        let hidden = [
+            #"{"callId":"old","tool":"video.watch","status":"completed","phase":"completed","revision":2}"#,
+            #"{"callId":"new","tool":"future.read","status":"completed","originToolOnly":true,"phase":"completed","revision":2}"#
+        ]
+        let ordinary = #"{"callId":"visible","tool":"device_status","status":"completed","result":{"originToolOnly":true}}"#
+        let receipts = (hidden + [ordinary]).joined(separator: ",")
+        store.client = makeStubClient { _ in (200, Data(#"{"now":1000,"callReceipts":[\#(receipts)]}"#.utf8)) }
+        let deviceId = try XCTUnwrap(store.connection?.deviceId)
+        let owner = CrossDevicePendingCall(conversationId: UUID().uuidString, deviceId: "mac", deviceName: "Mac", tool: "device_status")
+        CrossDevicePendingCall.save(["old":owner, "new":owner], to: defaults, deviceId: deviceId)
+        store.activeCrossDeviceCardInserter = { _, _ in XCTFail("不应生成静默工具卡片"); return false }
+        for payload in hidden {
+            for type in ["device_call.progress", "device_call.completed"] {
+                await store.handleCrossDeviceStreamEvent(.init(eventSeq: 0, eventId: UUID().uuidString, type: type,
+                    occurredAtMs: 1000, conversationId: nil, payloadData: Data(payload.utf8)))
+            }
+        }
+        XCTAssertTrue(store.recentCallReceipts.isEmpty)
+        XCTAssertTrue(store.crossDeviceTasks.isEmpty)
+        let polled = await store.pollCrossDeviceInboxOnce()
+        XCTAssertTrue(polled)
+        XCTAssertEqual(store.recentCallReceipts.map(\.callId), ["visible"])
+        XCTAssertEqual(store.recentCrossDeviceActivities.filter { $0.id.hasPrefix("call:") }.map(\.id), ["call:visible"])
+    }
+
     func testInboxBoundaryMillisecondReplayDeduplicatesAllEventTypesAndCards() async throws {
         let suite = "test.xdev.inbox.dedupe.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

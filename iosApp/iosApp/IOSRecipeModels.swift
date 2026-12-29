@@ -1208,8 +1208,8 @@ enum IOSPluginValidator {
                 issues.append("网络域名「\(domain)」不是规范主机名。")
             }
         }
-        for action in capabilities.webMountActions where !action.hasPrefix("wm_") {
-            issues.append("WebMount 动作「\(action)」必须是 wm_* 工具名。")
+        for action in capabilities.webMountActions where !IOSWebMountToolCatalog.requiresPluginAction(action) {
+            issues.append("WebMount 动作「\(action)」必须是 wm_* 或 read_page 工具名。")
         }
     }
 
@@ -1265,7 +1265,7 @@ struct IOSPluginCapabilityBroker: Sendable, Equatable {
                 }
             }
         }
-        if tool.hasPrefix("wm_") && !capabilities.webMountActions.contains(tool) {
+        if IOSWebMountToolCatalog.requiresPluginAction(tool) && !capabilities.webMountActions.contains(tool) {
             return "插件 \(pluginId) 未声明 WebMount 动作 \(tool)。"
         }
         if tool == "scrape_web" {

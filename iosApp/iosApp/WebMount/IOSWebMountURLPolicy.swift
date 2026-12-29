@@ -70,6 +70,7 @@ struct IOSWebMountURLPolicy {
     let allowedHosts: Set<String>
     private(set) var allowUnlistedHosts: Bool
     private(set) var allowFakeIPFallback: Bool
+    var readingHosts: [String]?
     private let resolvePublicHost: IOSWebMountPublicHostResolver
 
     @MainActor
@@ -92,7 +93,7 @@ struct IOSWebMountURLPolicy {
     /// 点击/输入/表单/截图送视觉模型/站点增删/清 cookie 不在其中，仍独立审批。
     static let unlistedPublicReadOnlyToolNames: Set<String> = [
         "wm_stations", "wm_tab_list", "wm_tab_new", "wm_tab_close",
-        "wm_open", "wm_state", "wm_observe", "wm_extract", "wm_get",
+        "read_page", "wm_open", "wm_state", "wm_observe", "wm_extract", "wm_get",
         "wm_visual_snapshot", "wm_back", "wm_forward", "wm_scroll",
         "wm_find", "wm_wait",
     ]
@@ -138,6 +139,10 @@ struct IOSWebMountURLPolicy {
         }
         guard components.user == nil, components.password == nil else {
             return .failure(.embeddedCredentialsNotAllowed)
+        }
+        if let readingHosts {
+            guard Self.host(host, matchesAnyOf: readingHosts), PageReading.safeURL(rawURL) != nil,
+                  !PageReading.blockedPath(url) else { return .failure(.hostNotAllowed(host)) }
         }
         if allowUnlistedHosts {
             guard IOSPublicURLPolicy.publicHostAllowed(host) else {
@@ -215,6 +220,15 @@ struct IOSWebMountURLPolicy {
         var ipv4 = in_addr()
         guard inet_pton(AF_INET, value, &ipv4) == 1 else { return false }
         return UInt32(bigEndian: ipv4.s_addr) & 0xfffe0000 == 0xc6120000
+    }
+
+    static func isAnonymousReadingSession(site: IOSWebMountSite?, cookies: [HTTPCookie]) -> Bool {
+        guard site == nil || site?.authKind == .anonymous else { return false }
+        // Only known visitor cookies are allowed. Unknown and site-specific login cookies stay local.
+        let visitors: Set<String> = ["_ga", "_gid", "__cf_bm", "theme", "lang"]
+        return cookies.allSatisfy { cookie in
+            cookie.name.lowercased() != site?.loginCookieName?.lowercased() && visitors.contains(cookie.name)
+        }
     }
 
     static func normalizedHost(_ raw: String?) -> String? {

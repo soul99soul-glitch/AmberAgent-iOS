@@ -494,12 +494,13 @@ extension MacGatewayClient {
         headers: [String: String] = [:],
         slow: Bool = false,
         requestTimeout: TimeInterval? = nil,
+        retryAddresses: Bool = true,
         negotiatedDispatch: Bool = false,
         map404: Bool = true,
         forbiddenMessage: String? = nil,
         fallbackError: String? = nil
     ) async throws -> Response {
-        let response = try await requestData(method, path, bodyData: bodyData, headers: headers, slow: slow, requestTimeout: requestTimeout)
+        let response = try await requestData(method, path, bodyData: bodyData, headers: headers, slow: slow, requestTimeout: requestTimeout, retryAddresses: retryAddresses)
         if negotiatedDispatch, (400..<500).contains(response.status), response.status != 408 {
             throw IOSCollabDispatchRejection(reason: response.status == 404 ? .notFound : Self.mappedHTTPError(from: response))
         }
@@ -640,6 +641,7 @@ extension MacGatewayClient {
             slow: true,
             // Allow the full 25s long poll plus delivery of the pending receipt.
             requestTimeout: request.tool == IOSWatchVideo.rpc ? 30 : nil,
+            retryAddresses: request.tool != IOSWatchVideo.rpc,
             negotiatedDispatch: delivery != nil,
             fallbackError: "暂时无法调用目标设备，请重试"
         )
@@ -655,7 +657,7 @@ extension MacGatewayClient {
     func cancelVideoCall(callId: String) async throws -> Bool {
         guard !callId.isEmpty, let id = callId.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
         else { throw MacGatewayError.invalidResponse }
-        let response = try await requestData("POST", "/v2/devices/calls/\(id)/cancel")
+        let response = try await requestData("POST", "/v2/devices/calls/\(id)/cancel", retryAddresses: false)
         if response.status == 409 { return false }
         guard response.status == 200 else { throw Self.mappedHTTPError(from: response) }
         let reply = try JSONDecoder().decode(CrossDeviceCallResponse.self, from: response.data)
@@ -903,6 +905,10 @@ final class CrossDeviceRefreshSingleFlight {
         }
         return result.changed
     }
+}
+
+extension CrossDeviceInboxCallReceipt {
+    var returnsOnlyToTool: Bool { originToolOnly == true || tool == IOSWatchVideo.rpc }
 }
 
 extension MacGatewayStore {
@@ -1605,7 +1611,7 @@ extension MacGatewayStore {
                 )
             )
         }
-        for receipt in recentCallReceipts {
+        for receipt in recentCallReceipts where !receipt.returnsOnlyToTool {
             let accepted = receipt.result?.objectValue?["accepted"] == .bool(true)
             combined.append(
                 CrossDeviceRecentActivityItem(
@@ -1739,6 +1745,14 @@ extension MacGatewayStore {
             )
             guard generation == peerDirectConnectionGeneration else { return .failure(MacGatewayError.unauthorized) }
             let response = routed.response
+            if response.originToolOnly == true {
+                if preRegisteredPending, let connection {
+                    var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
+                    calls.removeValue(forKey: invocationId)
+                    CrossDevicePendingCall.save(calls, to: defaults, deviceId: connection.deviceId)
+                }
+                return .success(response)
+            }
             if tool == "android_virtual_screen_run",
                response.status == "completed",
                let convId = conversationId, !convId.isEmpty,
@@ -1834,6 +1848,7 @@ extension MacGatewayStore {
             }
             guard self.client === client else { return .failure(MacGatewayError.unauthorized) }
             cloudFeatureAvailability.deviceCallsSupported = true
+            if response.originToolOnly == true { return .success(response) }
             CrossDeviceScreenRelay.recordCallResult(response.result, tool: tool, defaults: defaults, deviceId: connection?.deviceId)
             if let conversationId,
                !response.callId.isEmpty,
@@ -1887,6 +1902,7 @@ extension MacGatewayStore {
     ) async {
         guard generation == peerDirectConnectionGeneration, let connection else { return }
         let response = result.response
+        guard response.originToolOnly != true, tool != IOSWatchVideo.rpc else { return }
         let id = response.callId.isEmpty ? result.invocationId : response.callId
         if id != result.invocationId {
             var calls = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)
@@ -1909,7 +1925,7 @@ extension MacGatewayStore {
     @discardableResult
     func writeBackCrossDeviceCall(_ incoming: CrossDeviceInboxCallReceipt, now: Int64) async -> Bool {
         var receipt = incoming
-        guard receipt.status != "pending", let connection else { return true }
+        guard !receipt.returnsOnlyToTool, receipt.status != "pending", let connection else { return true }
         guard let owner = CrossDevicePendingCall.load(from: defaults, deviceId: connection.deviceId)[receipt.callId] else {
             // An early SSE result is retained in recentCallReceipts until POST registers the owner.
             if crossDeviceTasks[receipt.callId]?.isSettled == true { duplicateSuppressedCount += 1 }
@@ -2386,8 +2402,9 @@ extension MacGatewayStore {
         let approvalGeneration = approvalRefreshGeneration
         let handoffGeneration = handoffRefreshGeneration
         do {
-            let response = try await client.fetchCrossDeviceInbox(since: lastCrossDeviceInboxCursorMs)
+            var response = try await client.fetchCrossDeviceInbox(since: lastCrossDeviceInboxCursorMs)
             guard self.client === client, !Task.isCancelled else { return false }
+            response.callReceipts.removeAll(where: \.returnsOnlyToTool)
             for receipt in response.callReceipts {
                 if let tool = receipt.tool {
                     CrossDeviceScreenRelay.recordCallResult(receipt.result, tool: tool, defaults: defaults, deviceId: connection.deviceId)
@@ -2457,7 +2474,7 @@ extension MacGatewayStore {
             recentCallReceipts = Array(
                 CrossDeviceInboxDeduplicator.mergeByID(
                     incoming: response.callReceipts,
-                    existing: recentCallReceipts,
+                    existing: recentCallReceipts.filter { !$0.returnsOnlyToTool },
                     orderBy: { ($0.createdAtMs ?? 0) > ($1.createdAtMs ?? 0) }
                 ).prefix(20)
             )

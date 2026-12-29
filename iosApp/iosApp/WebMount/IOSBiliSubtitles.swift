@@ -22,17 +22,27 @@ enum IOSBiliSubtitles {
         return URLSession(configuration: config)
     }()
 
-    static func load(_ url: URL) async -> IOSWatchVideo.Report? {
+    static func load(_ url: URL, ref: String? = nil, conversationId: String? = nil) async -> IOSWatchVideo.Report? {
         let registry = IOSWebMountController.shared.registry
         guard let cookie = await IOSWebMountCookieStore().biliSession(
             for: api.appendingPathComponent("web-interface/view"), registry: registry
         ) else { return nil }
-        return await read(url, cookie: cookie) { request in
+        let scope = VideoReading.Scope(device: "ios_local", conversation: conversationId,
+                                       source: ["watch_video", "bilibili", url.absoluteString, cookie.value])
+        if var cached = await VideoReadingCache.shared.get(ref, scope: scope) {
+            cached.source_ref = ref
+            return cached
+        }
+        var report = await read(url, cookie: cookie) { request in
             guard registry.site(id: "bilibili")?.enabled == true else { throw CancellationError() }
             let (data, response) = try await session.data(for: request, delegate: redirectPolicy)
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             return (data, http)
         }
+        if let material = report, registry.site(id: "bilibili")?.enabled == true {
+            report?.source_ref = await VideoReadingCache.shared.put(material, scope: scope)
+        }
+        return report
     }
 
     typealias Fetch = (URLRequest) async throws -> (Data, HTTPURLResponse)

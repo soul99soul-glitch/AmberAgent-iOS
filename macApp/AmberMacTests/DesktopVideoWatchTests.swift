@@ -40,7 +40,8 @@ struct DesktopVideoWatchTests {
         #expect(clean.ok && clean.transcript_excerpt == ordinary)
         _ = try clean.encoded()
         for marker in ["SESSDATA=x", "bili_jct=x", "DedeUserID=1", "Cookie: a=b", "Set-Cookie: id=x",
-                       "authorization:\tBearer value", "Authorization: Basic value", "access_token=x"] {
+                       "authorization:\tBearer value", "Authorization: Basic value", "access_token=x", "80% sig%253Dx", "session_id=x",
+                       "session-id=x", "sessionid=x", "xsec_token=x", "auth-key=x", "xsec%252Dtoken%253Dx"] {
             for field in ["prefetched_subtitles", "prefetched_title"] {
                 var unsafe = args
                 unsafe[field] = .string("[00:02] \(marker)")
@@ -316,5 +317,121 @@ struct DesktopVideoWatchTests {
         #expect(report.ok && report.visual_notes == "抽帧测试")
         #expect(report.evidence.contains("frames") && !report.evidence.contains("asr"))
         #expect(try !String(decoding: report.encoded(), as: UTF8.self).contains("base64"))
+    }
+}
+
+extension DesktopVideoWatchTests {
+    @Test func progressiveReportAndBoundOrigin() async throws {
+        var service = Service()
+        service.binaries = .init(downloader: nil, ffmpeg: nil, ffprobe: nil)
+        let captions = "[00:01] 开场\n" + String(repeating: "[00:30] 中文🙂\"\\\n", count: 800) +
+            "[02:05] 通关口令是红色\n[03:00] 结束"
+        var args: Service.Arguments = ["url": .string("https://example.org/v?p=2#chap"),
+            "question": .string("通关口令是什么"), "prefetched_subtitles": .string(captions)]
+        let unowned = await service.watch(args, remote: true)
+        #expect(unowned.source_ref == nil)
+        let first = await service.watch(args, remote: true, requesterDeviceId: "phone", conversationId: "home")
+        let data = try first.encoded()
+        #expect(data.count <= 10_240)
+        let body = try JSONDecoder().decode(VideoReading.Report.self, from: data)
+        #expect(body.excerpt?.contains("红色") == true)
+        #expect(body.outline?.isEmpty == false)
+        let ref = try #require(VideoReading.validRef(body.source_ref))
+        args["source_ref"] = .string(ref)
+        args["focus_start_sec"] = .int(120)
+        args["focus_end_sec"] = .int(180)
+        let read = await service.watch(args, remote: true, requesterDeviceId: "phone", conversationId: "home")
+        #expect(read.transcript_excerpt == "[02:05] 通关口令是红色")
+        #expect(read.source_ref == ref)
+        #expect(try read.encoded().count <= 49_152)
+        for (device, conversation) in [("other", "home"), ("phone", "other")] {
+            let other = await service.watch(args, remote: true, requesterDeviceId: device, conversationId: conversation)
+            #expect(other.source_ref != ref)
+        }
+        args["url"] = .string("https://example.org/v?p=2#another")
+        let otherPart = await service.watch(args, remote: true, requesterDeviceId: "phone", conversationId: "home")
+        #expect(otherPart.ok && otherPart.source_ref != nil && otherPart.source_ref != ref)
+        args["url"] = .string("https://example.org/v#%2573ig=x")
+        #expect(await !service.watch(args, remote: true).ok)
+        args["url"] = .string("https://example.org/v?p=2#chap")
+        args["requesterDeviceId"] = .string("phone")
+        #expect(await !service.watch(args, remote: true).ok)
+        #expect(VideoReading.Focus.parse("chapter:2", start: nil, end: nil).resolved([
+            .init(anchor: "time:0-80", text: "一"), .init(anchor: "time:80-120", text: "二")
+        ], duration: 120) == .time(80, 120))
+        #expect(VideoReading.Focus.parse("time:1-3", start: 1, end: nil) == .invalid)
+    }
+
+    @Test func shortReportKeepsTwelveAnchorsAndExplicitFrameOptOut() throws {
+        let anchors = (1...14).map { VideoReading.Anchor(anchor: "chapter:\($0)", text: "标题") }
+        let report = VideoReading.Report(ok: true, source: "web", executor: "mac_local",
+            visual_notes: String(repeating: "a", count: 1000), outline: anchors, excerpt: "正文")
+        let result = try JSONDecoder().decode(VideoReading.Report.self, from: report.encoded(focused: false))
+        #expect(result.outline == Array(anchors.prefix(12)))
+        #expect(result.visual_notes == report.visual_notes)
+        #expect(!result.limitations.isEmpty)
+        #expect(!Service.wantsFrames(["include_frames": .bool(false), "focus": .string("time:3-8"), "question": .string("画面")]))
+        #expect(!VideoReading.sensitive("design=ok Cookie 教程"))
+    }
+
+    @Test func cacheExpiryAndLeastRecentlyUsed() async throws {
+        let cache = VideoReadingCache()
+        let scope = VideoReading.Scope(device: "phone", conversation: "home", source: ["watch_video", "a"])
+        let item = VideoReading.Report(ok: true, source: "web", executor: "mac_remote", transcript_excerpt: "材料")
+        let now = ContinuousClock.now
+        var refs = [String]()
+        for _ in 0..<32 { refs.append(try #require(await cache.put(item, scope: scope, now: now))) }
+        #expect(await cache.get(refs[0], scope: scope, now: now) != nil)
+        _ = await cache.put(item, scope: scope, now: now)
+        #expect(await cache.get(refs[1], scope: scope, now: now) == nil)
+        #expect(await cache.get(refs[0], scope: scope, now: now + .seconds(1799)) != nil)
+        #expect(await cache.get(refs[0], scope: scope, now: now + .seconds(1800)) == nil)
+    }
+
+    @Test func focusedAudioIsCutBeforeTranscriptionAndCleaned() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000))
+        buffer.frameLength = 48000
+        let samples = try #require(buffer.floatChannelData?[0])
+        for i in 0..<48000 { samples[i] = (16000..<32000).contains(i) ? 0 : 0.5 }
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+        var service = Service()
+        service.binaries = .init(downloader: nil, ffmpeg: nil, ffprobe: nil)
+        service.transcribe = { file in
+            let track = try AVAudioFile(forReading: file)
+            #expect(abs(Double(track.length) / track.processingFormat.sampleRate - 1) < 0.15)
+            let pcm = try #require(AVAudioPCMBuffer(pcmFormat: track.processingFormat, frameCapacity: 16000))
+            try track.read(into: pcm)
+            #expect(abs(pcm.floatChannelData![0][8000]) < 0.01)
+            return "[00:00] 区间内"
+        }
+        let result = await service.watch(["focus": .string("time:1-2")], remote: false, localFile: url)
+        #expect(result.transcript_excerpt == "[00:01] 区间内")
+        #expect(!result.evidence.contains("frames"))
+        #expect(Service.mediaLimit == 25 * 1024 * 1024)
+    }
+
+    @Test func remoteAudioOnlyRequestsSectionAndRejectsOversize() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("watch-section-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let echo = URL(fileURLWithPath: "/bin/echo")
+        let job = Service.Job(url: URL(string: "https://example.invalid/audio")!, folder: folder,
+                              binaries: .init(downloader: echo, ffmpeg: echo, ffprobe: nil))
+        let file = folder.appendingPathComponent("audio.m4a")
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: UInt64(Service.mediaLimit))
+        let accepted = try await job.audio(range: 120..<180)
+        let values = try accepted.resourceValues(forKeys: [.fileSizeKey])
+        #expect(values.fileSize == Service.mediaLimit)
+        #expect(accepted.resolvingSymlinksInPath().path == file.resolvingSymlinksInPath().path)
+        let argv = try String(contentsOf: folder.appendingPathComponent("stdout"), encoding: .utf8)
+        #expect(argv.contains("--download-sections *120-180 --max-filesize 25M"))
+        try handle.truncate(atOffset: UInt64(Service.mediaLimit + 1))
+        await #expect(throws: Service.Failure.self) { try await job.audio(range: 120..<180) }
     }
 }

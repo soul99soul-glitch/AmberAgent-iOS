@@ -58,7 +58,7 @@ extension ChatToolRuntime {
         if availableToolNames.contains(IOSWatchVideo.name) {
             // Only the original display messages retain the video and its part index after upload projection.
             executors[IOSWatchVideo.name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [self] _, input, _ in
-                .filled(await IOSWatchVideo.execute(input, messages: messages, runtime: self,
+                .filled(await IOSWatchVideo.execute(input, conversationId: conversationId?.toHexDashString(), messages: messages, runtime: self,
                                                    runId: runId, progress: { _ in }))
             }
         }
@@ -919,7 +919,7 @@ extension ChatToolRuntime {
             }
             if name == IOSWatchVideo.name {
                 executors[name] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [self] _, input, _ in
-                    .filled(await IOSWatchVideo.execute(input, messages: baseMessagesProvider(), runtime: self,
+                    .filled(await IOSWatchVideo.execute(input, conversationId: conversationId?.toHexDashString(), messages: baseMessagesProvider(), runtime: self,
                                                        runId: runId, progress: videoProgress))
                 }
                 continue

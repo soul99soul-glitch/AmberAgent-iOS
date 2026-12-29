@@ -276,6 +276,7 @@ final class IOSLocalToolExecutor {
     func execute(
         _ request: IOSLocalToolExecutionRequest,
         now: Date = Date(),
+        pageVideo: IOSPageVideoReader? = nil,
         visualRead: IOSWebMountVisualReadHandler? = nil
     ) async -> IOSLocalToolExecutionOutput {
         if request.toolName == "permissions_status" {
@@ -437,6 +438,7 @@ final class IOSLocalToolExecutor {
                         request: request,
                         capability: capability
                     ),
+                    pageVideo: pageVideo,
                     visualRead: visualRead
                 )
                 // 日常自动下，未列名公网页面上的交互动作转为逐次审批，而不是直接拒绝。
@@ -524,8 +526,9 @@ final class IOSLocalToolExecutor {
         request: IOSLocalToolExecutionRequest,
         capability: IOSPlatformCapability
     ) -> IOSPlatformGateDecision {
-        webMountGateDecision(
-            toolName: request.toolName,
+        let wantsImage = request.toolName == PageReading.name && PageReading.Request(request.operation)?.wantsImages == true
+        return webMountGateDecision(
+            toolName: wantsImage ? "wm_visual_read" : request.toolName,
             isUserInitiated: request.isUserInitiated,
             executionPolicy: request.executionPolicy,
             capability: capability
@@ -954,6 +957,7 @@ final class IOSLocalToolExecutor {
         case "wm_keys": "向页面发送按键"
         case "wm_select": "选择页面选项"
         case "wm_screenshot": "保存当前完整视口截图"
+        case "read_page": "阅读网页和所需配图"
         case "wm_visual_read": "截图并调用视觉模型验证页面"
         case "wm_clear_session": "清除站点登录状态"
         case "wm_site_add": "新增 WebMount 站点"
@@ -987,6 +991,8 @@ final class IOSLocalToolExecutor {
         switch toolName {
         case "wm_screenshot":
             return "会在本机创建一个限时截图文件。"
+        case "read_page":
+            return "只读取正文和配图说明。提问需要看图时，会把公开页面的可见截图发给已配置的视觉模型。"
         case "wm_visual_read":
             return "会将当前页面截图发送给已配置的视觉模型服务商进行分析，截图可能包含页面中的敏感信息。不会自动点击或提交表单。"
         case "wm_clear_session":

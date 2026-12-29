@@ -3,6 +3,32 @@ import Foundation
 extension DesktopSearchEngine {
     // MARK: - Scrape Web (with Hero Image & Optional Exa Contents Support)
 
+    static func fetchScrapePage(_ rawURL: String, anonymous: Bool = false,
+                                transport: DesktopSearchHTTPHandler) async throws -> (URL, String) {
+        let validURL = try await validatePublicURL(rawURL)
+
+        var request = URLRequest(url: validURL)
+        request.httpMethod = "GET"
+        if anonymous { request.httpShouldHandleCookies = false }
+        request.timeoutInterval = 12
+        request.setValue("Mozilla/5.0 AmberAgent-macOS Scrape", forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,text/plain,application/xhtml+xml,application/json;q=0.8,*/*;q=0.3", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await transport(request)
+        guard (200...299).contains(response.statusCode) else {
+            throw DesktopRuntimeError.message("scrape_web 请求失败（HTTP \(response.statusCode)）。")
+        }
+        let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        if anonymous {
+            guard let final = response.url, PageReading.safeURL(final.absoluteString) != nil, !PageReading.blockedPath(final),
+                  ["text/html", "application/xhtml+xml", "text/plain", nil].contains(response.mimeType) else {
+                throw DesktopRuntimeError.message("无法读取公开网页。")
+            }
+            return (final, html)
+        }
+        return (validURL, html)
+    }
+
     static func executeScrapeWeb(
         args: [String: Any]?,
         rawInput: String,
@@ -15,20 +41,8 @@ extension DesktopSearchEngine {
         guard !rawURL.isEmpty else {
             throw DesktopRuntimeError.message("scrape_web 参数 url 不能为空。")
         }
-        let validURL = try await validatePublicURL(rawURL)
         let maxChars = min(40_000, max(1_000, intValue(args?["max_chars"]) ?? 12_000))
-
-        var request = URLRequest(url: validURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 12
-        request.setValue("Mozilla/5.0 AmberAgent-macOS Scrape", forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,text/plain,application/xhtml+xml,application/json;q=0.8,*/*;q=0.3", forHTTPHeaderField: "Accept")
-
-        let (data, response) = try await transport(request)
-        guard (200...299).contains(response.statusCode) else {
-            throw DesktopRuntimeError.message("scrape_web 请求失败（HTTP \(response.statusCode)）。")
-        }
-        let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        let (validURL, html) = try await fetchScrapePage(rawURL, transport: transport)
         let title = extractHTMLTitle(from: html)
         let content = extractReadableText(from: html, maxChars: maxChars)
         guard !content.isEmpty else {

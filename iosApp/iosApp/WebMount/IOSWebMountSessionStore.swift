@@ -215,6 +215,7 @@ final class IOSWebMountSessionStore {
     private(set) var currentSessionId: String
     private(set) var recordsRevision: UInt64 = 0
     @ObservationIgnored private var runtimes: [String: IOSWebMountRuntimeServicing] = [:]
+    @ObservationIgnored private var readingSessions: Set<String> = []
     @ObservationIgnored private var toolUseCounts: [String: Int] = [:]
     @ObservationIgnored private var metadata: [String: IOSWebMountSessionMetadata] = [:]
     @ObservationIgnored private var idleWebViewReclaimTask: Task<Void, Never>?
@@ -658,6 +659,33 @@ final class IOSWebMountSessionStore {
         persistSessions()
     }
 
+    func readingSession(url: URL, site: IOSWebMountSite?, context: IOSWebMountExecutionContext?) throws -> String {
+        expireInactiveSessions()
+        let idle = activeRecords.filter {
+            $0.backend == .local && !$0.needsReopen && $0.controlOwner != .user && toolUseCounts[$0.id] == nil &&
+            $0.ownerConversationId == context?.conversationId && ($0.ownerRunId == nil || $0.ownerRunId == context?.runId)
+        }
+        let address = IOSWebMountRedactor.redactedURL(url.absoluteString)
+        if let match = idle.first(where: { $0.siteId == site?.id && $0.redactedURL == address }) {
+            return match.id
+        }
+        guard let context else { return currentSessionId }
+        if runtimes.count >= maxSessions {
+            if let reusable = idle.last(where: {
+                readingSessions.contains($0.id) && $0.ownerRunId == context.runId && !$0.isCurrent && !$0.persistentOptIn
+            }) {
+                return reusable.id
+            }
+            // A prior run may have released its reader. Never displace a browsing tab to make room.
+            guard evictLeastRecentlyUsedSession(allowCurrent: false, readingOnly: true) else {
+                throw IOSWebMountSessionError.sessionLimitReached(maxSessions)
+            }
+        }
+        let id = try newSession(site: site, makeCurrent: false).id
+        readingSessions.insert(id)
+        return id
+    }
+
     func beginToolUse(sessionId: String) {
         idleWebViewReclaimTask?.cancel()
         idleWebViewReclaimTask = nil
@@ -723,7 +751,7 @@ final class IOSWebMountSessionStore {
         records.first { $0.id == sessionId }
     }
 
-    private func evictLeastRecentlyUsedSession(allowCurrent: Bool) -> Bool {
+    private func evictLeastRecentlyUsedSession(allowCurrent: Bool, readingOnly: Bool = false) -> Bool {
         ensureCurrentSessionIsLocal()
         let now = nowMillis()
         let localSessionIds = Set(metadata.compactMap { sessionId, item in
@@ -734,6 +762,7 @@ final class IOSWebMountSessionStore {
                 guard let item = metadata[sessionId], toolUseCounts[sessionId] == nil,
                       !item.persistentOptIn,
                       effectiveControlOwner(item, now: now) == .none else { return false }
+                if readingOnly && (!readingSessions.contains(sessionId) || item.ownerRunId != nil) { return false }
                 if item.backend == .local, localSessionIds.count <= 1 { return false }
                 return allowCurrent || sessionId != currentSessionId
             }
@@ -779,6 +808,7 @@ final class IOSWebMountSessionStore {
 
     private func removeSession(_ sessionId: String, preserveReopenEntry: Bool = false) {
         guard let removedRuntime = runtimes.removeValue(forKey: sessionId) else { return }
+        readingSessions.remove(sessionId)
         if let browser = removedRuntime as? IOSWebMountWKRuntime {
             browser.closeSession()
         }

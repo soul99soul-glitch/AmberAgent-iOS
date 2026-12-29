@@ -168,7 +168,7 @@ private extension DesktopRunContext {
         let exposure = IosToolExposureBridge(tools: tools)
         if context.executeVoiceCall != nil { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
         if context.toolsEnabled {
-            var residentTools = ["watch_video", "agent_soul_get", DesktopMessageReactionTool.toolName,
+            var residentTools = ["read_page", "watch_video", "agent_soul_get", DesktopMessageReactionTool.toolName,
                                  DesktopCurrentTime.toolName, CurrentLocationTool.name,
                                  DesktopPersonalTodoTools.addToolName,
                                  DesktopPersonalTodoTools.completeToolName,
@@ -251,7 +251,8 @@ private extension DesktopRunContext {
                     prompt: latestUserMessage?.plainDisplayText ?? "", responseID: responseID.uuidString.lowercased(),
                     genUiTurnArbiter: turnArbiter)
                 if context.toolsEnabled && model.supportsToolCall != false {
-                    input = Self.projectWatchAttachments(input, executor: executor, direct: DesktopAuxiliaryRouting.canSendVideoDirectly(configuration))
+                    input = Self.projectWatchAttachments(input, executor: executor, direct: DesktopAuxiliaryRouting.canSendVideoDirectly(configuration),
+                                                         directAudio: DesktopAuxiliaryRouting.canSendAudioDirectly(configuration))
                 }
                 let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider)
                 try Task.checkCancellation()
@@ -300,15 +301,18 @@ private extension DesktopRunContext {
     }
 
     // Project only the provider request. Keep the original user message and file in the conversation.
-    static func projectWatchAttachments(_ messages: [UIMessage], executor: DesktopAgentExecutor, direct: Bool) -> [UIMessage] {
+    static func projectWatchAttachments(_ messages: [UIMessage], executor: DesktopAgentExecutor, direct: Bool, directAudio: Bool = false) -> [UIMessage] {
         messages.map { message in
-            guard message.role == .user, message.parts.contains(where: { $0 is UIMessagePart.Video }) else { return message }
+            guard message.role == .user, message.parts.contains(where: { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }) else { return message }
             let parts = message.parts.enumerated().flatMap { index, part -> [UIMessagePart] in
-                guard let video = part as? UIMessagePart.Video, let url = URL(string: video.url), url.isFileURL else { return [part] }
+                let audio = part as? UIMessagePart.Audio
+                guard let source = audio?.url ?? (part as? UIMessagePart.Video)?.url,
+                      let url = URL(string: source), url.isFileURL else { return [part] }
+                let direct = audio == nil ? direct : directAudio
                 let id = "\(message.id.description.lowercased())-\(index)"
                 executor.videoAttachments[id] = url
                 let hint = direct ? "需要精看时可调用" : "请调用"
-                let reference = UIMessagePart.Text(text: "[本地视频，\(hint) watch_video，attachment_id=\(id)]", metadata: nil)
+                let reference = UIMessagePart.Text(text: "[本地音视频，\(hint) watch_video，attachment_id=\(id)]", metadata: nil)
                 return direct ? [part, reference] : [reference]
             }
             return UIMessage(id: message.id, role: message.role, parts: parts, annotations: message.annotations,
@@ -1192,6 +1196,14 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
                     return .denied("此操作仅限本机主助手。")
                 }
                 output = try await controlWorkspace.runControlTool(tool.toolName, input: tool.input, owner: owner)
+            case "read_page":
+                let allowed = policy?.denies("watch_video") != true && scopeLock.withLock { skillScope.permits("watch_video") }
+                let canWatch = await MainActor.run {
+                    allowed && exposure.visibleTools().contains { $0.name == "watch_video" }
+                        && plugins?.disabledCorePlugin(governing: "watch_video") == nil
+                }
+                output = await DesktopPageReader.read(tool.input, conversation: owner.uuidString,
+                                                      settings: videoSettings, canWatch: canWatch)
             case "watch_video":
                 output = try await watchVideo(args.mapValues(AnySendableValue.from(jsonObject:)), callID: tool.toolCallId)
             case "workspace_file_list":
@@ -1545,7 +1557,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         var local: URL?
         if let id = args["attachment_id"]?.stringValue {
             guard args["url"] == nil, let file = videoAttachments[id] else {
-                throw DesktopRuntimeError.message("请使用当前会话中的视频附件 ID，链接与附件二选一。")
+                throw DesktopRuntimeError.message("请使用当前会话中的音视频附件 ID，链接与附件二选一。")
             }
             local = file
         } else if let path = args["url"]?.stringValue, URL(string: path)?.scheme == nil || path.hasPrefix("file:") {
@@ -1554,7 +1566,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, @unchecked Sendable {
         var service = DesktopVideoWatchService.configured(videoSettings)
         service.progress = { DesktopVideoWatchProgress.shared.phrases[callID] = $0 }
         defer { DesktopVideoWatchProgress.shared.phrases[callID] = nil }
-        let report = await service.watch(args, remote: false, localFile: local)
+        let report = await service.watch(args, remote: false, localFile: local, conversationId: owner.uuidString)
         try Task.checkCancellation()
         return String(decoding: try report.encoded(), as: UTF8.self)
     }

@@ -249,7 +249,7 @@ extension ChatViewModel {
             let ids = IOSWatchVideo.attachments(uploadableMessages).suffix(8).map { $0.id }
             if !ids.isEmpty {
                 uploadableWithGuidance.insert(UIMessage.companion.system(
-                    prompt: "当前会话视频 attachment_id（从早到晚）：" + ids.joined(separator: "、")), at: 0)
+                    prompt: "当前会话音视频 attachment_id（从早到晚）：" + ids.joined(separator: "、")), at: 0)
             }
         }
         if visibleBridgeNames.contains(MediaPlaybackTool.name) {
@@ -938,7 +938,7 @@ extension ChatViewModel {
         }
         if !state.isOrchestratedChild {
             var residentTools = [
-                CurrentLocationTool.name,
+                PageReading.name, CurrentLocationTool.name,
                 ChatEpisodeRecallTool.name,
                 "spawn_agent",
                 BotCollaborationToolCatalog.listToolName,
@@ -1432,8 +1432,8 @@ final class ChatStaticToolDeclarationCache {
         names: Array(IOSWorkspaceToolCatalog.supportedToolNames).sorted()
     )
     static let webMountTools: [Tool] = ToolKt.iosToolDeclarations(
-        names: Array(IOSWebMountToolCatalog.supportedToolNames).sorted()
-    )
+        names: IOSWebMountToolCatalog.supportedToolNames.subtracting([PageReading.name]).sorted()
+    ) + [IOSWebMountToolCatalog.readPageDeclaration]
     static let baseBlock1Tools: [Tool] = {
         var tools: [Tool] = []
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSSkillToolCatalog.toolNames).sorted()))

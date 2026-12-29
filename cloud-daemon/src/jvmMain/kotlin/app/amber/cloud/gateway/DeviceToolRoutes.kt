@@ -552,7 +552,8 @@ internal fun Application.configureDeviceToolRoutes(
                     ),
                 )
             }
-            val payload = state.crossDeviceTasks.payload(requester, response.callId, call = true, reports = call.wantsReports())
+            val payload = if (response.originToolOnly == true) null else
+                state.crossDeviceTasks.payload(requester, response.callId, call = true, reports = call.wantsReports())
             val reply = payload ?: run {
                 val row = report?.takeIf { it.taskId == response.callId }?.let { state.macMergeStore.reports.read(it.taskId) }
                 val safe = if (row?.detailOnly == true) response.copy(result = null, error = null) else response
@@ -569,7 +570,8 @@ internal fun Application.configureDeviceToolRoutes(
             val response = mailbox.getClientCall(requester, callId)
                 ?: return@get call.respondError(404, "call_not_found")
             call.respondText(
-                state.crossDeviceTasks.payload(requester, response.callId, call = true, reports = call.wantsReports())?.toString()
+                (if (response.originToolOnly == true) null else
+                    state.crossDeviceTasks.payload(requester, response.callId, call = true, reports = call.wantsReports()))?.toString()
                     ?: clientCallJson.encodeToString(ClientDeviceCallResponse.serializer(), response),
                 ContentType.Application.Json,
                 HttpStatusCode.OK,

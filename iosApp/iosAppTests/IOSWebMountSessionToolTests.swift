@@ -700,3 +700,304 @@ final class IOSWebMountSessionToolTests: IOSWebMountToolTestCase {
     }
 
 }
+
+extension IOSWebMountSessionToolTests {
+    private func pageHost() -> (IOSWebMountController, MockWebMountRuntime) {
+        let defaults = isolatedDefaults()
+        let settings = IOSWebMountSettings(userDefaults: defaults)
+        settings.globalEnabled = true
+        let runtime = MockWebMountRuntime(sessionId: UUID().uuidString)
+        runtime.waitMatched = true
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        runtime.webView = WKWebView(frame: .zero, configuration: configuration)
+        let host = IOSWebMountController(registry: IOSWebMountRegistry(userDefaults: defaults), settings: settings,
+            cookieStore: MockWebMountCookieStore(), runtime: MockWebMountRuntime(), runtimeFactory: { runtime },
+            resolveHost: { _ in ["93.184.216.34"] })
+        return (host, runtime)
+    }
+
+    func testPageCatalogAndStrictInputs() async throws {
+        XCTAssertEqual(ChatStaticToolDeclarationCache.webMountTools.filter { $0.name == "read_page" }.count, 1)
+        XCTAssertTrue(IOSTaintEgressGate.isUntrustedSource("read_page"))
+        XCTAssertTrue(IOSWebMountURLPolicy.allowsUnlistedPublicHost(toolName: "read_page", mode: .dailyAuto, isUserApproved: false))
+        let (host, runtime) = pageHost()
+        let context = IOSWebMountExecutionContext(runId: "run", conversationId: "owner")
+        for input in [#"{"url":"https://github.com/story"}"#, #"{"url":"https://example.org/?sig=secret"}"#,
+                      #"{"url":"https://example.org/","click":"a"}"#, #"{"url":"http://127.0.0.1/"}"#] {
+            let output = await host.execute(toolName: "read_page", input: input, isUserInitiated: true, context: context,
+                                            allowUnlistedHosts: true)
+            XCTAssertEqual(try jsonObject(output)["ok"] as? Bool, false)
+            XCTAssertFalse(output.contains("secret"))
+        }
+        XCTAssertTrue(runtime.openedURLs.isEmpty)
+    }
+
+    func testPageReadOnlyScrollAndElementVersion() async throws {
+        let (host, runtime) = pageHost()
+        let context = IOSWebMountExecutionContext(runId: "run", conversationId: "owner")
+        var reads = 0
+        runtime.pageExtraction = { mode in
+            if mode == "snapshot" { return [:] }
+            reads += 1
+            let first = ["text": "第一段", "tag": "p", "ref": "wm:doc:1"]
+            let second = ["text": "口令是橙色", "tag": "p", "ref": "wm:doc:2"]
+            return ["text": "第一段\n口令是橙色", "rows": reads == 1 ? [first] : [first, second], "more": reads == 1]
+        }
+        let input = #"{"url":"https://example.org/story","question":"口令"}"#
+        let first = try jsonObject(await host.execute(toolName: "read_page", input: input, isUserInitiated: false,
+            context: context, allowUnlistedHosts: true))
+        let ref = try XCTUnwrap(first["source_ref"] as? String)
+        XCTAssertEqual(reads, 2)
+        let excerpt = try XCTUnwrap(first["excerpt"] as? String)
+        XCTAssertEqual(excerpt.components(separatedBy: "第一段").count, 2)
+        XCTAssertTrue(excerpt.contains("橙色"))
+        let next = #"{"url":"https://example.org/story","focus":"element:wm:doc:2","source_ref":"\#(ref)"}"#
+        let read = try jsonObject(await host.execute(toolName: "read_page", input: next, isUserInitiated: false,
+            context: context, allowUnlistedHosts: true))
+        XCTAssertEqual(read["source_ref"] as? String, ref)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(read["excerpt"] as? String, "[element:wm:doc:2] 口令是橙色")
+        runtime.documentId = "changed"
+        let stale = try jsonObject(await host.execute(toolName: "read_page", input: next, isUserInitiated: false,
+            context: context, allowUnlistedHosts: true))
+        XCTAssertEqual(stale["ok"] as? Bool, false)
+        XCTAssertEqual(stale["excerpt"] as? String, "")
+        XCTAssertNil(stale["source_ref"])
+        XCTAssertEqual(runtime.openedURLs.count, 1)
+    }
+
+    func testPageVisualPermissionMixedMediaAndLoginWall() async throws {
+        let (host, runtime) = pageHost()
+        let context = IOSWebMountExecutionContext(runId: "run", conversationId: "owner")
+        runtime.pageExtraction = { mode in
+            if mode == "snapshot" { return ["visual_candidates": [["ref":"wm:doc:2", "tag":"img", "alt":"说明"]]] }
+            return ["text":"正文", "media":["https://youtu.be/abcdefghijk"], "rows":[
+                ["tag":"p", "ref":"wm:doc:1", "text":"正文"], ["tag":"img", "ref":"wm:doc:2", "text":"说明"]]]
+        }
+        var images = 0, videos = 0
+        func read(_ question: String, approved: Bool) async -> String {
+            await host.execute(toolName: "read_page", input: #"{"url":"https://example.org/story","question":"\#(question)"}"#,
+                isUserInitiated: approved, context: context, allowUnlistedHosts: true, pageVideo: { url, question, focus in
+                    XCTAssertEqual(question, "图片和视频画面")
+                    XCTAssertTrue(IOSWatchVideo.Request(question: question).needsFrames)
+                    XCTAssertNil(focus)
+                    videos += 1
+                    XCTAssertEqual(url.absoluteString, "https://www.youtube.com/watch?v=abcdefghijk")
+                    return nil
+                }, visualRead: { capture, _ in
+                    images += 1
+                    XCTAssertFalse(capture.data.isEmpty)
+                    return "看到了绿色"
+                })
+        }
+        let ordinary = await read("正文", approved: true)
+        XCTAssertTrue(ordinary.contains("配图说明"))
+        let denied = await read("图片", approved: false)
+        XCTAssertFalse(denied.contains("images"))
+        XCTAssertEqual(images, 0)
+        XCTAssertEqual(videos, 0)
+        let mixed = await read("图片和视频画面", approved: true)
+        XCTAssertTrue(mixed.contains("正文") && mixed.contains("看到了绿色") && mixed.contains("images"))
+        XCTAssertFalse(mixed.contains("base64"))
+        XCTAssertEqual(images, 1)
+        XCTAssertEqual(videos, 1)
+        XCTAssertNotNil(try jsonObject(mixed)["source_ref"])
+        runtime.pageRevision += 1
+        runtime.pageExtraction = { _ in ["text":"请先登录 Cookie: abc=secret"] }
+        let wall = await read("图片和视频", approved: true)
+        XCTAssertEqual(try jsonObject(wall)["ok"] as? Bool, false)
+        XCTAssertFalse(wall.contains("secret"))
+        XCTAssertEqual(images, 1)
+        XCTAssertEqual(videos, 1)
+    }
+
+    func testPageKeepsBoundTextAfterSlowVideoWithoutRenewingControl() async throws {
+        var clock: Int64 = 1000
+        let runtime = MockWebMountRuntime()
+        runtime.waitMatched = true
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        runtime.webView = WKWebView(frame: .zero, configuration: configuration)
+        runtime.pageExtraction = { _ in ["text":"原文", "media":["https://youtu.be/abcdefghijk"]] }
+        let defaults = isolatedDefaults()
+        let controller = IOSWebMountController(registry: IOSWebMountRegistry(userDefaults: defaults),
+            settings: IOSWebMountSettings(userDefaults: defaults), cookieStore: MockWebMountCookieStore(),
+            runtime: MockWebMountRuntime(), runtimeFactory: { runtime }, sessionNowMillis: { clock },
+            resolveHost: { _ in ["93.184.216.34"] })
+        let text = await controller.execute(toolName: "read_page", input: #"{"url":"https://example.org/story","question":"视频"}"#,
+            isUserInitiated: false, context: .init(runId: "r", conversationId: "a"), allowUnlistedHosts: true,
+            pageVideo: { _, _, _ in clock += 150_000; return nil })
+        XCTAssertTrue(text.contains("原文"))
+        let record = try XCTUnwrap(controller.sessionStore.record(sessionId: runtime.snapshot.sessionId))
+        XCTAssertEqual(record.controlOwner, .none)
+    }
+
+    func testPageRefCannotCrossConversationsOrDisabledStation() async throws {
+        let host = makeWebMountController(globalEnabled: true)
+        host.registry.setEnabled(id: "github", enabled: true)
+        func read(_ owner: String, ref: String? = nil) async throws -> [String: Any] {
+            var args = ["url":"https://github.com/story"]
+            args["source_ref"] = ref
+            return try jsonObject(await host.execute(toolName: "read_page", input: IOSWebMountController.json(args),
+                isUserInitiated: false, context: .init(runId: owner, conversationId: owner)))
+        }
+        let first = try await read("a")
+        let ref = try XCTUnwrap(first["source_ref"] as? String)
+        let other = try await read("b", ref: ref)
+        XCTAssertNotEqual(other["source_ref"] as? String, ref)
+        host.registry.setEnabled(id: "github", enabled: false)
+        let revoked = try await read("a", ref: ref)
+        XCTAssertEqual(revoked["ok"] as? Bool, false)
+        XCTAssertNil(revoked["source_ref"])
+    }
+
+    func testPagePluginRequiresExplicitActionAndDomain() {
+        func denial(actions: [String], domains: [String] = ["example.org"]) -> String? {
+            let broker = IOSPluginCapabilityBroker(pluginId: "example", primitiveTools: ["read_page"],
+                capabilities: .init(networkDomains: domains, webMountActions: actions))
+            return broker.authorize(tool: "read_page", argumentsJSON: #"{"url":"https://example.org/story"}"#)
+        }
+        XCTAssertNotNil(denial(actions: []))
+        XCTAssertNotNil(denial(actions: ["wm_open"]))
+        XCTAssertNotNil(denial(actions: ["read_page"], domains: []))
+        XCTAssertNil(denial(actions: ["read_page"]))
+    }
+
+    func testPageRedirectRechecksFinalHostAndKeepsVisitorCacheIsolated() async throws {
+        let (host, runtime) = pageHost()
+        let store = try XCTUnwrap(runtime.webView?.configuration.websiteDataStore.httpCookieStore)
+        runtime.openResultOverride = .init(sessionId: runtime.snapshot.sessionId, status: .ready,
+            requestedURL: "https://example.org/story", currentURL: "https://www.example.org/story", title: "文章",
+            estimatedProgress: 1, canGoBack: false, canGoForward: false, error: nil, updatedAtMillis: 0)
+        runtime.pageExtraction = { mode in
+            if mode == "snapshot" { return ["visual_candidates": [["tag": "img", "ref": "wm:doc:1"]]] }
+            return ["text":"正文", "media":["https://youtu.be/abcdefghijk"]]
+        }
+        var images = 0, videos = 0
+        func read(_ ref: String? = nil) async throws -> VideoReading.Report {
+            var args = ["url":"https://example.org/story", "question":"图片和视频"]
+            args["source_ref"] = ref
+            let raw = await host.execute(toolName: "read_page", input: IOSWebMountController.json(args), isUserInitiated: true,
+                context: .init(runId: "r", conversationId: "owner"), allowUnlistedHosts: true,
+                pageVideo: { _, _, _ in videos += 1; return nil }, visualRead: { _, _ in images += 1; return "已读图" })
+            return try JSONDecoder().decode(VideoReading.Report.self, from: Data(raw.utf8))
+        }
+        func cookie(_ name: String) throws -> HTTPCookie {
+            try XCTUnwrap(HTTPCookie(properties: [.domain:"www.example.org", .name:name, .value:"test", .path:"/"]))
+        }
+        let plain = try await read()
+        let ref = try XCTUnwrap(plain.source_ref)
+        for name in ["_ga", "_gid", "__cf_bm", "lang", "theme"] { await store.setCookie(try cookie(name)) }
+        let guest = try await read(ref)
+        XCTAssertNotNil(guest.source_ref)
+        XCTAssertNotEqual(guest.source_ref, ref)
+        XCTAssertEqual(images, 2)
+        XCTAssertEqual(videos, 2)
+        for name in ["session", "unknown"] {
+            let value = try cookie(name)
+            await store.setCookie(value)
+            let privatePage = try await read(guest.source_ref)
+            XCTAssertTrue(privatePage.evidence.contains("text"))
+            XCTAssertFalse(privatePage.evidence.contains("images"))
+            XCTAssertEqual(images, 2)
+            XCTAssertEqual(videos, 2)
+            await store.deleteCookie(value)
+        }
+        var anonymous = try XCTUnwrap(IOSWebMountSite.seeds().first { $0.authKind == .anonymous })
+        anonymous.loginCookieName = "theme"
+        XCTAssertFalse(IOSWebMountURLPolicy.isAnonymousReadingSession(site: anonymous, cookies: [try cookie("theme")]))
+        runtime.webView = nil
+        _ = try await read()
+        XCTAssertEqual(images, 2)
+        XCTAssertEqual(videos, 2)
+    }
+
+    func testPageCredentialGroupsCannotReturnFromDOMOrCache() async throws {
+        let (host, runtime) = pageHost()
+        let codes = ["A1B2C3D4E5F6G7H8J9K0", "K9J8H7G6F5E4D3C2B1A0"]
+        var reads = 0
+        runtime.pageExtraction = { mode in
+            reads += 1
+            XCTAssertEqual(mode, "readable")
+            return ["text": "Recovery codes\n" + codes.joined(separator: "\n\n") + "\n可读正文",
+                    "rows": codes.enumerated().map { ["tag":"p", "ref":"wm:doc:\($0.offset)", "text":$0.element] }]
+        }
+        var args = ["url":"https://example.org/codes"]
+        for _ in 0..<2 {
+            let raw = await host.execute(toolName: "read_page", input: IOSWebMountController.json(args), isUserInitiated: true,
+                context: .init(runId: "r", conversationId: "owner"), allowUnlistedHosts: true)
+            XCTAssertTrue(raw.contains("可读正文") && raw.contains("已隐去"))
+            for code in codes { XCTAssertFalse(raw.contains(code)) }
+            args["source_ref"] = try XCTUnwrap(try jsonObject(raw)["source_ref"] as? String)
+        }
+        XCTAssertEqual(reads, 1)
+    }
+
+    func testPageFourthURLReusesOnlyIdleReadingSession() async throws {
+        let defaults = isolatedDefaults()
+        let original = MockWebMountRuntime()
+        let host = IOSWebMountController(registry: IOSWebMountRegistry(userDefaults: defaults),
+            settings: IOSWebMountSettings(userDefaults: defaults), cookieStore: MockWebMountCookieStore(),
+            runtime: original, runtimeFactory: { MockWebMountRuntime() }, resolveHost: { _ in ["93.184.216.34"] })
+        let sessions = host.sessionStore
+        func read(_ number: Int) async throws -> Bool {
+            let raw = await host.execute(toolName: "read_page", input: #"{"url":"https://example.org/\#(number)"}"#,
+                isUserInitiated: false, context: .init(runId: "r", conversationId: "owner"), allowUnlistedHosts: true)
+            return try jsonObject(raw)["ok"] as? Bool == true
+        }
+        for index in 1...2 { let ok = try await read(index); XCTAssertTrue(ok) }
+        let tabs = sessions.activeRecords.filter { !$0.isCurrent }
+        XCTAssertEqual(tabs.count, 2)
+        let user = try XCTUnwrap(tabs.first)
+        let other = try XCTUnwrap(tabs.last)
+        _ = try sessions.acquireUserControl(sessionId: user.id)
+        for index in 3...4 { let ok = try await read(index); XCTAssertTrue(ok) }
+        XCTAssertEqual(sessions.record(sessionId: user.id)?.redactedURL, user.redactedURL)
+        XCTAssertEqual(sessions.record(sessionId: other.id)?.redactedURL, "https://example.org/4")
+        XCTAssertTrue(original.openedURLs.isEmpty)
+        sessions.beginToolUse(sessionId: other.id)
+        let busy = try await read(5)
+        sessions.endToolUse(sessionId: other.id)
+        XCTAssertFalse(busy)
+        XCTAssertTrue(sessions.runtimeIfPresent(sessionId: original.snapshot.sessionId) === original)
+        sessions.releaseAgentOwnership(runId: "r")
+        let released = try await read(6)
+        XCTAssertTrue(released)
+        XCTAssertEqual(sessions.activeRecords.count, 3)
+    }
+
+    func testPageTimeFocusNeedsVideoEvidence() async throws {
+        let (host, runtime) = pageHost()
+        runtime.pageExtraction = { _ in ["text":"正文", "media":["https://youtu.be/abcdefghijk"]] }
+        var called = false
+        let raw = await host.execute(toolName: "read_page",
+            input: #"{"url":"https://example.org/clip","focus":"time:3-8","question":"画面是什么"}"#,
+            isUserInitiated: false, context: .init(runId: "r", conversationId: "owner"), allowUnlistedHosts: true,
+            pageVideo: { _, question, focus in
+                called = true
+                XCTAssertEqual(question, "画面是什么")
+                XCTAssertEqual(focus, "time:3-8")
+                return nil
+            })
+        XCTAssertTrue(called)
+        XCTAssertEqual(try jsonObject(raw)["ok"] as? Bool, false)
+        XCTAssertTrue(raw.contains("正文") && raw.contains("未能读取"))
+    }
+
+    func testPageBridgeReadsStaticDisclosureWithoutClickingOrRunningPageInstructions() async throws {
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        web.loadHTMLString("""
+          <article><h1>说明</h1><p>第一段</p><details ontoggle="window.clicked=true"><summary>展开</summary>
+          <p>折叠正文</p></details><details><summary>提交</summary><button>购买</button><p>隐藏交易</p></details></article>
+          """, baseURL: URL(string: "https://example.org/"))
+        for _ in 0..<100 where web.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+        let raw = try await web.evaluateJavaScript(IOSWebMountBridgeScripts.readingSections,
+            contentWorld: IOSWebMountWKRuntime.automationContentWorld)
+        let output = try XCTUnwrap(raw as? String)
+        XCTAssertTrue(output.contains("第一段") && output.contains("折叠正文"), output)
+        XCTAssertFalse(output.contains("隐藏交易"))
+        let changed = try await web.evaluateJavaScript("!!window.clicked || document.querySelector('details').open")
+        XCTAssertEqual(changed as? Bool, false)
+    }
+}
