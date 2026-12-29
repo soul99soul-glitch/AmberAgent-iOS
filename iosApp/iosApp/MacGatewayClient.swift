@@ -294,7 +294,7 @@ struct MacGatewaySchedule: Decodable, Equatable, Sendable, Identifiable {
     var autoApprovesHighRisk: Bool
 }
 
-/// One card on the Mac's task board (`/v1/amber/board`). Grouped and ordered on the Mac; the phone renders it as is.
+/// One card on the Mac's task board (`/v1/amber/board`). Older gateways can include external sessions.
 struct MacGatewayBoardItem: Decodable, Equatable, Sendable, Identifiable {
     enum Kind: String, Decodable, Sendable { case schedule, run, agentSession }
     enum Column: String, Decodable, Sendable, CaseIterable { case needsYou, running, scheduled, done }
@@ -332,6 +332,9 @@ struct MacGatewayBoardItem: Decodable, Equatable, Sendable, Identifiable {
     var waitingForReply: Bool
     var failed: Bool
     var approval: Approval?
+
+    var isAmberTask: Bool { kind != .agentSession }
+    var isActiveTask: Bool { isAmberTask && (column == .running || column == .needsYou) }
 
     /// Gateway session key of an agent session card (`session:<key>`).
     var sessionKey: String? {

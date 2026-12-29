@@ -531,6 +531,12 @@ extension ChatViewModel {
     // MARK: - Media attachments (Images, Video, Audio)
 
     nonisolated static let maxLocalInlineMediaBytes = Int64(OutboundMedia.maxBytes)
+    // Only a file copy can exceed the provider budget. In-memory transfers stay capped.
+    #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+    nonisolated static let localMediaCopyLimit = Int64.max
+    #else
+    nonisolated static let localMediaCopyLimit = maxLocalInlineMediaBytes
+    #endif
     nonisolated static let maxRemoteRelayMediaBytes: Int64 = 8 * 1024 * 1024
 
     struct PendingChatImage: Identifiable, Equatable {
@@ -564,6 +570,13 @@ extension ChatViewModel {
         let thumbnailURL: URL?
         /// Small JPEG thumbnail bytes for composer chip rendering.
         let previewData: Data?
+
+        var inlineBytes: Int64 {
+            #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+            if fileURL.isFileURL && fileSizeBytes > ChatViewModel.maxLocalInlineMediaBytes { return 0 }
+            #endif
+            return fileSizeBytes
+        }
 
         var durationLabel: String? {
             guard let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 else { return nil }
@@ -643,10 +656,10 @@ extension ChatViewModel {
             )
             return
         }
-        let projectedBytes = pendingMedia.reduce(item.fileSizeBytes) { $0 + $1.fileSizeBytes }
+        let projectedBytes = pendingMedia.reduce(item.inlineBytes) { $0 + $1.inlineBytes }
             + pendingImages.reduce(Int64(0)) { $0 + $1.estimatedRawByteCount }
-        if item.fileSizeBytes > Self.maxLocalInlineMediaBytes || projectedBytes > Self.maxLocalInlineMediaBytes {
-            selectedFileContextError = Self.formatOversizeMessage(bytes: max(item.fileSizeBytes, projectedBytes), limitBytes: Self.maxLocalInlineMediaBytes, isRemote: false)
+        if projectedBytes > Self.maxLocalInlineMediaBytes {
+            selectedFileContextError = Self.formatOversizeMessage(bytes: projectedBytes, limitBytes: Self.maxLocalInlineMediaBytes, isRemote: false)
             return
         }
         pendingMedia.append(item)
@@ -690,10 +703,10 @@ extension ChatViewModel {
             ))
         }
 
-        let totalBytes = mediaItems.reduce(Int64(0)) { $0 + $1.fileSizeBytes }
+        let totalBytes = mediaItems.reduce(Int64(0)) { $0 + (isRemoteTarget ? $1.fileSizeBytes : $1.inlineBytes) }
             + pendingImages.reduce(Int64(0)) { $0 + $1.estimatedRawByteCount }
         let limitBytes = isRemoteTarget ? Self.maxRemoteRelayMediaBytes : Self.maxLocalInlineMediaBytes
-        if let oversize = mediaItems.first(where: { $0.fileSizeBytes > limitBytes }) {
+        if let oversize = mediaItems.first(where: { (isRemoteTarget ? $0.fileSizeBytes : $0.inlineBytes) > limitBytes }) {
             return .blocked(Self.formatOversizeMessage(bytes: oversize.fileSizeBytes, limitBytes: limitBytes, isRemote: isRemoteTarget))
         }
         if totalBytes > limitBytes {
@@ -710,8 +723,7 @@ extension ChatViewModel {
         }
         let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
 
-        // A tool-capable local turn can read the video via its attachment ID.
-        // Still validate audio and images independently on mixed turns.
+        // Local-only files stay on disk. watch_video receives their attachment IDs.
         if !mediaItems.isEmpty {
             if let mediaBlock = Self.validateVideoAudioCapabilities(
                 media: mediaItems,
@@ -763,8 +775,15 @@ extension ChatViewModel {
         provider: ProviderSetting?,
         allowVideoTool: Bool = false
     ) -> String? {
-        validateVideoAudioCapabilities(
-            hasVideo: media.contains { $0.kind == .video } && !(allowVideoTool && model.resolvingTaskAbilities.abilities.contains(.tool)),
+        let canRead = allowVideoTool && model.resolvingTaskAbilities.abilities.contains(.tool)
+        #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+        if canRead { return nil }
+        if media.contains(where: { $0.fileSizeBytes > maxLocalInlineMediaBytes }) {
+            return "大文件需要支持工具的模型，请切换模型。"
+        }
+        #endif
+        return validateVideoAudioCapabilities(
+            hasVideo: media.contains { $0.kind == .video } && !canRead,
             hasAudio: media.contains { $0.kind == .audio },
             model: model, provider: provider
         )
@@ -779,8 +798,17 @@ extension ChatViewModel {
         let reason: String?
         if let model = attachmentModel(in: snapshot) {
             let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
+            let canRead = !currentRun.state.isOrchestratedChild && model.resolvingTaskAbilities.abilities.contains(.tool)
+            #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+            if canRead { return true }
+            if videos.contains(where: { ($0.fileSizeBytesValue()?.int64Value ?? 0) > Self.maxLocalInlineMediaBytes })
+                || audios.contains(where: { ($0.fileSizeBytesValue()?.int64Value ?? 0) > Self.maxLocalInlineMediaBytes }) {
+                conversationStore?.publishUserVisibleError(IOSUserVisibleError(title: "暂时无法重新发送", message: "大文件需要支持工具的模型，请切换模型。", severity: .info))
+                return false
+            }
+            #endif
             reason = Self.validateVideoAudioCapabilities(
-                hasVideo: !videos.isEmpty && (currentRun.state.isOrchestratedChild || !model.resolvingTaskAbilities.abilities.contains(.tool)),
+                hasVideo: !videos.isEmpty && !canRead,
                 hasAudio: !audios.isEmpty,
                 model: model, provider: provider
             )
@@ -928,7 +956,7 @@ enum ChatMediaAttachmentImporter {
         explicitKind: ChatViewModel.PendingChatMedia.Kind? = nil,
         explicitMimeType: String? = nil,
         suggestedFileName: String? = nil,
-        limitBytes: Int64 = ChatViewModel.maxLocalInlineMediaBytes
+        limitBytes: Int64 = ChatViewModel.localMediaCopyLimit
     ) async throws -> ChatViewModel.PendingChatMedia {
         let copied = try await Task.detached(priority: .userInitiated) { () throws -> (url: URL, kind: ChatViewModel.PendingChatMedia.Kind, mime: String, fileName: String, size: Int64) in
             let scoped = sourceURL.startAccessingSecurityScopedResource()
@@ -940,6 +968,9 @@ enum ChatMediaAttachmentImporter {
             }
             let mime = explicitMimeType ?? detected?.mimeType ?? (kind == .video ? "video/mp4" : "audio/mpeg")
             let values = try sourceURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+            guard values.isRegularFile == true else { throw ImportError.unsupportedType }
+            #endif
             if let fileSize = values.fileSize, Int64(fileSize) > limitBytes {
                 throw ImportError.oversize(bytes: Int64(fileSize), limitBytes: limitBytes)
             }
@@ -1059,7 +1090,7 @@ struct ChatPickedMovieTransferable: Transferable {
     private static func copyFile(_ received: ReceivedTransferredFile) -> Self {
         Self(tempFile: Result {
             if let size = try received.file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                try checkSize(size)
+                try checkSize(size, limit: ChatViewModel.localMediaCopyLimit)
             }
             let url = temporaryURL(extension: received.file.pathExtension)
             try FileManager.default.copyItem(at: received.file, to: url)
@@ -1073,8 +1104,7 @@ struct ChatPickedMovieTransferable: Transferable {
             .appendingPathExtension(ext.isEmpty ? "mov" : ext)
     }
 
-    private static func checkSize(_ size: Int) throws {
-        let limit = ChatViewModel.maxLocalInlineMediaBytes
+    private static func checkSize(_ size: Int, limit: Int64 = ChatViewModel.maxLocalInlineMediaBytes) throws {
         if Int64(size) > limit {
             throw ChatMediaAttachmentImporter.ImportError.oversize(bytes: Int64(size), limitBytes: limit)
         }

@@ -2758,10 +2758,10 @@ class CrossDeviceProtocolE2ERegressionTest {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2 §7.2 S8: Mac 看板/定时任务/Hooks 并入云端统一视图 + mac_schedule_control 经 SSE 下发
+    // Phase 2 §7.2 S8: Mac 任务与定时任务并入看板，外部会话仅保留在状态接口 + mac_schedule_control 经 SSE 下发
     // -------------------------------------------------------------------------
     @Test
-    fun `phase2 S8 - Mac tasks-snapshot and external-sessions merge into cloud board and schedules with mac_schedule_control via SSE`() = testApplication {
+    fun `phase2 S8 - Mac tasks merge into board while external-sessions stay in status with mac_schedule_control via SSE`() = testApplication {
         val dir = tempDir("xdev-p2-s8")
         val nowSec = AtomicLong(1_765_100_000L)
         val state = CloudGatewayState(dir, clockEpochSeconds = { nowSec.get().toDouble() })
@@ -2790,7 +2790,14 @@ class CrossDeviceProtocolE2ERegressionTest {
                 }.status,
             )
 
-            // Mac uploads tasks-snapshot (1 Mac schedule + 1 running Mac task) and 1 Claude Code waiting external session
+            val now = nowSec.get().toDouble()
+            state.upsertSession(SessionDto(key = "codex:legacy", agent = "codex", subject = "旧会话",
+                state = "running", updatedAt = now))
+            state.upsertSession(SessionDto(key = "amber:approval", subject = "确认写入", state = "waiting",
+                waitReason = "permission", updatedAt = now,
+                pendingApproval = PendingApprovalDto("tool-1", "workspace_file_write", highRisk = false)))
+
+            // Older Macs send the same external session through both reporting paths.
             val snapResp = client.put("/v2/devices/self/tasks-snapshot") {
                 bearerAuth(mac.token)
                 contentType(ContentType.Application.Json)
@@ -2816,6 +2823,14 @@ class CrossDeviceProtocolE2ERegressionTest {
                                     detail = "运行中",
                                     updatedAt = nowSec.get().toDouble(),
                                     executionHost = "mac",
+                                ),
+                                BoardItemDto(
+                                    id = "session:claude:repo-amber",
+                                    kind = "agentSession",
+                                    column = "needsYou",
+                                    title = "Claude Code 重构登录模块",
+                                    detail = "turnEnd",
+                                    updatedAt = now,
                                 ),
                             ),
                             sampledAtMs = nowSec.get() * 1_000L,
@@ -2862,7 +2877,15 @@ class CrossDeviceProtocolE2ERegressionTest {
             )
             assertTrue(boardDto.board.any { it.id == "mac-run-1" && it.executionHost == "mac" && it.column == "running" })
             assertTrue(boardDto.board.any { it.scheduleId == "mac-sched-1" && it.executionHost == "mac" })
-            assertTrue(boardDto.board.any { it.kind == "agentSession" && it.title == "Claude Code 重构登录模块" && it.column == "needsYou" && it.executionHost == "mac" })
+            assertTrue(boardDto.board.any { it.kind == "schedule" && it.title == "云端晨报" })
+            assertTrue(boardDto.board.any { it.id == "run:approval" && it.column == "needsYou" && it.approval?.toolCallId == "tool-1" })
+            assertFalse(boardDto.board.any { it.kind == "agentSession" || it.id.startsWith("session:") ||
+                it.id.startsWith("ext:") || it.id == "run:codex:legacy" || it.detail == "turnEnd" })
+            val status = json.decodeFromString<StatusResponseDto>(
+                client.get("/v1/status") { bearerAuth(iphone.token) }.bodyAsText(),
+            )
+            assertTrue(status.sessions.any { it.key == "claude:repo-amber" && it.subject == "Claude Code 重构登录模块" && it.state == "waiting" })
+            assertTrue(status.sessions.any { it.key == "codex:legacy" })
 
             // iPhone triggers POST /v1/amber/schedules/mac-sched-1/run -> Mac receives device_call.queued(mac_schedule_control) via SSE
             coroutineScope {

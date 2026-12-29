@@ -56,6 +56,7 @@ import app.amber.core.storage.conversation.ConversationFile
 import java.util.UUID
 import kotlin.uuid.Uuid
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.patch
@@ -1638,6 +1639,66 @@ class DeviceToolMailboxAndPrivacyTest {
             assertEquals("OnePlus 15", state.findDeviceById(pairedSanitized.deviceId)?.name)
         } finally {
             closeKernel(kernel)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun removeOtherDeviceRevokesOnlyItsTokenAndNotifiesPeers() = testApplication {
+        val dir = Files.createTempDirectory("remove-device").toFile()
+        val state = CloudGatewayState(dir)
+        fun pair(name: String) = state.pairDevice(state.issuePairingTicket(), "ios", name) as CloudGatewayState.PairResult.Success
+        val actor = pair("iPhone")
+        val peer = pair("Old phone")
+        val observer = pair("Other phone")
+        val caller = assertNotNull(state.findDeviceById(actor.deviceId))
+        val watcher = assertNotNull(state.findDeviceById(observer.deviceId))
+        application { configureCloudGateway(state) }
+        try {
+            suspend fun remove(id: String) = client.delete("/v2/devices/$id") { bearerAuth(actor.token) }
+            suspend fun expectError(id: String, status: HttpStatusCode, error: String) {
+                val response = remove(id)
+                assertEquals(status, response.status)
+                assertEquals(error, json.parseToJsonElement(response.bodyAsText()).jsonObject.getValue("error").jsonPrimitive.content)
+            }
+            suspend fun listed() = json.parseToJsonElement(client.get("/v2/devices/capabilities?peerDirect=1") {
+                bearerAuth(observer.token)
+            }.bodyAsText()).jsonArray.map { it.jsonObject.getValue("deviceId").jsonPrimitive.content }.toSet()
+
+            assertEquals(HttpStatusCode.Unauthorized, client.delete("/v2/devices/" + peer.deviceId).status)
+            expectError("%20", HttpStatusCode.BadRequest, "invalid_device_id")
+            expectError(actor.deviceId, HttpStatusCode.BadRequest, "cannot_remove_self")
+            expectError("unknown", HttpStatusCode.NotFound, "device_not_found")
+            assertTrue(peer.deviceId in listed())
+            // A failed atomic replacement must not revoke the target or report a missing device.
+            val tempPath = dir.resolve("devices.json.tmp")
+            assertTrue(tempPath.mkdir())
+            expectError(peer.deviceId, HttpStatusCode.InternalServerError, "device_store_unavailable")
+            assertTrue(tempPath.delete())
+            assertTrue(peer.deviceId in listed())
+            val cursor = state.eventBus.latestEventSeq()
+            val removed = remove(peer.deviceId)
+            assertEquals(HttpStatusCode.OK, removed.status)
+            val id = peer.deviceId
+            assertEquals(json.parseToJsonElement("""{"ok":true,"deviceId":"$id","removed":true}"""),
+                json.parseToJsonElement(removed.bodyAsText()))
+            assertEquals(HttpStatusCode.Unauthorized, client.get("/v1/status") { bearerAuth(peer.token) }.status)
+            assertEquals(setOf(actor.deviceId, observer.deviceId), listed())
+            expectError(peer.deviceId, HttpStatusCode.NotFound, "device_not_found")
+            assertTrue(state.readAuditEntries().any {
+                it["action"]?.jsonPrimitive?.content == "unpair" && it["actor"]?.jsonPrimitive?.content == actor.deviceId &&
+                    it["device"]?.jsonPrimitive?.content == peer.deviceId
+            })
+            val replay = assertIs<EventReplayResult.Events>(state.eventBus.replayAfter(watcher, cursor))
+            assertTrue(replay.events.any { it.envelope.type == CrossDeviceEventBus.EVENT_DEVICE_REMOVED &&
+                it.envelope.payload.jsonObject["deviceId"]?.jsonPrimitive?.content == peer.deviceId })
+            assertEquals(CloudGatewayState.RemoveDeviceOutcome.Unauthorized,
+                state.removeDevice(caller.copy(tokenHash = "stale"), observer.deviceId))
+            state.devicesFile.writeText("{")
+            expectError(observer.deviceId, HttpStatusCode.InternalServerError, "device_store_unavailable")
+            assertEquals(CloudGatewayState.RemoveDeviceOutcome.StoreUnavailable, state.removeDevice(caller, observer.deviceId))
+        } finally {
+            state.close()
             dir.deleteRecursively()
         }
     }

@@ -416,6 +416,7 @@ class CrossDeviceEventBus(
         const val EVENT_DIALOGUE_EVENT = "dialogue.event"
         const val EVENT_DIALOGUE_PROCESS = "dialogue.process"
         const val EVENT_DEVICE_PRESENCE = "device.presence"
+        const val EVENT_DEVICE_REMOVED = "device.removed"
         const val EVENT_SYNC_HINT = "sync.hint"
         const val EVENT_STREAM_RESET = "stream.reset"
         const val EVENT_ORCHESTRATION_STEP_UPDATED = "orchestration.step_updated"

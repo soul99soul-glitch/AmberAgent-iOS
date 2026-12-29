@@ -330,7 +330,7 @@ final class MacGatewayStore {
     private(set) var busySchedules: Set<String> = []
     /// The Mac's task board; nil until fetched, or when Amber isn't running there (see `boardItems`).
     private(set) var board: [MacGatewayBoardItem]? { didSet { publishBoard() } }
-    /// The board as shown: the Mac's, or without Amber a read-only one built from the gateway's sessions.
+    /// Only Amber items reach the board, attention badges and Home. Older gateways can still supply approvals.
     /// Stored, and written only on change, so views don't re-render on every poll.
     private(set) var boardItems: [MacGatewayBoardItem] = []
     /// Cards waiting on the user; empty while unpaired or unreachable, so a stale count never shows on Home.
@@ -410,6 +410,8 @@ final class MacGatewayStore {
     var isRefreshingRelay: Bool = false
     var relayError: String? = nil
     var pairedDevicesCapabilities: [IOSPairedDeviceCapabilitiesSnapshot] = []
+    private(set) var removingDeviceIds = Set<String>()
+    @ObservationIgnored var deviceListRevision: UInt64 = 0
     /// Peer Direct v1 local-link & hotspot direct session state (Cloud slot).
     var peerDirectReadyDeviceIds: Set<String> = []
     var peerDirectReadyPeersById: [String: PeerDirectAuthenticatedPeerInfo] = [:]
@@ -910,8 +912,7 @@ final class MacGatewayStore {
             item("run:B", .run, .needsYou, "清理下载文件夹", "等你确认 · shell_run", ago: 300, schedule: "B",
                  approval: .init(sessionKey: "amber:r2", toolCallId: "c2", tool: "shell_run",
                                  detail: "rm -rf ~/Downloads/tmp", highRisk: true)),
-            item("session:claude:s1", .agentSession, .needsYou, "实现 iOS 任务看板", "Claude Code · Synara · 等你回复", ago: 60, reply: true),
-            item("session:codex:s2", .agentSession, .running, "修复网关推送", "Codex · 运行中", ago: 30),
+            item("run:R3", .run, .running, "整理周报", "正在运行", ago: 30),
             item("schedule:C", .schedule, .scheduled, "周报", "每周五 17:30", schedule: "C", next: now + 3 * 3600),
             item("done:R1", .run, .done, "每日新闻汇总", "整理了 12 条新闻，没有需要你关注的", ago: 86_400, schedule: "A"),
             item("done:R2", .run, .done, "清理下载文件夹", "磁盘空间不足", ago: 2 * 86_400, schedule: "B", failed: true),
@@ -1546,7 +1547,7 @@ final class MacGatewayStore {
         do {
             let latest = try await client.board()
             guard self.client === client, generation == requestGeneration.board else { return }
-            board = latest
+            board = latest.filter(\.isAmberTask)
             boardError = nil
         } catch is CancellationError {
         } catch {
@@ -1560,10 +1561,8 @@ final class MacGatewayStore {
         }
     }
 
-    /// Claude Code / Codex sessions, plus Amber runs the gateway reports as waiting on a tool call (still answerable
-    /// with `decide`). Schedules are unknown without Amber. Same grouping as the Mac's board.
+    /// Without /board only Amber approvals can be acted on from the phone.
     static func fallbackBoard(sessions: [MacGatewayStatus.Session]) -> [MacGatewayBoardItem] {
-        let order = MacGatewayBoardItem.Column.allCases
         let approvals = sessions.compactMap { session -> MacGatewayBoardItem? in
             guard session.agent == "amber", let pending = session.pendingApproval else { return nil }
             return MacGatewayBoardItem(
@@ -1577,40 +1576,7 @@ final class MacGatewayStore {
                                 riskLevel: pending.riskLevel, workItemId: pending.workItemId,
                                 conversationId: pending.conversationId ?? session.conversationId))
         }
-        // Same rule as the Mac's board: sessions with no prompt have nothing to show but their directory name.
-        let items = approvals + sessions.filter { $0.agent != "amber" && $0.agent != "run" }
-            .filter { $0.summary != nil || $0.state == "waiting" }.map { session in
-            let column: MacGatewayBoardItem.Column = switch session.state {
-            case "waiting": .needsYou
-            case "running", "stalled": .running
-            default: .done
-            }
-            return MacGatewayBoardItem(
-                id: "session:\(session.key)", kind: .agentSession, column: column, title: session.displayTitle,
-                detail: fallbackDetail(session), updatedAt: session.updatedAt, scheduleId: nil, nextRunAt: nil,
-                waitingForReply: session.state == "waiting" && session.waitReason != "permission",
-                failed: session.abnormal, approval: nil)
-        }
-        return items.sorted { a, b in
-            let (ai, bi) = (order.firstIndex(of: a.column) ?? 0, order.firstIndex(of: b.column) ?? 0)
-            return ai != bi ? ai < bi : a.updatedAt > b.updatedAt
-        }
-    }
-
-    private static func fallbackDetail(_ session: MacGatewayStatus.Session) -> String {
-        let agent = switch session.agent {
-        case "claude": "Claude Code"
-        case "codex": "Codex"
-        default: IOSAppLocalization.string("任务", defaultValue: "任务")
-        }
-        let state = switch session.state {
-        case "running": "运行中"
-        case "waiting": session.waitReason == "permission" ? "等你确认" : "等你回复"
-        case "stalled": "可能卡住了"
-        case "completed": "已完成"
-        default: session.abnormal ? "意外中断" : "已停止"
-        }
-        return [agent, session.host, IOSAppLocalization.string(state, defaultValue: state)].compactMap { $0 }.joined(separator: " · ")
+        return approvals.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     // MARK: - Amber scheduled tasks
@@ -1923,10 +1889,11 @@ final class MacGatewayStore {
     func refreshPairedDevicesCapabilities() async {
         guard let client else { return }
         let syncGeneration = peerDirectConnectionGeneration
+        let revision = deviceListRevision
         let domain = currentPeerDirectTrustDomain
         do {
             let (list, peerDirectHeaderPresent) = try await client.fetchDeviceCapabilitiesWithPeerDirect(collabEnabled: collabEnabled)
-            guard self.client === client, syncGeneration == peerDirectConnectionGeneration else { return }
+            guard self.client === client, syncGeneration == peerDirectConnectionGeneration, revision == deviceListRevision else { return }
             if pairedDevicesCapabilities != list {
                 pairedDevicesCapabilities = list
             }
@@ -2319,6 +2286,40 @@ final class MacGatewayStore {
             response: clientResponse,
             transferId: screenshotTransferId
         )))
+    }
+
+    func canRemoveDevice(_ id: String) -> Bool {
+        guard endpointRole == .cloud, let connection else { return false }
+        return !id.isEmpty && id != connection.deviceId && id != status?.device.id
+    }
+
+    func removeDevice(deviceId: String) async throws {
+        guard canRemoveDevice(deviceId), let client, let domain = currentPeerDirectTrustDomain else {
+            throw MacGatewayError.server("请检查当前配对设备")
+        }
+        guard removingDeviceIds.insert(deviceId).inserted else { return }
+        defer { removingDeviceIds.remove(deviceId) }
+        do {
+            try await client.removeDevice(deviceId: deviceId)
+        } catch {
+            guard self.client === client else { return }
+            if forgetIfRevoked(error, for: client) { throw MacGatewayError.server("连接已失效，请重新配对") }
+            if case MacGatewayError.server("cannot_remove_self") = error {
+                throw MacGatewayError.server("不能移除当前设备，请使用「断开」")
+            }
+            if case MacGatewayError.notFound = error { throw MacGatewayError.server("请升级云端后再移除设备") }
+            throw MacGatewayError.server("移除设备失败，请稍后重试")
+        }
+        guard self.client === client, currentPeerDirectTrustDomain == domain else { return }
+        deviceListRevision &+= 1
+        pairedDevicesCapabilities.removeAll { $0.deviceId == deviceId }
+        peerDirectTrustStore.forgetRemovedPeer(deviceId, in: domain)
+        peerDirectTrustedPeers.removeAll { $0.deviceId == deviceId }
+        peerDirectReadyDeviceIds.remove(deviceId)
+        peerDirectReadyPeersById[deviceId] = nil
+        await peerDirectSessionManager.disconnectPeers([deviceId])
+        guard self.client === client else { return }
+        await refreshPairedDevicesCapabilities()
     }
 
     @discardableResult

@@ -1,10 +1,8 @@
 import SwiftUI
 
 /// Task board of the paired Mac: needs you / running / scheduled / done, as the Mac groups them.
-/// Without Amber running on the Mac only the gateway's Claude Code / Codex sessions are shown, read-only.
 struct MacTasksBoardView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @Environment(RouterPath.self) private var router
     @State private var facet: CollabFacet
     @State private var pendingTask: String?
@@ -148,7 +146,7 @@ struct MacTasksBoardView: View {
             AmberSectionLabel(text: "Amber 多终端")
             AmberFormGroup {
                 MacGatewayRow(icon: "desktopcomputer", title: L("尚未配对远端终端"),
-                              detail: L("在 设置 › Amber 多终端 中扫码配对云端或 Mac 后，定时任务和 Claude Code / Codex 会话会出现在这里"),
+                              detail: L("在「设置 → Amber 多终端」配对云端或 Mac 后查看任务"),
                               action: { router.navigate(to: .macGateway) }) {
                     MacGatewayChevron()
                 }
@@ -171,7 +169,7 @@ struct MacTasksBoardView: View {
                        detail: L("\(host) 离线或断网时无法查看实时任务，下面是上次读取的内容。"))
         } else if currentStore.board == nil, let reason = currentStore.boardError, currentStore.cloudAgents.isEmpty, currentStore.cloudTasks.isEmpty {
             // The gateway's own reason, e.g. "Amber 未运行：在 Mac 上打开 Amber 后重试" (503) or an older gateway's 404.
-            statusNote(icon: "exclamationmark.circle", title: L("只能看到 Claude Code / Codex 会话"), detail: reason)
+            statusNote(icon: "exclamationmark.circle", title: L("暂时无法读取完整看板"), detail: reason)
         }
         MacGatewayCloudTasksSection(store: currentStore)
         if currentStore.board == nil, currentStore.boardError == nil, currentStore.isReachable != false {
@@ -187,7 +185,7 @@ struct MacTasksBoardView: View {
                 AmberSectionLabel(text: "任务")
                 AmberFormGroup {
                     MacGatewayRow(icon: "tray", title: L("暂无任务"),
-                                  detail: L("\(currentStore.endpointRole.displayName) 上的定时任务和 Claude Code / Codex 会话会出现在这里")) {
+                                  detail: L("任务和定时安排会显示在这里")) {
                         EmptyView()
                     }
                 }
@@ -231,14 +229,6 @@ struct MacTasksBoardView: View {
                         }
                     }
                 } else {
-                    if group.column == .needsYou, group.rows.contains(where: { $0.item?.kind == .agentSession }),
-                       let url = activeStore.status?.synaraURL.flatMap(URL.init(string:)) {
-                        MacGatewayRow(icon: "bubble.left.and.text.bubble.right", title: L("在 Synara 中回复或确认"),
-                                      detail: L("在浏览器中打开 Synara，处理其中的任务"), action: { openURL(url) }) {
-                            MacGatewayChevron()
-                        }
-                        MacGatewayRowDivider()
-                    }
                     ForEach(Array(group.rows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { MacGatewayRowDivider() }
                         rowView(row)
@@ -339,7 +329,7 @@ enum MacTasksBoardLayout {
     /// `schedules` is nil when the board came from the gateway alone (no schedule controls then).
     static func groups(items: [MacGatewayBoardItem], schedules: [MacGatewaySchedule]?) -> [Group] {
         var rows: [MacGatewayBoardItem.Column: [Row]] = [:]
-        for item in items {
+        for item in items where item.isAmberTask {
             rows[item.column, default: []].append(Row(
                 id: item.id, item: item, title: item.title, detail: item.detail, icon: icon(item),
                 scheduleId: item.scheduleId, nextRunAt: item.column == .scheduled ? item.nextRunAt : nil,

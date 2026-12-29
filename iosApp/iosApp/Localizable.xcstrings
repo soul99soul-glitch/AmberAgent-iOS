@@ -103789,88 +103789,6 @@
         }
       }
     },
-    "在 Synara 中回复或确认": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reply or approve in Synara"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Synara で返信・承認"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Synara에서 답장 또는 승인"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ответить или подтвердить в Synara"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在 Synara 中回复或确认"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在 Synara 中回覆或確認"
-          }
-        }
-      }
-    },
-    "在浏览器中打开 Synara，处理其中的任务": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Synara in the browser to handle its tasks"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ブラウザで Synara を開いてタスクを処理"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "브라우저에서 Synara를 열어 작업 처리"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Открыть Synara в браузере и заняться задачами"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在浏览器中打开 Synara，处理其中的任务"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在瀏覽器中開啟 Synara，處理其中的任務"
-          }
-        }
-      }
-    },
     "任务完成": {
       "extractionState": "manual",
       "localizations": {
@@ -107063,43 +106981,43 @@
         }
       }
     },
-    "Mac 上的定时任务和 Claude Code / Codex 会话会出现在这里": {
+    "任务和定时安排会显示在这里": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Scheduled tasks and Claude Code / Codex sessions on your Mac appear here"
+            "value": "Tasks and schedules appear here"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac の定期タスクと Claude Code / Codex セッションがここに表示されます"
+            "value": "タスクとスケジュールがここに表示されます"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac의 예약 작업과 Claude Code / Codex 세션이 여기에 표시됩니다"
+            "value": "작업과 일정이 여기에 표시됩니다"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Здесь появятся задачи по расписанию и сеансы Claude Code / Codex на Mac"
+            "value": "Здесь появятся задачи и расписания"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac 上的定时任务和 Claude Code / Codex 会话会出现在这里"
+            "value": "任务和定时安排会显示在这里"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mac 上的定時任務和 Claude Code / Codex 會話會出現在這裡"
+            "value": "任務和排程會顯示在這裡"
           }
         }
       }
@@ -107309,43 +107227,43 @@
         }
       }
     },
-    "只能看到 Claude Code / Codex 会话": {
+    "暂时无法读取完整看板": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Only Claude Code / Codex sessions are visible"
+            "value": "Full board unavailable"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Claude Code / Codex セッションのみ表示中"
+            "value": "看板全体を読み込めません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "Claude Code / Codex 세션만 볼 수 있습니다"
+            "value": "전체 작업 보드를 불러올 수 없음"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Видны только сеансы Claude Code / Codex"
+            "value": "Доска задач доступна не полностью"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "只能看到 Claude Code / Codex 会话"
+            "value": "暂时无法读取完整看板"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "只能看到 Claude Code / Codex 會話"
+            "value": "暫時無法讀取完整看板"
           }
         }
       }
@@ -107391,43 +107309,43 @@
         }
       }
     },
-    "在 设置 › Mac Gateway 中扫码配对后，Mac 上的定时任务和 Claude Code / Codex 会话会出现在这里": {
+    "在「设置 → Amber 多终端」配对云端或 Mac 后查看任务": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pair in Settings › Mac Gateway and your Mac's scheduled tasks and Claude Code / Codex sessions will appear here"
+            "value": "Pair with the cloud or a Mac in Settings → Amber Devices to see tasks"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "設定 › Mac Gateway でペアリングすると、Mac の定期タスクと Claude Code / Codex セッションがここに表示されます"
+            "value": "「設定 → Amber マルチデバイス」でクラウドまたは Mac とペアリングすると、タスクを確認できます"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "설정 › Mac Gateway에서 페어링하면 Mac의 예약 작업과 Claude Code / Codex 세션이 여기에 표시됩니다"
+            "value": "설정 → Amber 멀티 디바이스에서 클라우드 또는 Mac을 페어링하면 작업을 볼 수 있습니다"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "После сопряжения в «Настройки › Mac Gateway» здесь появятся задачи и сеансы Claude Code / Codex с Mac"
+            "value": "Для просмотра задач подключите облако или Mac в разделе «Настройки → Устройства Amber»"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 设置 › Mac Gateway 中扫码配对后，Mac 上的定时任务和 Claude Code / Codex 会话会出现在这里"
+            "value": "在「设置 → Amber 多终端」配对云端或 Mac 后查看任务"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "在 設定 › Mac Gateway 中掃碼配對後，Mac 上的定時任務和 Claude Code / Codex 會話會出現在這裡"
+            "value": "在「設定 → Amber 多終端」配對雲端或 Mac 後查看任務"
           }
         }
       }
@@ -107469,47 +107387,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "在手機上新建的任務不會自動批准任何工具；審批規則只能在 Mac 上修改。"
-          }
-        }
-      }
-    },
-    "定时任务、它们的运行，以及 Claude Code / Codex 会话": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Scheduled tasks, their runs, and Claude Code / Codex sessions"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "定期タスクとその実行、Claude Code / Codex セッション"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "예약 작업과 실행 기록, Claude Code / Codex 세션"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Задачи по расписанию, их запуски и сеансы Claude Code / Codex"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "定时任务、它们的运行，以及 Claude Code / Codex 会话"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "定時任務、它們的執行，以及 Claude Code / Codex 會話"
           }
         }
       }

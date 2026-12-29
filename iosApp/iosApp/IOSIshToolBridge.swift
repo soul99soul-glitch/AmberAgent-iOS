@@ -3,7 +3,7 @@ import Foundation
 import Network
 import UIKit
 
-/// One listener per foreground command. Only the guest process environment contains
+/// One listener per command or PTY. Only the guest process environment contains
 /// credentials. The helper is constant, including when shell tracing is enabled.
 final class IOSIshToolBridge: @unchecked Sendable {
     private let listener: NWListener
@@ -12,10 +12,12 @@ final class IOSIshToolBridge: @unchecked Sendable {
     private var token: String? = UUID().uuidString + UUID().uuidString
     private var connections = [ObjectIdentifier: NWConnection]()
     private var tasks = [ObjectIdentifier: Task<Void, Never>]()
-    private let tools: IOSJsSandboxTools
+    private let tools: IOSJsSandboxTools?
+    private let workspace: URL?
     private var backgroundObserver: NSObjectProtocol?
 
-    init(tools: IOSJsSandboxTools) throws {
+    init(tools: IOSJsSandboxTools?, workspace: URL? = nil) throws {
+        self.workspace = workspace
         self.tools = tools
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -50,6 +52,12 @@ final class IOSIshToolBridge: @unchecked Sendable {
                     "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/root"]
         }
         throw CancellationError()
+    }
+
+    var isBusy: Bool { lock.withLock { !tasks.isEmpty } }
+
+    func interrupt() {
+        lock.withLock { Array(tasks.values) }.forEach { $0.cancel() }
     }
 
     func close() {
@@ -113,8 +121,18 @@ final class IOSIshToolBridge: @unchecked Sendable {
     func reply(_ line: String) async -> String {
         let fields = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
         guard fields.count == 3, lock.withLock({ token == fields[0] }),
-              tools.availableToolNames.contains(fields[1]),
               let bytes = Data(base64Encoded: fields[2]), bytes.range(of: Data(fields[0].utf8)) == nil,
+              !Task.isCancelled else { return #"1 {"ok":false,"error":"denied"}"# }
+        if fields[1] == "tinyasr", let workspace {
+            do {
+                let result = try await TinyASRCommand.run(bytes, workspace: workspace)
+                try Task.checkCancellation()
+                return "0 " + result + "\nAMBER_ASR_DONE"
+            } catch {
+                return "1 " + (Task.isCancelled ? "转写已取消。" : error.localizedDescription)
+            }
+        }
+        guard let tools, tools.availableToolNames.contains(fields[1]),
               (try? JSONSerialization.jsonObject(with: bytes)) is [String: Any],
               !Task.isCancelled, let text = await tools.hostCall(fields[1], String(decoding: bytes, as: UTF8.self)),
               !Task.isCancelled, lock.withLock({ token != nil }) else { return #"1 {"ok":false,"error":"denied"}"# }
@@ -127,8 +145,27 @@ final class IOSIshToolBridge: @unchecked Sendable {
     }
 
     static let helper = #"""
-    amber_dir=$(mktemp -d) || exit 1
-    trap 'rm -f "$amber_dir/amber-tool"; rmdir "$amber_dir"' EXIT
+    amber_dir=$(mktemp -d /tmp/.amber.XXXXXX) || exit 1
+    trap 'rm -f "$amber_dir/amber-tool" "$amber_dir/tinyasr"; rmdir "$amber_dir"' EXIT
+    cat > "$amber_dir/tinyasr" <<'AMBER_ASR'
+    #!/bin/sh
+    set +x
+    payload=$(printf '%s\0' "$PWD" "$@" | busybox base64 | tr -d '\n')
+    reply=$(printf '%s\ttinyasr\t%s\n' "$AMBER_TOOL_TOKEN" "$payload" | /usr/bin/nc 127.0.0.1 "$AMBER_TOOL_PORT")
+    done_marker='
+    AMBER_ASR_DONE'
+    case "$reply" in
+      '0 '*"$done_marker") body=${reply%"$done_marker"}; printf '%s\n' "${body#0 }" ;;
+      '1 '*) printf '%s\n' "${reply#1 }" >&2; exit 1 ;;
+      *) echo '离线转写连接已中断，请保持前台后重试。' >&2; exit 1 ;;
+    esac
+    AMBER_ASR
+    chmod 700 "$amber_dir/tinyasr" || exit 1
+    export PATH="$amber_dir:$PATH"
+
+    """#
+
+    static let callbackHelper = #"""
     cat > "$amber_dir/amber-tool" <<'AMBER_TOOL'
     #!/bin/sh
     set +x
@@ -144,7 +181,6 @@ final class IOSIshToolBridge: @unchecked Sendable {
     esac
     AMBER_TOOL
     chmod 700 "$amber_dir/amber-tool" || exit 1
-    export PATH="$amber_dir:$PATH"
 
     """#
 }

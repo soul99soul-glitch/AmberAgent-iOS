@@ -403,7 +403,7 @@ extension MacGatewayStore {
 }
 
 enum CollabFacet: String, CaseIterable {
-    case active = "进行中", silent = "静默与来信", history = "全部记录", scheduled = "定时与会话"
+    case active = "进行中", silent = "静默与来信", history = "全部记录", scheduled = "定时任务"
 }
 
 extension IOSCollabItem {
@@ -483,7 +483,7 @@ extension IOSCollabItem {
 extension MacGatewayStore {
     var activeBoardSlots: [MacGatewayStore] {
         ([self] + (macSlot.map { [$0] } ?? [])).filter { slot in
-            slot.connection != nil && (slot.boardItems.contains { $0.column == .running || $0.column == .needsYou }
+            slot.connection != nil && (slot.boardItems.contains(where: \.isActiveTask)
                 || slot.hasActiveCloudTasks)
         }
     }

@@ -72,6 +72,7 @@ final class IOSInteractiveIshTerminalModel {
     @ObservationIgnored private var sessionCleanupTask: Task<Void, Never>?
     #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
     @ObservationIgnored private var terminal: IshTerminal?
+    @ObservationIgnored private var bridge: IOSIshToolBridge?
     #endif
 
     deinit {
@@ -80,6 +81,7 @@ final class IOSInteractiveIshTerminalModel {
         snapshotRefreshTask?.cancel()
         sessionCleanupTask?.cancel()
         #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+        bridge?.close()
         if let terminal {
             try? terminal.terminate()
             Task.detached { [terminal] in
@@ -109,10 +111,11 @@ final class IOSInteractiveIshTerminalModel {
         startTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let startedTerminal = try await IOSEmbeddedIshRuntime.shared.startInteractiveTerminal(
+                let (startedTerminal, bridge) = try await IOSEmbeddedIshRuntime.shared.startInteractiveTerminal(
                     rows: requestedSize.rows,
                     columns: requestedSize.columns
                 )
+                self.bridge = bridge
                 self.attach(startedTerminal)
                 if Task.isCancelled {
                     self.state = .stopping
@@ -134,6 +137,11 @@ final class IOSInteractiveIshTerminalModel {
 
     func stop() {
         inputError = nil
+        #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+        if bridge?.isBusy == true { inputError = "终端已停止，离线任务已取消，请保持前台后重试。" }
+        bridge?.close()
+        bridge = nil
+        #endif
         switch state {
         case .starting:
             state = .stopping
@@ -213,6 +221,7 @@ final class IOSInteractiveIshTerminalModel {
         guard state.acceptsInput else { return }
         #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
         do {
+            bridge?.interrupt()
             try terminal?.interrupt()
             inputError = nil
         } catch {
@@ -279,6 +288,8 @@ final class IOSInteractiveIshTerminalModel {
         snapshotRefreshTask = nil
         stopEscalationTask?.cancel()
         stopEscalationTask = nil
+        bridge?.close()
+        bridge = nil
         updateSnapshot(from: eventTerminal)
         state = .stopping
         startTask = nil

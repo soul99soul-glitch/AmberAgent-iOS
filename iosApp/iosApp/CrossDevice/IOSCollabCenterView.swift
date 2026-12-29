@@ -153,7 +153,7 @@ struct IOSCollabCenterView<Scheduled: View>: View {
             }
             ForEach(slots, id: \.endpointRole.rawValue) { slot in
                 Section(slot.endpointRole.displayName) {
-                    ForEach(slot.boardItems.filter { $0.column == .running || $0.column == .needsYou }) { task in
+                    ForEach(slot.boardItems.filter(\.isActiveTask)) { task in
                         VStack(alignment: .leading, spacing: 5) {
                             Text(verbatim: task.title).font(.headline).lineLimit(2)
                             Text(verbatim: task.detail).font(.subheadline).foregroundStyle(AmberTheme.muted)

@@ -490,6 +490,9 @@ targets:
         optional: true
         buildPhase: resources
         type: folder
+      - path: TinyASR
+      - path: Resources/Licenses/TinyASR-GPL-3.0.txt
+        buildPhase: resources
       - path: IshRuntimeResources/fs
         buildPhase: resources
         type: folder
@@ -506,6 +509,7 @@ targets:
           esac
           export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:${PATH}"
           "${SRCROOT}/../native/iphone-control/build.sh" "${phone_control_target}"
+          "${SRCROOT}/vendor/TinyASR/build.sh" "${phone_control_target}"
       - name: Prepare Experimental Info.plist
         basedOnDependencyAnalysis: false
         outputFiles:
@@ -646,12 +650,16 @@ targets:
         LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]:
           - "$(SRCROOT)/../native/AmberNative.xcframework/ios-arm64-sim"
           - "$(SRCROOT)/../native/iphone-control/target/aarch64-apple-ios-sim/release"
+          - "$(SRCROOT)/vendor/TinyASR/target/aarch64-apple-ios-sim/release"
         LIBRARY_SEARCH_PATHS[sdk=iphoneos*]:
           - "$(SRCROOT)/../native/AmberNative.xcframework/ios-arm64"
           - "$(SRCROOT)/../native/iphone-control/target/aarch64-apple-ios/release"
+          - "$(SRCROOT)/vendor/TinyASR/target/aarch64-apple-ios/release"
         OTHER_LDFLAGS:
           - "-lamber_ffi"
           - "-lamber_iphone_control"
+          - "-ltinyasr"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/vendor/TinyASR/include"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         FRAMEWORK_SEARCH_PATHS:
           - "$(inherited)"
@@ -703,6 +711,31 @@ targets:
         embed: true
     scheme:
       gatherCoverageData: false
+      testTargets:
+        - iosAppExperimentalGPLTests
+
+  iosAppExperimentalGPLTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: iosAppExperimentalGPLTests
+    dependencies:
+      - target: iosAppExperimentalGPL
+      - framework: Shared.framework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.amber.ios.gpltests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/iosAppExperimentalGPL.app/iosAppExperimentalGPL"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES"
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/vendor/TinyASR/include"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../native/iphone-control/include"
+        FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]:
+          - "$(SRCROOT)/../shared/build/bin/iosSimulatorArm64/$(SHARED_FRAMEWORK_CONFIGURATION)"
+        FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]:
+          - "$(SRCROOT)/../shared/build/bin/iosArm64/$(SHARED_FRAMEWORK_CONFIGURATION)"
 
   AmberWatchApp:
     type: application

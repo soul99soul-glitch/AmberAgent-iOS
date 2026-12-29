@@ -11,6 +11,7 @@ import app.amber.cloud.runtime.ToolRiskPolicy
 import io.ktor.server.request.receiveChannel
 import kotlinx.coroutines.CancellationException
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
@@ -61,7 +62,7 @@ private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds"
  * P3 device self-service & cross-device call endpoints:
  * - `GET /v2/devices/capabilities`
  * - `PUT /v2/devices/self/capabilities`
- * - `PATCH /v2/devices/{deviceId}`
+ * - `PATCH /v2/devices/{deviceId}` / `DELETE /v2/devices/{deviceId}`
  * - `GET /v2/devices/self/calls?wait=0..25`
  * - `POST /v2/devices/self/calls/{callId}/result`
  * - `POST /v2/devices/{targetDeviceId}/calls`
@@ -95,7 +96,7 @@ internal fun Application.configureDeviceToolRoutes(
         )
     }
 
-    suspend fun ApplicationCall.authenticateDevice(recordFeatures: Boolean = false): PairedDevice? {
+    suspend fun ApplicationCall.authenticateDevice(recordFeatures: Boolean = false, storeError: String? = null): PairedDevice? {
         val token = request.header(HttpHeaders.Authorization)
             ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
             ?.substringAfter(' ')
@@ -107,7 +108,7 @@ internal fun Application.configureDeviceToolRoutes(
                 null
             }
             is CloudGatewayState.AuthResult.CorruptedStore -> {
-                respondError(500, auth.error)
+                respondError(500, storeError ?: auth.error)
                 null
             }
         }
@@ -320,6 +321,27 @@ internal fun Application.configureDeviceToolRoutes(
                 CloudGatewayState.RenameDeviceOutcome.StoreUnavailable -> {
                     call.respondError(500, "device_store_unavailable")
                 }
+            }
+        }
+
+        delete("/v2/devices/{deviceId}") {
+            val actor = call.authenticateDevice(storeError = "device_store_unavailable") ?: return@delete
+            val id = call.parameters["deviceId"].orEmpty().trim()
+            when (state.removeDevice(actor, id)) {
+                CloudGatewayState.RemoveDeviceOutcome.Removed -> call.respondText(
+                    buildJsonObject {
+                        put("ok", true)
+                        put("deviceId", id)
+                        put("removed", true)
+                    }.toString(),
+                    ContentType.Application.Json,
+                    HttpStatusCode.OK,
+                )
+                CloudGatewayState.RemoveDeviceOutcome.InvalidId -> call.respondError(400, "invalid_device_id")
+                CloudGatewayState.RemoveDeviceOutcome.CannotRemoveSelf -> call.respondError(400, "cannot_remove_self")
+                CloudGatewayState.RemoveDeviceOutcome.Unauthorized -> call.respondError(401, "unauthorized")
+                CloudGatewayState.RemoveDeviceOutcome.NotFound -> call.respondError(404, "device_not_found")
+                CloudGatewayState.RemoveDeviceOutcome.StoreUnavailable -> call.respondError(500, "device_store_unavailable")
             }
         }
 

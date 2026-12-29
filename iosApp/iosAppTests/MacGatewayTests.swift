@@ -248,13 +248,18 @@ struct MacGatewayTests {
     }
 
     @Test func boardLayoutKeepsMacOrderSkipsEmptyGroupsAndAddsDisabledSchedules() throws {
-        let board = try Self.decodeBoard()
+        var board = try Self.decodeBoard()
+        var running = board[1]
+        running.id = "run:amber-live"
+        running.kind = .run
+        board.append(running)
         let schedule = MacGatewaySchedule(id: "B", name: "清理", rule: "每天 03:00", enabled: true, running: false,
                                           autoApprovesHighRisk: false)
         var off = schedule
         off.id = "D"; off.name = "周报"; off.enabled = false
         let groups = MacTasksBoardLayout.groups(items: board, schedules: [schedule, off])
         #expect(groups.map(\.column) == [.needsYou, .running, .scheduled, .done])
+        #expect(groups[1].rows.map(\.id) == ["run:amber-live"])
         #expect(groups[2].rows.map(\.id) == ["schedule:B", "schedule-off:D"])
         #expect(groups[2].rows.allSatisfy { $0.showsScheduleControls })
         #expect(!groups[0].rows[0].showsScheduleControls, "runs get no run-now/enable controls")
@@ -291,15 +296,47 @@ struct MacGatewayTests {
         decoder.dateDecodingStrategy = .secondsSince1970
         let status = try decoder.decode(MacGatewayStatus.self, from: Data(json.utf8))
         let board = MacGatewayStore.fallbackBoard(sessions: status.sessions)
-        #expect(board.map(\.id) == ["session:claude:b", "run:amber:r2", "session:claude:c", "session:codex:a"],
-                "Amber runs appear only while a tool call waits on the phone")
-        #expect(board.map(\.column) == [.needsYou, .needsYou, .running, .done])
-        #expect(board[0].waitingForReply && board[0].detail.hasPrefix("Claude Code"))
-        #expect(board[1].approval == .init(sessionKey: "amber:r2", toolCallId: "c9", tool: "shell_run", detail: nil, highRisk: true))
-        #expect(board[3].title == "修 bug" && board[3].failed)
-        #expect(!board.contains { $0.id == "session:claude:e" }, "a session with no prompt is dropped unless it waits on you")
-        #expect(board.filter { $0.kind == .agentSession }.map(MacTasksBoardLayout.icon) == ["text.bubble", "terminal", "terminal"],
-                "same session icons as the Mac's board")
+        #expect(status.sessions.count == 6, "legacy monitoring payloads remain decodable")
+        #expect(board.map(\.id) == ["run:amber:r2"], "only actionable Amber approvals survive status fallback")
+        let item = try #require(board.first)
+        #expect(item.column == .needsYou && !item.waitingForReply && item.kind == .run)
+        #expect(item.approval == .init(sessionKey: "amber:r2", toolCallId: "c9", tool: "shell_run", detail: nil, highRisk: true))
+        #expect(MacGatewayStore.fallbackBoard(sessions: status.sessions.filter { $0.agent != "amber" }).isEmpty)
+    }
+
+    @Test @MainActor func legacyExternalSessionsDoNotLightUpBoardOrHome() async throws {
+        let suite = "ExternalBoard.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        let external = #"""
+        {"board":[
+          {"id":"session:codex:1","kind":"agentSession","column":"needsYou","title":"wo-jeu","detail":"Codex · 等你回复","updatedAt":1800000000,"waitingForReply":true,"failed":false},
+          {"id":"ext:codex:1","kind":"agentSession","column":"needsYou","title":"wo-jeu","detail":"turnEnd","updatedAt":1800000000,"waitingForReply":true,"failed":false},
+          {"id":"session:claude:2","kind":"agentSession","column":"running","title":"Claude Code","detail":"running","updatedAt":1800000001,"waitingForReply":false,"failed":false}
+        ]}
+        """#
+        func refresh(_ json: String, role: MacGatewayEndpointRole) async {
+            let client = MacGatewayClient(addrs: ["fixture.invalid"], port: 443, fingerprint: "fixture", token: "fixture",
+                transport: { request, _ in
+                    (Data(json.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                })
+            store.configureForTesting(role: role, connection: .init(gatewayId: role.rawValue, name: "Gateway",
+                addrs: ["fixture.invalid"], port: 443, fingerprint: "fixture", deviceId: "d"), client: client)
+            await store.slot(for: role).refreshBoard()
+        }
+        await refresh(external, role: .cloud)
+        await refresh(external, role: .mac)
+        #expect(store.boardItems.isEmpty && store.mac.boardItems.isEmpty)
+        #expect(store.activeBoardSlots.isEmpty && store.needsYouCount == 0)
+        let legacy = try Self.decodeBoard()
+        #expect(HomeMacTaskRef(legacy[1], role: .mac) == nil)
+        #expect(MacTasksBoardLayout.groups(items: [legacy[1]], schedules: nil).isEmpty)
+        await refresh(Self.boardJSON, role: .mac)
+        #expect(store.mac.boardItems.map(\.id) == ["run:A", "schedule:B", "done:R"])
+        #expect(store.activeBoardSlots.map(\.endpointRole) == [.mac] && store.needsYouCount == 1)
+        let home = store.mac.needsYouItems.compactMap { HomeMacTaskRef($0, role: .mac) }
+        #expect(home.map(\.id) == ["run:A"])
     }
 
     @Test func gatewayPairDeepLinkRoundTrips() throws {

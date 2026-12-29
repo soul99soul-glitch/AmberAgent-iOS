@@ -273,6 +273,11 @@ actor IOSEmbeddedIshRuntime {
         return vm
     }
 
+    private static func workspaceURL(_ vm: IshVM) -> URL {
+        URL.applicationSupportDirectory.appending(path: "embedded-ish/\(rootfsVersion)/\(bundledRootfsName)/data")
+            .appendingPathComponent(vm.guestPath).appending(path: "workspace")
+    }
+
     /// Starts the human-owned interactive shell used by the ExperimentalGPL
     /// terminal screen. It shares the same booted rootfs and isolated
     /// `/workspace` as `ios_ish_execute`, but owns a real PTY and is not part
@@ -280,26 +285,30 @@ actor IOSEmbeddedIshRuntime {
     func startInteractiveTerminal(
         rows: Int,
         columns: Int
-    ) async throws -> IshTerminal {
+    ) async throws -> (IshTerminal, IOSIshToolBridge) {
         try await bootIfNeeded()
         try Task.checkCancellation()
         let defaultVM = try resolvedDefaultVM()
         try await prepareWorkspaceIfNeeded(chrootPath: defaultVM.guestPath)
         try Task.checkCancellation()
-        return try IshTerminal.start(
+        let bridge = try IOSIshToolBridge(tools: nil, workspace: Self.workspaceURL(defaultVM))
+        var attached = false
+        defer { if !attached { bridge.close() } }
+        var environment = try await bridge.start()
+        environment["TERM"] = "xterm-256color"
+        environment["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        let terminal = try IshTerminal.start(
             in: defaultVM,
-            command: ["/bin/sh", "-i"],
+            command: ["/bin/sh", "-c", IOSIshToolBridge.helper + "/bin/sh -i"],
             options: IshTerminal.Options(
                 size: IshTerminal.Size(rows: rows, cols: columns),
                 scrollbackLimit: 2_000,
-                env: [
-                    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    "HOME": "/root",
-                    "TERM": "xterm-256color",
-                ],
+                env: environment,
                 cwd: IOSPOSIXWorkingDirectory.embeddedDefault
             )
         )
+        attached = true
+        return (terminal, bridge)
     }
 
     private static func sessionContext(
@@ -346,9 +355,9 @@ actor IOSEmbeddedIshRuntime {
             let defaultVM = try resolvedDefaultVM()
             try await prepareWorkspaceIfNeeded(chrootPath: defaultVM.guestPath)
             try Task.checkCancellation()
-            let bridge = try callbackTools.map(IOSIshToolBridge.init(tools:))
-            defer { bridge?.close() }
-            let environment = try await bridge?.start()
+            let bridge = try IOSIshToolBridge(tools: callbackTools, workspace: Self.workspaceURL(defaultVM))
+            defer { bridge.close() }
+            let environment = try await bridge.start()
             try Task.checkCancellation()
             let session = try IshInstance.shared.spawn(
                 IshSpawnOptions(
@@ -356,7 +365,7 @@ actor IOSEmbeddedIshRuntime {
                         "/bin/sh",
                         "-lc",
                         IOSPOSIXWorkingDirectory.embeddedCommand(
-                            bridge == nil ? command : IOSIshToolBridge.helper + command,
+                            IOSIshToolBridge.helper + (callbackTools == nil ? "" : IOSIshToolBridge.callbackHelper) + command,
                             workingDirectory: workingDirectory
                         ),
                     ],
@@ -376,10 +385,10 @@ actor IOSEmbeddedIshRuntime {
                     )
                 }.value
             } onCancel: {
-                bridge?.close()
+                bridge.close()
                 context.lifecycle.terminate()
             }
-            guard let token = environment?["AMBER_TOOL_TOKEN"] else { return result }
+            guard let token = environment["AMBER_TOOL_TOKEN"] else { return result }
             return IOSEmbeddedIshCommandResult(exitCode: result.exitCode,
                 stdout: result.stdout.replacingOccurrences(of: token, with: "[redacted]"),
                 stderr: result.stderr.replacingOccurrences(of: token, with: "[redacted]"),
@@ -413,7 +422,7 @@ actor IOSEmbeddedIshRuntime {
         let task = Task.detached(priority: .userInitiated) {
             let session = try IshInstance.shared.spawn(
                 IshSpawnOptions(
-                    argv: ["/bin/mkdir", "-p", IOSPOSIXWorkingDirectory.embeddedDefault],
+                    argv: ["/bin/mkdir", "-p", IOSPOSIXWorkingDirectory.embeddedDefault, "/tmp"],
                     cwd: "/",
                     chrootPath: chrootPath
                 )

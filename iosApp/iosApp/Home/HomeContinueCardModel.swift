@@ -49,7 +49,8 @@ struct HomeMacTaskRef: Equatable {
         self.updatedAt = updatedAt
     }
 
-    init(_ item: MacGatewayBoardItem, role: MacGatewayEndpointRole) {
+    init?(_ item: MacGatewayBoardItem, role: MacGatewayEndpointRole) {
+        guard item.isAmberTask else { return nil }
         self.role = role
         id = item.id
         title = item.title

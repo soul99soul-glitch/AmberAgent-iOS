@@ -131,7 +131,7 @@ enum Route: Hashable {
     case multiDevice
     case appleWatch
     case macGateway
-    /// Task board of the paired Mac (scheduled tasks, their runs, Claude Code / Codex sessions).
+    /// Task board of the paired Mac (Amber tasks, approvals and schedules).
     case macTasks
     case collabCenter
     case collabTask(String)

@@ -791,6 +791,16 @@ final class PeerDirectTrustStore: @unchecked Sendable {
         )
     }
 
+    /// A user-confirmed DELETE can revoke this one peer even if the subsequent list refresh fails.
+    func forgetRemovedPeer(_ id: String, in domain: PeerDirectTrustDomain) {
+        lock.lock()
+        defer { lock.unlock() }
+        let peers = loadLocked(domain: domain)
+        if peers.contains(where: { $0.deviceId == id }) {
+            saveLocked(peers.filter { $0.deviceId != id }, domain: domain)
+        }
+    }
+
     func setPeersForTesting(_ peers: [PeerDirectTrustedPeer], domain: PeerDirectTrustDomain) {
         lock.lock()
         defer { lock.unlock() }

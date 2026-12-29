@@ -641,8 +641,8 @@ struct ConversationsView: View {
         }
 
         // Empty while unpaired or unreachable, so stale board items never surface.
-        let macTasks = macGateway.needsYouItems.map { HomeMacTaskRef($0, role: .cloud) }
-            + (macGateway.macSlot?.needsYouItems ?? []).map { HomeMacTaskRef($0, role: .mac) }
+        let macTasks = macGateway.needsYouItems.compactMap { HomeMacTaskRef($0, role: .cloud) }
+            + (macGateway.macSlot?.needsYouItems ?? []).compactMap { HomeMacTaskRef($0, role: .mac) }
 
         return HomeContinueCardModel.resolve(
             councilTask: councilTask,

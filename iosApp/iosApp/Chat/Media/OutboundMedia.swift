@@ -45,11 +45,16 @@ struct OutboundMedia: Sendable {
             extractFrames: login, convertAudio: official || login
         )
         nonisolated(unsafe) let source = messages
-        let task = Task.detached(priority: .userInitiated) { try await projection.project(source) }
+        #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+        let allowWatch = model.resolvingTaskAbilities.abilities.contains(.tool)
+        #else
+        let allowWatch = false
+        #endif
+        let task = Task.detached(priority: .userInitiated) { try await projection.project(source, allowWatch: allowWatch) }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
-    private func project(_ messages: [UIMessage]) async throws -> [UIMessage] {
+    private func project(_ messages: [UIMessage], allowWatch: Bool) async throws -> [UIMessage] {
         let recent = messages.indices.filter { messages[$0].role == .user }.suffix(2)
         var result = messages
         for (index, message) in messages.enumerated() {
@@ -67,6 +72,15 @@ struct OutboundMedia: Sendable {
                     parts.append(part)
                     continue
                 }
+                #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+                // The original message remains available to watch_video. Never inline a local-only attachment.
+                let bytes = (part as? UIMessagePart.Video)?.fileSizeBytesValue()?.int64Value
+                    ?? (part as? UIMessagePart.Audio)?.fileSizeBytesValue()?.int64Value ?? 0
+                if bytes > Self.maxBytes {
+                    parts.append(UIMessagePart.Text(text: fallback, metadata: nil))
+                    continue
+                }
+                #endif
                 if !earlier {
                     do {
                         if let clip = part as? UIMessagePart.Video, video, !clip.isMissingBlobPlaceholder() {
@@ -84,7 +98,14 @@ struct OutboundMedia: Sendable {
                         }
                     } catch {
                         try Task.checkCancellation()
-                        if index == recent.last { throw error }
+                        if index == recent.last {
+                            #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+                            guard allowWatch, convertAudio, let sound = part as? UIMessagePart.Audio,
+                                  (sound.durationSecondsValue()?.doubleValue ?? 0) > 180 else { throw error }
+                            #else
+                            throw error
+                            #endif
+                        }
                     }
                 }
                 parts.append(UIMessagePart.Text(text: fallback, metadata: nil))
@@ -189,12 +210,34 @@ struct OutboundMedia: Sendable {
         return samples
     }
 
+    #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+    static func offlineTranscript(source: String, mime: String, range: Range<Int>?) async throws -> String {
+        let resolved = IOSConversationBlobResolver.resolvedFileURL(from: source)?.absoluteString ?? source
+        let url = try inspectionFile(resolved, mime: mime)
+        defer { if resolved.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
+        let result = try await TinyASREngine.shared.transcribe(url, start: Double(range?.lowerBound ?? 0),
+                                                              end: range.map { Double($0.upperBound) })
+        return result.text
+    }
+
+    private static func inspectionFile(_ resolved: String, mime: String) throws -> URL {
+        // Only watch_video can stream large files. Inline data and model uploads retain their limits.
+        if let file = URL(string: resolved), file.isFileURL { return file }
+        return try assetFile(resolved, extension: UTType(mimeType: mime)?.preferredFilenameExtension ?? "mp4")
+    }
+    #endif
+
     static func inspectVideo(source: String, mime: String, start: Int?, end: Int?, frames: Bool, audio: Bool)
         async throws -> (seconds: Double, samples: [Sample], wav: Data?) {
         let media = OutboundMedia(video: true, audio: audio, extractFrames: frames, convertAudio: true)
         let resolved = IOSConversationBlobResolver.resolvedFileURL(from: source)?.absoluteString ?? source
+        #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+        let url = try inspectionFile(resolved, mime: mime)
+        let audio = audio && ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int.max) <= maxBytes
+        #else
         let ext = UTType(mimeType: mime)?.preferredFilenameExtension ?? "mp4"
         let url = try assetFile(resolved, extension: ext)
+        #endif
         defer { if resolved.hasPrefix("data:") { try? FileManager.default.removeItem(at: url) } }
         let asset = AVURLAsset(url: url)
         let seconds = try await asset.load(.duration).seconds

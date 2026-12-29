@@ -225,6 +225,34 @@ extension MacGatewayClient {
         }
     }
 
+    func removeDevice(deviceId: String) async throws {
+        struct Receipt: Decodable {
+            let ok: Bool
+            let deviceId: String
+            let removed: Bool
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard !deviceId.isEmpty, deviceId != ".", deviceId != "..",
+              let encoded = deviceId.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw MacGatewayError.invalidResponse
+        }
+        let response = try await requestData("DELETE", "/v2/devices/\(encoded)")
+        switch response.status {
+        case 200:
+            guard let receipt = try? JSONDecoder().decode(Receipt.self, from: response.data),
+                  receipt.ok, receipt.removed, receipt.deviceId == deviceId else { throw MacGatewayError.invalidResponse }
+        case 404:
+            struct Failure: Decodable { let error: String }
+            guard (try? JSONDecoder().decode(Failure.self, from: response.data))?.error == "device_not_found" else {
+                throw MacGatewayError.notFound
+            }
+        case 405:
+            throw MacGatewayError.notFound
+        default:
+            throw Self.mappedHTTPError(from: response)
+        }
+    }
+
     func createRelayItem(_ request: IOSRelayItemCreateRequest) async throws -> IOSRelayItemMetadata {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -998,9 +1026,11 @@ enum IOSRelayToolService {
                     .flatMap { $0.isEmpty ? nil : $0 }
 
                 let selfId = store.connection?.deviceId
+                let revision = store.deviceListRevision
                 var peers = store.pairedDevicesCapabilities.filter { $0.deviceId != selfId }
                 if peers.isEmpty, let activeClient = clientProvider?() ?? store.client,
-                   let fetched = try? await activeClient.fetchDeviceCapabilities(collabEnabled: store.collabEnabled) {
+                   let fetched = try? await activeClient.fetchDeviceCapabilities(collabEnabled: store.collabEnabled),
+                   store.deviceListRevision == revision, clientProvider != nil || store.client === activeClient {
                     if clientProvider == nil {
                         store.pairedDevicesCapabilities = fetched
                     }

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import UIKit
 import XCTest
 @preconcurrency import Shared
@@ -1093,6 +1094,161 @@ final class IOSCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertTrue(out.contains("hoff-ret-1"))
         XCTAssertEqual(recorder.targetDeviceId, "mac-origin")
         XCTAssertEqual(recorder.targetConversationId, "orig-conv-42")
+    }
+
+    func testRemoveDeviceProtectsSelfAndClearsOnlyConfirmedPeer() async throws {
+        let suite = "test.remove.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        let connection = MacGatewayConnection(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"],
+            port: 443, fingerprint: "fixture", deviceId: "me")
+        let snapshot = IOSPairedDeviceCapabilitiesSnapshot(deviceId: "old", deviceName: "旧手机", platform: "ios",
+            protocol: "device-tool/1", appVersion: "1", tools: [], consent: [:], live: false, updatedAtMs: 1)
+        let trusted = PeerDirectTrustedPeer(deviceId: "old", name: "旧手机", platform: "ios", spkiSha256: "pin",
+            tools: [], consent: [:], updatedAtMs: 1)
+        final class Recorder: @unchecked Sendable { var methods: [String] = [] }
+        let recorder = Recorder()
+        let client = MacGatewayClient(addrs: ["127.0.0.1"], port: 443, fingerprint: "fixture", token: "test-token",
+            transport: { [weak store] request, _ in
+                let url = try XCTUnwrap(request.url)
+                recorder.methods.append(request.httpMethod ?? "")
+                if request.httpMethod == "GET" {
+                    return (Data(), HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+                }
+                XCTAssertEqual(url.path, "/v2/devices/old")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-token")
+                XCTAssertNil(request.httpBody)
+                if recorder.methods.count == 1 {
+                    let pending = await store?.removingDeviceIds
+                    XCTAssertEqual(pending, ["old"])
+                    try await store?.removeDevice(deviceId: "old")
+                }
+                return (Data(#"{"ok":true,"removed":true,"deviceId":"old"}"#.utf8),
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+        store.configureForTesting(connection: connection, client: client)
+        let domain = try XCTUnwrap(store.currentPeerDirectTrustDomain)
+        store.peerDirectTrustStore.setPeersForTesting([trusted], domain: domain)
+        store.peerDirectTrustedPeers = [trusted]
+        var other = snapshot
+        other.deviceId = "other"
+        store.pairedDevicesCapabilities = [snapshot, other]
+        XCTAssertFalse(store.canRemoveDevice("me"))
+        XCTAssertTrue(store.canRemoveDevice("old"))
+        do { try await store.removeDevice(deviceId: "me"); XCTFail("Must not delete self") } catch {}
+        XCTAssertTrue(recorder.methods.isEmpty)
+        try await store.removeDevice(deviceId: "old")
+        XCTAssertEqual(recorder.methods, ["DELETE", "GET"])
+        XCTAssertTrue(store.removingDeviceIds.isEmpty)
+        XCTAssertEqual(store.pairedDeviceListEntries.map(\.deviceId), ["other"])
+        XCTAssertNil(store.peerDirectTrustStore.peer(forDeviceId: "old", in: domain))
+    }
+
+    func testDeviceRemovalDistinguishesGoneOldServerAndInvalidReceipts() async throws {
+        let suite = "test.remove.responses.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        let snapshot = IOSPairedDeviceCapabilitiesSnapshot(deviceId: "old", deviceName: "旧设备", platform: "ios",
+            protocol: "device-tool/1", appVersion: "1", tools: [], consent: [:], live: false, updatedAtMs: 1)
+        for (code, body) in [(400, #"{"error":"cannot_remove_self"}"#),
+                             (404, #"{"error":"not_found"}"#), (405, ""),
+                             (200, #"{"ok":true,"deviceId":"other","removed":true}"#),
+                             (404, #"{"error":"device_not_found"}"#)] {
+            store.configureForTesting(connection: .init(gatewayId: "gw", name: "cloud", addrs: ["127.0.0.1"],
+                port: 443, fingerprint: "fp", deviceId: "me"), client: makeStubClient { request in
+                if request.httpMethod == "GET" { return (500, Data()) }
+                return (code, Data(body.utf8))
+            })
+            store.pairedDevicesCapabilities = [snapshot]
+            let gone = body.contains("device_not_found")
+            do {
+                try await store.removeDevice(deviceId: "old")
+                XCTAssertTrue(gone)
+            } catch {
+                XCTAssertFalse(gone)
+                if code == 400 { XCTAssertEqual(error.localizedDescription, "不能移除当前设备，请使用「断开」") }
+                if code == 404 || code == 405 { XCTAssertTrue(error.localizedDescription.contains("升级云端")) }
+            }
+            XCTAssertEqual(store.pairedDeviceListEntries.isEmpty, gone)
+            XCTAssertTrue(store.removingDeviceIds.isEmpty)
+        }
+        store.client = makeStubClient { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/v2/devices/capabilities")
+            return (200, Data("[]".utf8))
+        }
+        store.pairedDevicesCapabilities = [snapshot]
+        let refreshed = expectation(description: "authoritative device list updated")
+        _ = withObservationTracking { store.pairedDevicesCapabilities } onChange: { refreshed.fulfill() }
+        await store.handleCrossDeviceStreamEvent(.init(eventSeq: 1, eventId: "gone", type: "device.removed",
+            occurredAtMs: 1, conversationId: nil, payloadData: Data(#"{"deviceId":"old"}"#.utf8)))
+        await fulfillment(of: [refreshed], timeout: 2)
+        XCTAssertTrue(store.pairedDeviceListEntries.isEmpty)
+    }
+
+    func testRemovalDoesNotBlockStreamOrResurrectLateListAndAllowsRepairing() async throws {
+        let suite = "test.remove.order.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MacGatewayStore(defaults: defaults)
+        let old = IOSPairedDeviceCapabilitiesSnapshot(deviceId: "phone", deviceName: "旧手机", platform: "ios",
+            protocol: "device-tool/1", appVersion: "1", tools: [], consent: [:], live: false, updatedAtMs: 1)
+        var pairedAgain = old
+        pairedAgain.deviceName = "重新配对的手机"
+        pairedAgain.updatedAtMs = 2
+        let staleData = try JSONEncoder().encode([old])
+        let freshData = try JSONEncoder().encode([pairedAgain])
+        let started = expectation(description: "old GET in flight")
+        let returned = expectation(description: "removal frame completes before GET")
+        let oldGate = AsyncStream<Void>.makeStream()
+        let refreshGate = AsyncStream<Void>.makeStream()
+        actor Requests {
+            var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let requests = Requests()
+        let client = MacGatewayClient(addrs: ["127.0.0.1"], port: 443, fingerprint: "fixture", token: "test-token",
+            transport: { request, _ in
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(request.httpMethod, "GET")
+                let data: Data
+                switch await requests.next() {
+                case 1:
+                    started.fulfill()
+                    for await _ in oldGate.stream {}
+                    data = staleData
+                case 2:
+                    for await _ in refreshGate.stream {}
+                    data = Data("[]".utf8)
+                default:
+                    data = freshData
+                }
+                return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+        store.configureForTesting(connection: .init(gatewayId: "gw", name: "Cloud", addrs: ["127.0.0.1"],
+            port: 443, fingerprint: "fixture", deviceId: "me"), client: client)
+        store.pairedDevicesCapabilities = [old]
+        let late = Task { await store.refreshPairedDevicesCapabilities() }
+        await fulfillment(of: [started], timeout: 2)
+        let updated = expectation(description: "post-removal GET applied")
+        _ = withObservationTracking { store.pairedDevicesCapabilities } onChange: { updated.fulfill() }
+        Task {
+            await store.handleCrossDeviceStreamEvent(.init(eventSeq: 1, eventId: "gone", type: "device.removed",
+                occurredAtMs: 1, conversationId: nil, payloadData: Data(#"{"deviceId":"phone"}"#.utf8)))
+            returned.fulfill()
+        }
+        await fulfillment(of: [returned], timeout: 2)
+        XCTAssertEqual(store.lastCrossDeviceEventSeq, 1)
+        refreshGate.continuation.finish()
+        await fulfillment(of: [updated], timeout: 2)
+        XCTAssertTrue(store.pairedDeviceListEntries.isEmpty)
+        oldGate.continuation.finish()
+        await late.value
+        XCTAssertTrue(store.pairedDeviceListEntries.isEmpty)
+        await store.refreshPairedDevicesCapabilities()
+        XCTAssertEqual(store.pairedDevicesCapabilities, [pairedAgain])
     }
 
     // MARK: - Device Manual Rename (`PATCH /v2/devices/{deviceId}`)

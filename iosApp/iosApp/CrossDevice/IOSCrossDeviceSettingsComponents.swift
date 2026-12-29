@@ -189,6 +189,8 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
     @State private var isPickingFile = false
     @State private var isSendingFile = false
     @State private var renameTargetDevice: CrossDeviceListEntry?
+    @State private var removalTarget: CrossDeviceListEntry?
+    @State private var removalError: String?
 
     private var devices: [CrossDeviceListEntry] {
         let all = store.pairedDeviceListEntries
@@ -198,13 +200,13 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            AmberSectionLabel(text: "在线设备")
+            AmberSectionLabel(text: "我的设备")
             AmberFormGroup {
                 if devices.isEmpty {
                     HStack(spacing: 10) {
                         Image(systemName: "laptopcomputer.and.iphone")
                             .foregroundStyle(AmberTheme.muted)
-                        Text(verbatim: store.hasCloudConnection ? "暂无其他已配对设备在线" : "连接 Amber 云端后可查看所有在线设备")
+                        Text(verbatim: store.hasCloudConnection ? "暂无已配对设备" : "连接 Amber 云端后可查看设备")
                             .font(.footnote)
                             .foregroundStyle(AmberTheme.muted)
                         Spacer(minLength: 0)
@@ -230,6 +232,25 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
                 sendPickedFile(url, to: target)
             }
         }
+        .onChange(of: store.connection) { _, _ in removalTarget = nil }
+        .alert("移除「\(removalTarget?.name ?? "")」？", isPresented: Binding(
+            get: { removalTarget != nil }, set: { if !$0 { removalTarget = nil } }
+        ), presenting: removalTarget) { target in
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) {
+                Task {
+                    do { try await store.removeDevice(deviceId: target.deviceId) }
+                    catch { removalError = error.localizedDescription }
+                }
+            }
+        } message: { _ in
+            Text("移除后该设备将断开连接，需要重新扫码配对。")
+        }
+        .alert("无法移除设备", isPresented: Binding(
+            get: { removalError != nil }, set: { if !$0 { removalError = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: { Text(verbatim: removalError ?? "") }
         .sheet(item: $renameTargetDevice) { target in
             IOSCrossDeviceRenameSheet(device: target) { newName in
                 await store.renameDevice(deviceId: target.deviceId, name: newName)
@@ -260,46 +281,58 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
         let isExpanded = expandedDeviceIds.contains(device.id)
         let presence = device.presenceState
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    if isExpanded {
-                        expandedDeviceIds.remove(device.id)
-                    } else {
-                        expandedDeviceIds.insert(device.id)
-                    }
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    MacGatewayIconPlate(icon: device.platformSymbolName)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: device.name)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(AmberTheme.foreground)
-                            .lineLimit(1)
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(presenceDotColor(for: presence))
-                                .frame(width: 6, height: 6)
-                            Text(verbatim: device.statusDisplayText)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(presenceTextColor(for: presence))
-                            Text(verbatim: "·")
-                                .font(.caption)
-                                .foregroundStyle(AmberTheme.muted)
-                            Text(verbatim: CrossDeviceCapabilityDisplay.relativeActiveText(epochMs: device.lastActiveAt))
-                                .font(.caption)
-                                .foregroundStyle(AmberTheme.muted)
-                                .lineLimit(1)
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if isExpanded {
+                            expandedDeviceIds.remove(device.id)
+                        } else {
+                            expandedDeviceIds.insert(device.id)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(AmberTheme.muted)
+                } label: {
+                    HStack(spacing: 12) {
+                        MacGatewayIconPlate(icon: device.platformSymbolName)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: device.name)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(AmberTheme.foreground)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(presenceDotColor(for: presence))
+                                    .frame(width: 6, height: 6)
+                                Text(verbatim: device.statusDisplayText)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(presenceTextColor(for: presence))
+                                Text(verbatim: "·")
+                                    .font(.caption)
+                                    .foregroundStyle(AmberTheme.muted)
+                                Text(verbatim: CrossDeviceCapabilityDisplay.relativeActiveText(epochMs: device.lastActiveAt))
+                                    .font(.caption)
+                                    .foregroundStyle(AmberTheme.muted)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AmberTheme.muted)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                if store.removingDeviceIds.contains(device.deviceId) {
+                    ProgressView().frame(width: 44, height: 44)
+                } else if store.hasCloudConnection {
+                    Menu { deviceMenu(device) } label: {
+                        Image(systemName: "ellipsis")
+                            .foregroundStyle(AmberTheme.muted)
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("设备操作")
+                }
             }
-            .buttonStyle(.plain)
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 10) {
@@ -350,12 +383,19 @@ struct IOSCrossDeviceOnlineDevicesSection: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .contextMenu {
-            if store.hasCloudConnection {
-                Button {
-                    renameTargetDevice = device
-                } label: {
-                    Label("重命名设备", systemImage: "pencil")
+        .disabled(store.removingDeviceIds.contains(device.deviceId))
+        .contextMenu { deviceMenu(device) }
+    }
+
+    @ViewBuilder
+    private func deviceMenu(_ device: CrossDeviceListEntry) -> some View {
+        if store.hasCloudConnection {
+            Button { renameTargetDevice = device } label: {
+                Label("重命名设备", systemImage: "pencil")
+            }
+            if store.canRemoveDevice(device.deviceId) {
+                Button(role: .destructive) { removalTarget = device } label: {
+                    Label("移除设备", systemImage: "trash")
                 }
             }
         }

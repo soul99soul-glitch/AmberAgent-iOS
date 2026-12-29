@@ -748,6 +748,14 @@ extension MacGatewayStore {
                 }
             }
 
+        case "device.removed":
+            // Invalidate in-flight reads. SSE alone must not mutate the direct trust table.
+            deviceListRevision &+= 1
+            Task { @MainActor [weak self] in
+                guard let self, self.client === streamClient else { return }
+                await self.refreshPairedDevicesCapabilities()
+            }
+
         case "device.presence":
             guard let snapshot = try? decoder.decode(IOSPairedDeviceCapabilitiesSnapshot.self, from: envelope.payloadData) else { return }
             if let idx = pairedDevicesCapabilities.firstIndex(where: { $0.deviceId == snapshot.deviceId }) {

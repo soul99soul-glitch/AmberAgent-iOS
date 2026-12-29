@@ -3,6 +3,29 @@ import XCTest
 import Shared
 
 final class IOSSyncBackupTests: XCTestCase {
+    func testLargeLocalMediaDoesNotBlockOtherBackupAttachments() throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let large = root.appending(path: "large.m4a")
+        let small = root.appending(path: "small.wav")
+        try Data().write(to: large)
+        let file = try FileHandle(forWritingTo: large)
+        try file.truncate(atOffset: UInt64(OutboundMedia.maxBytes + 1))
+        try file.close()
+        try Data([1, 2, 3]).write(to: small)
+        let document = """
+        {"messageNodes":[{"messages":[{"parts":[{"type":"audio","url":"\(large.absoluteString)"},
+        {"type":"audio","url":"\(small.absoluteString)","mime":"audio/wav"}]}]}]}
+        """
+        let result = try ConversationMediaExport.inliningAttachments(in: document, directory: root)
+        XCTAssertTrue(result.contains(large.absoluteString))
+        XCTAssertTrue(result.contains("data:audio/wav;base64,AQID"))
+        XCTAssertLessThan(result.utf8.count, 1024)
+        try Data().write(to: small)
+        XCTAssertThrowsError(try ConversationMediaExport.inliningAttachments(in: document, directory: root))
+    }
+
     func testRestoreOnlyReusesProviderCredentialsAndRequestHeadersForSameOrigin() throws {
         let suite = "BackupOrigin-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

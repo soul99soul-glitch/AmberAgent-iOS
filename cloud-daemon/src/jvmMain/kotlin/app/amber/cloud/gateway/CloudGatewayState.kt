@@ -770,9 +770,31 @@ class CloudGatewayState(
         return revoked
     }
 
+    internal enum class RemoveDeviceOutcome { Removed, InvalidId, CannotRemoveSelf, Unauthorized, NotFound, StoreUnavailable }
+
     @Synchronized
-    fun unpairDevice(deviceId: String): Boolean {
-        val current = loadDevicesStrict()
+    internal fun removeDevice(actor: PairedDevice, targetId: String): RemoveDeviceOutcome {
+        val id = targetId.trim()
+        if (id.isEmpty()) return RemoveDeviceOutcome.InvalidId
+        if (id == actor.id) return RemoveDeviceOutcome.CannotRemoveSelf
+        return try {
+            val current = loadDevicesStrict()
+            if (current.none { it.id == actor.id && it.tokenHash == actor.tokenHash }) {
+                RemoveDeviceOutcome.Unauthorized
+            } else if (unpairDevice(id, current, actor.id)) {
+                RemoveDeviceOutcome.Removed
+            } else {
+                RemoveDeviceOutcome.NotFound
+            }
+        } catch (_: Exception) {
+            RemoveDeviceOutcome.StoreUnavailable
+        }
+    }
+
+    @Synchronized
+    fun unpairDevice(deviceId: String): Boolean = unpairDevice(deviceId, loadDevicesStrict(), null)
+
+    private fun unpairDevice(deviceId: String, current: List<PairedDevice>, actorId: String?): Boolean {
         val target = current.firstOrNull { it.id == deviceId } ?: return false
         saveDevicesStrict(current.filterNot { it.id == deviceId })
         eventBus.signalChange()
@@ -795,7 +817,13 @@ class CloudGatewayState(
             }
         }
         if (scheduleChanged) persistSchedules()
-        recordAudit("unpair", mapOf("device" to target.id, "name" to target.name))
+        recordAudit("unpair", buildMap {
+            put("device", target.id)
+            put("name", target.name)
+            if (actorId != null) put("actor", actorId)
+        })
+        // A presence snapshot would reinsert the retired peer on older clients.
+        eventBus.publish(CrossDeviceEventBus.EVENT_DEVICE_REMOVED, buildJsonObject { put("deviceId", target.id) })
         return true
     }
 
@@ -1907,7 +1935,9 @@ class CloudGatewayState(
         val sevenDaysAgo = nowSeconds - 7 * 86400.0
         val twentyFourHoursAgo = nowSeconds - 24 * 3600.0
 
+        // Keep external sessions in /v1/status for older monitors, never on the Amber task board.
         for (session in sessions.values) {
+            if (session.agent != "amber") continue
             // Skip orphan open sessions older than 24h without active approval
             if (session.isOpen && session.updatedAt < twentyFourHoursAgo && session.pendingApproval == null) {
                 continue
@@ -1944,7 +1974,7 @@ class CloudGatewayState(
             items.add(
                 BoardItemDto(
                     id = "run:${session.key.removePrefix("amber:")}",
-                    kind = if (session.agent == "amber") "run" else "agentSession",
+                    kind = "run",
                     column = column,
                     title = session.subject,
                     detail = detail,
@@ -1980,6 +2010,7 @@ class CloudGatewayState(
         schedules.keys.mapTo(existingBoardIds) { "schedule:$it" }
 
         for (macRun in macMergeStore.listSnapshotRuns(pairedIds)) {
+            if (macRun.kind == "agentSession") continue
             if (existingBoardIds.add(macRun.id)) {
                 items.add(macRun)
             }
@@ -2002,39 +2033,6 @@ class CloudGatewayState(
                     ),
                 )
             }
-        }
-
-        for (ext in macMergeStore.listExternalSessions(pairedIds)) {
-            val column = when {
-                ext.state == "waiting" -> "needsYou"
-                ext.state == "running" || ext.state == "stalled" -> "running"
-                ext.state == "completed" || ext.state == "stopped" -> {
-                    if (ext.updatedAt < sevenDaysAgo) continue
-                    "done"
-                }
-                else -> continue
-            }
-            val boardId = "ext:${ext.key}"
-            if (!existingBoardIds.add(boardId)) continue
-            val detail = when {
-                ext.state == "waiting" -> ext.summary ?: ext.waitReason ?: "等待输入"
-                ext.state == "running" -> ext.summary ?: "正在运行"
-                ext.abnormal -> ext.summary ?: "执行异常"
-                else -> ext.summary ?: ext.subject
-            }
-            items.add(
-                BoardItemDto(
-                    id = boardId,
-                    kind = "agentSession",
-                    column = column,
-                    title = ext.subject,
-                    detail = detail,
-                    updatedAt = ext.updatedAt,
-                    waitingForReply = ext.state == "waiting" && ext.waitReason != "permission",
-                    failed = ext.abnormal,
-                    executionHost = ext.host ?: "mac",
-                ),
-            )
         }
 
         val columnOrder = mapOf("needsYou" to 0, "running" to 1, "scheduled" to 2, "done" to 3)

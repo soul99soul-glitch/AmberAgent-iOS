@@ -46,6 +46,7 @@ struct ExecutionSettingsView: View {
                         }
                         liveActivitySection
 #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+                        TinyASRSettings()
                         backgroundKeepAliveSection
 #endif
                     }
