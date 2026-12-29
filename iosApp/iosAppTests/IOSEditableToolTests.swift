@@ -4,8 +4,8 @@ import XCTest
 
 @MainActor
 final class IOSEditableToolTests: XCTestCase {
-    private func runtime(wake: IOSWakeScheduler? = nil, root: URL? = nil, failKeychain: Bool = false) throws -> ChatToolRuntime {
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "editable.\(UUID())"))
+    private func runtime(wake: IOSWakeScheduler? = nil, root: URL? = nil, failKeychain: Bool = false, phoneDefaults: UserDefaults? = nil) throws -> ChatToolRuntime {
+        let defaults = try XCTUnwrap(phoneDefaults ?? UserDefaults(suiteName: "editable.\(UUID())"))
         var secrets: [String:String] = [:]
         let store = IOSMcpConfigStore(userDefaults: defaults, loadCredential: { secrets[$0] },
             storeCredential: { secrets[$0] = $1; return true }, deleteCredential: { secrets[$0] = nil; return true })
@@ -17,7 +17,10 @@ final class IOSEditableToolTests: XCTestCase {
             clientFactory: { _ in EditableClient() })
         return ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults), sharedSettings: shared,
             localToolExecutor: nil, searchTransport: IOSURLSessionSearchHTTPTransport(),
-            mcpManager: manager, mcpConfigStore: store, recipeStoreBaseDirectory: root, wakeScheduler: wake)
+            mcpManager: manager, mcpConfigStore: store, recipeStoreBaseDirectory: root, wakeScheduler: wake,
+            phoneControl: phoneDefaults.map {
+                IOSPhoneControlController(defaults: $0, credentials: MemoryPairingStore(data: nil), localTunnel: PhoneControlTunnelStub())
+            })
     }
 
     private func pending(_ name: String, _ args: [String:Any], managed: Bool = true) -> ChatPendingToolApproval {
@@ -221,6 +224,90 @@ final class IOSEditableToolTests: XCTestCase {
         guard case .waitingForApproval = await execute(rt, delete) else { return XCTFail("expected confirmation") }
         _ = await rt.finishMcpApproval(pending: delete, allow: true)
         XCTAssertTrue(rt.settingsStore.sshProfiles.isEmpty)
+    }
+
+    func testPhoneControlDriverSettings() async throws {
+        let suite = "driver.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let rt = try runtime(phoneDefaults: defaults)
+        XCTAssertEqual(rt.phoneControl.driver, .mainLLM)
+
+        let saved = try await configure(rt, "settings", [
+            "phoneControlDriver": "decision_first", "jevPhoneActionsMode": "active",
+            "jevPhoneVerificationMode": "shadow", "jevPhoneScreenshotsEnabled": true,
+            "jevPhoneContentEnabled": false
+        ])
+        XCTAssertEqual(saved["ok"] as? Bool, true)
+        XCTAssertEqual(saved["effective"] as? String, "next_plan")
+        XCTAssertFalse(rt.phoneControl.enabled)
+        XCTAssertEqual(defaults.string(forKey: "app.amber.ios.phoneControl.driver.v1"), "decision_first")
+        let restored = IOSPhoneControlController(defaults: defaults, credentials: MemoryPairingStore(data: nil),
+                                                 localTunnel: PhoneControlTunnelStub())
+        XCTAssertEqual(restored.driver, .decisionFirst)
+        let settings = IOSSharedSettingsStore.loadPersistedJevSettings(defaults: defaults)
+        XCTAssertEqual(settings.mode(for: .phoneActions), .active)
+        XCTAssertEqual(settings.mode(for: .phoneVerification), .shadow)
+        XCTAssertEqual(settings.allowedScopes(for: .phoneActions), [.selectedTaskText, .phoneScreenshots])
+        XCTAssertEqual(settings.allowedScopes(for: .phoneVerification), [.selectedTaskText, .phoneContent])
+        let request = pending("app_config", ["action": "get", "domain": "settings"])
+        let raw = await rt.executeEditable(request, input: request.toolCall.input)
+        let values = try XCTUnwrap(ChatToolCallParsing.jsonObject(raw)?["values"] as? [String: Any])
+        XCTAssertEqual(values["phoneControlDriver"] as? String, "decision_first")
+        XCTAssertEqual(values["jevPhoneScreenshotsEnabled"] as? Bool, true)
+        XCTAssertEqual(values["jevPhoneVerificationScreenshotsEnabled"] as? Bool, false)
+        XCTAssertNil(values["api_key"])
+
+        let status = rt.dispatchRuntimeStatusToolCall(pending("runtime_status", [:]).toolCall)
+        let runtime = try XCTUnwrap(ChatToolCallParsing.jsonObject(status)?["runtime"] as? [String: Any])
+        let driver = try XCTUnwrap(runtime["phone_control_driver"] as? [String: Any])
+        XCTAssertEqual(driver["preferred"] as? String, "decision_first")
+        XCTAssertEqual(driver["effective"] as? String, "main_llm")
+        XCTAssertEqual(driver["fallback_reason"] as? String, "model_unconfigured")
+        let preflight = IOSPhoneControlToolExecutor.preflightJSON(controller: restored)
+        let readOnlyDriver = try XCTUnwrap(ChatToolCallParsing.jsonObject(preflight)?["phone_control_driver"] as? [String: Any])
+        XCTAssertEqual(driver as NSDictionary, readOnlyDriver as NSDictionary)
+        XCTAssertNil(restored.ownerRunID)
+
+        let invalid: [[String: Any]] = [
+            ["phoneControlDriver": "auto", "jevPhoneActionsMode": "off"],
+            ["phoneControlDriver": "main_llm", "jevPhoneVerificationMode": "invalid"],
+            ["phoneControlDriver": "main_llm", "jevPhoneScreenshotsEnabled": 1],
+            ["phoneControlDriver": "main_llm", "api_key": "invalid"]
+        ]
+        for patch in invalid {
+            let result = try await configure(rt, "settings", patch)
+            XCTAssertEqual(result["ok"] as? Bool, false)
+            XCTAssertEqual(rt.phoneControl.driver, .decisionFirst)
+            XCTAssertEqual(rt.sharedSettings.jevSettings.revision, settings.revision)
+        }
+        let managed = pending("app_config", [
+            "domain": "settings", "action": "set", "values": ["phoneControlDriver": "main_llm"]
+        ])
+        guard case .completed = await execute(rt, managed) else { return XCTFail("手机主导方式不应要求托管用户审批") }
+        XCTAssertEqual(rt.phoneControl.driver, .mainLLM)
+        XCTAssertEqual(rt.sharedSettings.jevSettings.revision, settings.revision)
+    }
+
+    func testPhoneControlDriverFallback() {
+        var settings = IOSJevSettings()
+        func route(_ key: Bool? = true, cooldown: TimeInterval? = nil, paused: Bool = false) -> IOSPhoneDriverRoute {
+            IOSPhoneDriverRoute(preferred: .decisionFirst, settings: settings, keyConfigured: key,
+                                coordinator: (cooldown, paused))
+        }
+        XCTAssertEqual(route().fallbackReason, "phone_actions_inactive")
+        settings.setMode(.active, for: .phoneActions)
+        XCTAssertEqual(route().fallbackReason, "model_unconfigured")
+        settings.setPinnedModelVersion("jev-1.14.0")
+        XCTAssertEqual(route(nil).fallbackReason, "credential_unchecked")
+        XCTAssertEqual(route(false).fallbackReason, "missing_key")
+        XCTAssertEqual(route(paused: true).fallbackReason, "auth_paused")
+        XCTAssertEqual(route(cooldown: 12).effective, .mainLLM)
+        XCTAssertEqual(route(cooldown: 12).preferred, .decisionFirst)
+        XCTAssertEqual(route().effective, .decisionFirst)
+        settings.setScopes([.phoneScreenshots, .phoneContent], for: .phoneActions)
+        XCTAssertEqual(route().fallbackReason, "missing_scopes")
+        XCTAssertEqual(route().effective, .mainLLM)
     }
 
     func testSettingsAndVoiceUseLivePreferences() async throws {

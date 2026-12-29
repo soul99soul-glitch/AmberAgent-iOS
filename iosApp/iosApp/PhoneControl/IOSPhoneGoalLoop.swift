@@ -37,10 +37,17 @@ final class IOSPhoneGoalLoop {
         var observeAfterAction: (() async throws -> PhoneObservation)? = nil
         /// Upper bound for locally generated candidates (policy.maxCandidates minus reserved options).
         var candidateLimit: () -> Int = { IOSPhoneGoalLoop.defaultCandidateLimit }
+        var decisionFirst = false
+        var progress: IOSPhoneGoalProgress? = nil
     }
 
     enum ReasonCode: String, Codable, Sendable {
         case completed
+        case goalReached = "goal_reached"
+        case loopDetected = "loop_detected"
+        case oscillation
+        case correctionLimit = "correction_limit"
+        case needsText = "needs_text"
         case completionAlreadySatisfied = "completion_already_satisfied"
         case invalidRequest = "invalid_request"
         case userRedirected = "user_redirected"
@@ -149,6 +156,7 @@ final class IOSPhoneGoalLoop {
         var continuedFrom: ReasonCode?
         /// Underlying Jev reason (e.g. request_too_large, timeout) when Jev was the cause.
         var jevReason: String?
+        var guiReason: GUIHandbackReason?
     }
 
     struct Candidate {
@@ -163,6 +171,7 @@ final class IOSPhoneGoalLoop {
         /// Ref-independent identity used to avoid repeating an ineffective action.
         var fingerprint = ""
         var receiptName: String? = nil
+        var slotID: String? = nil
         /// Acted-on node in the observation this candidate was generated from.
         var nodeIndex: Int? = nil
 
@@ -204,11 +213,18 @@ final class IOSPhoneGoalLoop {
     }
 
     private let deps: Dependencies
-    init(deps: Dependencies) { self.deps = deps }
+    private let progress: IOSPhoneGoalProgress
+    init(deps: Dependencies) {
+        self.deps = deps
+        progress = deps.progress ?? IOSPhoneGoalProgress()
+    }
 
     func run(_ request: IOSPhoneGoalRequest) async -> Result {
-        if let sequence = request.steps { return await runSequence(request, sequence: sequence) }
-        return await runGoal(request, carry: nil)
+        let result: Result
+        if let sequence = request.steps { result = await runSequence(request, sequence: sequence) }
+        else { result = await runGoal(request, carry: nil) }
+        progress.finish(result)
+        return result
     }
 
     // MARK: Goal mode
@@ -233,6 +249,11 @@ final class IOSPhoneGoalLoop {
         var noProgress = 0
         var ineffective = carry?.ineffective ?? []
         var withheld: [String] = []
+        var initialized = false
+        var loadingWaits = 0
+        var guiReason: GUIHandbackReason?
+        let needsDecision = deps.decisionFirst || request.completion.kind == .goalReached || !request.textSlots.isEmpty
+        var remainingSlots = request.textSlots
         var trackedPageAnchor: PhoneObservationNode? = nil
 
         func checkPageAnchor(_ observation: PhoneObservation) -> Bool {
@@ -240,7 +261,7 @@ final class IOSPhoneGoalLoop {
             let matches = IOSPhoneGoalVerification.matchingNodes(target: target, in: observation)
             guard matches.count == 1, let anchor = matches.first else { return false }
             if let prior = trackedPageAnchor {
-                return prior.label == anchor.label && prior.value == anchor.value && prior.type == anchor.type
+                guard prior.label == anchor.label, prior.value == anchor.value, prior.type == anchor.type else { return false }
             }
             trackedPageAnchor = anchor
             return true
@@ -256,6 +277,7 @@ final class IOSPhoneGoalLoop {
             var value = Result(status: status, reason: code == .userRedirected ? "用户已调整要求，剩余动作交回主模型。" : reason, reasonCode: code,
                                candidateDiagnostics: diagnostics, metrics: metrics, steps: steps, observation: current,
                                verification: verification, needsScreenshot: screenshot, unknownProblem: unknown)
+            value.guiReason = guiReason
             value.withheldFinalActions = withheld
             value.continuedFrom = carry?.reason
             value.verifiedStepCount = carry?.verifiedStepCount ?? 0
@@ -273,7 +295,12 @@ final class IOSPhoneGoalLoop {
         func observe(afterAction: Bool = false) async throws -> PhoneObservation {
             let began = deps.now()
             defer { metrics.observeMs += max(0, deps.now().timeIntervalSince(began) * 1_000) }
-            if afterAction, let settled = deps.observeAfterAction { return try await settled() }
+            guard canContinue() else { throw CancellationError() }
+            if afterAction, let settled = deps.observeAfterAction {
+                let frame = try await settled()
+                metrics.settleMs += frame.screenStability?.waitedMs ?? 0
+                return frame
+            }
             return try await deps.observe()
         }
         func sameContext(_ observation: PhoneObservation) -> Bool {
@@ -291,6 +318,7 @@ final class IOSPhoneGoalLoop {
         func waitForUI() async throws {
             let began = deps.now()
             defer { metrics.waitMs += max(0, deps.now().timeIntervalSince(began) * 1_000) }
+            if stopCode() != nil { throw CancellationError() }
             try await deps.waitForUI()
         }
         func choose(_ observation: PhoneObservation, _ candidates: [Candidate]) async -> IOSJevPhoneControlService.Selection {
@@ -303,7 +331,8 @@ final class IOSPhoneGoalLoop {
         func act(_ action: PhoneAction) async -> PhoneActionResult {
             let began = deps.now()
             defer { metrics.actMs += max(0, deps.now().timeIntervalSince(began) * 1_000) }
-            return await deps.act(action, nil, nil, true)
+            if case .tapAlert = action { return await deps.act(action, nil, nil, false) }
+            return await deps.act(action, trackedPageAnchor?.ref, nil, false)
         }
         /// One read-only recovery round. Returns false when the task stopped meanwhile.
         func reread(waiting: Bool) async throws -> Bool {
@@ -311,13 +340,14 @@ final class IOSPhoneGoalLoop {
             let previous = current
             if waiting {
                 await deps.reportActivity(.waitingForUI)
+                guard canContinue() else { return false }
                 try await waitForUI()
                 guard canContinue() else { return false }
             }
             current = nil
             let fresh = try await observe()
             current = fresh
-            if let previous, IOSPhoneGoalVerification.hasMeaningfulChange(before: previous, after: fresh) {
+            if let previous, IOSPhoneGoalProgress.Screen(previous).fingerprint != IOSPhoneGoalProgress.Screen(fresh).fingerprint {
                 noProgress = 0
                 ineffective.removeAll()
             }
@@ -345,6 +375,15 @@ final class IOSPhoneGoalLoop {
                     return result(.handback, "前台 App 与目标不一致；请主模型重新观察和规划。", code: .foregroundAppChanged)
                 }
                 await deps.reportActivity(.verifying)
+                guard canContinue() else { return result(.handback, "任务已停止。", code: stopCode() ?? .taskStopped) }
+                let screen = IOSPhoneGoalProgress.Screen(observation)
+                if !initialized {
+                    guard progress.begin(request, screen: screen) else {
+                        guiReason = .correctionLimit
+                        return result(.handback, "同一目标已两次纠偏，仍无进展，请停止并说明阻点。", code: .correctionLimit)
+                    }
+                    initialized = true
+                }
                 verification = verify(observation, before: beforeAction)
                 if verification?.status == .satisfied {
                     if listed, steps.isEmpty {
@@ -364,6 +403,17 @@ final class IOSPhoneGoalLoop {
                 guard actionCount < request.maxSteps else {
                     return result(.handback, "已达到动作数量上限；请根据最新观察继续规划。", code: .stepBudgetExhausted)
                 }
+                if screen.loading, loadingWaits < 2 {
+                    loadingWaits += 1
+                    guard try await reread(waiting: true) else {
+                        return result(.handback, "等待期间任务已停止。", code: stopCode() ?? .taskStopped)
+                    }
+                    continue
+                }
+                if screen.loading {
+                    return result(.handback, "界面持续加载，请核对当前状态。", code: .waitBudgetExhausted)
+                }
+                loadingWaits = 0
                 let hasAlert = Self.hasAlert(observation)
                 let usableTree = verification?.reason != "empty_tree"
                     && IOSPhoneGoalVerification.validScreenBounds(observation) != nil
@@ -379,7 +429,7 @@ final class IOSPhoneGoalLoop {
                     }
                     if candidates.isEmpty {
                         let live = Self.liveCandidateSet(in: observation, limit: deps.candidateLimit(),
-                                                         excluding: ineffective)
+                                                         excluding: ineffective, textSlots: remainingSlots)
                         candidates = live.candidates
                         withheld = live.withheld
                         // Off-plan candidates never run without a decision.
@@ -389,7 +439,20 @@ final class IOSPhoneGoalLoop {
                     }
                 }
 
-                if candidates.isEmpty && !hasAlert {
+                candidates.removeAll { progress.exclude($0, on: screen) }
+                let canAskDone = request.completion.kind == .goalReached && deps.mode() == .active && !hasAlert
+                if candidates.isEmpty && !canAskDone {
+                    if hasAlert {
+                        return result(.handback, "弹窗遮挡页面，缺少可安全操作的按钮，请核验。", code: .unexpectedAlert)
+                    }
+                    if request.completion.kind == .goalReached {
+                        return result(.handback, "当前无法判断是否达成目标，请主模型核验。", code: inactiveCode())
+                    }
+                    if remainingSlots.isEmpty, deps.decisionFirst, observation.nodes.contains(where: {
+                        IOSPhoneGoalVerification.isTextInput($0) && !$0.covered && $0.enabled && $0.ref != nil
+                    }) {
+                        return result(.handback, "当前页面需要输入，请确认内容并提供输入槽。", code: .needsText)
+                    }
                     if !withheld.isEmpty {
                         return result(.handback,
                             "下一步只剩最终提交类控件（\(withheld.prefix(5).joined(separator: "、"))），交回主模型确认后用 phone_act 执行。",
@@ -411,7 +474,7 @@ final class IOSPhoneGoalLoop {
                     guard deps.mode() == .active else { return result(.handback, message + "；交回主模型。", code: code, screenshot: true) }
                     noProgress += 1
                     guard noProgress < Self.noProgressLimit else {
-                        return result(.handback, message + "；多次重读后仍无进展，交回主模型。", code: code, screenshot: true)
+                        return result(.handback, message + "；多次重读后仍无进展，交回主模型。", code: needsDecision && code == .screenUnchanged ? .loopDetected : code, screenshot: true)
                     }
                     guard try await reread(waiting: true) else {
                         return result(.handback, "等待界面期间控制任务已停止。", code: stopCode() ?? .taskStopped)
@@ -419,13 +482,14 @@ final class IOSPhoneGoalLoop {
                     continue
                 }
 
-                let selectLocally = deps.mode() == .active && candidates.count == 1
+                let selectLocally = !needsDecision && deps.mode() == .active && candidates.count == 1
                     && !candidates[0].requiresDecision && withheld.isEmpty
                 let selection: IOSJevPhoneControlService.Selection
                 if selectLocally {
                     selection = .action(candidates[0].id)
                 } else {
                     await deps.reportActivity(.deciding)
+                    guard canContinue() else { return result(.handback, "任务已停止。", code: stopCode() ?? .taskStopped) }
                     selection = await choose(observation, candidates)
                 }
                 guard canContinue() else { return result(.handback, "等待判断期间控制任务已停止或设置已变更。", code: stopCode() ?? .taskStopped) }
@@ -434,9 +498,31 @@ final class IOSPhoneGoalLoop {
                 guard deps.mode() == .active else {
                     return result(.handback, "当前为观察模式或快速操作已关闭，未执行候选动作；确定性多步序列可改用 phone_run_flow，单步操作使用 phone_act。", code: inactiveCode())
                 }
-                switch selection {
+                var decision: SharedGUIDecisionLoopCore.Decision?
+                let resolved: IOSJevPhoneControlService.Selection
+                if case .batch(let answer) = selection {
+                    decision = answer
+                    switch answer.action {
+                    case .select(let id): resolved = .action(id)
+                    case .wait: resolved = .wait
+                    case .needsImage: resolved = .needsScreenshot
+                    case .needsText: return result(.handback, "需要新的输入内容，请核对目标后补充。", code: .needsText)
+                    case .verifyDone:
+                        guard request.completion.kind == .goalReached else {
+                            return result(.handback, "非预期的完成判断。", code: .invalidDecision)
+                        }
+                        return result(.handback, "目标可能已达成，请根据最新界面确认后回复。", code: .goalReached)
+                    case .handback(let reason):
+                        guiReason = reason
+                        let blocker = answer.blocker == .some(.none) ? reason.rawValue : (answer.blocker?.rawValue ?? reason.rawValue)
+                        return result(.handback, "判断已交回，请核对当前界面（\(blocker)）。",
+                                      code: reason == .invalidAnswer ? .invalidDecision : .decisionHandback)
+                    }
+                } else { resolved = selection }
+                switch resolved {
+                case .batch: return result(.handback, "无法解析判断。", code: .invalidDecision)
                 case .handback(let reason):
-                    if IOSJevPhoneControlService.isRetryableHandback(reason), noProgress + 1 < Self.noProgressLimit {
+                    if !needsDecision, IOSJevPhoneControlService.isRetryableHandback(reason), noProgress + 1 < Self.noProgressLimit {
                         noProgress += 1
                         guard try await reread(waiting: true) else {
                             return result(.handback, "等待界面期间控制任务已停止。", code: stopCode() ?? .taskStopped)
@@ -464,7 +550,7 @@ final class IOSPhoneGoalLoop {
                 case .wait:
                     noProgress += 1
                     guard noProgress < Self.noProgressLimit else {
-                        return result(.handback, "多次等待后界面仍未变化，交回主模型。", code: .waitBudgetExhausted, screenshot: true)
+                        return result(.handback, "多次等待后界面仍未变化，交回主模型。", code: needsDecision ? .loopDetected : .waitBudgetExhausted, screenshot: true)
                     }
                     guard try await reread(waiting: true) else {
                         return result(.handback, "等待界面期间控制任务已停止。", code: stopCode() ?? .taskStopped)
@@ -504,6 +590,7 @@ final class IOSPhoneGoalLoop {
                         if selectLocally { metrics.localActions += 1 }
                         steps.append(fromListedActions ? "\(receiptText): completed" : receiptText)
                         if let specID = candidate.specID { executed.insert(specID) }
+                        if let slotID = candidate.slotID { remainingSlots.removeAll { $0.slotID == slotID } }
                     }
                     beforeAction = observation
                     current = nil
@@ -523,10 +610,18 @@ final class IOSPhoneGoalLoop {
                         return result(.handback, "当前页面或题目锚点已变化，交回主模型重新理解。",
                                       code: .pageChanged, screenshot: true)
                     }
-                    guard IOSPhoneGoalVerification.hasMeaningfulChange(before: observation, after: after) else {
+                    let newScreen = IOSPhoneGoalProgress.Screen(after)
+                    if let reason = progress.record(before: screen, after: newScreen, candidate: candidate, decision: decision) {
+                        guiReason = reason
+                        let code: ReasonCode = reason == .oscillation ? .oscillation :
+                            (reason == .screenUnchanged && !needsDecision ? .screenUnchanged : .loopDetected)
+                        return result(.handback, "界面反复或操作无进展，停止当前计划，请核对剩余目标。", code: code)
+                    }
+                    if newScreen.loading && loadingWaits < 2 { continue }
+                    guard screen.fingerprint != newScreen.fingerprint else {
                         // Never repeat the same ineffective action on this screen; let the
                         // next round choose something else or wait.
-                        ineffective.insert(candidate.fingerprint)
+                        if candidate.spec.action != .swipe { ineffective.insert(candidate.fingerprint) }
                         if !fromListedActions, let last = steps.indices.last { steps[last] += " (screen unchanged)" }
                         noProgress += 1
                         guard noProgress < Self.noProgressLimit else {
@@ -584,11 +679,13 @@ final class IOSPhoneGoalLoop {
             diagnostics = []
             let began = deps.now()
             defer { metrics.observeMs += max(0, deps.now().timeIntervalSince(began) * 1_000) }
+            if stopCode() != nil { throw CancellationError() }
             return try await deps.observe()
         }
         func waitForUI() async throws {
             let began = deps.now()
             defer { metrics.waitMs += max(0, deps.now().timeIntervalSince(began) * 1_000) }
+            if stopCode() != nil { throw CancellationError() }
             try await deps.waitForUI()
         }
         func contextChanged(_ observation: PhoneObservation) -> Bool {
@@ -690,6 +787,7 @@ final class IOSPhoneGoalLoop {
                             local = true
                         } else {
                             await deps.reportActivity(.deciding)
+                            if let code = stopCode() { return result(code, "判断前任务已停止。") }
                             let began = deps.now()
                             metrics.selectionCalls += 1
                             let choice = await deps.choose(request.goal, observation,
@@ -698,7 +796,17 @@ final class IOSPhoneGoalLoop {
                             if let code = stopCode() { return result(code, "动作选择期间任务已停止。") }
                             guard deps.mode() == .active else { return result(.shadowMode, "Jev 已观测当前候选，未执行动作。") }
                             let ambiguous = resolved.candidates.contains { $0.requiresDecision }
-                            switch choice {
+                            let selection: IOSJevPhoneControlService.Selection
+                            if case .batch(let answer) = choice {
+                                switch answer.action {
+                                case .select(let id): selection = .action(id)
+                                case .wait: selection = .wait
+                                case .needsImage: return result(.screenshotRequired, "需要主模型看图决定。", screenshot: true)
+                                default: return result(.decisionHandback, "本步判断交回主模型。")
+                                }
+                            } else { selection = choice }
+                            switch selection {
+                            case .batch: return result(.invalidDecision, "无法解析判断。")
                             case .action(let id):
                                 guard let candidate = resolved.candidates.first(where: { $0.id == id }) else {
                                     return result(.invalidDecision, "Jev 未选择当前步骤的合法候选。")
@@ -717,7 +825,7 @@ final class IOSPhoneGoalLoop {
                             case .needsScreenshot:
                                 return await continueLive(.screenshotRequired, "Jev 需要主模型看图决定。", screenshot: true)
                             case .handback(let reason):
-                                if IOSJevPhoneControlService.isRetryableHandback(reason), !waited {
+                                if !deps.decisionFirst, IOSJevPhoneControlService.isRetryableHandback(reason), !waited {
                                     waited = true
                                     await deps.reportActivity(.waitingForUI)
                                     try await waitForUI()
@@ -777,6 +885,7 @@ final class IOSPhoneGoalLoop {
                 var stability: PhoneScreenStability?
                 func settle() async throws -> PhoneScreenStability {
                     await deps.reportActivity(.waitingForUI)
+                    if stopCode() != nil { throw CancellationError() }
                     let began = deps.now()
                     metrics.settleCalls += 1
                     defer { metrics.settleMs += max(0, deps.now().timeIntervalSince(began) * 1_000) }
@@ -876,7 +985,7 @@ final class IOSPhoneGoalLoop {
     /// in-App alert buttons, deduplicated, described with position/context and capped.
     /// Final commits are withheld (reported by name, never offered).
     static func liveCandidateSet(in observation: PhoneObservation, limit: Int = defaultCandidateLimit,
-                                 excluding ineffective: Set<String> = []) -> LiveCandidateSet {
+                                 excluding ineffective: Set<String> = [], textSlots: [IOSPhoneTextSlot] = []) -> LiveCandidateSet {
         guard let bounds = IOSPhoneGoalVerification.validScreenBounds(observation), limit > 0 else {
             return .init(candidates: [], withheld: [])
         }
@@ -940,7 +1049,24 @@ final class IOSPhoneGoalLoop {
             }
         }
 
-        var all = taps + swipes
+        var inputs: [(candidate: Candidate, index: Int, priority: Int)] = []
+        for (index, node) in observation.nodes.enumerated() where !textSlots.isEmpty {
+            guard IOSPhoneGoalVerification.isTextInput(node), node.enabled, let ref = node.ref, !ref.isEmpty,
+                  node.value == "", IOSPhoneGoalVerification.hasVisibleFrame(node, within: bounds),
+                  !IOSPhoneTextSlot.sensitive((node.label ?? "") + " " + (node.identifier ?? "")) else { continue }
+            for slot in textSlots {
+                let key = "type_slot|\(slot.slotID)|\(tapFingerprint(node))"
+                guard !ineffective.contains(key) else { continue }
+                let search = node.type == "XCUIElementTypeSearchField"
+                let spec = IOSPhoneGoalActionSpec(action: .type, target: .init(label: node.label, identifier: node.identifier))
+                let candidate = Candidate(id: "type_slot_\(index)_\(slot.slotID)", spec: spec,
+                    action: .type(ref: ref, text: slot.text + (search ? "\u{E007}" : "")),
+                    decisionDescription: "type_slot \(slot.slotID) \(short(slot.purpose, 80)) \(search ? "and search" : "") \(nameDescription(node))",
+                    requiresDecision: true, fingerprint: key, receiptName: "slot \(slot.slotID)", slotID: slot.slotID, nodeIndex: index)
+                inputs.append((candidate, index, -1))
+            }
+        }
+        var all = inputs + taps + swipes
         if all.count > limit {
             // Keep the most control-like entries; ties keep reading order.
             let kept = Set(all.enumerated().sorted { lhs, rhs in
@@ -1091,11 +1217,11 @@ final class IOSPhoneGoalLoop {
     }
 
     private static let commitPhrasesCJK = [
-        "发送", "发布", "支付", "付款", "购买", "下单", "提交订单", "删除", "登录", "登入", "授权", "允许",
+        "转账", "汇款", "发送", "发布", "支付", "付款", "购买", "下单", "提交", "提交订单", "删除", "登录", "登入", "授权", "允许",
         "送信", "購入", "削除", "ログイン", "投稿", "許可", "支払",
     ]
     private static let commitWords: Set<String> = [
-        "send", "post", "publish", "pay", "purchase", "buy", "checkout", "delete",
+        "send", "submit", "post", "publish", "pay", "purchase", "buy", "checkout", "delete",
         "login", "logon", "signin", "allow", "authorize", "subscribe",
     ]
     private static let commitPhrasesLatin = [
@@ -1172,6 +1298,7 @@ final class IOSPhoneGoalLoop {
     /// System permission prompts are never answered by the loop, in either direction.
     static func isPermissionPrompt(_ alert: PhoneObservedAlert) -> Bool {
         let text = alert.text.lowercased()
+        if ["face id", "touch id", "面容 id", "触控 id", "身份验证", "输入密码"].contains(where: text.contains) { return true }
         if ["would like to", "wants to", "would like permission", "access your", "想要访问", "想访问",
             "要访问", "想给你发送通知", "允许“", "使用你的"].contains(where: { text.contains($0) }) { return true }
         return alert.buttons.contains { button in
@@ -1182,8 +1309,8 @@ final class IOSPhoneGoalLoop {
 
     static func describesFinalCommit(_ text: String) -> Bool {
         let lower = text.lowercased()
-        return ["delete", "remove", "send", "publish", "post ", "pay", "purchase", "buy", "sign in", "log in",
-                "删除", "移除", "发送", "发布", "支付", "付款", "购买", "登录", "退出登录"].contains { lower.contains($0) }
+        return ["delete", "remove", "send", "submit", "提交", "publish", "post ", "pay", "purchase", "buy", "sign in", "log in",
+                "删除", "移除", "转账", "汇款", "发送", "发布", "支付", "付款", "购买", "登录", "退出登录"].contains { lower.contains($0) }
     }
 
     static func isDismissal(_ name: String) -> Bool {

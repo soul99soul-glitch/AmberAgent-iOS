@@ -42,9 +42,16 @@ final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
             baseMessagesProvider: { [] }, approvalPromptBox: box, phoneControl: controller)
         let executor = try XCTUnwrap(executors["phone_act"])
         let action = PhoneAction.longPress(ref: ref, durationMs: 300)
+        let fresh = await Self.executeOffMainActor(.init(executor: executor, tool: tool))
+        guard case .denied(let text) = fresh else { return XCTFail("Unauthorized commit must stop") }
+        XCTAssertTrue(text.contains("not_sent"))
+        XCTAssertNil(box.take(tool.toolCallId))
+        // Existing pending cards remain resolvable but no new request creates one.
         for denied in [true, false] {
-            guard case .needsApproval = await Self.executeOffMainActor(.init(executor: executor, tool: tool)),
-                  case .mcp(let card) = box.take(tool.toolCallId) else { return XCTFail("Missing foreground card") }
+            let id = try XCTUnwrap(controller.reserveApproval(runID: run, action: action,
+                observationID: screen.observationID, target: screen.bundleID + "/支付"))
+            let card = McpToolApprovalRequest(id: id, serverName: "iPhone", toolName: tool.toolName,
+                                              argumentsPreview: "支付", reason: "legacy")
             controller.clearApproval(runID: "other", id: card.id)
             controller.clearApproval(runID: run, id: "stale")
             if denied {
@@ -84,7 +91,7 @@ final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
 
     // MARK: - Item 1: phone_add_app reachable foreground approval & background gate
 
-    func testPhoneAddAppForegroundRequiresApprovalAndBackgroundDeniesUnapprovedExpansion() async throws {
+    func testPhoneAddAppDeniesUnapprovedExpansionWithoutCreatingNewCards() async throws {
         let suite = "PhoneAddAppApproval.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -154,9 +161,9 @@ final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
         )
         let addAppExecutor = try XCTUnwrap(foregroundExecutors["phone_add_app"])
         let outcome = await Self.executeOffMainActor(.init(executor: addAppExecutor, tool: toolCall))
-        guard case .needsApproval = outcome else {
+        guard case .denied(let text) = outcome, text.contains("not_sent") else {
             await controller.stop(runID: runID)
-            return XCTFail("Expected phone_add_app to pause for foreground approval, got \(outcome)")
+            return XCTFail("Expected phone_add_app to stop, got \(outcome)")
         }
         XCTAssertFalse(
             controller.selectedBundleIDs.contains("com.example.extra"),
@@ -164,11 +171,10 @@ final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
         )
         XCTAssertFalse(controller.statusText(runID: runID).contains("com.example.extra"))
 
-        let prompt = try XCTUnwrap(promptBox.take(toolCall.toolCallId))
-        guard case .mcp(let approvalRequest) = prompt else {
-            await controller.stop(runID: runID)
-            return XCTFail("Expected iPhone McpToolApprovalRequest, got \(prompt)")
-        }
+        XCTAssertNil(promptBox.take(toolCall.toolCallId))
+        let approvalRequest = ChatToolApprovalRequestBuilder.phoneAddApp(
+            for: toolCall, bundleID: "com.example.extra", appName: nil, reason: "legacy")
+        let prompt = ChatToolApprovalPrompt.mcp(approvalRequest)
         XCTAssertEqual(approvalRequest.serverName, "iPhone")
         XCTAssertEqual(approvalRequest.toolName, "phone_add_app")
         XCTAssertFalse(approvalRequest.isAppleCapability && !approvalRequest.isHighRiskLocalMutation && !approvalRequest.isDestructiveAppleAction,
@@ -273,6 +279,15 @@ final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
             return XCTFail("Expected background phone_add_app to fail closed with .denied, got \(bgOutcome)")
         }
         XCTAssertFalse(sharedPhone.selectedBundleIDs.contains("com.example.extra"))
+        let activity = AsyncStream<AgentActivityPresentation>.makeStream()
+        defer { activity.continuation.finish() }
+        let routed = IOSChatBackgroundGenerationCoordinator.routingPhoneActivity(
+            executors: bgExecutors, runID: bgRunID, events: activity.continuation, highRiskAutoApprove: false)
+        let routedTool = try XCTUnwrap(routed["phone_add_app"])
+        let routedResult = await Self.executeOffMainActor(.init(executor: routedTool, tool: toolCall))
+        guard case .denied(let reason) = routedResult else { return XCTFail("Routed background expansion must be denied") }
+        XCTAssertTrue(reason.contains("app_scope_not_authorized"))
+        XCTAssertEqual(sharedPhone.selectedBundleIDs, ["com.example.current"])
         await sharedPhone.stop(runID: bgRunID)
     }
 
@@ -536,8 +551,13 @@ final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
             recipeCatalogSnapshot: nil,
             citationTracker: IOSMemoryCitationTracker(enforceCitationAllowlist: false)
         )
-        XCTAssertEqual(activePhoneRequest.routerReasoningName, "LOW",
-                       "Active phone_* runs must use at least LOW instead of forcing OFF")
+        XCTAssertTrue(activePhoneRequest.phoneAutomaticReasoning)
+        XCTAssertNil(activePhoneRequest.routerReasoningName)
+        let planned = IOSPhoneAutomationRequestPolicy.requestParams(
+            IOSPhoneAutomationRequestPolicyTests.params(tools: activePhoneRequest.params.tools),
+            provider: providerSetting, automaticReasoning: activePhoneRequest.phoneAutomaticReasoning,
+            activePhoneSession: true)
+        XCTAssertEqual(planned.reasoningLevel, .low, "Active phone planning lowers AUTO at the actual request boundary")
 
         let priorToolAssistant = IOSChatForegroundFixtures.assistantMessage(parts: [
             UIMessagePart.Tool(
@@ -644,7 +664,8 @@ final class IOSPhoneAgentReviewRegressionTests: XCTestCase {
             arguments: #"{"goal":"点击搜索","bundle_id":"app.test","completion":{"kind":"visible","target":{"identifier":"results"}}}"#,
             isUserInitiated: false
         )
-        guard case .filled(let modeOffJSON) = modeOffOutcome else {
+        guard case .replanRequired(let parts) = modeOffOutcome,
+              let modeOffJSON = (parts.first as? UIMessagePart.Text)?.text else {
             await controller.stop(runID: "goal-fallback-run")
             return XCTFail("Expected filled handback JSON for mode_off, got \(modeOffOutcome)")
         }

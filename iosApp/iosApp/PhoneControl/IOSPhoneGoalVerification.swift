@@ -67,11 +67,15 @@ enum IOSPhoneGoalVerification {
         guard after.nodes.contains(where: { hasVisibleFrame($0, within: bounds) }) else {
             return result(.insufficient, "empty_tree", screenshot: true)
         }
-        let matches = matchingNodes(target: expectation.target, in: after)
+        guard let target = expectation.target else {
+            return result(.insufficient, "requires_main_model_confirmation")
+        }
+        let matches = matchingNodes(target: target, in: after)
         guard matches.count <= 1 else {
             return result(.insufficient, "ambiguous_target", screenshot: true)
         }
         switch expectation.kind {
+        case .goalReached: return result(.insufficient, "requires_main_model_confirmation")
         case .visible:
             return matches.isEmpty
                 ? result(after.truncated ? .insufficient : .unmet,
@@ -93,7 +97,7 @@ enum IOSPhoneGoalVerification {
             guard before.screenBounds == after.screenBounds else {
                 return result(.insufficient, "screen_bounds_changed", screenshot: true)
             }
-            let previous = matchingNodes(target: expectation.target, in: before)
+            let previous = matchingNodes(target: target, in: before)
             guard previous.count == 1 else {
                 return result(.insufficient, previous.isEmpty ? "target_not_previously_visible" : "ambiguous_previous_target",
                               screenshot: true)

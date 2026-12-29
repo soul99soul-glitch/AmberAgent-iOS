@@ -317,6 +317,7 @@ final class RunnerTests: XCTestCase {
     if let response = try routeWDA(request) { return response }
     switch (request.method, request.path) {
     case ("GET", "/source"): return try source(request)
+    case ("POST", "/amber/act"): return try amberAct(request)
     case ("POST", "/tap"): return try tap(request)
     case ("POST", "/swipe"): return try swipe(request)
     case ("POST", "/longpress"): return try longPress(request)
@@ -456,7 +457,17 @@ final class RunnerTests: XCTestCase {
     return (CoveredPages.marking(raw, covered: covered), count)
   }
 
-  func source(_ request: HTTPRequest) throws -> HTTPResponse {
+  func source(_ request: HTTPRequest, stability: [String: Any]? = nil) throws -> HTTPResponse {
+    func result(_ root: Any, headers: [String: String]) -> HTTPResponse {
+      if let stability {
+        var headers = headers
+        if let node = root as? [String: Any], firstNode(in: node, type: "XCUIElementTypeKeyboard") != nil {
+          headers["X-IPU-Keyboard"] = "1"
+        }
+        return .value(["tree": root, "stability": stability], headers: headers)
+      }
+      return .value(root, headers: headers)
+    }
     let explicitDepth = request.query["max_depth"].flatMap { Int($0) }
     let maxNodes = max(1, request.query["max_nodes"].flatMap { Int($0) } ?? Self.defaultMaxNodes)
     let isLightweight = maxNodes <= 300 && explicitDepth == nil
@@ -488,7 +499,7 @@ final class RunnerTests: XCTestCase {
           headers["X-IPU-Alert"] = alert
           headers["X-IPU-Alert-Ms"] = String(Int(Date().timeIntervalSince(scanStarted) * 1000))
         }
-        return .value(root, headers: headers)
+        return result(root, headers: headers)
       }
       privateError = tree[IPURTreeErrorKey] as? String ?? "private AX snapshot failed"
       NSLog("ipu-runner: private AX snapshot failed, falling back to XCUI snapshot: %@", privateError!)
@@ -512,7 +523,7 @@ final class RunnerTests: XCTestCase {
     guard (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] else {
       throw RunnerError.failed(tree[IPURTreeErrorKey] as? String ?? "snapshot serialization failed")
     }
-    return .value(root, headers: treeHeaders(tree, backend: "xcui-snapshot", pid: target.pid))
+    return result(root, headers: treeHeaders(tree, backend: "xcui-snapshot", pid: target.pid))
   }
 
   /// The system-alert answer for the screen a tree read just described, so the daemon need not
@@ -599,7 +610,12 @@ final class RunnerTests: XCTestCase {
   }
 
   func treeHeaders(_ tree: [String: Any], backend: String, pid: Int32) -> [String: String] {
-    [
+    let size = windowSizePoints()
+    return [
+      "X-IPU-Amber-Act": "1",
+      "X-IPU-Visual-Guard": "1",
+      "X-IPU-Optional-Dismiss": "1",
+      "X-IPU-Window-Size": "\(size.width)x\(size.height)",
       "X-IPU-Backend": backend,
       "X-IPU-Node-Count": "\(tree[IPURTreeNodeCountKey] ?? 0)",
       "X-IPU-Depth": "\(tree[IPURTreeDepthKey] ?? 0)",
@@ -648,6 +664,7 @@ final class RunnerTests: XCTestCase {
     let body = try request.jsonObject()
     let point = CGPoint(x: try requiredNumber(body, "x"), y: try requiredNumber(body, "y"))
     try clearIsland(over: point)
+    try guardVisualGesture(body, points: [point])
     return try gesture("tap", synthesized: { IPURBridge.synthesizeTap(at: point, pid: 0) }) { app in
       coordinate(app, point).tap()
     }
@@ -659,6 +676,7 @@ final class RunnerTests: XCTestCase {
     let end = CGPoint(x: try requiredNumber(body, "x2"), y: try requiredNumber(body, "y2"))
     let duration = max(0.05, (number(body, "duration_ms") ?? 300) / 1000)
     try clearIsland(over: start)
+    try guardVisualGesture(body, points: [start, end])
     return try gesture("swipe", synthesized: {
       IPURBridge.synthesizeDrag(from: start, to: end, duration: duration, pid: 0)
     }) { app in
@@ -950,7 +968,7 @@ final class KeepAwake {
   /// themselves. A tree read, a screenshot or an app launch does not.
   static func isInput(_ path: String) -> Bool {
     let inputSuffixes = [
-      "/tap", "/swipe", "/longpress", "/type", "/home", "/actions", "/click", "/value", "/clear",
+      "/amber/act", "/tap", "/swipe", "/longpress", "/type", "/home", "/actions", "/click", "/value", "/clear",
       "/wda/pressButton", "/wda/homescreen", "/wda/keys", "/wda/unlock", "/alert", "/alert/accept",
       "/alert/dismiss", "/wda/keyboard/dismiss",
     ]

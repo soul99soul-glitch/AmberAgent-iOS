@@ -179,19 +179,20 @@ extension DesktopMacUITests {
         let tasks = DesktopAgentTasks(directory:nil,defaults:UserDefaults(suiteName:UUID().uuidString)!)
         let run = try await tasks.begin(conversationID:UUID(),title:"操作",cancel:{})
         let ledger = DesktopEngineLedger(tasks:tasks,runID:run)
+        let receipt = IosToolOutputJsonBridge.shared.encode(parts: [UIMessagePart.Text(text: #"{"status":"dispatched"}"#, metadata: nil)])
         for name in [Tools.snapshot,Tools.act] {
             let id = run.uuidString
             _ = await ledger.recordToolCallPrepared(runId:id,toolCallId:name,toolName:name,argsDigest:"a",effectClass:name == Tools.act ? .sideEffect : .pure)
             let started = await ledger.recordToolCallStarted(runId:id,toolCallId:name,toolName:name,argsDigest:"a",effectClass:name == Tools.act ? .sideEffect : .pure)
             XCTAssertTrue(started)
             let saved = await ledger.recordToolCallTerminal(runId:id,toolCallId:name,outcome:"completed",
-                resultPayload:name == Tools.snapshot ? "sensitive-image-data" : "dispatched")
+                resultPayload:name == Tools.snapshot ? "sensitive-image-data" : receipt)
             XCTAssertTrue(saved)
         }
         let record = try await tasks.journal.value(run)
         XCTAssertNil(record.transactions.first?.resultPayload)
         let replay = try await tasks.journal.prepare(run,callID:Tools.act,name:Tools.act,argsDigest:"a",effect:"sideEffect")
-        XCTAssertEqual(replay, .replay("dispatched"))
+        XCTAssertEqual(replay, .replay(try XCTUnwrap(receipt)))
         let changed = try await tasks.journal.prepare(run,callID:Tools.act,name:Tools.act,argsDigest:"b",effect:"sideEffect")
         guard case .blocked = changed else { return XCTFail("审批不可转移到新参数") }
         await tasks.finish(run,status:.completed)
@@ -202,7 +203,7 @@ extension DesktopMacUITests {
     func testImageOnlySnapshotAndCanonicalHistory() throws {
         let bridge = DesktopProviderBridge.shared
         let tools = try bridge.declarations(json: DesktopAgentProvider.schemaJSON(Tools.declarations))
-        XCTAssertEqual(Set(tools.map(\.name)), [Tools.snapshot, Tools.act])
+        XCTAssertEqual(Set(tools.map(\.name)), [Tools.snapshot, Tools.act, Tools.run])
         let region = CGRect(x:-1440,y:90,width:1200,height:800)
         let ctx = try XCTUnwrap(CGContext(data:nil, width:1500,height:1000,bitsPerComponent:8,bytesPerRow:0,
             space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue))

@@ -7,7 +7,7 @@ import XCTest
 final class IOSPhoneGoalLoopTests: XCTestCase {
     func testVisibleDisabledCompletionBeforeDispatchDependsOnGoalMode() async {
         let screen = observation("ready", [node("check", id: "check", label: "Check", enabled: false)])
-        let covered = observation("covered", screen.nodes + [node("alert", id: "alert", type: "XCUIElementTypeAlert")])
+        let covered = actionableAlert(screen.nodes + [node("alert", id: "alert", type: "XCUIElementTypeAlert")])
         let completion = IOSPhoneGoalExpectation(kind: .visible, target: .init(label: "Check"))
         XCTAssertEqual(IOSPhoneGoalVerification.evaluate(expectation: completion, before: nil, after: screen).status,
                        .satisfied, "Visible does not require enabled or a prior action")
@@ -65,7 +65,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
         XCTAssertEqual(fixture.actions, [.tap(ref: "home:search"), .type(ref: "search:input", text: "星巴克")])
         XCTAssertTrue(fixture.candidateBatches.isEmpty)
         XCTAssertEqual(fixture.chooseCount, 0)
-        XCTAssertEqual(fixture.requireUnchangedObservations, [true, true])
+        XCTAssertEqual(fixture.requireUnchangedObservations, [false, false])
         XCTAssertEqual(fixture.observeCount, 3)
         XCTAssertEqual(fixture.adviceCount, 0, "A fresh next candidate needs no separate remote review")
         XCTAssertEqual(result.steps, ["a0: completed", "a1: completed"])
@@ -115,7 +115,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
                     XCTAssertEqual(fixture.adviceCount, 0)
                 }
                 XCTAssertEqual(fixture.requireUnchangedObservations,
-                               Array(repeating: true, count: fixture.actions.count))
+                               Array(repeating: false, count: fixture.actions.count))
             }
         }
     }
@@ -530,7 +530,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
         XCTAssertEqual(fixture.actions, [.tap(ref: "start-button"), .tap(ref: "one"), .tap(ref: "two-moved")])
         XCTAssertEqual(fixture.chooseCount, 1)
         XCTAssertEqual(fixture.adviceCount, 0)
-        XCTAssertEqual(fixture.requireUnchangedObservations, [true, true, true])
+        XCTAssertEqual(fixture.requireUnchangedObservations, [false, false, false])
         XCTAssertEqual(fixture.candidateBatches, [["n0", "n1"]])
         XCTAssertEqual(result.metrics.selectionCalls, 1)
         XCTAssertEqual(result.metrics.localActions, 2)
@@ -597,19 +597,19 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
     func testLegacyAlertHandbackAndWaitBudgetDoNotAdvertiseUnderlyingCandidates() async {
         let nodes = [node("underlying", id: "search"),
                      node("alert", id: "alert", type: "XCUIElementTypeAlert")]
-        let covered = observation("covered", nodes)
+        let covered = actionableAlert(nodes)
         let request = request()
         XCTAssertEqual(IOSPhoneGoalLoop.candidates(request.actions, in: covered).count, 1,
                        "The underlying action would otherwise be marked eligible")
         for waits in [false, true] {
-            let fixture = Fixture([covered, observation("still-covered", nodes), observation("still-covered-2", nodes)])
+            let fixture = Fixture([covered, actionableAlert(nodes, id: "second"), actionableAlert(nodes, id: "third")])
             fixture.selections = waits ? [.wait, .wait, .wait] : [.handback("alert")]
             let result = await fixture.loop().run(request)
             XCTAssertEqual(result.status, .handback)
             XCTAssertEqual(result.reasonCode, waits ? .waitBudgetExhausted : .unexpectedAlert)
             XCTAssertTrue(result.candidateDiagnostics.isEmpty)
             XCTAssertTrue(fixture.actions.isEmpty)
-            XCTAssertTrue(fixture.candidateBatches.allSatisfy { $0.isEmpty })
+            XCTAssertTrue(fixture.candidateBatches.allSatisfy { $0 == ["alert0.0"] })
             XCTAssertEqual(fixture.chooseCount, waits ? 3 : 1)
             XCTAssertEqual(fixture.observeCount, waits ? 3 : 1)
             XCTAssertEqual(fixture.waitCount, waits ? 2 : 0)
@@ -630,7 +630,15 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
 
         XCTAssertEqual(result.reasonCode, .unexpectedAlert)
         XCTAssertTrue(fixture.actions.isEmpty)
-        XCTAssertEqual(fixture.chooseCount, 1)
+        XCTAssertEqual(fixture.chooseCount, 0)
+        XCTAssertTrue(fixture.candidateBatches.isEmpty)
+    }
+
+    private func actionableAlert(_ nodes: [PhoneObservationNode], id: String = "alert") -> PhoneObservation {
+        PhoneObservation(observationID: id, bundleID: "app.test", processID: 42, backend: "test",
+            truncated: false, nodes: nodes, screenBounds: .init(x: 0, y: 0, width: 402, height: 874),
+            alerts: [.init(ref: "alert", text: "提示", processID: 42, buttons: [.init(ref: "later", name: "稍后")])],
+            alertActionsSupported: true)
     }
 
     func testLiveMayWaitForAnAlertToClearWithoutClickingUnderlyingPage() async {
@@ -638,7 +646,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
             goal: "等待完成", bundleID: "app.test",
             completion: .init(kind: .visible, target: .init(identifier: "done")))
         let fixture = Fixture([
-            observation("alert", [
+            actionableAlert([
                 node("underlying", id: "word", label: "ワンピース"),
                 node("alert", id: "alert", type: "XCUIElementTypeAlert", label: "提示")
             ]),
@@ -672,7 +680,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
             XCTAssertEqual(result.verification?.status, .insufficient)
             XCTAssertEqual(result.verification?.reason, "unexpected_alert")
             XCTAssertEqual(fixture.actions.count, afterClick ? 1 : 0)
-            XCTAssertEqual(fixture.candidateBatches.last, [])
+            XCTAssertTrue(fixture.candidateBatches.isEmpty)
         }
     }
 
@@ -855,7 +863,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
                 // completion with fresh candidates, every action chosen by Jev.
                 XCTAssertEqual(result.continuedFrom, .pageChanged)
                 XCTAssertEqual(result.status, .completed)
-                XCTAssertEqual(fixture.requireUnchangedObservations, [true])
+                XCTAssertEqual(fixture.requireUnchangedObservations, [false])
                 XCTAssertEqual(fixture.pageAnchorRefs, [nil])
                 XCTAssertEqual(fixture.observeCount, 2)
             }
@@ -994,7 +1002,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
         XCTAssertEqual(result.reasonCode, .unexpectedAlert)
         XCTAssertEqual(result.continuedFrom, .unexpectedAlert)
         XCTAssertEqual(fixture.adviceCount, 1)
-        XCTAssertEqual(fixture.candidateBatches, [[]], "Only alert buttons could be offered; the page underneath never is")
+        XCTAssertTrue(fixture.candidateBatches.isEmpty, "No alert button and no done question: no decision request")
         XCTAssertTrue(fixture.actions.isEmpty)
     }
 
@@ -1268,6 +1276,95 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
         XCTAssertEqual(boundaryDispatched, 2, "Must not tap blindly on the new page")
     }
 
+    func testDecisionGoalTypesOnlyLocalSearchSlotAndReturnsDoneForConfirmation() async throws {
+        let arguments = #"{"goal":"查天气","bundle_id":"app.test","control_scope":"same_app","text_slots":[{"slot_id":"q","purpose":"搜索","text":"杭州"}],"completion":{"kind":"goal_reached"}}"#
+        guard case .runGoal(let request) = try IOSPhoneControlToolExecutor.request(
+            name: "phone_run_goal", arguments: arguments, decisionFirst: true) else { return XCTFail() }
+        XCTAssertEqual(request.maxSteps, 20)
+        XCTAssertEqual(request.controlScope, .sameApp)
+        let fixture = Fixture([
+            observation("1", [node("search", id: "query", type: "XCUIElementTypeSearchField", value: ""),
+                              node("secret", id: "password", type: "XCUIElementTypeSecureTextField", value: ""),
+                              node("otp", id: "otp", type: "XCUIElementTypeTextField", value: "")], truncated: true),
+            observation("2", [node(nil, id: "weather", type: "XCUIElementTypeStaticText", label: "晴", enabled: false)])
+        ])
+        fixture.selections = [.batch(.init(action: .select("type_slot_0_q"), progress: .advancing)),
+                              .batch(.init(action: .verifyDone))]
+        let progress = IOSPhoneGoalProgress()
+        let result = await fixture.loop(decisionFirst: true, progress: progress).run(request)
+        XCTAssertEqual(result.status, .handback)
+        XCTAssertEqual(result.reasonCode, .goalReached)
+        XCTAssertEqual(result.observation?.observationID, "2")
+        XCTAssertEqual(fixture.candidateBatches.first, ["type_slot_0_q"])
+        XCTAssertEqual(fixture.actions, [.type(ref: "search", text: "杭州\u{E007}")])
+        XCTAssertEqual(fixture.requireUnchangedObservations, [false])
+        XCTAssertFalse(fixture.candidateDescriptions.flatMap { $0 }.joined().contains("杭州"))
+        XCTAssertFalse(result.steps.joined().contains("杭州"))
+        XCTAssertEqual(progress.metrics.decisionAppliedSteps, 1)
+        XCTAssertEqual(progress.metrics.decisionRequests, 2)
+        for invalid in ["sk-fake123456789", "Bearer abc1234567890", "api_key=fixture-value", "123456", "密码", "支付", "OTP", "a\\nb", "a\\uE007", "a\\u0000"] {
+            XCTAssertThrowsError(try IOSPhoneControlToolExecutor.request(name: "phone_run_goal",
+                arguments: arguments.replacingOccurrences(of: "杭州", with: invalid)))
+        }
+        XCTAssertThrowsError(try IOSPhoneControlToolExecutor.request(name: "phone_run_goal",
+            arguments: arguments.replacingOccurrences(of: "same_app", with: "same_page")))
+        XCTAssertThrowsError(try IOSPhoneControlToolExecutor.request(name: "phone_act",
+            arguments: #"{"action":"tap","ref":"a","expectation":{"kind":"goal_reached"}}"#))
+    }
+
+    func testSlotSurvivesUnsentButIsConsumedOnSuccessAndNeverReplaysUnknown() async throws {
+        var request = IOSPhoneGoalRequest(goal: "查天气", bundleID: "app.test", completion: .init(kind: .goalReached))
+        request.textSlots = [.init(slotID: "q", purpose: "搜索", text: "杭州")]
+        let pages = (0...2).map { i in
+            observation("screen\(i)", [node("ref\(i)", id: "query", type: "XCUIElementTypeSearchField", value: ""),
+                                       node(nil, id: "city", type: "XCUIElementTypeStaticText", label: "page\(i)")])
+        }
+        let fixture = Fixture(pages)
+        let select = IOSJevPhoneControlService.Selection.batch(.init(action: .select("type_slot_0_q")))
+        fixture.selections = [select, select, .batch(.init(action: .verifyDone))]
+        fixture.receipts = [.unsent(.init(.staleObservation, "stale")), .completed]
+        let result = await fixture.loop(decisionFirst: true).run(request)
+        XCTAssertEqual(result.reasonCode, .goalReached)
+        XCTAssertEqual(fixture.candidateBatches, [["type_slot_0_q"], ["type_slot_0_q"], []])
+        XCTAssertEqual(fixture.actions, [.type(ref: "ref0", text: "杭州\u{E007}"), .type(ref: "ref1", text: "杭州\u{E007}")])
+        let lost = Fixture(pages)
+        lost.selections = [select, select]
+        lost.receipts = [.unknown(.init(.transport, "no receipt"))]
+        let unknown = await lost.loop(decisionFirst: true).run(request)
+        XCTAssertEqual(unknown.status, .unknown)
+        XCTAssertEqual(lost.actions.count, 1)
+        XCTAssertEqual(lost.observeCount, 1)
+    }
+
+    func testDecisionWatchdogDetectsOscillationAcrossFreshRefsAndLimitsCorrections() async {
+        let request = IOSPhoneGoalRequest(goal: "查订单", bundleID: "app.test",
+            completion: .init(kind: .visible, target: .init(identifier: "done")))
+        let progress = IOSPhoneGoalProgress()
+        for attempt in 0...3 {
+            let fixture = Fixture(["a", "b", "a"].enumerated().map { index, page in
+                observation("frame\(index)", [node("ref\(index)", id: page, label: page, y: Double(20 + index)),
+                    node(nil, id: "clock", type: "XCUIElementTypeStaticText", label: "12:0\(index)")])
+            })
+            let result = await fixture.loop(decisionFirst: true, progress: progress).run(request)
+            XCTAssertEqual(result.reasonCode, attempt == 3 ? .correctionLimit : .oscillation)
+            XCTAssertEqual(fixture.actions.count, attempt == 3 ? 0 : 2)
+        }
+    }
+
+    func testDecisionInvalidBatchNeverActsAndLoadingGraceDoesNotConsumeSteps() async {
+        let request = IOSPhoneGoalRequest(goal: "查订单", bundleID: "app.test",
+            completion: .init(kind: .visible, target: .init(identifier: "done")))
+        let loading = node(nil, id: "busy", type: "XCUIElementTypeActivityIndicator")
+        let fixture = Fixture([observation("1", [loading]), observation("2", [loading]),
+                               observation("3", [node("order", id: "order")], truncated: true)])
+        fixture.selections = [.batch(.init(action: .handback(.invalidAnswer)))]
+        let result = await fixture.loop(decisionFirst: true).run(request)
+        XCTAssertEqual(result.reasonCode, .invalidDecision)
+        XCTAssertEqual(fixture.waitCount, 2)
+        XCTAssertEqual(fixture.chooseCount, 1)
+        XCTAssertTrue(fixture.actions.isEmpty)
+    }
+
     private func sequenceRequest() -> IOSPhoneGoalRequest {
         let steps = ["one", "two", "three"].map { word in
             IOSPhoneSequenceStep(pageAnchor: .init(identifier: "question"),
@@ -1358,7 +1455,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
             return observations.removeFirst()
         }
 
-        func loop() -> IOSPhoneGoalLoop {
+        func loop(decisionFirst: Bool = false, progress: IOSPhoneGoalProgress? = nil) -> IOSPhoneGoalLoop {
             IOSPhoneGoalLoop(deps: .init(
                 observe: { try self.nextObservation() },
                 act: { action, pageAnchorRef, pageAnchorRegion, requireUnchangedObservation in
@@ -1397,7 +1494,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
                 observeAfterAction: {
                     self.observeAfterActionCount += 1
                     return try self.nextObservation()
-                }
+                }, decisionFirst: decisionFirst, progress: progress
             ))
         }
     }

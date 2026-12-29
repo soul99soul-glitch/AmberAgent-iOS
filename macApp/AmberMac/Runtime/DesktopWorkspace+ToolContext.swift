@@ -9,6 +9,7 @@ extension DesktopWorkspace {
         replyTools: DesktopReplyTools? = nil, roundtripId: String? = nil,
         storylineAnchor: DesktopMessage? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
+        hasPendingSteer: @escaping @MainActor @Sendable () -> Bool = { false },
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
         consumeEmittedImmediateAck: (@MainActor @Sendable () -> String?)? = nil
     ) -> DesktopRunContext {
@@ -82,7 +83,7 @@ extension DesktopWorkspace {
         }
         var macUIAccess: MacUIAccess?
         if allowMacUI, !disableTools, roundtripId == nil, relayHop == 0 {
-            macUIAccess = MacUIAccess { [weak self] in self?.agentTasks.toolsEnabled == true }
+            macUIAccess = MacUIAccess(hasPending: hasPendingSteer) { [weak self] in self?.agentTasks.toolsEnabled == true }
         }
         return DesktopRunContext(
             conversationID: conversationID,

@@ -84,6 +84,12 @@ enum IOSCredentialSideTable {
         return status == errSecSuccess ? value : nil
     }
 
+    /// nil means this slot has not been checked. Preflight must never cause a Keychain read.
+    static func cachedPresence(key: String, validating: (String) -> Bool) -> Bool? {
+        let cached = cacheLock.withLock { memoryCache[key] }
+        return cached.map { $0.map(validating) ?? false }
+    }
+
     /// Loads a credential value for a key, or nil if absent.
     static func load(key: String) -> String? {
         cacheLock.lock()

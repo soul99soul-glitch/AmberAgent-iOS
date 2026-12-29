@@ -74,6 +74,40 @@ final class IOSToolImageRequestBudgetTests: XCTestCase {
         XCTAssertTrue(budgeted[3].parts.compactMap { $0 as? UIMessagePart.Tool }.first?.output.last is UIMessagePart.Image)
     }
 
+    func testOnlyLatestPhoneTreeSurvivesWithoutChangingReceiptsImagesOrHistory() {
+        func frame(_ id: String, tool: String = "phone_observe", image: Bool = false) -> UIMessagePart.Tool {
+            let tree = "app=example pid=42 observation=\(id) backend=fixture truncated=false nodes=1\nref-\(id) Button"
+            var output: [UIMessagePart] = [
+                UIMessagePart.Text(text: #"{"reason_code":"completed","id":"\#(id)"}"#, metadata: nil),
+                UIMessagePart.Text(text: tree, metadata: nil),
+                UIMessagePart.Text(text: "OCR-\(id)", metadata: nil)
+            ]
+            if image { output.append(UIMessagePart.Image(url: "data:image/png;base64,AAAA", metadata: nil)) }
+            return UIMessagePart.Tool(toolCallId: id, toolName: tool, input: "{}", output: output,
+                                      approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        }
+        let history = [assistant([frame("first", image: true)]),
+                       assistant([frame("second", tool: "phone_act"), frame("third", tool: "phone_run_goal")]),
+                       assistant([frame("other", tool: "unrelated")])]
+        let original = history.map(outputSignature)
+        let copy = IOSToolImageRequestBudget.apply(history)
+        let output = copy.map(outputSignature)
+        XCTAssertEqual(history.map(outputSignature), original)
+        XCTAssertTrue(original[0].contains("ref-first"))
+        XCTAssertTrue(output[0].contains(IOSToolImageRequestBudget.oldPhoneTree))
+        XCTAssertFalse(output[0].contains("ref-first"))
+        XCTAssertTrue(output[0].contains("reason_code"))
+        XCTAssertTrue(output[0].contains("OCR-first"))
+        XCTAssertTrue(output[0].contains("I:data:image"))
+        XCTAssertFalse(output[1].contains("ref-second"))
+        XCTAssertTrue(output[1].contains("ref-third"))
+        XCTAssertEqual(output[2], original[2])
+        XCTAssertEqual(IOSToolImageRequestBudget.apply(copy).map(outputSignature), output)
+        let withoutImages = IOSToolImageRequestBudget.apply(history, keepRecent: 0).map(outputSignature)
+        XCTAssertFalse(withoutImages[0].contains("I:data:image"))
+        XCTAssertFalse(withoutImages[0].contains("ref-first"))
+    }
+
     func testUserAttachedImagesAreNeverTouched() throws {
         let userImage = UIMessagePart.Image(url: "data:image/png;base64,VVNFUg==", metadata: nil)
         let user = message(role: MessageRole.user, [UIMessagePart.Text(text: "看图", metadata: nil), userImage])

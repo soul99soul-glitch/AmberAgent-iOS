@@ -11,7 +11,7 @@ enum DesktopTaintGuard {
         "scrape_web",
         "read_page",
         "watch_video",
-        DesktopMacUITools.snapshot,
+        DesktopMacUITools.snapshot, DesktopMacUITools.act, DesktopMacUITools.run,
         "exa_search",
         "exa_contents",
         "exa_answer",

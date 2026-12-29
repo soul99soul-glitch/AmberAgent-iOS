@@ -39,16 +39,18 @@ final class Fixture: @unchecked Sendable {
               headers: ["Server-Timing": "other;dur=1, runner;dur=182.5"], gate: gate)
     }
     static var observation: [Reply] { [active, .json("GET", "/source", tree, headers: [
-        "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0",
+        "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0", "X-IPU-Visual-Guard": "1",
     ]), active] }
     static let tree = #"{"value":{"type":"XCUIElementTypeApplication","isEnabled":"1","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeButton","rawIdentifier":"submit-button","label":"Submit","isEnabled":"1","isFocused":"0","rect":{"x":20,"y":100,"width":80,"height":44},"children":[]}]}}"#
     static var anchoredObservation: [Reply] { [active, .json("GET", "/source", anchoredTree, headers: [
-        "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0",
+        "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0", "X-IPU-Visual-Guard": "1",
     ]), active] }
     static let anchoredTree = #"{"value":{"type":"XCUIElementTypeApplication","isEnabled":"1","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeButton","rawIdentifier":"submit-button","label":"Submit","isEnabled":"1","isFocused":"0","rect":{"x":20,"y":100,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeStaticText","rawIdentifier":"question","label":"Q1","value":"Q1","isEnabled":"0","isFocused":"0","rect":{"x":20,"y":20,"width":80,"height":24},"children":[]}]}}"#
-    static func inputObservation(type: String = "XCUIElementTypeTextField", enabled: Bool = true) -> [Reply] {
+    static func inputObservation(type: String = "XCUIElementTypeTextField", enabled: Bool = true, optionalDismiss: Bool = false) -> [Reply] {
         let source = #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"\#(type)","rawIdentifier":"query","value":"existing","isEnabled":\#(enabled),"rect":{"x":20,"y":100,"width":300,"height":44},"children":[]}]}}"#
-        return [active, .json("GET", "/source", source, headers: ["X-IPU-Pid": "42"]), active]
+        var headers = ["X-IPU-Pid": "42"]
+        if optionalDismiss { headers["X-IPU-Optional-Dismiss"] = "1" }
+        return [active, .json("GET", "/source", source, headers: headers), active]
     }
     static func alertObservation(names: [String] = ["Cancel", "Allow"], supported: Bool = true) throws -> [Reply] {
         let rect = ["x": 20, "y": 100, "width": 300, "height": 300]
@@ -71,7 +73,7 @@ final class Fixture: @unchecked Sendable {
     }
     static let popupTree = #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":402,"height":139},"children":[{"type":"XCUIElementTypeWindow","rect":{"x":0,"y":0,"width":402,"height":139},"children":[{"type":"XCUIElementTypeOther","rect":{"x":0,"y":0,"width":402,"height":139},"children":[{"type":"XCUIElementTypeOther","rect":{"x":0,"y":0,"width":402,"height":139},"children":[]}]}]}]}}"#
     static var popupObservation: [Reply] { [active, .json("GET", "/source", popupTree, headers: [
-        "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0",
+        "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0", "X-IPU-Visual-Guard": "1",
     ]), active] }
     static let screen = Reply.json("GET", "/window/size", #"{"value":{"width":402,"height":874}}"#)
     static let landscapeScreen = Reply.json("GET", "/window/size", #"{"value":{"width":874,"height":402}}"#)

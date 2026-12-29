@@ -11,7 +11,64 @@ enum IOSPhoneActionRisk: Equatable {
         return decision
     }
 
-    private static func classify(_ action: PhoneAction, on screen: PhoneObservation?) -> Self {
+    static func requiresUser(_ action: PhoneAction, on screen: PhoneObservation) -> Bool {
+        switch action {
+        case .tap, .tapAlert, .tapPoint, .longPress, .longPressPoint, .type, .clear:
+            if screen.alerts.contains(where: IOSPhoneGoalLoop.isPermissionPrompt) { return true }
+            let secure = screen.nodes.filter { !$0.covered && $0.type.contains("SecureTextField") }
+            switch action {
+            case .tap(let ref), .longPress(let ref, _), .clear(let ref), .type(let ref, _):
+                return secure.contains { $0.ref == ref }
+            case .tapPoint(_, let x, let y), .longPressPoint(_, let x, let y, _):
+                guard let bounds = screen.screenBounds else { return true }
+                return secure.contains {
+                    $0.rect.x <= x * bounds.width && x * bounds.width <= $0.rect.x + $0.rect.width
+                        && $0.rect.y <= y * bounds.height && y * bounds.height <= $0.rect.y + $0.rect.height
+                }
+            default: return false
+            }
+        default: return false
+        }
+    }
+
+    static func rebindCommit(_ action: PhoneAction, from old: PhoneObservation, to full: PhoneObservation) -> PhoneAction? {
+        guard !full.truncated, old.bundleID == full.bundleID, old.processID == full.processID,
+              old.backend == full.backend, old.screenBounds == full.screenBounds else { return nil }
+        func rebound(_ ref: String) -> String? {
+            guard let node = old.nodes.first(where: { $0.ref == ref && !$0.covered }) else { return nil }
+            let matches = full.nodes.filter {
+                !$0.covered && $0.enabled && $0.type == node.type && $0.identifier == node.identifier &&
+                $0.label == node.label && $0.value == node.value && $0.rect == node.rect && $0.focused == node.focused
+            }
+            return matches.count == 1 ? matches[0].ref : nil
+        }
+        func samePoint(_ x: Double, _ y: Double) -> Bool {
+            guard let bounds = old.screenBounds else { return false }
+            return old.nodes.contains { node in
+                guard let ref = node.ref, isFinalTarget(node, on: old) else { return false }
+                return node.rect.x <= x * bounds.width && x * bounds.width <= node.rect.x + node.rect.width &&
+                    node.rect.y <= y * bounds.height && y * bounds.height <= node.rect.y + node.rect.height && rebound(ref) != nil
+            }
+        }
+        switch action {
+        case .tap(let ref): return rebound(ref).map { .tap(ref: $0) }
+        case .tapAlert(let ref): return rebound(ref).map { .tapAlert(ref: $0) }
+        case .longPress(let ref, let duration): return rebound(ref).map { .longPress(ref: $0, durationMs: duration) }
+        case .type(let ref, let text): return rebound(ref).map { .type(ref: $0, text: text) }
+        case .tapPoint(let id, let x, let y) where id == old.observationID && samePoint(x, y):
+            return .tapPoint(observationID: full.observationID, x: x, y: y)
+        case .longPressPoint(let id, let x, let y, let duration) where id == old.observationID && samePoint(x, y):
+            return .longPressPoint(observationID: full.observationID, x: x, y: y, durationMs: duration)
+        default: return nil
+        }
+    }
+
+    private static func isFinalTarget(_ node: PhoneObservationNode, on screen: PhoneObservation) -> Bool {
+        if case .confirm = risk(node, screen) { return true }
+        return false
+    }
+
+    static func classify(_ action: PhoneAction, on screen: PhoneObservation?) -> Self {
         switch action {
         case .type(let ref, let text) where text.contains("\u{E007}") || text.contains("\u{E006}"):
             if screen?.nodes.contains(where: { $0.ref == ref && $0.type == "XCUIElementTypeSearchField" }) == true {

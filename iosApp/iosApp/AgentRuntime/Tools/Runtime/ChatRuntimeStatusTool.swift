@@ -118,7 +118,10 @@ final class ChatRuntimeStatusTool {
         let imageGenerationConfigured = runtime.resolvedImageGenerationConfig() != nil
             || { if case .signedIn = runtime.codexImageConfig() { return true }; return false }()
 
+        let phoneRoute = IOSPhoneDriverRoute(preferred: runtime.phoneControl.driver, settings: jevSettings,
+                                             keyConfigured: jevKeyConfigured, coordinator: jevCoordinatorStatus)
         let runtime: [String: Any] = [
+            "phone_control_driver": phoneRoute.status,
             "search_enabled": runtime.effectiveWebSearchEnabled,
             "exec_javascript_enabled": runtime.effectiveExecJavaScriptEnabled,
             "webmount_enabled": runtime.isWebMountRuntimeEnabled,

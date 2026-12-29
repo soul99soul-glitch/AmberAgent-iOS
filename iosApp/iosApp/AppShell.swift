@@ -2137,7 +2137,7 @@ private extension View {
             case .gatewayTasks(let role):
                 MacTasksBoardView(initialRole: role)
             case .phoneControl:
-                IOSPhoneControlSettingsView()
+                IOSPhoneControlSettingsView(sharedSettings: sharedSettings)
             case .phoneAutomations:
                 IOSPhoneAutomationLinesView(conversationStore: conversationStore)
             case .phoneSavedTasks:

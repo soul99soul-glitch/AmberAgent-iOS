@@ -88,7 +88,7 @@ struct DesktopToolActivity: Equatable {
             action = ("正在搜索网页", "已搜索网页"); detail = string("query")
         case DesktopMacUITools.snapshot:
             action = ("正在查看 Mac 窗口", "窗口观察已结束")
-        case DesktopMacUITools.act:
+        case DesktopMacUITools.act, DesktopMacUITools.run:
             action = ("正在操作 Mac", tool.output == MacUIError.user_yielded.message ? tool.output : "Mac 操作已结束")
         case "watch_video":
             action = ("正在看视频", "已核对视频内容")

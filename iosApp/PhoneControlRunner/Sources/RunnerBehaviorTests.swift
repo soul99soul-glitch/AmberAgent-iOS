@@ -3,6 +3,36 @@ import XCTest
 
 // Keep regression assertions outside the long-running server's issue-suppression policy.
 final class RunnerBehaviorTests: XCTestCase {
+  @MainActor func testAmberActAdvertisesWindowAndRefusesWrongProcessBeforeLookup() throws {
+    let runner = RunnerTests()
+    let headers = runner.treeHeaders([IPURTreeTruncatedKey: true], backend: "private-ax", pid: 42)
+    XCTAssertEqual(headers["X-IPU-Amber-Act"], "1")
+    XCTAssertEqual(headers["X-IPU-Visual-Guard"], "1")
+    XCTAssertEqual(headers["X-IPU-Optional-Dismiss"], "1")
+    XCTAssertEqual(headers["X-IPU-Truncated"], "1")
+    let size = runner.windowSizePoints()
+    XCTAssertEqual(headers["X-IPU-Window-Size"], "\(size.width)x\(size.height)")
+    let request = HTTPRequest(method: "POST", path: "/amber/act", query: [:], headers: [:],
+      body: HTTPResponse.encode(["action": "click", "pid": Int32.max, "bundleId": "invalid",
+        "target": "type == 'XCUIElementTypeButton'", "x": 50, "y": 50, "max_nodes": 300, "budget_ms": 450]))
+    let refusal = try runner.route(request)
+    XCTAssertEqual(refusal.status, 404)
+    XCTAssertEqual(refusal.headers["X-IPU-Dropped"], "1")
+    XCTAssertNil(refusal.headers["X-IPU-Act-Completed"])
+    XCTAssertNil(runner.requestTiming["Lookup"])
+    XCTAssertNil(runner.requestTiming["Synthesize"])
+  }
+
+  func testAmberActRejectsMalformedInputWithoutScreenAccess() throws {
+    let runner = RunnerTests()
+    let request = HTTPRequest(method: "POST", path: "/amber/act", query: [:], headers: [:],
+                              body: HTTPResponse.encode(["action": "click"]))
+    let response = try runner.route(request)
+    XCTAssertEqual(response.status, 400)
+    XCTAssertEqual(response.headers["X-IPU-Dropped"], "1")
+    XCTAssertTrue(runner.requestTiming.isEmpty)
+  }
+
   func testClickRefusesMissingElementBeforeSendingAnyGesture() throws {
     let runner = RunnerTests()
     let request = HTTPRequest(method: "POST", path: "/element/missing/click", query: [:], headers: [:], body: Data())

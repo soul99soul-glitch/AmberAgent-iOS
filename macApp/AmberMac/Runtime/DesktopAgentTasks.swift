@@ -96,7 +96,7 @@ struct DesktopAgentTask: Identifiable, Codable, Equatable, Sendable {
 }
 
 enum DesktopToolPreparation: Sendable, Equatable {
-    case ready, replay(String), blocked(String)
+    case ready, replay(String, requiresReplan: Bool = false), blocked(String)
 }
 
 actor DesktopAgentJournal {
@@ -158,10 +158,13 @@ actor DesktopAgentJournal {
         let previous = records[value.id]
         var sanitized = value
         if var approval = sanitized.approval, approval.arguments != previous?.approval?.arguments {
-            approval.arguments = DesktopHistoryRedaction.redact(approval.arguments)
+            approval.arguments = DesktopMacUITools.contains(approval.name) ? "{}" : DesktopHistoryRedaction.redact(approval.arguments)
             sanitized.approval = approval
         }
         for index in sanitized.transactions.indices {
+            if DesktopMacUITools.contains(sanitized.transactions[index].name) {
+                sanitized.transactions[index].canonicalInvocation = nil
+            }
             let earlier = previous?.transactions.indices.contains(index) == true ? previous?.transactions[index] : nil
             if let payload = sanitized.transactions[index].resultPayload, payload != earlier?.resultPayload {
                 sanitized.transactions[index].resultPayload = DesktopHistoryRedaction.redact(payload)
@@ -206,7 +209,7 @@ actor DesktopAgentJournal {
             guard existing.name == name, existing.argsDigest == argsDigest else { return .blocked("相同call ID的工具参数发生变化，未执行。") }
             switch existing.state {
             case "finished":
-                if let payload = existing.resultPayload { return .replay(payload) }
+                if let payload = existing.resultPayload { return .replay(payload, requiresReplan: existing.outcome == "completed_requires_replan") }
                 return .blocked("此工具调用已结束，不会重放。")
             case "prepared", "waiting_user": return .ready
             default: return .blocked("此工具调用已经开始或结果未知，请核对原任务。")
@@ -248,7 +251,7 @@ struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
     }
 
     func autoApproves(_ toolName: String, hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
-        if toolName == DesktopMacUITools.act {
+        if toolName == DesktopMacUITools.act || toolName == DesktopMacUITools.run {
             if hostRisk == .l3 {
                 return localMacAction && autoApproveHighRisk && followsMacProfile != true && allowedTools == nil
             }

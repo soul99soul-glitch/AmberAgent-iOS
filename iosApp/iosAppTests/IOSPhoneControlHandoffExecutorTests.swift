@@ -40,7 +40,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         }
     }
 
-    func testExplicitCommitUsesCountdownOnlyForManagedOrBoundVoiceRun() async throws {
+    func testManagedCommitUsesCountdownIncludingBoundVoiceRun() async throws {
         for voice in [false, true] {
             let h = try await Harness(screenshotPNG: makeTextScreenshot(), flowMode: voice ? .order : .pay)
             defer { h.dispose() }
@@ -51,7 +51,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
             let registry = VoiceCallRuntimeRegistry()
             registry.phoneRunID = { voice ? h.runID : nil }
             let executor = IOSPhoneControlToolExecutor(runID: h.runID, controller: h.controller, approvalBox: box,
-                highRiskAutoApprove: !voice, voiceRuntime: registry, reportActivity: { _ in })
+                highRiskAutoApprove: true, voiceRuntime: registry, reportActivity: { _ in })
             let tool = phoneTool(#"{"action":"tap_point","observation_id":"\#(screen.observationID)","x":0.15,"y":0.14}"#)
             let start = ContinuousClock.now
             let result = await executor.execute(tool: tool, isUserInitiated: false)
@@ -59,6 +59,55 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(start.duration(to: .now), .seconds(3))
             XCTAssertEqual(h.http.mutationPaths, ["/tap"])
             XCTAssertNil(box.take(tool.toolCallId))
+            await h.controller.stop(runID: h.runID)
+        }
+    }
+
+    func testCautiousVoiceOwnershipCannotAuthorizeSubmission() async throws {
+        let h = try await Harness(flowMode: .order)
+        defer { h.dispose() }
+        _ = try await h.controller.start(runID: h.runID)
+        let runner = try h.controller.runner(runID: h.runID)
+        let screen = try await runner.observe()
+        let ref = try XCTUnwrap(screen.nodes.last?.ref)
+        let registry = VoiceCallRuntimeRegistry()
+        registry.phoneRunID = { h.runID }
+        let executor = IOSPhoneControlToolExecutor(runID: h.runID, controller: h.controller,
+            highRiskAutoApprove: false, voiceRuntime: registry, reportActivity: { _ in })
+        let tool = phoneTool(#"{"action":"tap","ref":"\#(ref)"}"#)
+        guard case .denied(let reason) = await executor.execute(tool: tool, isUserInitiated: false) else {
+            return XCTFail("Voice session identity must not grant commit authority")
+        }
+        XCTAssertTrue(reason.contains("not_sent"))
+        XCTAssertTrue(h.http.mutationPaths.isEmpty)
+        await h.controller.stop(runID: h.runID)
+    }
+
+    func testHeavyAppExpandsOnceBeforeManagedCommitAndStopsIfStillTruncated() async throws {
+        for stillCut in [false, true] {
+            let h = try await Harness(flowMode: .pay, selectedBundleIDs: ["com.tencent.xin"])
+            defer { h.dispose() }
+            h.http.useHeavyApp(stillCut: stillCut)
+            _ = try await h.controller.start(runID: h.runID)
+            let runner = try h.controller.runner(runID: h.runID)
+            let screen = try await runner.observe(maxNodes: 1_000, includeScreenSize: true)
+            XCTAssertTrue(screen.truncated)
+            let ref = try XCTUnwrap(screen.nodes.last?.ref)
+            let executor = IOSPhoneControlToolExecutor(runID: h.runID, controller: h.controller,
+                highRiskAutoApprove: true, reportActivity: { _ in })
+            let tool = phoneTool(#"{"action":"tap","ref":"\#(ref)"}"#)
+            let result = await executor.execute(tool: tool, isUserInitiated: false)
+            if stillCut {
+                guard case .failed(let text) = result else { return XCTFail("Incomplete screen must stop") }
+                XCTAssertTrue(text.contains("1000"))
+                XCTAssertTrue(h.http.mutationPaths.isEmpty)
+                XCTAssertEqual(h.http.sourceLimits, [300, 1000])
+            } else {
+                guard case .filledParts = result else { return XCTFail("Managed submit must rebind") }
+                XCTAssertEqual(h.http.mutationPaths, ["/elements", "/element/FRESH/click"])
+                // One expansion followed by the strict pre-dispatch full-tree verification.
+                XCTAssertEqual(Array(h.http.sourceLimits.prefix(3)), [300, 1000, 1000])
+            }
             await h.controller.stop(runID: h.runID)
         }
     }
@@ -74,7 +123,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         let registry = VoiceCallRuntimeRegistry()
         registry.phoneRunID = { h.runID }
         let executor = IOSPhoneControlToolExecutor(runID: h.runID, controller: h.controller, approvalBox: box,
-            highRiskAutoApprove: false, voiceRuntime: registry, reportActivity: { _ in })
+            highRiskAutoApprove: true, voiceRuntime: registry, reportActivity: { _ in })
         let tool = phoneTool(#"{"action":"tap","ref":"\#(ref)"}"#)
         let task = Task { await executor.execute(tool: tool, isUserInitiated: false) }
         defer { task.cancel() }
@@ -491,7 +540,7 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
                 await MainActor.run { budgetInputs.counts.append(policyCount) }
                 return messages
             })
-        XCTAssertEqual(provider.params.map(\.reasoningLevel), [.high, .high])
+        XCTAssertEqual(provider.params.map(\.reasoningLevel), [.high, .low])
         XCTAssertTrue(harness.controller.hasRequestedSession(runID: harness.runID))
         XCTAssertEqual(budgetInputs.counts, [1, 1])
         XCTAssertTrue(provider.uploads.allSatisfy { $0.filter(IOSPhoneAutomationRequestPolicy.isPlanningMessage).count == 1 })
@@ -506,11 +555,11 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
         }
 
         // A fresh engine receives completed phone calls as history on handoff.
-        // General multi-step phone sessions preserve the user's selected reasoning level.
+        // AUTO still uses low while the same phone session remains active.
         let continued = PhonePlanningProvider(script: [IOSChatForegroundFixtures.assistantText("continued")])
         _ = await phonePlanningEngine(harness: harness, provider: continued).run(
             providerSetting: providerSetting, messages: result.messages, params: params)
-        XCTAssertEqual(continued.params.map(\.reasoningLevel), [.high])
+        XCTAssertEqual(continued.params.map(\.reasoningLevel), [.low])
         XCTAssertEqual(params.reasoningLevel, .high)
         await harness.controller.stop(runID: harness.runID)
 
@@ -653,8 +702,13 @@ final class IOSPhoneControlHandoffExecutorTests: XCTestCase {
                 name: "phone_collect_list",
                 arguments: #"{"container":{"identifier":"list"},"direction":"up","max_swipes":\#(maxSwipes)}"#,
                 isUserInitiated: true)
-            guard case .filledParts(let parts) = outcome,
-                  let receipt = parts.first as? UIMessagePart.Text else { return XCTFail("Collection must return rows and its latest tree") }
+            let parts: [UIMessagePart]
+            switch outcome {
+            case .filledParts(let output) where maxSwipes == 0: parts = output
+            case .replanRequired(let output) where maxSwipes > 0: parts = output
+            default: return XCTFail("Only a screen-changing collection must block later calls")
+            }
+            let receipt = try XCTUnwrap(parts.first as? UIMessagePart.Text)
             let fields = try object(receipt.text)
             XCTAssertEqual(fields["status"] as? String, "completed")
             XCTAssertEqual(fields["reason"] as? String, "swipe_budget_exhausted")
@@ -1340,6 +1394,24 @@ private final class HandoffHTTPFixture: @unchecked Sendable {
     private var sources = 0
     private var clicks = 0
     private var activeBundleID = "app.test"
+    private var stillCut = false
+    private var limits: [Int] = []
+    var sourceLimits: [Int] { lock.withLock { limits } }
+    func useHeavyApp(stillCut: Bool) {
+        lock.withLock {
+            activeBundleID = "com.tencent.xin"
+            self.stillCut = stillCut
+        }
+    }
+    func truncated(_ request: URLRequest) -> Bool {
+        guard let url = request.url, url.path == "/source",
+              let limit = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "max_nodes" })?.value.flatMap(Int.init) else { return false }
+        return lock.withLock {
+            limits.append(limit)
+            return activeBundleID == "com.tencent.xin" && (limit == 300 || stillCut)
+        }
+    }
     private var locked = false
     func lockScreen() { lock.withLock { locked = true; activeBundleID = "com.apple.springboard" } }
     var paths: [String] { lock.withLock { requests.map { $0.1 } } }
@@ -1536,9 +1608,11 @@ private final class HandoffHTTPProtocol: URLProtocol, @unchecked Sendable {
         }
         do {
             let (body, gate) = try fixture.reply(request)
+            let truncated = fixture.truncated(request)
             let send: @Sendable () -> Void = { [self] in
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
-                    headerFields: ["X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0"])!
+                    headerFields: ["X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": truncated ? "1" : "0",
+                                   "X-IPU-Visual-Guard": "1", "X-IPU-Optional-Dismiss": "1"])!
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: Data(body.utf8))
                 client?.urlProtocolDidFinishLoading(self)

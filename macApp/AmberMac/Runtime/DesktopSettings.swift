@@ -235,6 +235,7 @@ final class DesktopSettings {
     private(set) var auxiliaryModelIDs: [String: UUID]
     private(set) var settingsRecoveryMessage: String?
     private(set) var hasSettingsRecoveryCopy: Bool
+    let macDecision: DesktopMacUIDecision
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let credentials: any DesktopCredentialStore
     @ObservationIgnored let voiceSecrets: any DesktopVoiceSecretStore
@@ -285,6 +286,7 @@ final class DesktopSettings {
         loadSIWCCredentials: @escaping (String) -> DesktopSIWCCredentials? = { DesktopSIWCAuthStore.load(providerId: $0) }
     ) {
         self.defaults = defaults
+        macDecision = DesktopMacUIDecision(defaults: defaults)
         self.credentials = credentials
         self.voiceSecrets = voiceSecrets
         self.loadCodexTokens = loadCodexTokens
@@ -731,6 +733,10 @@ final class DesktopSettings {
             if lhs.hasSuffix("Thinking") == rhs.hasSuffix("Thinking") { return lhs < rhs }
             return !lhs.hasSuffix("Thinking")
         }
+        if let index = keys.firstIndex(of: "macUIProvider") {
+            keys.remove(at: index)
+            keys.insert("macUIProvider", at: 0)
+        }
         if let index = keys.firstIndex(of: "launchAtLogin") {
             keys.remove(at: index)
             keys.insert("launchAtLogin", at: 0)
@@ -784,6 +790,11 @@ final class DesktopSettings {
         var f = DesktopConfigFields()
         switch domain {
         case "settings":
+            f.bind("macUIMode", s.macDecision, \.mode)
+            f.bind("macUIProvider", s.macDecision, \.provider)
+            f.bind("macUIModel", s.macDecision, \.model, valid: { DesktopMacUIDecision.validModel($0) })
+            f.bind("macUIControls", s.macDecision, \.controls)
+            f.bind("macUIScreenshots", s.macDecision, \.screenshots)
             for key in ["theme", "appearance"] {
                 f.bind(key, s, \.appearance, valid: { ["system", "light", "dark"].contains($0) })
             }

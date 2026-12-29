@@ -742,6 +742,12 @@ extension DesktopWorkspace {
                         guard let self else { return false }
                         return await self.persistAgentTurns(turns, owner: conversationID, token: token)
                     },
+                    hasPendingSteer: { [weak self] in
+                        self?.instructionQueue.contains {
+                            $0.conversationID == conversationID && $0.runID == token &&
+                                $0.kind == .supplement && $0.status == .pending
+                        } ?? true
+                    },
                     drainSteer: { [weak self] in
                         self?.drainQueuedInstructions(owner: conversationID, token: token) ?? []
                     },

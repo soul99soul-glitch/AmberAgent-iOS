@@ -223,6 +223,33 @@ final class IOSPhoneControlCatalogTests: XCTestCase {
         XCTAssertFalse(oldRun.fullToolDeclarations().contains { $0.name == tool.name })
     }
 
+    func testAllPhoneDeclarationsUseGeminiCompatibleSchemas() throws {
+        func check(_ node: [String: Any]) throws {
+            XCTAssertNil(node["oneOf"])
+            XCTAssertNil(node["anyOf"])
+            if node["enum"] != nil || node["pattern"] != nil {
+                XCTAssertFalse((node["description"] as? String ?? "").trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if let properties = node["properties"] as? [String: Any] {
+                for value in properties.values { try check(XCTUnwrap(value as? [String: Any])) }
+            }
+            if let items = node["items"] { try check(XCTUnwrap(items as? [String: Any])) }
+        }
+        let tools = IOSPhoneControlToolCatalog.declarations + [IOSPhoneControlToolCatalog.preflightDeclaration]
+        let wire = GeminiWireToolMapper.shared.functionDeclarationsJson(tools: tools)
+        let declarations = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(wire.utf8)) as? [[String: Any]])
+        XCTAssertEqual(declarations.compactMap { $0["name"] as? String }, tools.map(\.name))
+        for declaration in declarations {
+            if let parameters = declaration["parameters"] ?? declaration["parametersJsonSchema"] {
+                try check(XCTUnwrap(parameters as? [String: Any]))
+            }
+        }
+        for tool in tools {
+            let data = Data(try XCTUnwrap(tool.parametersJsonSchema()).utf8)
+            try check(XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any]))
+        }
+    }
+
     private func assertGoalSchema(_ tool: Tool, file: StaticString = #filePath, line: UInt = #line) throws {
         let schema = try XCTUnwrap(tool.parametersJsonSchema(), file: file, line: line)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(schema.utf8)) as? [String: Any], file: file, line: line)
@@ -232,14 +259,14 @@ final class IOSPhoneControlCatalogTests: XCTestCase {
         let completion = try XCTUnwrap(properties["completion"] as? [String: Any], file: file, line: line)
         let completionProperties = try XCTUnwrap(completion["properties"] as? [String: Any], file: file, line: line)
         let kind = try XCTUnwrap(completionProperties["kind"] as? [String: Any], file: file, line: line)
-        XCTAssertEqual(Set(kind["enum"] as? [String] ?? []), ["visible", "enabled", "absent", "value_equals"], file: file, line: line)
+        XCTAssertEqual(Set(kind["enum"] as? [String] ?? []), ["visible", "enabled", "absent", "value_equals", "goal_reached"], file: file, line: line)
         XCTAssertNotNil(completionProperties["anchor"], file: file, line: line)
         let target = try XCTUnwrap(completionProperties["target"] as? [String: Any], file: file, line: line)
         let targetProperties = try XCTUnwrap(target["properties"] as? [String: Any], file: file, line: line)
         let region = try XCTUnwrap(targetProperties["region"] as? [String: Any], file: file, line: line)
         XCTAssertEqual(Set(region["required"] as? [String] ?? []), ["x", "y", "width", "height"], file: file, line: line)
         XCTAssertEqual(region["additionalProperties"] as? Bool, false, file: file, line: line)
-        XCTAssertEqual(Set(completion["required"] as? [String] ?? []), ["kind", "target"], file: file, line: line)
+        XCTAssertEqual(Set(completion["required"] as? [String] ?? []), ["kind"], file: file, line: line)
         XCTAssertEqual(completion["additionalProperties"] as? Bool, false, file: file, line: line)
         XCTAssertNil(properties["actions"], "新调用只暴露目标模式或有序 steps，避免误入另一条候选路径")
 

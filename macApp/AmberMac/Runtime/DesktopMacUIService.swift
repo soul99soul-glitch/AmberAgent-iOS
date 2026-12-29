@@ -7,6 +7,7 @@ typealias MacUIError = DesktopMacUITools.Failure
 
 struct MacUIAccess: Sendable {
     var verifyPeer: (@MainActor @Sendable () async -> Bool)?
+    var hasPending: @MainActor @Sendable () -> Bool = { false }
     let allowed: @MainActor @Sendable () -> Bool
 }
 
@@ -66,6 +67,8 @@ struct MacUINode: Sendable, Equatable {
     var editable = false
     var actions: [String] = []
     var actionsKnown = true
+    var selected = false
+    var incomplete = false
 
     mutating func readLabel(_ read: (String) -> String?) {
         guard !hidden, !secure, role != kAXWindowRole else { return }
@@ -94,32 +97,40 @@ struct MacUITree<Element: Hashable & Sendable>: Sendable {
     var rows: [Row] = []
     var masks: [CGRect] = []
     var truncated = false
+    var trimmed = false
     var blockImage = false
 
     static func read(root: Element, region: CGRect, inspect: (Element) -> MacUINode,
                      children: (Element) -> [Element], expired: () -> Bool = { false }) -> Self {
         var result = Self()
         var seen = Set<Element>()
+        var controls = 0, texts = 0
         func visit(_ element: Element, parent: String?, depth: Int) {
             guard depth <= 16, seen.count < 800, !expired() else { result.truncated = true; return }
             guard seen.insert(element).inserted else { return }
             let node = inspect(element)
+            if node.incomplete { result.truncated = true; result.blockImage = true; return }
             guard !node.hidden else { return }
             if node.secure {
                 if let rect = node.bounds { result.masks.append(rect) } else { result.blockImage = true }
                 if node.focused { result.blockImage = true }
                 return
             }
+            if ["AXList","AXOutline","AXTable","AXRow","AXScrollArea"].contains(node.role),
+               let bounds = node.bounds, !region.intersects(bounds) { return }
             var ancestor = parent
             if depth > 0, node.meaningful, node.bounds.map(region.intersects) ?? true {
-                if result.rows.count < 150 {
+                let control = node.editable || node.focused || !node.actions.isEmpty || ["AXRow","AXButton","AXTab","AXScrollArea"].contains(node.role)
+                if control ? controls < 100 : texts < 50 {
+                    if control { controls += 1 } else { texts += 1 }
                     let ref = "e\(result.rows.count + 1)"
                     result.rows.append(.init(ref: ref, parent: parent, node: node, element: element))
                     ancestor = ref
-                } else { result.truncated = true }
+                } else { result.trimmed = true }
             }
+            let transparent = depth > 0 && node.role == "AXGroup" && !node.meaningful
             for child in children(element) {
-                visit(child, parent: ancestor, depth: depth + 1)
+                visit(child, parent: ancestor, depth: depth + (transparent ? 0 : 1))
                 if seen.count >= 800 || expired() { result.truncated = true; break }
             }
         }
@@ -150,6 +161,17 @@ struct MacAX: @unchecked Sendable, Hashable {
         guard let v = value(name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
         return Self(raw: v as! AXUIElement)
     }
+    func children(incomplete: inout Bool) -> [Self] {
+        var values: CFArray?
+        let status = AXUIElementCopyAttributeValues(raw, kAXChildrenAttribute as CFString, 0, 801, &values)
+        switch status {
+        case .success:
+            guard let children = values as? [AXUIElement] else { incomplete = true; return [] }
+            return children.map(Self.init)
+        case .noValue, .attributeUnsupported: return []
+        default: incomplete = true; return []
+        }
+    }
     func list(_ name: String) -> [Self] {
         var values: CFArray?
         guard AXUIElementCopyAttributeValues(raw, name as CFString, 0, 801, &values) == .success else { return [] }
@@ -173,7 +195,9 @@ struct MacAX: @unchecked Sendable, Hashable {
         return matches.count == 1 ? matches[0] : nil
     }
     func checkedFocus() throws -> Self? {
-        let focus = element(kAXFocusedUIElementAttribute)
+        guard let fields = attributes([kAXFocusedUIElementAttribute]) else { throw MacUIError.ax_unavailable }
+        guard let raw = fields[kAXFocusedUIElementAttribute], CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        let focus: Self? = Self(raw: raw as! AXUIElement)
         guard focus?.secure != true else { throw MacUIError.secure_input }
         return focus
     }
@@ -196,32 +220,12 @@ struct MacAX: @unchecked Sendable, Hashable {
     }
 
     var secure: Bool {
-        (value(kAXRoleAttribute) as? String) == kAXSecureTextFieldSubrole ||
-        (value(kAXSubroleAttribute) as? String) == kAXSecureTextFieldSubrole ||
-        (value("AXProtectedContent") as? Bool == true)
+        guard let fields = attributes([kAXRoleAttribute,kAXSubroleAttribute,"AXProtectedContent"]),
+              let role = fields[kAXRoleAttribute] as? String else { return true }
+        return role == kAXSecureTextFieldSubrole || fields[kAXSubroleAttribute] as? String == kAXSecureTextFieldSubrole ||
+            fields["AXProtectedContent"] as? Bool == true
     }
-    func inspect() -> MacUINode {
-        AXUIElementSetMessagingTimeout(raw, 0.2)
-        var node = MacUINode(role: value(kAXRoleAttribute) as? String ?? "")
-        node.hidden = value("AXHidden") as? Bool == true
-        if node.hidden { return node }
-        node.bounds = frame
-        node.focused = value(kAXFocusedAttribute) as? Bool == true
-        node.secure = secure
-        if node.secure { return node }
-        node.enabled = value(kAXEnabledAttribute) as? Bool ?? true
-        var settable = DarwinBoolean(false)
-        AXUIElementIsAttributeSettable(raw, kAXSelectedTextAttribute as CFString, &settable)
-        node.editable = settable.boolValue || value("AXEditable") as? Bool == true || ["AXTextArea","AXTextField","AXSearchField"].contains(node.role)
-        node.readLabel { value($0) as? String }
-        var actions: CFArray?
-        let status = AXUIElementCopyActionNames(raw, &actions)
-        node.actionsKnown = status == .success || status == .actionUnsupported || status == .notImplemented
-        if status == .success {
-            node.actions = (actions as? [String] ?? []).filter { [kAXPressAction,kAXShowMenuAction,kAXRaiseAction].contains($0) }
-        }
-        return node
-    }
+
 }
 
 struct MacUIFrame: @unchecked Sendable {
@@ -238,7 +242,34 @@ struct MacUIFrame: @unchecked Sendable {
     let focus: MacAX?
     var frontPID: pid_t?
     var image: CGImage?
+    var hitTestImage: CGImage?
     var scale: CGFloat = 1
+    var menu: [String] = []
+    var warnings: [String] = []
+    var changed: [String] = []
+    var includeWindows = true
+    var maskCoverage: String {
+        if tree.blockImage { return "blocked" }
+        return root == nil || display != nil || tree.truncated ? "partial" : "complete"
+    }
+
+    var lines: String {
+        (tree.rows.map { row in
+            let n = row.node
+            var text = (n.focused ? "*" : "") + (changed.contains(row.ref) ? "+" : "") + row.ref
+            text += " " + n.role.dropFirst(n.role.hasPrefix("AX") ? 2 : 0).lowercased()
+            if !n.label.isEmpty { text += " " + String(reflecting: n.label) }
+            if let r = n.bounds?.intersection(region), !r.isEmpty {
+                let values = [r.minX - region.minX, r.minY - region.minY, r.width, r.height]
+                text += " @(" + values.map { String(format: "%.0f", $0) }.joined(separator: ",") + ")"
+            }
+            for action in n.actions { text += " " + action.dropFirst(2).lowercased() }
+            if n.editable { text += " editable" }
+            if n.selected { text += " selected" }
+            if !n.enabled { text += " disabled" }
+            return text
+        } + menu).joined(separator: "\n")
+    }
 
     func validate(runID: UUID, snapshot: String) throws {
         guard run == runID, id == snapshot else { throw MacUIError.stale_snapshot }
@@ -254,20 +285,14 @@ struct MacUIFrame: @unchecked Sendable {
 
     func output(front: String?, warnings: [String]) throws -> (String, String?) {
         func rect(_ r: CGRect) -> [CGFloat] { [r.minX, r.minY, r.width, r.height] }
-        let nodes = tree.rows.map { row -> [String: Any] in
-            let n = row.node
-            var item: [String: Any] = ["ref":row.ref, "role":n.role, "enabled":n.enabled, "focused":n.focused, "actions":n.actions]
-            item["parent"] = row.parent
-            if !n.label.isEmpty { item["label"] = n.label }
-            if let box = n.bounds?.intersection(region), !box.isEmpty {
-                item["bounds_pt"] = rect(box.offsetBy(dx: -region.minX, dy: -region.minY))
-            }
-            return item
-        }
         var out: [String: Any] = ["ok":true, "scope":display != nil ? "display" : "window", "snapshot_id":id,
-            "front_app":front as Any, "frame_pt":rect(region), "nodes":nodes, "warnings":warnings,
-            "truncated":tree.truncated || windows.count > 100,
-            "windows":windows.prefix(100).map { ["window_id":$0.id, "bundle_id":$0.bundle, "app":$0.app, "bounds_pt":rect($0.frame)] as [String: Any] }]
+            "front_app":front as Any, "frame_pt":rect(region), "warnings":warnings, "fresh_observation_available":true,
+            "traversal_incomplete":tree.truncated || root == nil, "output_trimmed":tree.trimmed || windows.count > 100,
+            "mask_coverage":maskCoverage, "changed_refs":changed]
+        out["focus_ref"] = tree.rows.first(where: { $0.node.focused })?.ref
+        if includeWindows {
+            out["windows"] = windows.prefix(100).map { ["window_id":$0.id, "bundle_id":$0.bundle, "app":$0.app, "bounds_pt":rect($0.frame)] as [String: Any] }
+        }
         if let display { out["display_id"] = String(display) } else { out["window_id"] = window?.id }
         var url: String?
         if let image {
@@ -286,7 +311,31 @@ struct MacUIFrame: @unchecked Sendable {
     let authorized: @MainActor @Sendable () -> Bool
     let verifyPeer: (@MainActor @Sendable () async -> Bool)?
     private(set) var frame: MacUIFrame?
+    func retainForHitTest(_ image: CGImage, scale: CGFloat, snapshot: String) throws {
+        guard frame?.id == snapshot else { throw MacUIError.stale_snapshot }
+        frame?.hitTestImage = image
+        frame?.scale = scale
+    }
     let input = DesktopMacUIInput()
+    var hasPending: @MainActor @Sendable () -> Bool = { false }
+    var markObservation: @MainActor () -> Void = {}
+    var canPerform: @MainActor (DesktopToolRiskLevel) -> Bool = { _ in false }
+    var decision: DesktopMacUIDecision?
+    var metrics = GUILoopMetrics()
+    var corrections: [DesktopMacUIFlow.GoalKey: DesktopMacUIFlow.Progress] = [:]
+    var decisionActive: Bool { verifyPeer == nil && decision?.active == true }
+    var lastDeliveredWindows: [MacUIWindow]?
+    var lastDeliveredNodes: [MacUINode] = []
+    var lastDeliveredWindow: String?
+    var lastReceipt = ""
+    var lastVia = ""
+    var writeAllowed: (() -> Bool)?
+    func checkStep() throws {
+        try input.check()
+        try Self.checkAccess(authorized())
+        if hasPending() { throw MacUIError.steered }
+        if writeAllowed?() == false { throw MacUIError.approval_required }
+    }
     private var observing = false
     private var writing = false
     private var clicked: (window: MacUIWindow, point: CGPoint)?
@@ -321,7 +370,7 @@ struct MacUIFrame: @unchecked Sendable {
         }
         if let frame {
             if IsSecureEventInputEnabled() { throw MacUIError.secure_input }
-            if frame.image != nil && !CGPreflightScreenCaptureAccess() { throw MacUIError.screen_denied }
+            if (frame.image != nil || frame.hitTestImage != nil) && !CGPreflightScreenCaptureAccess() { throw MacUIError.screen_denied }
             if frame.root != nil && !AXIsProcessTrusted() { throw MacUIError.ax_denied }
         }
     }
@@ -344,8 +393,11 @@ struct MacUIFrame: @unchecked Sendable {
         }
     }
 
-    func snapshot(_ request: DesktopMacUITools.Observation,
-                  visibleWindows: () -> [MacUIWindow] = MacUIWindow.visible) async throws -> (String, String?) {
+    func snapshot(_ request: DesktopMacUITools.Observation, allowEmpty: Bool = false,
+                  expectedWindow: MacUIWindow? = nil, launchedBundle: String? = nil,
+                  visibleWindows: () -> [MacUIWindow] = MacUIWindow.visible) async throws {
+        let started = ContinuousClock.now
+        defer { metrics.observeMs += started.elapsedMs }
         try Self.checkAccess(authorized())
         try input.check()
         guard !observing, !writing else { throw MacUIError.busy }
@@ -354,6 +406,9 @@ struct MacUIFrame: @unchecked Sendable {
         frame = nil
         try await verifyAccess()
         let visible = visibleWindows()
+        if let expectedWindow, visible.first(where: { $0.layer == 0 && $0.pid == expectedWindow.pid }) != expectedWindow {
+            throw MacUIError.target_changed
+        }
         if let id = request.id, !request.display, visible.contains(where: { $0.id == id && $0.protected }) {
             throw MacUIError.unsupported_action
         }
@@ -379,6 +434,17 @@ struct MacUIFrame: @unchecked Sendable {
             display = nil
             region = selected.frame
         }
+        func checkTarget(_ current: [MacUIWindow]) throws {
+            if let expectedWindow {
+                guard target == expectedWindow, pid == expectedWindow.pid,
+                      current.first(where: { $0.layer == 0 && $0.pid == pid }) == expectedWindow
+                else { throw MacUIError.target_changed }
+            }
+            if let launchedBundle, target?.bundle != launchedBundle || target?.pid != pid {
+                throw MacUIError.target_changed
+            }
+        }
+        try checkTarget(visible)
         let ax = AXIsProcessTrusted()
         let (root, focus, tree) = try await MacAX.perform { () -> (MacAX?, MacAX?, MacUITree<MacAX>) in
             guard let target else { return (nil, nil, .init()) }
@@ -389,8 +455,10 @@ struct MacUIFrame: @unchecked Sendable {
             }
             try root.checkSensitiveDialog(in: target)
             let deadline = ContinuousClock.now + .seconds(3)
-            let tree = MacUITree.read(root: root, region: region, inspect: { $0.inspect() },
-                children: { $0.list(kAXChildrenAttribute) }, expired: { ContinuousClock.now >= deadline })
+            var incomplete = false
+            var tree = MacUITree.read(root: root, region: region, inspect: { $0.inspect() },
+                children: { $0.children(incomplete: &incomplete) }, expired: { ContinuousClock.now >= deadline })
+            tree.truncated = tree.truncated || incomplete
             return (root, focus, tree)
         }
         if tree.rows.isEmpty { warnings.append(ax ? "ax_unavailable" : "ax_denied") }
@@ -402,13 +470,14 @@ struct MacUIFrame: @unchecked Sendable {
         if request.wantsImage(empty: tree.rows.isEmpty, supported: supportsImages) {
             if !supportsImages { warnings.append("image_unavailable") }
             else if !CGPreflightScreenCaptureAccess() { warnings.append("screen_denied") }
-            else if tree.blockImage || IsSecureEventInputEnabled() { throw MacUIError.secure_input }
+            else if tree.blockImage || tree.truncated { warnings.append("image_unavailable") }
+            else if IsSecureEventInputEnabled() { throw MacUIError.secure_input }
             else {
                 do { (value.image, value.scale) = try await capture(value) }
                 catch { warnings.append("capture_failed") }
             }
         }
-        guard !tree.rows.isEmpty || value.image != nil || fallback else {
+        guard !tree.rows.isEmpty || value.image != nil || fallback || allowEmpty else {
             throw warnings.compactMap(MacUIError.init(rawValue:)).last ?? MacUIError.ax_unavailable
         }
         // Check local consent here; the remote pairing is revalidated at model delivery.
@@ -419,12 +488,16 @@ struct MacUIFrame: @unchecked Sendable {
         if IsSecureEventInputEnabled() { throw MacUIError.secure_input }
         if value.image != nil && !CGPreflightScreenCaptureAccess() { throw MacUIError.screen_denied }
         if value.root != nil && !AXIsProcessTrusted() { throw MacUIError.ax_denied }
-        let output = try value.output(front: front?.bundleIdentifier, warnings: warnings)
+        if request.menuShortcuts, let target, ax {
+            value.menu = try await MacAX.perform { MacAX.application(target.pid).shortcuts() }
+        }
+        if expectedWindow != nil || launchedBundle != nil { try checkTarget(visibleWindows()) }
+        value.warnings = warnings
         frame = value
-        return output
+        markObservation()
     }
 
-    func capture(_ frame: MacUIFrame) async throws -> (CGImage, CGFloat) {
+    func capture(_ frame: MacUIFrame, maxEdge: CGFloat = 1600) async throws -> (CGImage, CGFloat) {
         guard CGPreflightScreenCaptureAccess(), !IsSecureEventInputEnabled() else { throw MacUIError.screen_denied }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let filter: SCContentFilter
@@ -442,7 +515,7 @@ struct MacUIFrame: @unchecked Sendable {
         } else { throw MacUIError.target_changed }
         let size = filter.contentRect.size, scale = CGFloat(filter.pointPixelScale)
         guard size == frame.region.size, scale > 0 else { throw MacUIError.image_unavailable }
-        let ratio = min(scale, 1600 / max(size.width, size.height))
+        let ratio = min(scale, maxEdge / max(size.width, size.height))
         let config = SCStreamConfiguration()
         config.width = max(1, Int((ratio * size.width).rounded()))
         config.height = max(1, Int((ratio * size.height).rounded()))
@@ -531,7 +604,7 @@ extension DesktopMacUIService {
         return .launch(url, bundle: identifier)
     }
 
-    func prepare(_ raw: String) throws -> DesktopMacUITools.Prepared {
+    func prepare(_ raw: String, fromDecision: Bool = false) throws -> DesktopMacUITools.Prepared {
         try input.check()
         try Self.checkAccess(authorized())
         let request = try DesktopMacUITools.Request(raw)
@@ -558,14 +631,14 @@ extension DesktopMacUIService {
                 guard frame.region.contains(point) else { throw MacUIError.out_of_bounds }
                 return (row.node, point)
             case .point:
-                guard frame.image != nil else { throw MacUIError.image_unavailable }
+                guard frame.image != nil || (fromDecision && frame.hitTestImage != nil) else { throw MacUIError.image_unavailable }
                 return (nil, try target?.point(in: frame.region))
             case nil:
                 return (frame.tree.rows.first(where: { $0.element == frame.focus })?.node, nil)
             }
         }
         let (node, point) = try resolve(request.target)
-        if request.action == .type {
+        if request.action == .type || request.action == .set_value {
             if node?.editable == false { throw MacUIError.unsupported_action }
             if frame.root == nil || node == nil {
                 guard let clicked, clicked.window == window, frame.image != nil,
@@ -576,9 +649,16 @@ extension DesktopMacUIService {
         return .window(Plan(request: request, window: window, node: node, point: point, end: try resolve(request.to).1))
     }
 
+    // AX can block while the user queues a correction. Sample the live queue after the last AX read.
+    nonisolated func checkAXWrite() throws {
+        try DispatchQueue.main.sync {
+            try MainActor.assumeIsolated { try checkStep() }
+        }
+        guard !IsSecureEventInputEnabled() else { throw MacUIError.secure_input }
+    }
+
     private func checkWindow(_ f: MacUIFrame, _ p: Plan, point: CGPoint? = nil) throws {
-        try input.check()
-        try Self.checkAccess(authorized())
+        try checkStep()
         guard !IsSecureEventInputEnabled() else { throw MacUIError.secure_input }
         let windows = MacUIWindow.visible()
         if p.request.action == .focus_app {
@@ -642,7 +722,7 @@ extension DesktopMacUIService {
             points.append(clicked?.point ?? CGPoint(x: plan.window.frame.midX, y: plan.window.frame.midY))
         }
         guard !points.isEmpty else { return }
-        guard let previous = f.image else { throw MacUIError.image_unavailable }
+        guard let previous = f.image ?? f.hitTestImage else { throw MacUIError.image_unavailable }
         let (current, scale) = try await capture(f)
         guard previous.width == current.width, previous.height == current.height, f.scale == scale else { throw MacUIError.target_changed }
         func patch(_ image: CGImage, _ rect: CGRect) throws -> [UInt8] {
@@ -676,7 +756,8 @@ extension DesktopMacUIService {
             let id = try input.arm()
             writing = true
             defer { writing = false; input.finish(id) }
-            try input.begin(id)
+            try await input.installMonitor(id)
+            try checkStep()
             frame = nil
             clicked = nil
             let configuration = NSWorkspace.OpenConfiguration()
@@ -721,6 +802,8 @@ extension DesktopMacUIService {
         ) { [input] _ in input.cancel(.cancelled) }
         defer { DistributedNotificationCenter.default().removeObserver(lockObserver) }
         let via = try await input.dispatch {
+            try await input.installMonitor(id)
+            try checkStep()
             if focusing || restoring {
                 let windows = MacUIWindow.visible()
                 guard windows.contains(plan.window), Self.layout() == f.layout,
@@ -735,13 +818,13 @@ extension DesktopMacUIService {
                         try root.checkSensitiveDialog(in: plan.window)
                     }
                 }
-                try input.check()
-                if focusing { try input.begin(id); try input.commit(id) {} }
+                try checkStep()
+                if focusing { try input.commit(id) {} }
                 guard app.activate(options: []) else { throw MacUIError.outcome_unknown }
                 if needsRaise {
-                    try await MacAX.perform { [input] in
+                    try await MacAX.perform {
                         guard let root = MacAX.window(plan.window) else { throw MacUIError.target_changed }
-                        try input.check()
+                        try self.checkAXWrite()
                         guard AXUIElementPerformAction(root.raw, kAXRaiseAction as CFString) == .success else { throw MacUIError.outcome_unknown }
                     }
                 }
@@ -761,8 +844,22 @@ extension DesktopMacUIService {
             try await verifyPixels(f, plan: plan, restored: restoring)
             if let end = plan.request.to { _ = try await validateReference(end, frame: f, plan: plan) }
             let element = try await validateReference(plan.request.target, frame: f, plan: plan)
-            try await input.installMonitor(id)
             try checkWindow(f, plan, point: plan.point)
+            if plan.request.action == .invoke_menu {
+                let item = try await MacAX.perform { try MacAX.application(plan.window.pid).menuItem(plan.request.menuPath) }
+                try checkWindow(f, plan)
+                try await MacAX.perform { [input] in
+                    let app = MacAX.application(plan.window.pid)
+                    guard !IsSecureEventInputEnabled(), let root = f.root, app.element(kAXFocusedWindowAttribute) == root,
+                          app.value(kAXFrontmostAttribute) as? Bool == true, !item.secure else { throw MacUIError.target_changed }
+                    _ = try app.checkedFocus()
+                    try root.checkSensitiveDialog(in: plan.window)
+                    try self.checkAXWrite()
+                    try input.commit(id) {}
+                    guard AXUIElementPerformAction(item.raw, kAXPressAction as CFString) == .success else { throw MacUIError.outcome_unknown }
+                }
+                return "menu"
+            }
             if let element, let node = plan.node {
                 let action: String? = switch plan.request.action {
                 case .click: kAXPressAction
@@ -772,22 +869,24 @@ extension DesktopMacUIService {
                 if let action, node.actions.contains(action) {
                     try await MacAX.perform { [input] in
                         try element.recheckBeforeWrite(in: plan.window, bounds: node.bounds)
+                        try self.checkAXWrite()
                         try input.commit(id) {}
                         guard AXUIElementPerformAction(element.raw, action as CFString) == .success else { throw MacUIError.outcome_unknown }
                     }
                     try input.check()
                     return "ax"
                 }
-                if plan.request.action == .type {
+                if plan.request.action == .type || plan.request.action == .set_value {
                     let inserted = try await MacAX.perform { [input] in
                         var writable = DarwinBoolean(false)
-                        let key = kAXSelectedTextAttribute as CFString
+                        let key = (plan.request.action == .set_value ? kAXValueAttribute : kAXSelectedTextAttribute) as CFString
                         let status = AXUIElementIsAttributeSettable(element.raw, key, &writable)
                         guard status == .success || status == .attributeUnsupported || status == .notImplemented else {
                             throw MacUIError.ax_unavailable
                         }
                         guard writable.boolValue else { return false }
                         try element.recheckBeforeWrite(in: plan.window, bounds: node.bounds)
+                        try self.checkAXWrite()
                         try input.commit(id) {}
                         guard AXUIElementSetAttributeValue(element.raw, key, plan.request.text as CFString) == .success else {
                             throw MacUIError.outcome_unknown
@@ -796,7 +895,7 @@ extension DesktopMacUIService {
                     }
                     try input.check()
                     if inserted { return "ax" }
-                    guard node.focused else { throw MacUIError.target_changed }
+                    guard plan.request.action != .set_value, node.focused else { throw MacUIError.target_changed }
                 }
             }
             try await dispatch(plan, in: f, id: id)
@@ -857,7 +956,7 @@ extension DesktopMacUIService {
             if p.request.modifiers.contains("shift") { flags.insert(.maskShift) }
             if p.request.modifiers.contains("option") { flags.insert(.maskAlternate) }
             try input.key(id, code: DesktopMacUIInput.keyCode(p.request.key), flags: flags)
-        case .open_app, .focus_app: throw MacUIError.unsupported_action
+        case .open_app, .focus_app, .set_value, .invoke_menu, .wait_until: throw MacUIError.unsupported_action
         }
     }
 }

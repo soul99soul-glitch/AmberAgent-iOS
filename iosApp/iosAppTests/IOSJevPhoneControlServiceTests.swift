@@ -104,6 +104,123 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
                                        verification: verification ?? unmet, runID: "phone-fixture")
     }
 
+    func testBatchChecksEveryRequiredAnswerInOneRoundTripAndStopsOnDone() async throws {
+        let required = ["single.next", "single.progress", "single.blocker", "single.done"]
+        let screenshot = PhoneScreenshot(data: try jevPhonePNG(), observationID: "o1", width: 402, height: 874)
+        for omitted in required + [""] {
+            let transport = JevStubTransport { _ in
+                var answers: [String: Any] = [
+                    "single.next": ["type": "choice", "choice": "a1", "confidence": 0.95],
+                    "single.progress": ["type": "choice", "choice": "advancing", "confidence": 0.9],
+                    "single.blocker": ["type": "choice", "choice": "none"],
+                    "single.done": ["type": "noul", "noul": 0.92],
+                ]
+                answers.removeValue(forKey: omitted)
+                return (try JSONSerialization.data(withJSONObject: [
+                    "model": "jev-phone-fixture-v1", "answers": answers
+                ]), jevResponse(200))
+            }
+            let result = await service(SettingsBox(imageSettings()), transport: transport).chooseAction(
+                goal: "打开搜索", observation: observation(), candidates: [.init(id: "a1", description: "搜索", nodeIndex: 0)],
+                recentSteps: [], expectation: .init(kind: .goalReached), runID: "batch", batch: true,
+                screenshotProvider: { screenshot })
+            XCTAssertEqual(transport.calls, 1)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(transport.lastBody)) as? [String: Any])
+            let questions = try XCTUnwrap(request["questions"] as? [String: [String: Any]])
+            XCTAssertEqual(Set(questions.keys), Set(required))
+            XCTAssertNotNil(request["assets"])
+            let options = try XCTUnwrap(questions["single.next"]?["criteria"] as? [String: String])
+            XCTAssertEqual(options["a1"], "e0 搜索")
+            if omitted.isEmpty {
+                guard case .batch(let decision) = result else { return XCTFail("No batch decision: \(result)") }
+                XCTAssertEqual(decision.action, .verifyDone)
+                XCTAssertEqual(decision.progress, .advancing)
+            } else {
+                XCTAssertEqual(result, .handback("incomplete_response"))
+            }
+        }
+    }
+
+    func testBatchIncludesDoneWhenImageConsentOnlyCoversActions() async throws {
+        var settings = imageSettings()
+        settings.setMode(.off, for: .phoneVerification)
+        settings.setScopes([.selectedTaskText, .phoneContent], for: .phoneVerification)
+        let transport = JevStubTransport { _ in
+            let answers: [String: Any] = [
+                "single.done": ["type": "noul", "noul": 0.96],
+                "single.next": ["type": "choice", "choice": "a1", "confidence": 0.95],
+                "single.progress": ["type": "choice", "choice": "advancing"],
+                "single.blocker": ["type": "choice", "choice": "none"],
+            ]
+            return (try JSONSerialization.data(withJSONObject: ["answers": answers]), jevResponse(200))
+        }
+        let result = await service(SettingsBox(settings), transport: transport).chooseAction(
+            goal: "搜索", observation: observation(), candidates: [candidate], recentSteps: [],
+            expectation: .init(kind: .goalReached), runID: "consent", batch: true,
+            screenshotProvider: { .init(data: try jevPhonePNG(), observationID: "o1", width: 402, height: 874) })
+        guard case .batch(let decision) = result else { return XCTFail("Unexpected result: \(result)") }
+        XCTAssertEqual(decision.action, .verifyDone)
+        let body = try XCTUnwrap(transport.lastBody)
+        XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("single.done"))
+        XCTAssertEqual(transport.calls, 1)
+    }
+
+    func testDenseBatchRetriesNeedsImageOnceOnlyWithConsent() async throws {
+        let dense = observation(nodes: (0..<12).map { node("Button \($0)", ref: "r\($0)") })
+        for consent in [true, false] {
+            let transport = JevStubTransport { request in
+                let body = try XCTUnwrap(request.httpBody)
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let next = object["assets"] == nil ? "needs_image" : "a1"
+                let answers: [String: Any] = [
+                    "single.next": ["type": "choice", "choice": next, "confidence": 0.95],
+                    "single.progress": ["type": "choice", "choice": "advancing"],
+                    "single.blocker": ["type": "choice", "choice": "none"],
+                ]
+                return (try JSONSerialization.data(withJSONObject: ["answers": answers]), jevResponse(200))
+            }
+            let jev = service(SettingsBox(consent ? imageSettings() : settings()), transport: transport)
+            var captures = 0
+            let result = await IOSPhoneControlToolExecutor.chooseGoalAction(
+                jev: jev, goal: "点红色按钮", observation: dense,
+                candidates: [.init(id: "a1", description: "按钮", nodeIndex: 0)],
+                recentSteps: [], expectation: nil, runID: "dense", batch: true, screenshotProvider: {
+                    captures += 1
+                    return .init(data: try jevPhonePNG(), observationID: "o1", width: 402, height: 874)
+                })
+            guard case .batch(let decision) = result else { return XCTFail("Expected batch: \(result)") }
+            XCTAssertEqual(decision.action, consent ? .select("a1") : .needsImage)
+            XCTAssertEqual(transport.calls, consent ? 2 : 1)
+            XCTAssertEqual(captures, consent ? 1 : 0)
+        }
+    }
+
+    func testTruncatedAndPermissionScreensNeverRequestDecisionImage() async throws {
+        for cut in [true, false] {
+            let screen = PhoneObservation(observationID: "o1", bundleID: "app.fixture", processID: 10, backend: "fixture",
+                truncated: cut, nodes: [node(value: "Bearer testSecret123")], screenBounds: observation().screenBounds,
+                alerts: cut ? [] : [.init(ref: "sys", text: "Face ID", processID: 90, buttons: [])])
+            let transport = transport()
+            _ = await service(SettingsBox(imageSettings()), transport: transport).chooseAction(
+                goal: "搜索", observation: screen, candidates: [candidate], recentSteps: [], runID: "protected",
+                screenshotProvider: { XCTFail("Cannot establish coverage"); throw CancellationError() })
+            let body = try XCTUnwrap(transport.lastBody)
+            XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("testSecret123"))
+            XCTAssertNil((try JSONSerialization.jsonObject(with: body) as? [String: Any])?["assets"])
+        }
+    }
+
+    func testImageHeuristicSkipsDenseUniqueButtonsAndIncludesCanvasOrAmbiguity() {
+        let dense = (0..<12).map { node("Button \($0)", ref: "r\($0)") }
+        XCTAssertFalse(Service.needsVisualEvidence(observation(nodes: dense)))
+        XCTAssertTrue(Service.needsVisualEvidence(observation(nodes: Array(dense.dropLast()))))
+        XCTAssertTrue(Service.needsVisualEvidence(observation(nodes: dense + [node("Button 1", ref: "r12")])))
+        let canvas = PhoneObservationNode(ref: nil, depth: 1, type: "XCUIElementTypeOther", identifier: nil,
+                                         label: nil, value: nil, rect: .init(x: 0, y: 0, width: 400, height: 500),
+                                         enabled: true, focused: false)
+        XCTAssertTrue(Service.needsVisualEvidence(observation(nodes: dense + [canvas])))
+    }
+
     func testOffHasZeroOutboundRequestsForBothUses() async {
         let transport = transport()
         let service = service(SettingsBox(settings(mode: .off)), transport: transport)
@@ -489,11 +606,10 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
         XCTAssertEqual(json["goal"] as? String, "关闭弹窗")
         let observations = try XCTUnwrap(json["observations"] as? [[String: Any]])
         XCTAssertEqual(observations.count, 2)
-        let beforeNodes = try XCTUnwrap(observations[0]["nodes"] as? [[String: Any]])
-        let afterNodes = try XCTUnwrap(observations[1]["nodes"] as? [[String: Any]])
-        XCTAssertEqual(beforeNodes.first?["label"] as? String, maliciousLabel)
-        XCTAssertEqual(afterNodes.first?["value"] as? String, "loading")
-        XCTAssertEqual(afterNodes.first?["rect"] as? [Double], [1, 1, 80, 40])
+        let beforeNodes = try XCTUnwrap(observations[0]["nodes"] as? [String])
+        let afterNodes = try XCTUnwrap(observations[1]["nodes"] as? [String])
+        XCTAssertEqual(beforeNodes.first, "e0 Button \(String(reflecting: maliciousLabel)) @(1,1,80,40)")
+        XCTAssertEqual(afterNodes.first, "e0 Button \(String(reflecting: maliciousLabel)) =\"loading\" @(1,1,80,40)")
         XCTAssertEqual(observations[1]["screenBounds"] as? [Double], [0, 0, 402, 874])
         XCTAssertFalse(state.contains("\n## phoneActions.single\n"), "UI text must not create a new coordinator section")
     }
@@ -629,8 +745,10 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
             XCTAssertEqual(state.json["candidates"] as? [String], ["a2", "a1"])
             XCTAssertEqual(state.json["trimmedNodes"] as? Int, -delta)
             let observations = try XCTUnwrap(state.json["observations"] as? [[String: Any]])
-            let sentNodes = try XCTUnwrap(observations.first?["nodes"] as? [[String: Any]])
-            XCTAssertEqual(sentNodes.compactMap { $0["label"] as? String }, Array(labels.prefix(10 + delta)))
+            let sentNodes = try XCTUnwrap(observations.first?["nodes"] as? [String])
+            XCTAssertEqual(sentNodes, labels.prefix(10 + delta).enumerated().map {
+                "e\($0.offset) Button \(String(reflecting: $0.element)) @(1,1,80,40)"
+            })
             XCTAssertEqual(observations.first?["omittedNodes"] as? Int, -delta)
         }
     }
@@ -689,12 +807,13 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
         let state = try outboundState(transport)
         let observations = try XCTUnwrap(state.json["observations"] as? [[String: Any]])
         XCTAssertEqual(observations.compactMap { $0["phase"] as? String }, ["before", "after"])
-        let beforeNodes = try XCTUnwrap(observations[0]["nodes"] as? [[String: Any]])
-        let afterNodes = try XCTUnwrap(observations[1]["nodes"] as? [[String: Any]])
-        XCTAssertEqual(beforeNodes.prefix(2).compactMap { $0["label"] as? String }, ["输入框", "首页"])
-        XCTAssertEqual(afterNodes.prefix(2).compactMap { $0["label"] as? String }, ["输入框", "首页"])
-        XCTAssertEqual(beforeNodes.first?["value"] as? String, "旧正文")
-        XCTAssertEqual(afterNodes.first?["value"] as? String, longValue)
+        let beforeNodes = try XCTUnwrap(observations[0]["nodes"] as? [String])
+        let afterNodes = try XCTUnwrap(observations[1]["nodes"] as? [String])
+        XCTAssertEqual(beforeNodes.first, #"e300 Button "输入框" ="旧正文" @(1,1,80,40)"#)
+        XCTAssertEqual(afterNodes.first, "e300 Button \"输入框\" =\"\(longValue)\" @(1,1,80,40)")
+        for rows in [beforeNodes, afterNodes] {
+            XCTAssertEqual(rows.dropFirst().first, #"e301 Button "首页" @(1,1,80,40)"#)
+        }
         XCTAssertGreaterThan(observations[0]["omittedNodes"] as? Int ?? 0, 0)
         XCTAssertGreaterThan(observations[1]["omittedNodes"] as? Int ?? 0, 0)
         XCTAssertLessThanOrEqual(state.text.utf8.count, 48 * 1_024 - 128)
@@ -715,7 +834,7 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
     // MARK: Large pages stay within the request budget
 
     /// A 小米办公-like conversation list: ~1000 AX nodes, long preview texts, mostly off-screen.
-    private func largeListObservation(id: String = "list") -> PhoneObservation {
+    private func largeListObservation(id: String = "list", truncated: Bool = true) -> PhoneObservation {
         var nodes: [PhoneObservationNode] = [
             .init(ref: "table", depth: 1, type: "XCUIElementTypeTable", identifier: nil, label: nil, value: nil,
                   rect: .init(x: 0, y: 88, width: 402, height: 700), enabled: true, focused: false),
@@ -735,7 +854,7 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
                                enabled: true, focused: false))
         }
         return .init(observationID: id, bundleID: "app.fixture", processID: 10, backend: "fixture",
-                     truncated: true, nodes: nodes, screenBounds: .init(x: 0, y: 0, width: 402, height: 874))
+                     truncated: truncated, nodes: nodes, screenBounds: .init(x: 0, y: 0, width: 402, height: 874))
     }
 
     func testLargeListPageFitsRequestBudgetAndKeepsCandidateNodesFirst() async throws {
@@ -768,18 +887,18 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
         XCTAssertEqual(state.json["recentSteps"] as? [String], ["tapped 消息"])
         let observation = try XCTUnwrap((state.json["observations"] as? [[String: Any]])?.first)
         XCTAssertEqual(observation["treeTruncated"] as? Bool, true)
-        let labels = try XCTUnwrap(observation["nodes"] as? [[String: Any]]).compactMap { $0["label"] as? String }
-        let sentPrefixes = Set(labels.map { String($0.prefix(40)) })
+        let rows = try XCTUnwrap(observation["nodes"] as? [String])
         // Every offered candidate's own node reaches Jev.
         for candidate in candidates {
             guard let index = candidate.nodeIndex, let label = screen.nodes[index].label else { continue }
-            XCTAssertTrue(sentPrefixes.contains(String(label.prefix(40))), label)
+            let prefix = String(reflecting: String(label.prefix(40))).dropLast()
+            XCTAssertTrue(rows.contains { $0.hasPrefix("e\(index) ") && $0.contains(prefix) }, label)
         }
         XCTAssertEqual(observation["omittedNodes"] as? Int, state.json["trimmedNodes"] as? Int)
     }
 
     func testLargePageScreenshotFitsBothWireStylesWithoutUsingTextOnlyLimit() async throws {
-        let screen = largeListObservation(id: "o1")
+        let screen = largeListObservation(id: "o1", truncated: false)
         let candidates = IOSPhoneGoalLoop.liveCandidates(in: screen, limit: 61).map(\.decisionCandidate)
         let screenshot = PhoneScreenshot(data: try jevPhonePNG(), observationID: "o1", width: 402, height: 874)
         for style in [IOSJevAPIStyle.systemone, .vercelGateway] {
@@ -825,7 +944,7 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
             let transport = transport("wait", style: style)
             let result = await service(SettingsBox(configured), transport: transport).adviseAfterAction(
                 goal: "打开群聊", expectation: .init(kind: .visible, target: .init(label: "李晨, 邓璐良, 刘剑崑")),
-                before: largeListObservation(id: "before"), after: largeListObservation(id: "after"),
+                before: largeListObservation(id: "before"), after: largeListObservation(id: "after", truncated: false),
                 verification: unmet, runID: "large-image-advice-\(style.rawValue)",
                 screenshotProvider: { screenshot })
             XCTAssertEqual(result, .wait, style.rawValue)
@@ -839,8 +958,8 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
                 XCTAssertEqual(observations.compactMap { $0["phase"] as? String }, ["before", "after"])
                 XCTAssertEqual((state.json["currentScreenshot"] as? [String: Any])?["observationID"] as? String, "after")
                 for observation in observations {
-                    let nodes = try XCTUnwrap(observation["nodes"] as? [[String: Any]])
-                    XCTAssertEqual(nodes.first?["label"] as? String, "李晨, 邓璐良, 刘剑崑")
+                    let nodes = try XCTUnwrap(observation["nodes"] as? [String])
+                    XCTAssertEqual(nodes.first, #"e11 StaticText "李晨, 邓璐良, 刘剑崑" @(72,198,260,16)"#)
                 }
             } else {
                 let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
@@ -875,8 +994,8 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
         let observations = try XCTUnwrap(state.json["observations"] as? [[String: Any]])
         XCTAssertEqual(observations.compactMap { $0["phase"] as? String }, ["before", "after"])
         for observation in observations {
-            let labels = try XCTUnwrap(observation["nodes"] as? [[String: Any]]).compactMap { $0["label"] as? String }
-            XCTAssertEqual(labels.first, "李晨, 邓璐良, 刘剑崑", "Required evidence stays first and whole")
+            let rows = try XCTUnwrap(observation["nodes"] as? [String])
+            XCTAssertEqual(rows.first, #"e11 StaticText "李晨, 邓璐良, 刘剑崑" @(72,198,260,16)"#)
         }
     }
 

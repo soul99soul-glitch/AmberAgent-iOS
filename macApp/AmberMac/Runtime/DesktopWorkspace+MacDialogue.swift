@@ -197,7 +197,10 @@ extension DesktopWorkspace {
             return
         }
 
-        let macUIAccess = item.isDeviceToolTask ? remoteMacUIAccess?(workItemId, item.sourceRequestId) : nil
+        var macUIAccess = item.isDeviceToolTask ? remoteMacUIAccess?(workItemId, item.sourceRequestId) : nil
+        macUIAccess?.hasPending = { [weak coordinator] in
+            coordinator?.pendingFollowups(workItemId: workItemId).isEmpty != true
+        }
         let resolved = resolveDialogueConversation(for: item)
         let conversationID = resolved.id
         let isNew = resolved.isNew

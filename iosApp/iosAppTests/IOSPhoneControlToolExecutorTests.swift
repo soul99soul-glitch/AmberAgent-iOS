@@ -6,6 +6,20 @@ import XCTest
 
 @MainActor
 final class IOSPhoneControlToolExecutorTests: XCTestCase {
+    func testSecureFieldAndSystemAuthorizationRequireUserEvenForVisualGestures() {
+        let bounds = PhoneElementRect(x: 0, y: 0, width: 400, height: 800)
+        let field = PhoneObservationNode(ref: "secure", depth: 1, type: "XCUIElementTypeSecureTextField",
+            identifier: nil, label: nil, value: nil, rect: bounds, enabled: true, focused: true)
+        let screen = PhoneObservation(observationID: "id", bundleID: "app.test", processID: 1,
+            backend: "ax", truncated: false, nodes: [field], screenBounds: bounds)
+        XCTAssertTrue(IOSPhoneActionRisk.requiresUser(.type(ref: "secure", text: "x"), on: screen))
+        XCTAssertTrue(IOSPhoneActionRisk.requiresUser(.tapPoint(observationID: "id", x: 0.2, y: 0.2), on: screen))
+        let dialog = PhoneObservation(observationID: "alert", bundleID: "app.test", processID: 1,
+            backend: "ax", truncated: false, nodes: [], screenBounds: bounds,
+            alerts: [.init(ref: "a", text: "Face ID", processID: 1, buttons: [.init(ref: "ok", name: "继续")])])
+        XCTAssertTrue(IOSPhoneActionRisk.requiresUser(.tapAlert(ref: "ok"), on: dialog))
+    }
+
     func testTruncatedShopScreenshotDoesNotRequireApproval() {
         let bounds = PhoneElementRect(x: 0, y: 0, width: 402, height: 874)
         let cell = PhoneObservationNode(ref: "store", depth: 1, type: "XCUIElementTypeCell",
@@ -35,6 +49,12 @@ final class IOSPhoneControlToolExecutorTests: XCTestCase {
                 ])
             XCTAssertEqual(IOSPhoneActionRisk.assess(.tapAlert(ref: "ok"), on: screen), expected)
             XCTAssertEqual(IOSPhoneActionRisk.assess(.tapPoint(observationID: "id", x: 0.5, y: 0.5), on: screen), expected)
+        }
+    }
+
+    func testStandaloneSubmitIsFinal() {
+        for name in ["提交", "Submit", "submitButton"] {
+            XCTAssertTrue(IOSPhoneGoalLoop.isFinalCommit(name), name)
         }
     }
 

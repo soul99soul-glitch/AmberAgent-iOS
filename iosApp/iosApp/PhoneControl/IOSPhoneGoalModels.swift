@@ -57,15 +57,17 @@ struct IOSPhoneGoalTarget: Codable, Equatable, Sendable {
 struct IOSPhoneGoalExpectation: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
         case visible, enabled, absent
+        case goalReached = "goal_reached"
         case valueEquals = "value_equals"
     }
 
+    var requiresFullTree: Bool { kind == .absent || kind == .valueEquals }
     let kind: Kind
-    let target: IOSPhoneGoalTarget
+    let target: IOSPhoneGoalTarget?
     let value: String?
     let anchor: IOSPhoneGoalTarget?
 
-    init(kind: Kind, target: IOSPhoneGoalTarget, value: String? = nil, anchor: IOSPhoneGoalTarget? = nil) {
+    init(kind: Kind, target: IOSPhoneGoalTarget? = nil, value: String? = nil, anchor: IOSPhoneGoalTarget? = nil) {
         self.kind = kind
         self.target = target
         self.value = value
@@ -73,8 +75,15 @@ struct IOSPhoneGoalExpectation: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
+        guard let target else {
+            guard kind == .goalReached, value == nil, anchor == nil else {
+                throw IOSPhoneGoalValidationError.invalid("Only goal_reached may omit target, and it accepts only kind.")
+            }
+            return
+        }
         try target.validate()
         switch kind {
+        case .goalReached: throw IOSPhoneGoalValidationError.invalid("goal_reached accepts only kind.")
         case .visible, .enabled:
             guard value == nil, anchor == nil else {
                 throw IOSPhoneGoalValidationError.invalid("\(kind.rawValue) accepts only a target.")
@@ -116,7 +125,7 @@ struct IOSPhoneGoalActionSpec: Codable, Equatable, Sendable {
                 throw IOSPhoneGoalValidationError.invalid("tap accepts only a target.")
             }
         case .type:
-            guard let text, direction == nil else {
+            guard let text, direction == nil, IOSPhoneTextSlot.isPlainText(text) else {
                 throw IOSPhoneGoalValidationError.invalid("type needs text and does not accept a direction.")
             }
             try IOSPhoneGoalValidationError.requireText(text, maximum: 4_000, field: "text")
@@ -163,6 +172,43 @@ struct IOSPhoneSequenceStep: Codable, Equatable, Sendable {
     }
 }
 
+struct IOSPhoneTextSlot: Codable, Equatable, Sendable {
+    let slotID: String
+    let purpose: String
+    let text: String
+
+    enum CodingKeys: String, CodingKey {
+        case slotID = "slot_id"
+        case purpose, text
+    }
+
+    static func sensitive(_ value: String) -> Bool {
+        let compact = value.lowercased().filter { !$0.isWhitespace && !"-_".contains($0) }
+        return ["密码", "口令", "验证码", "动态码", "支付", "付款", "银行卡", "信用卡", "安全码",
+                "apikey", "password", "passcode", "otp", "verificationcode", "payment", "creditcard", "cvv", "pin码", "pincode", "pinfield", "onetimecode"]
+            .contains(where: compact.contains) || compact == "pin"
+    }
+
+    func validate() throws {
+        try IOSPhoneGoalValidationError.requireText(purpose, maximum: 128, field: "purpose")
+        try IOSPhoneGoalValidationError.requireText(text, maximum: 4000, field: "text")
+        guard slotID.range(of: #"^[a-zA-Z0-9_-]{1,40}$"#, options: .regularExpression) != nil,
+              ![slotID, purpose, text].contains(where: Self.sensitive),
+              [slotID, purpose, text].allSatisfy({ IOSCredentialRedactor.redactCredentials($0) == $0 }),
+              text.range(of: #"^\s*(?:\d[ -]?){4,8}\s*$|(?:\d[ -]?){13,19}"#, options: .regularExpression) == nil,
+              [slotID, purpose, text].allSatisfy(Self.isPlainText) else {
+            throw IOSPhoneGoalValidationError.invalid("输入槽仅支持非敏感普通文字，不能包含密码、验证码、支付信息或控制键。")
+        }
+    }
+
+    static func isPlainText(_ value: String) -> Bool {
+        !value.unicodeScalars.contains {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+                || (0xE000...0xE0FF).contains($0.value)
+        }
+    }
+}
+
 struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
     /// Action budget per invocation. A liveness heartbeat keeps long goal runs alive,
     /// so the loop's own 180-second budget is the effective bound.
@@ -177,12 +223,17 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
     let completion: IOSPhoneGoalExpectation
     let maxSteps: Int
     let usesLiveCandidates: Bool
+    var textSlots: [IOSPhoneTextSlot] = []
+    enum Scope: String, Codable, Sendable { case sameApp = "same_app", samePage = "same_page" }
+    var controlScope: Scope { pageAnchor == nil ? .sameApp : .samePage }
 
     enum CodingKeys: String, CodingKey {
         case goal, actions, steps, completion
         case bundleID = "bundle_id"
         case pageAnchor = "page_anchor"
         case maxSteps = "max_steps"
+        case textSlots = "text_slots"
+        case controlScope = "control_scope"
     }
 
     init(goal: String, bundleID: String, actions: [IOSPhoneGoalActionSpec],
@@ -233,6 +284,11 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
         completion = try container.decode(IOSPhoneGoalExpectation.self, forKey: .completion)
         maxSteps = try container.decodeIfPresent(Int.self, forKey: .maxSteps)
             ?? steps.map(Self.defaultMaxSteps(for:)) ?? Self.defaultMaxSteps
+        textSlots = try container.decodeIfPresent([IOSPhoneTextSlot].self, forKey: .textSlots) ?? []
+        if let scope = try container.decodeIfPresent(Scope.self, forKey: .controlScope),
+           scope == .samePage && pageAnchor == nil {
+            throw IOSPhoneGoalValidationError.invalid("same_page requires page_anchor.")
+        }
         usesLiveCandidates = !container.contains(.actions) && !container.contains(.steps)
     }
 
@@ -244,6 +300,7 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
         if let steps { try container.encode(steps, forKey: .steps) }
         else if !usesLiveCandidates { try container.encode(actions, forKey: .actions) }
         try container.encode(completion, forKey: .completion)
+        if !textSlots.isEmpty { try container.encode(textSlots, forKey: .textSlots) }
         try container.encode(maxSteps, forKey: .maxSteps)
     }
 
@@ -270,6 +327,11 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
         } else if !usesLiveCandidates {
             try Self.validateActions(actions)
         }
+        guard textSlots.count <= 4, Set(textSlots.map(\.slotID)).count == textSlots.count,
+              usesLiveCandidates || textSlots.isEmpty else {
+            throw IOSPhoneGoalValidationError.invalid("动态目标最多允许四个不重名的输入槽。")
+        }
+        try textSlots.forEach { try $0.validate() }
         try completion.validate()
     }
 

@@ -1,5 +1,6 @@
 import AmberPhoneControl
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 
@@ -14,10 +15,15 @@ struct IOSJevPhoneImage: Sendable {
         case encodingFailed
     }
 
-    static func prepare(from screenshot: PhoneScreenshot) async throws -> Self {
+    struct Mark: Sendable {
+        let index: Int
+        let rect: PhoneElementRect
+    }
+
+    static func prepare(from screenshot: PhoneScreenshot, marks: [Mark] = []) async throws -> Self {
         let work = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
-            return try encode(screenshot)
+            return try encode(screenshot, marks: marks)
         }
         return try await withTaskCancellationHandler {
             let image = try await work.value
@@ -28,7 +34,7 @@ struct IOSJevPhoneImage: Sendable {
         }
     }
 
-    private static func encode(_ screenshot: PhoneScreenshot) throws -> Self {
+    private static func encode(_ screenshot: PhoneScreenshot, marks: [Mark]) throws -> Self {
         guard screenshot.width.isFinite, screenshot.height.isFinite,
               screenshot.width > 0, screenshot.height > 0,
               let source = CGImageSourceCreateWithData(screenshot.data as CFData, nil),
@@ -40,7 +46,7 @@ struct IOSJevPhoneImage: Sendable {
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 1_568,
+                kCGImageSourceThumbnailMaxPixelSize: 896,
                 kCGImageSourceShouldCacheImmediately: true,
               ] as CFDictionary) else { throw Error.invalidScreenshot }
         let width = Double(image.width)
@@ -55,9 +61,9 @@ struct IOSJevPhoneImage: Sendable {
         guard abs(expected - actual) <= max(expected, actual) * 0.005 else {
             throw Error.invalidScreenshot
         }
-        let scale = min(1_568 / max(width, height), max(1, 280 / min(width, height)))
-        let contentWidth = max(1, min(1_568, Int((width * scale).rounded())))
-        let contentHeight = max(1, min(1_568, Int((height * scale).rounded())))
+        let scale = min(896 / max(width, height), max(1, 280 / min(width, height)))
+        let contentWidth = max(1, min(896, Int((width * scale).rounded())))
+        let contentHeight = max(1, min(896, Int((height * scale).rounded())))
         let canvasWidth = max(280, contentWidth)
         let canvasHeight = max(280, contentHeight)
         let x = (canvasWidth - contentWidth) / 2
@@ -72,6 +78,10 @@ struct IOSJevPhoneImage: Sendable {
         context.fill(CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: x, y: y, width: contentWidth, height: contentHeight))
+        if !marks.isEmpty {
+            let content = CGRect(x: x, y: y, width: contentWidth, height: contentHeight)
+            drawMarks(marks, screenshot: screenshot, content: content, context: context)
+        }
         try Task.checkCancellation()
         let data = NSMutableData()
         guard let output = context.makeImage(),
@@ -79,7 +89,7 @@ struct IOSJevPhoneImage: Sendable {
             throw Error.encodingFailed
         }
         CGImageDestinationAddImage(destination, output, [
-            kCGImageDestinationLossyCompressionQuality: 0.8,
+            kCGImageDestinationLossyCompressionQuality: 0.55,
             kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: false],
         ] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw Error.encodingFailed }
@@ -90,5 +100,28 @@ struct IOSJevPhoneImage: Sendable {
             Double(x + contentWidth) / Double(canvasWidth),
             Double(canvasHeight - y) / Double(canvasHeight),
         ])
+    }
+
+    /// Native node indices only. The label is evidence, never a new action target.
+    private static func drawMarks(_ marks: [Mark], screenshot: PhoneScreenshot, content: CGRect, context: CGContext) {
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 12, nil)
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1)
+        ]
+        context.clip(to: content)
+        context.setFillColor(red: 0.05, green: 0.12, blue: 0.4, alpha: 1)
+        for mark in marks {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: "e\(mark.index)", attributes: attributes))
+            let width = ceil(CTLineGetTypographicBounds(line, nil, nil, nil)) + 6
+            let x = content.minX + content.width * mark.rect.x / screenshot.width
+            let y = content.maxY - content.height * mark.rect.y / screenshot.height
+            let badge = CGRect(x: min(content.maxX - width, max(content.minX, x)),
+                               y: min(content.maxY - 16, max(content.minY, y - 16)),
+                               width: width, height: 16)
+            context.fill(badge)
+            context.textPosition = CGPoint(x: badge.minX + 3, y: badge.minY + 4)
+            CTLineDraw(line, context)
+        }
     }
 }

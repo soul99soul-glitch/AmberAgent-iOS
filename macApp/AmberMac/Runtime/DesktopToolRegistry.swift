@@ -134,6 +134,8 @@ enum DesktopToolRegistry {
         DesktopCurrentTime.toolDeclaration,
         DesktopToolDeclaration(name: CurrentLocationTool.name, description: CurrentLocationTool.description,
                                parametersJSON: CurrentLocationTool.schema, needsApproval: false),
+        DesktopToolDeclaration(name: "runtime_status", description: "只读查询 Mac 桌面操作决策的实际路由与降级原因。",
+            parametersJSON: #"{"type":"object","properties":{}}"#, needsApproval: false),
         DesktopToolDeclaration(name: "app_config",
             description: "读取或更改本机设置。先 list_domains，再 get 指定 domain 的白名单，set/upsert 用 values 或 key/value。返回生效时机及回读值。凭据只查是否配置。",
             parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"value":{},"values":{"type":"object"}},"required":["action"],"additionalProperties":false}"#,
@@ -375,7 +377,7 @@ enum DesktopToolRegistry {
     }
 
     static func isHighRisk(_ name: String, arguments: String = "{}") -> Bool {
-        if name == DesktopMacUITools.act || requiresControlConfirmation(name, arguments: arguments) { return true }
+        if name == DesktopMacUITools.run || name == DesktopMacUITools.act || requiresControlConfirmation(name, arguments: arguments) { return true }
         if name.hasPrefix("script__") || name == "script_write" || name == "script_delete" { return true }
         if name == "plugin_trigger_control" { return effect(for: name, arguments: arguments) != .pure }
         // A plugin tool writes into another system (calendar, bot, document), so it carries the same gate as
@@ -592,7 +594,8 @@ enum DesktopToolRegistry {
             }
         }
         switch name {
-        case DesktopMacUITools.snapshot, "quote_reply", "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
+        case DesktopMacUITools.act where (try? DesktopMacUITools.Request(arguments).action) == .wait_until: return .pure
+        case DesktopMacUITools.snapshot, "runtime_status", "quote_reply", "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
              "recipes_list", "scripts_list", "script_read", "exec", "plugin_read", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
              "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",

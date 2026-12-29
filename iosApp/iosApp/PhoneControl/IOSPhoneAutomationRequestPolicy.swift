@@ -10,17 +10,23 @@ enum IOSPhoneAutomationRequestPolicy {
     For phone tasks, understand the current screen once, then execute the known work:
     - For multi-step interactions within the same page (such as toggling filters, selecting options, or choosing among dynamic/same-name candidates), prefer one phone_run_goal call (goal, bundle_id, completion, and page_anchor for the current header) over separate phone_act calls.
     - When a short sequence has unique, unambiguous targets and each step has an independent observable postcondition (including text typing), use phone_run_flow instead of separate phone_act calls.
-    - Hand back on page semantic change, unexpected state, an unknown page, final commit requiring confirmation, or a new visual decision. Do not invent future targets or feedback labels.
-    - Use phone_act only for isolated gestures or text input, visual coordinate taps, or withheld final commits requiring explicit confirmation. Omit fields unrelated to the action.
+    - Hand back on page semantic change, unexpected state, an unknown page, a final commit lacking user authorization, or a new visual decision. Do not invent future targets or feedback labels.
+    - Use phone_act only for isolated gestures or text input, visual coordinate taps, or already authorized final commits. Omit fields unrelated to the action.
     - Reuse the fresh tree returned by an action; when truncated=false, omitted counts only unlabeled empty layout containers, so do not repeat phone_observe when the needed elements are already displayed. Preserve authorization, unknown-result stops and completed-step receipts.
+    """
+
+    static let decisionPrompt = """
+    Use phone_run_goal as the default for dynamic multi-step work in the current authorized app. Give the remaining goal, exact bundle_id and observable completion. If the final UI is not predictable, use completion.kind=goal_reached and verify the returned screen before reporting success. Supply exact non-sensitive input in text_slots. Cross pages within the same app unless a specific page_anchor is required.
+    - Use a deterministic flow for known steps with unique verifiable results, and dedicated list or scroll tools for collection or lookup. Reserve single actions for isolated gestures, exact input, visual targeting, authorized final submission or one necessary correction.
+    - Never queue another screen change behind a goal. Reuse fresh evidence. After a handback, inspect the blocker and correct only the remaining work. Do not repeat a stalled path. Stop on unknown outcome and never replay completed actions. Respect the user's authorization without asking again for an already authorized action.
     """
 
     static let flowPlanningPrompt = """
     For phone tasks, understand the current screen once, then execute the known work:
-    - Jev goal routing is currently inactive: do not call phone_run_goal. When a short sequence has unique, unambiguous targets and each step has an independent observable postcondition (including multi-step taps or text typing), use phone_run_flow instead of separate phone_act calls.
+    - Goal routing is currently inactive. When a short sequence has unique, unambiguous targets and each step has an independent observable postcondition (including multi-step taps or text typing), use phone_run_flow instead of separate phone_act calls.
     - For dynamic or ambiguous multi-step pages where targets depend on intermediate screen changes, observe the current state and use phone_run_flow for deterministic sub-sequences or phone_act for single actions.
-    - Hand back on page semantic change, unexpected state, an unknown page, final commit requiring confirmation, or a new visual decision. Do not invent future targets or feedback labels.
-    - Use phone_act only for isolated gestures or text input, visual coordinate taps, or withheld final commits requiring explicit confirmation. Omit fields unrelated to the action.
+    - Hand back on page semantic change, unexpected state, an unknown page, a final commit lacking user authorization, or a new visual decision. Do not invent future targets or feedback labels.
+    - Use phone_act only for isolated gestures or text input, visual coordinate taps, or already authorized final commits. Omit fields unrelated to the action.
     - Reuse the fresh tree returned by an action; when truncated=false, omitted counts only unlabeled empty layout containers, so do not repeat phone_observe when the needed elements are already displayed. Preserve authorization, unknown-result stops and completed-step receipts.
     """
 
@@ -39,19 +45,37 @@ enum IOSPhoneAutomationRequestPolicy {
         }
     }
 
+    /// This projection is for one model request only. The run's executor and
+    /// authorization tables remain intact for pending calls and ledger replay.
+    static func projectTools(_ params: TextGenerationParams, route: IOSPhoneDriverRoute?) -> TextGenerationParams {
+        guard let route, route.preferred == .decisionFirst,
+              let goalIndex = params.tools.firstIndex(where: { $0.name == "phone_run_goal" }) else { return params }
+        var tools = params.tools
+        if route.effective == .decisionFirst {
+            guard let first = tools.firstIndex(where: { IOSPhoneControlToolCatalog.isPhoneTool(name: $0.name) }),
+                  first != goalIndex else { return params }
+            let goal = tools.remove(at: goalIndex)
+            tools.insert(goal, at: first)
+        } else {
+            tools.remove(at: goalIndex)
+        }
+        return params.replacingTools(tools)
+    }
+
     static func requestMessages(
         _ messages: [UIMessage],
         tools: [Tool],
-        goalPlanningActive: Bool = true
+        goalPlanningActive: Bool = true, decisionFirst: Bool = false
     ) -> [UIMessage] {
         let retained = messages.compactMap(removingPlanningMessage)
-        guard tools.contains(where: { $0.name == "phone_run_flow" }) else { return retained }
+        let useDecision = goalPlanningActive && decisionFirst && tools.contains { $0.name == "phone_run_goal" }
+        guard useDecision || tools.contains(where: { $0.name == "phone_run_flow" }) else { return retained }
         let names = Set(tools.map(\.name))
         let hasPresentationTools = Set(["phone_return_to_amber", "phone_clipboard", "phone_system"]).isSubset(of: names)
         let selectedPlanningPrompt = (goalPlanningActive && names.contains("phone_run_goal"))
             ? planningPrompt
             : flowPlanningPrompt
-        var text = selectedPlanningPrompt
+        var text = useDecision ? decisionPrompt : selectedPlanningPrompt
         if names.contains("phone_launch_app") { text += "\n" + launchPrompt }
         if hasPresentationTools { text += "\n" + presentationPrompt }
         return [PromptTranscript.shared.sectionMessage(name: sectionName, text: text)] + retained
@@ -68,7 +92,7 @@ enum IOSPhoneAutomationRequestPolicy {
             // Legacy endpoints coalesce system sections before handoff and lose
             // section metadata. Remove only our exact text from that merged part.
             guard let text = part as? UIMessagePart.Text else { return part }
-            let retained = [planningPrompt, flowPlanningPrompt, launchPrompt, presentationPrompt].reduce(text.text) {
+            let retained = [planningPrompt, flowPlanningPrompt, decisionPrompt, launchPrompt, presentationPrompt].reduce(text.text) {
                 $0.replacingOccurrences(of: $1, with: "")
             }
             guard retained != text.text else { return part }
@@ -84,34 +108,32 @@ enum IOSPhoneAutomationRequestPolicy {
             usage: message.usage, translation: message.translation)
     }
 
-    static func isDeterministicFlowOnlyTools(_ tools: [Tool]) -> Bool {
-        let phoneTools = tools.filter { IOSPhoneControlToolCatalog.isPhoneTool(name: $0.name) }
-        return !phoneTools.isEmpty && phoneTools.allSatisfy { $0.name == "phone_run_flow" }
+    /// Only the latest batch can request deeper reasoning. A later tool call,
+    /// new user turn or screen text containing the same words cannot trigger it.
+    static func needsDeepCorrection(_ messages: [UIMessage]) -> Bool {
+        guard let latest = messages.last(where: { $0.role != .system }), latest.role == .assistant else { return false }
+        return latest.parts.contains { part in
+            guard let tool = part as? UIMessagePart.Tool, tool.toolName == "phone_run_goal",
+                  let receipt = tool.output.first as? UIMessagePart.Text,
+                  let fields = try? JSONSerialization.jsonObject(with: Data(receipt.text.utf8)) as? [String: Any],
+                  let reason = fields["reason_code"] as? String else { return false }
+            return reason == "loop_detected" || reason == "oscillation"
+        }
     }
 
-    /// Preserves the user's selected reasoning level across active phone sessions.
-    /// Only lowers to `.low` for the narrow exceptions: pure deterministic `phone_run_flow` batching
-    /// or when the user explicitly opts into low-latency mode.
     static func requestParams(
         _ params: TextGenerationParams,
         provider: ProviderSetting,
         automaticReasoning: Bool,
         activePhoneSession: Bool,
-        explicitLowLatencyMode: Bool = false,
-        deterministicBatchFlowOnly: Bool = false
+        messages: [UIMessage] = []
     ) -> TextGenerationParams {
-        let allowedLowLatencyException = explicitLowLatencyMode
-            || (automaticReasoning && activePhoneSession
-                && (deterministicBatchFlowOnly || isDeterministicFlowOnlyTools(params.tools)))
-        guard allowedLowLatencyException,
+        guard automaticReasoning, activePhoneSession,
               params.tools.contains(where: { IOSPhoneControlToolCatalog.isPhoneTool(name: $0.name) }),
+              !needsDeepCorrection(messages),
               params.model.abilities.contains(.reasoning),
               params.model.reasoningOptions(provider: provider).contains(where: { $0.level == .low }),
               params.reasoningLevel != .off, params.reasoningLevel != .low else { return params }
-        return TextGenerationParams(
-            model: params.model, temperature: params.temperature, topP: params.topP,
-            maxTokens: params.maxTokens, tools: params.tools, reasoningLevel: .low,
-            customHeaders: params.customHeaders, customBody: params.customBody
-        )
+        return params.replacingReasoningLevel(.low)
     }
 }

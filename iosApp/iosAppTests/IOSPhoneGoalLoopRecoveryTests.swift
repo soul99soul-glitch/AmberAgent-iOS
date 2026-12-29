@@ -292,7 +292,7 @@ extension IOSPhoneGoalLoopTests {
         XCTAssertEqual(result.continuedFrom, .pageChanged)
         XCTAssertEqual(fixture.actions, [.tap(ref: "continue")])
         XCTAssertEqual(fixture.chooseCount, 1, "Off-plan candidates always go through Jev")
-        XCTAssertEqual(fixture.requireUnchangedObservations, [true])
+        XCTAssertEqual(fixture.requireUnchangedObservations, [false])
     }
 
     func testBudgetsAllowLongerGoalRuns() throws {

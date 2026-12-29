@@ -80,6 +80,8 @@ public actor PhoneRunnerClient {
     private var operationInFlight = false
     private var measurement: OperationMeasurement?
     private var snapshot: Snapshot?
+    // The action receipt is final even if the read-only half fails or expires.
+    private var actionFrame: (app: ActiveApp, response: RunnerResponse, limit: Int, capturedAt: ContinuousClock.Instant)?
     private var lastTreeDurationMsByBundle: [String: Double] = [:]
     private var justLaunchedBundleID: String?
     private var shouldCollapseIsland: (@MainActor @Sendable (String) -> Bool)?
@@ -111,6 +113,7 @@ public actor PhoneRunnerClient {
     /// The run owner separately stops the on-device launcher to release its test session.
     public func stop() {
         stopped = true
+        actionFrame = nil
         islandTask?.cancel()
         islandPending = false
         shouldCollapseIsland = nil
@@ -241,17 +244,21 @@ public actor PhoneRunnerClient {
         try checkSameApp(before, after)
         try checkCanContinue()
 
-        let stability = try parseScreenStability(response, budgetMs: 2_000)
+        let stability = try parseScreenStability(response.value, budgetMs: 2_000)
         guard stability.blank != nil else {
             throw PhoneControlProblem(.malformedResponse, "Runner settle response lacks a captured screen's blank flag.")
         }
         return stability
     }
 
+    /// For a completeness-dependent check only, bypassLightweightLimit requests up to 1,000
+    /// nodes once. Callers must still check the runner's truncation flag.
     public func observe(maxNodes: Int = 500, includeScreenSize: Bool = false,
-                        settleBudgetMs: Int? = nil) async throws -> PhoneObservation {
-        try await beginOperation(.observe)
+                        settleBudgetMs: Int? = nil, bypassLightweightLimit: Bool = false) async throws -> PhoneObservation {
+        try await beginOperation(.observe, consumingFrame: true)
         defer { finishOperation() }
+        let frame = actionFrame
+        actionFrame = nil
         if let settleBudgetMs, !(50...15_000).contains(settleBudgetMs) {
             snapshot = nil
             throw PhoneControlProblem(.invalidConfiguration, "Screen-stability budget must be between 50 and 15000 milliseconds.")
@@ -266,8 +273,23 @@ public actor PhoneRunnerClient {
         try checkScope(before)
         try checkCanContinue()
 
+        if !bypassLightweightLimit, let frame, frame.app == before,
+           frame.limit == PhoneControlPerformancePolicy.effectiveMaxNodes(
+               requested: maxNodes, bundleID: before.bundleID, isFirstReadAfterLaunch: false),
+           Self.milliseconds(since: frame.capturedAt) <= PhoneControlPerformancePolicy.settleTreeReuseWindowMs,
+           let tree = frame.response.value["tree"], let size = Self.windowSize(frame.response),
+           let measurements = frame.response.value["stability"],
+           let budget = measurements["budget_ms"]?.integer, budget >= (settleBudgetMs ?? 0),
+           let stability = try? parseScreenStability(measurements, budgetMs: budget),
+           let observation = try? buildObservation(
+               from: RunnerResponse(value: tree, response: frame.response.response),
+               app: before, bounds: includeScreenSize ? size.bounds : nil,
+               stability: stability, sourceMaxNodes: frame.limit) {
+            return observation
+        }
+
         // A settled tree can serve one immediate follow-up on the same foreground process.
-        if settleBudgetMs == nil,
+        if !bypassLightweightLimit, settleBudgetMs == nil,
            let reusable, let cached, cached.app == before, cached.id == reusable.id,
            (!includeScreenSize || cached.observation.screenBounds != nil),
            cached.sourceMaxNodes == PhoneControlPerformancePolicy.effectiveMaxNodes(
@@ -298,23 +320,27 @@ public actor PhoneRunnerClient {
         }
 
         try await collapseIslandIfNeeded(over: before)
-        let effectiveMaxNodes = PhoneControlPerformancePolicy.effectiveMaxNodes(
-            requested: maxNodes,
-            bundleID: before.bundleID,
-            isFirstReadAfterLaunch: isFirstReadAfterLaunch
-        )
+        let effectiveMaxNodes = bypassLightweightLimit ? min(1_000, max(1, maxNodes)) :
+            PhoneControlPerformancePolicy.effectiveMaxNodes(
+                requested: maxNodes, bundleID: before.bundleID, isFirstReadAfterLaunch: isFirstReadAfterLaunch)
         let (response, resolvedMaxNodes) = try await fetchSourceWithAdaptiveFallback(
             maxNodes: effectiveMaxNodes,
-            bundleID: before.bundleID
+            bundleID: before.bundleID, allowLightweightRetry: !bypassLightweightLimit
         )
         guard let sourcePID = response.header("X-IPU-Pid").flatMap(Int.init), sourcePID == before.pid else {
             throw PhoneControlProblem(.appChanged, "The source tree does not belong to the checked foreground process.")
         }
+        if bypassLightweightLimit, !["0", "1"].contains(response.header("X-IPU-Truncated")) {
+            throw PhoneControlProblem(.malformedResponse, "The runner did not report whether the source tree was truncated.")
+        }
         try checkCanContinue()
         let bounds: PhoneElementRect?
         if includeScreenSize {
-            let size = try await screenSize()
-            bounds = PhoneElementRect(x: 0, y: 0, width: size.width, height: size.height)
+            if let size = Self.windowSize(response) {
+                bounds = size.bounds
+            } else {
+                bounds = try await screenSize().bounds
+            }
         } else {
             bounds = nil
         }
@@ -420,7 +446,8 @@ public actor PhoneRunnerClient {
 
     private func fetchSourceWithAdaptiveFallback(
         maxNodes: Int,
-        bundleID: String
+        bundleID: String,
+        allowLightweightRetry: Bool = true
     ) async throws -> (response: RunnerResponse, resolvedMaxNodes: Int) {
         let normalizedBundle = bundleID.lowercased()
         let started = ContinuousClock.now
@@ -436,7 +463,7 @@ public actor PhoneRunnerClient {
             let elapsedMs = max(Self.milliseconds(since: started), Self.runnerMilliseconds(response) ?? 0)
             lastTreeDurationMsByBundle[normalizedBundle] = elapsedMs
             return (response, maxNodes)
-        } catch let error as URLError where isFullTree && error.code == .timedOut {
+        } catch let error as URLError where allowLightweightRetry && isFullTree && error.code == .timedOut {
             // Hard 2.0s timeout reached on full tree -> fall back to lightweight 300-node tree immediately.
             lastTreeDurationMsByBundle[normalizedBundle] = PhoneControlPerformancePolicy.fullTreeHardTimeoutSeconds * 1_000
             let fallbackNodes = PhoneControlPerformancePolicy.lightweightMaxNodes
@@ -490,6 +517,9 @@ public actor PhoneRunnerClient {
                                            alertActionsSupported: response.header("X-IPU-Alert-Guard") == "context-v1")
         snapshot = Snapshot(id: id, app: before, references: references, tree: tree,
                             sourceMaxNodes: sourceMaxNodes, observation: observation,
+                            supportsMergedAct: response.header("X-IPU-Amber-Act") == "1",
+                            guardedGestures: response.header("X-IPU-Visual-Guard") == "1",
+                            optionalDismiss: response.header("X-IPU-Optional-Dismiss") == "1",
                             screenshotSize: screenshotSize)
         return observation
     }
@@ -516,7 +546,7 @@ public actor PhoneRunnerClient {
 
     /// Attaches a screenshot and its full-screen geometry to the latest tree observation.
     /// Taking another screenshot invalidates the old evidence, including when capture fails.
-    public func screenshotObservation() async throws -> PhoneScreenshot {
+    public func screenshotObservation(forDecision: Bool = false) async throws -> PhoneScreenshot {
         try await beginOperation(.screenshot)
         defer { finishOperation() }
         let observed = snapshot
@@ -539,6 +569,10 @@ public actor PhoneRunnerClient {
             throw PhoneControlProblem(.staleObservation, "The screen orientation or dimensions changed during capture. Observe again.")
         }
         try sizeBefore.checkPNGDimensions(data)
+        if forDecision {
+            try await verifyVisualCoverage(observed)
+            try checkSameApp(before, try await activeApp())
+        }
         observed.screenshotSize = sizeBefore
         let tree = observed.observation
         observed.observation = PhoneObservation(
@@ -551,12 +585,17 @@ public actor PhoneRunnerClient {
         return PhoneScreenshot(data: data, observationID: observed.id, width: sizeBefore.width, height: sizeBefore.height)
     }
 
-    /// Sends at most one screen-changing request, after fresh lookup and scope checks.
-    /// An optional page anchor must still uniquely match before an element action is sent.
+    private static let hideKeyboardKeys = JSONValue.array(
+        ["Hide keyboard", "Dismiss Keyboard", "收起键盘", "隐藏键盘"].map(JSONValue.string)
+    )
+
+    /// Dispatches the action once, with fresh lookup and scope checks. Optional keyboard
+    /// dismissal after typing requires a new permit. Page anchors must still match uniquely.
     public func act(_ action: PhoneAction, pageAnchorRef: String? = nil,
                     pageAnchorRegion: PhoneElementRect? = nil,
                     requireUnchangedObservation: Bool = false,
                     approvedObservationID: String? = nil,
+                    dismissKeyboardAfterTyping: Bool = false,
                     permit: (@MainActor @Sendable () -> Bool)? = nil) async -> PhoneActionResult {
         do {
             try await beginOperation(.action)
@@ -575,6 +614,7 @@ public actor PhoneRunnerClient {
             let path: String
             var body: [String: JSONValue] = [:]
             var resolvedAction = action
+            var dismissAfterType = false
             if case .tap(let ref) = action, observed?.isAlertButton(ref) == true {
                 resolvedAction = .tapAlert(ref: ref)
             }
@@ -630,6 +670,7 @@ public actor PhoneRunnerClient {
             case .dismissKeyboard:
                 try checkScope(try await activeApp())
                 path = "/wda/keyboard/dismiss"
+                body["keyNames"] = Self.hideKeyboardKeys
             case .tapAlert(let ref):
                 guard let observed, let node = observed.references[ref],
                       let alert = observed.observation.alerts.first(where: { $0.buttons.contains { $0.ref == ref } }),
@@ -700,7 +741,10 @@ public actor PhoneRunnerClient {
                     guard !observed.isAlertButton(ref) else {
                         throw PhoneControlProblem(.unsupportedNode, "Long press is not supported for alert buttons. Tap the observed alert button instead.")
                     }
-                case .type:
+                case .type(_, let text):
+                    dismissAfterType = dismissKeyboardAfterTyping && (observed.optionalDismiss || observed.supportsMergedAct) && node.type != "XCUIElementTypeSearchField"
+                        && !text.hasSuffix("\n") && !text.hasSuffix("\r")
+                        && !text.hasSuffix("\u{E006}") && !text.hasSuffix("\u{E007}")
                     let inputTypes: Set<String> = ["XCUIElementTypeTextField", "XCUIElementTypeSecureTextField",
                                                    "XCUIElementTypeTextView", "XCUIElementTypeSearchField"]
                     guard inputTypes.contains(node.type) else {
@@ -714,47 +758,37 @@ public actor PhoneRunnerClient {
                     }
                 default: break
                 }
-                let current = try await activeApp()
-                try checkSameApp(observed.app, current)
-                try checkCanContinue()
-                let found = try await request(stage: .elementLookup, method: "POST", path: "/elements", body: .object([
-                    "using": .string("predicate string"), "value": .string(node.predicate),
-                ]))
-                try checkCanContinue()
-                guard let matches = found.value.array else {
-                    throw PhoneControlProblem(.malformedResponse, "Element lookup did not return an array.")
-                }
-                guard !matches.isEmpty else {
-                    throw PhoneControlProblem(.elementNotFound, "The observed element changed or disappeared. Observe again.")
-                }
-                guard matches.count == 1 else {
-                    throw PhoneControlProblem(.ambiguousElement, "Fresh lookup matched multiple elements. No action was sent.")
-                }
-                guard let elementID = matches[0]["element-6066-11e4-a52e-4f735466cecf"]?.string
-                    ?? matches[0]["ELEMENT"]?.string,
-                      !elementID.isEmpty,
-                      elementID.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
-                          || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else {
-                    throw PhoneControlProblem(.malformedResponse, "Element lookup returned an invalid reference.")
-                }
-                if let pageAnchor {
-                    try checkCanContinue()
-                    let anchorFound = try await request(stage: .elementLookup, method: "POST", path: "/elements", body: .object([
-                        "using": .string("predicate string"),
-                        "value": .string(pageAnchor.pageAnchorPredicate(region: pageAnchorRegion)),
-                    ]))
-                    try checkCanContinue()
-                    guard let matches = anchorFound.value.array else {
-                        throw PhoneControlProblem(.malformedResponse, "Page anchor lookup did not return an array.")
+                if observed.supportsMergedAct, approvedObservationID == nil, !requireUnchangedObservation, !node.isSecure {
+                    let limit = PhoneControlPerformancePolicy.effectiveMaxNodes(
+                        requested: 1_000, bundleID: observed.app.bundleID, isFirstReadAfterLaunch: false)
+                    path = "/amber/act"
+                    body = [
+                        "pid": .number(Double(observed.app.pid)), "bundleId": .string(observed.app.bundleID),
+                        "target": .string(node.predicate),
+                        "x": .number(node.rect.x + node.rect.width / 2),
+                        "y": .number(node.rect.y + node.rect.height / 2),
+                        "max_nodes": .number(Double(limit)),
+                        "budget_ms": .number(Double(PhoneControlPerformancePolicy.settleBudgetMs(for: action)))
+                    ]
+                    if let pageAnchor { body["anchor"] = .string(pageAnchor.pageAnchorPredicate(region: pageAnchorRegion)) }
+                    switch resolvedAction {
+                    case .tap: body["action"] = .string("click")
+                    case .type(_, let text):
+                        body["action"] = .string("type")
+                        body["text"] = .string(text)
+                    case .clear: body["action"] = .string("clear")
+                    case .longPress(_, let durationMs):
+                        body["action"] = .string("touchAndHold")
+                        body["duration"] = .number(Double(durationMs) / 1_000)
+                    case .swipe(_, let direction):
+                        body["action"] = .string("swipe")
+                        body["direction"] = .string(direction.rawValue)
+                    default: preconditionFailure("Only element actions enter merged lookup")
                     }
-                    guard matches.count == 1 else {
-                        throw PhoneControlProblem(.staleObservation, "The page anchor changed or is ambiguous. Observe again.")
-                    }
+                    break
                 }
-                if requireUnchangedObservation {
-                    try await verifyUnchangedObservation(observed)
-                }
-                try checkSameApp(observed.app, try await activeApp())
+                let elementID = try await lookup(node, observed: observed, pageAnchor: pageAnchor,
+                    pageAnchorRegion: pageAnchorRegion, requireUnchangedObservation: requireUnchangedObservation)
                 switch resolvedAction {
                 case .tap: path = "/element/\(elementID)/click"
                 case .longPress(_, let durationMs):
@@ -771,6 +805,9 @@ public actor PhoneRunnerClient {
                 }
             }
             try checkCanContinue()
+            if ["/tap", "/actions", "/swipe"].contains(path), let observed {
+                body["amber_visual_pid"] = .number(Double(observed.app.pid))
+            }
             if let approvedObservationID {
                 guard let observed, observed.id == approvedObservationID else {
                     throw PhoneControlProblem(.staleObservation, "Approved screen has expired.")
@@ -784,6 +821,33 @@ public actor PhoneRunnerClient {
             try checkCanContinue()
             dispatched = true
             let response = try await request(stage: .action, method: "POST", path: path, body: .object(body))
+            if path == "/amber/act", let observed, let limit = body["max_nodes"]?.integer {
+                guard response.header("X-IPU-Act-Completed") == "1" else {
+                    throw PhoneControlProblem(.malformedResponse, "Missing action receipt. Do not retry.")
+                }
+                if !stopped, response.header("X-IPU-Pid") == String(observed.app.pid),
+                   ["0", "1"].contains(response.header("X-IPU-Truncated")), response.value["tree"] != nil {
+                    actionFrame = (observed.app, response, limit, .now)
+                }
+            }
+            if dismissAfterType, let observed, !Task.isCancelled, !stopped,
+               path != "/amber/act" || response.header("X-IPU-Keyboard") == "1",
+               (try? await activeApp()) == observed.app {
+                let permitted = await permit?() ?? true
+                if permitted, !Task.isCancelled, !stopped {
+                    actionFrame = nil
+                    // Never press Return/Search/Send as a side effect of dismissing the keyboard.
+                    do {
+                        _ = try await request(stage: .action, method: "POST", path: "/wda/keyboard/dismiss",
+                            body: .object(["keyNames": Self.hideKeyboardKeys, "optional": .bool(true)]))
+                    } catch {
+                        // Preserve the acknowledged typing receipt. A lost dismissal receipt
+                        // still bars later actions in this run, as on the standalone route.
+                        let problem = Self.problem(error)
+                        if !problem.wasDroppedBeforeExecution, problem.statusCode != 401 { outcomeUnknown = true }
+                    }
+                }
+            }
             if case .longPressPoint = resolvedAction, response.header("X-IPU-Gesture") == "xcui-coordinate" {
                 // Older runners may downgrade a failed two-point hold path to a tap.
                 throw PhoneControlProblem(.runner, "The runner fell back to a tap instead of a long press. Observe and reconcile before starting another run.")
@@ -802,6 +866,52 @@ public actor PhoneRunnerClient {
             outcomeUnknown = true
             return .unknown(problem)
         }
+    }
+
+    private func lookup(_ node: SourceNode, observed: Snapshot, pageAnchor: SourceNode?,
+                        pageAnchorRegion: PhoneElementRect?, requireUnchangedObservation: Bool) async throws -> String {
+        let current = try await activeApp()
+        try checkSameApp(observed.app, current)
+        try checkCanContinue()
+        let found = try await request(stage: .elementLookup, method: "POST", path: "/elements", body: .object([
+            "using": .string("predicate string"), "value": .string(node.predicate),
+        ]))
+        try checkCanContinue()
+        guard let matches = found.value.array else {
+            throw PhoneControlProblem(.malformedResponse, "Element lookup did not return an array.")
+        }
+        guard !matches.isEmpty else {
+            throw PhoneControlProblem(.elementNotFound, "The observed element changed or disappeared. Observe again.")
+        }
+        guard matches.count == 1 else {
+            throw PhoneControlProblem(.ambiguousElement, "Fresh lookup matched multiple elements. No action was sent.")
+        }
+        guard let elementID = matches[0]["element-6066-11e4-a52e-4f735466cecf"]?.string
+            ?? matches[0]["ELEMENT"]?.string,
+              !elementID.isEmpty,
+              elementID.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
+                  || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else {
+            throw PhoneControlProblem(.malformedResponse, "Element lookup returned an invalid reference.")
+        }
+        if let pageAnchor {
+            try checkCanContinue()
+            let anchorFound = try await request(stage: .elementLookup, method: "POST", path: "/elements", body: .object([
+                "using": .string("predicate string"),
+                "value": .string(pageAnchor.pageAnchorPredicate(region: pageAnchorRegion)),
+            ]))
+            try checkCanContinue()
+            guard let matches = anchorFound.value.array else {
+                throw PhoneControlProblem(.malformedResponse, "Page anchor lookup did not return an array.")
+            }
+            guard matches.count == 1 else {
+                throw PhoneControlProblem(.staleObservation, "The page anchor changed or is ambiguous. Observe again.")
+            }
+        }
+        if requireUnchangedObservation {
+            try await verifyUnchangedObservation(observed)
+        }
+        try checkSameApp(observed.app, try await activeApp())
+        return elementID
     }
 
     private func verifyUnchangedObservation(_ observed: Snapshot?, includingGeometry: Bool = false) async throws {
@@ -883,11 +993,26 @@ public actor PhoneRunnerClient {
         guard size == currentSize else {
             throw PhoneControlProblem(.staleObservation, "The screen orientation or dimensions changed after the screenshot. Observe again.")
         }
+        if !observed.guardedGestures { try await verifyVisualCoverage(observed) }
         try checkSameApp(observed.app, try await activeApp())
         return size
     }
 
-    private func beginOperation(_ operation: PhoneOperationDiagnostics.Operation) async throws {
+    // A screenshot can include SpringBoard or a secure field outside the original lightweight tree.
+    // Legacy runners without dispatch-time hit testing must also prove coverage before a gesture.
+    private func verifyVisualCoverage(_ observed: Snapshot) async throws {
+        let response = try await request(stage: .source, path: "/source", query: [
+            "format": "json", "max_nodes": String(max(1_000, observed.sourceMaxNodes)), "alert_scan": "1"
+        ])
+        try checkCanContinue()
+        guard response.header("X-IPU-Pid") == String(observed.app.pid),
+              response.header("X-IPU-Truncated") == "0", response.header("X-IPU-Alert") == "0",
+              try !SourceNode(response.value).containsSensitiveUI else {
+            throw PhoneControlProblem(.unsupportedNode, "无法排除安全输入、系统弹窗或界面截断，已停止视觉操作。")
+        }
+    }
+
+    private func beginOperation(_ operation: PhoneOperationDiagnostics.Operation, consumingFrame: Bool = false) async throws {
         while let islandTask { await islandTask.value }
         // A refused start must not expose the previous operation's timings as its own.
         if !operationInFlight { latestOperationDiagnostics = nil }
@@ -896,6 +1021,7 @@ public actor PhoneRunnerClient {
             throw PhoneControlProblem(.busy, "Another observation or action is still running.")
         }
         operationInFlight = true
+        if !consumingFrame { actionFrame = nil }
         measurement = OperationMeasurement(operation: operation)
     }
 
@@ -980,11 +1106,10 @@ public actor PhoneRunnerClient {
         let response = try await request(stage: .settle, path: "/wda/settle",
                                          query: ["budget_ms": String(budgetMs)],
                                          timeoutInterval: Double(budgetMs) / 1_000 + 2)
-        return try parseScreenStability(response, budgetMs: budgetMs)
+        return try parseScreenStability(response.value, budgetMs: budgetMs)
     }
 
-    private func parseScreenStability(_ response: RunnerResponse, budgetMs: Int) throws -> PhoneScreenStability {
-        let value = response.value
+    private func parseScreenStability(_ value: JSONValue, budgetMs: Int) throws -> PhoneScreenStability {
         guard let stable = value["stable"]?.bool,
               let waitedMs = value["waited_ms"]?.number, waitedMs.isFinite, waitedMs >= 0,
               let frames = value["frames"]?.number, frames.isFinite, frames >= 0, frames.rounded() == frames,
@@ -1014,6 +1139,13 @@ public actor PhoneRunnerClient {
         let app = ActiveApp(bundleID: bundleID, pid: Int(pid))
         if let snapshot, snapshot.app != app { self.snapshot = nil }
         return app
+    }
+
+    private static func windowSize(_ response: RunnerResponse) -> ScreenSize? {
+        guard let fields = response.header("X-IPU-Window-Size")?.split(separator: "x"), fields.count == 2,
+              let width = Double(fields[0]), width.isFinite, width > 0,
+              let height = Double(fields[1]), height.isFinite, height > 0 else { return nil }
+        return ScreenSize(width: width, height: height)
     }
 
     private func screenSize() async throws -> ScreenSize {
@@ -1075,6 +1207,9 @@ private struct Snapshot: Sendable {
     let tree: SourceNode
     let sourceMaxNodes: Int
     var observation: PhoneObservation
+    let supportsMergedAct: Bool
+    let guardedGestures: Bool
+    let optionalDismiss: Bool
     var screenshotSize: ScreenSize?
 
     func isAlertButton(_ ref: String) -> Bool {
@@ -1091,6 +1226,8 @@ private struct Snapshot: Sendable {
 private struct ScreenSize: Sendable, Equatable {
     let width: Double
     let height: Double
+
+    var bounds: PhoneElementRect { PhoneElementRect(x: 0, y: 0, width: width, height: height) }
 
     func checkPNGDimensions(_ data: Data) throws {
         // IHDR stores pixel dimensions; the coordinate route expects oriented screen points.
@@ -1119,6 +1256,9 @@ private struct SourceNode: Sendable {
     let covered: Bool
     let children: [SourceNode]
     var isSecure: Bool { type == "XCUIElementTypeSecureTextField" }
+    var containsSensitiveUI: Bool {
+        isSecure || type == "XCUIElementTypeAlert" || children.contains(where: \.containsSensitiveUI)
+    }
 
     init(_ json: JSONValue) throws {
         guard let type = json["type"]?.string,

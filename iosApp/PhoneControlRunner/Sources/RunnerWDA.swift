@@ -337,7 +337,7 @@ extension RunnerTests {
       let screen = windowSizePoints()
       let matches = (try? Locator.find(using: found.using, value: found.value, root: try foregroundTree(), screen: screen)) ?? []
       let reachable = matches.count > 1 ? matches.filter { isReachable($0) } : matches
-      guard reachable.count == 1 else { throw error }
+      guard reachable.count == 1, reachable[0].pid == elements.node(id)?.pid else { throw error }
       NSLog("ipu-runner: element %@ was stale; relocated by its locator", id)
       return reachable[0]
     }
@@ -394,6 +394,100 @@ extension RunnerTests {
     case "rect", "wdRect", "frame": return .value(rectValue(node.rect))
     default: return .value(orNull(node.predicateObject(screen: screen)[name]))
     }
+  }
+
+  /// Resolve the same exact predicate as /elements. A live centre hit is sufficient for an
+  /// unanchored target only when all attributes (including its frame) match. Containers and
+  /// anchored actions use a fresh tree shared by both predicates.
+  private func amberTarget(_ target: Foreground, predicate: String, point: CGPoint, anchor: String?) throws -> String {
+    func register(_ node: UINode) throws -> String {
+      guard node.isEnabled, node.type != "XCUIElementTypeSecureTextField",
+            node.type != "XCUIElementTypeAlert", !Self.ancestors(of: node).contains(where: {
+              $0.type == "XCUIElementTypeAlert" || $0.type == "XCUIElementTypeSecureTextField"
+            }) else { throw RunnerError.notFound("Target unavailable. Observe again.") }
+      let id = elements.register(node)
+      elements.setLocator(id, using: "predicate string", value: predicate)
+      return id
+    }
+    let screen = windowSizePoints()
+    if anchor == nil, TapBounds.onScreen(point, screen),
+       let hit = timed("HitTest", { IPURBridge.accessibilityElement(at: point) }),
+       IPURBridge.pid(forAXElement: hit) == target.pid {
+      let tree = IPURBridge.wdaTree(forAXElement: hit, maxDepth: 1, maxNodes: 1,
+                                    extensionCallLimit: 0, rememberKey: nil, includeElements: true)
+      if let raw = tree[IPURTreeRootKey] as? [String: Any] {
+        let node = UINode(raw: raw, parent: nil, pid: target.pid)
+        if node.axElement != nil, node.center == point,
+           try !Locator.filter([node], Locator.makePredicate(predicate), screen: screen).isEmpty {
+          return try register(node)
+        }
+      }
+    }
+    let tree = try foregroundTree(target)
+    func unique(_ locator: String) throws -> UINode {
+      let found = try Locator.find(using: "predicate string", value: locator, root: tree, screen: screen)
+      let reachable = (2...6).contains(found.count) ? found.filter { isReachable($0) } : found
+      guard reachable.count == 1 else { throw RunnerError.notFound("Element changed or ambiguous. Observe again.") }
+      return reachable[0]
+    }
+    if let anchor { _ = try unique(anchor) }
+    return try register(unique(predicate))
+  }
+
+  /// Only lookup errors are guaranteed to be pre-dispatch. Never convert a lost receipt into
+  /// permission to retry, or a failed post-action observation into a failed mutation.
+  func amberAct(_ request: HTTPRequest) throws -> HTTPResponse {
+    let id: String, action: String, pid: Int32, budget: Int, limit: Int
+    do {
+      let body = try request.jsonObject()
+      guard let name = body["action"] as? String, ["click", "swipe", "type", "clear", "touchAndHold"].contains(name),
+            let expected = body["pid"] as? Int32, expected > 0, let app = body["bundleId"] as? String,
+            let predicate = body["target"] as? String, let x = number(body, "x"), let y = number(body, "y"),
+            let nodes = body["max_nodes"] as? Int, (1...1000).contains(nodes),
+            let ms = body["budget_ms"] as? Int, (50...900).contains(ms),
+            body["anchor"] == nil || body["anchor"] is String
+      else { throw RunnerError.invalidArgument("Missing or invalid action parameters.") }
+      let target = foreground()
+      guard target.pid == expected, target.bundleID == app else {
+        throw RunnerError.notFound("The foreground application changed. Observe again.")
+      }
+      guard findAlert() == nil else {
+        throw RunnerError.notFound("An alert is presented. Observe again.")
+      }
+      id = try timed("Lookup") {
+        try amberTarget(target, predicate: predicate, point: CGPoint(x: x, y: y), anchor: body["anchor"] as? String)
+      }
+      IPURBridge.invalidateRequestCache()
+      guard foreground().pid == expected else {
+        throw RunnerError.notFound("The foreground application changed. Observe again.")
+      }
+      (action, pid, budget, limit) = (name, expected, ms, nodes)
+    } catch {
+      var refused = HTTPResponse.from(error)
+      refused.headers["X-IPU-Dropped"] = "1"
+      return refused
+    }
+
+    let receipt: HTTPResponse
+    switch action {
+    case "click": receipt = try clickElement(id)
+    case "type": receipt = try setElementValue(id, request)
+    case "clear": receipt = try clearElement(id)
+    default: receipt = try elementGesture(id, action, request)
+    }
+    guard receipt.status == 200 else { return receipt }
+    let read = HTTPRequest(method: "GET", path: "/source",
+      query: ["max_nodes": String(limit), "budget_ms": String(budget)], headers: [:], body: Data())
+    let stability = timed("Settle") { settleMeasurements(read) }
+    IPURBridge.invalidateRequestCache()
+    var response = receipt
+    if foreground().pid == pid,
+       let observed = try? timed("Source", { try source(read, stability: stability) }),
+       observed.headers["X-IPU-Pid"] == String(pid) {
+      response = observed
+    }
+    response.headers["X-IPU-Act-Completed"] = "1"
+    return response
   }
 
   // MARK: - Element actions
@@ -890,6 +984,29 @@ extension RunnerTests {
 
   // MARK: - W3C actions
 
+  // Only Amber coordinate actions carry the observed pid. Check after island collapse,
+  // immediately before synthesis. A refusal here is a known non-dispatch.
+  func guardVisualGesture(_ body: [String: Any], points: [CGPoint]) throws {
+    guard let expected = body["amber_visual_pid"] as? NSNumber else { return }
+    let target = foreground()
+    let refusal = RunnerError(status: 409, code: "unsupported operation",
+      message: "安全输入、系统弹窗或无法核实当前点击目标，请本人操作。", dropped: true)
+    guard expected.int32Value == target.pid, !points.isEmpty,
+          alertBesideTree(nil, pid: target.pid, scanSpringBoard: true) == "0" else { throw refusal }
+    for point in points {
+      guard let hit = IPURBridge.accessibilityElement(at: point),
+            !isOtherApp(IPURBridge.pid(forAXElement: hit), than: target.pid) else { throw refusal }
+      let tree = IPURBridge.wdaTree(forAXElement: hit, maxDepth: 1, maxNodes: 1,
+                                    extensionCallLimit: 0, rememberKey: nil, includeElements: false)
+      guard let raw = tree[IPURTreeRootKey] as? [String: Any], let type = raw["type"] as? String,
+            type != "XCUIElementTypeSecureTextField", type != "XCUIElementTypeAlert" else { throw refusal }
+    }
+    guard let root = try? foregroundTree(target), !root.descendants().contains(where: { node in
+      node.type == "XCUIElementTypeAlert" ||
+        (node.type == "XCUIElementTypeSecureTextField" && points.contains(where: { node.rect.contains($0) }))
+    }), foreground().pid == target.pid else { throw refusal }
+  }
+
   private func performActions(_ request: HTTPRequest) throws -> HTTPResponse {
     let body = try request.jsonObject()
     guard let sources = body["actions"] as? [[String: Any]] else {
@@ -925,6 +1042,10 @@ extension RunnerTests {
           try clearIsland(over: CGPoint(x: x, y: y))
         }
       }
+      try guardVisualGesture(body, points: paths.compactMap { path in
+        guard let first = path.first, let x = first["x"] as? Double, let y = first["y"] as? Double else { return nil }
+        return CGPoint(x: x, y: y)
+      })
       if let error = timed("Synthesize", { IPURBridge.synthesizeTouchPaths(paths, name: "ipu-w3c-actions") }) {
         // A single tap can still go through the public coordinate API.
         if let point = W3CActions.singleTapFallbackPoint(paths) {
@@ -1022,7 +1143,8 @@ extension RunnerTests {
 
   private func dismissKeyboard(_ request: HTTPRequest) throws -> HTTPResponse {
     let body = (try? request.jsonObject()) ?? [:]
-    let names = (body["keyNames"] as? [String]) ?? ["Done", "Return", "return", "Hide keyboard"]
+    let safeKeys = ["Hide keyboard", "Dismiss Keyboard", "收起键盘", "隐藏键盘"]
+    let names = (body["keyNames"] as? [String] ?? safeKeys).filter(safeKeys.contains)
     let root = try foregroundTree()
     var keyboard = root.descendants().first { $0.type == "XCUIElementTypeKeyboard" }
     if keyboard == nil, let springBoard = springBoardTreeIfRelevant(foregroundPID: root.pid) {
@@ -1034,7 +1156,9 @@ extension RunnerTests {
         && (names.contains($0.label ?? "\u{0}") || names.contains($0.name ?? "\u{0}"))
     }
     guard let key = keys.first(where: { $0.isVisible(screen: windowSizePoints()) }) ?? keys.first else {
-      throw RunnerError.failed("Did not know how to dismiss the keyboard. Try to dismiss it in the way supported by your application under test.")
+      if body["optional"] as? Bool == true { return .value(false) }
+      throw RunnerError(status: 409, code: "unsupported operation",
+                        message: "No safe hide-keyboard button is available.", dropped: true)
     }
     try tapPoint(key.center)
     return .value(NSNull())
@@ -1130,6 +1254,10 @@ extension RunnerTests {
   /// once instead of shipping screenshots to the Mac and polling trees. `blank` flags a capture
   /// whose content band is one colour (an app hiding its screen): such frames prove nothing.
   func settleScreen(_ request: HTTPRequest) -> HTTPResponse {
+    .value(settleMeasurements(request))
+  }
+
+  private func settleMeasurements(_ request: HTTPRequest) -> [String: Any] {
     func query(_ key: String, _ fallback: Double, _ range: ClosedRange<Double>) -> Double {
       min(range.upperBound, max(range.lowerBound, request.query[key].flatMap(Double.init) ?? fallback))
     }
@@ -1168,7 +1296,7 @@ extension RunnerTests {
       value["blank"] = ScreenSettle.isBlank(last.pixels, width: last.width, height: last.height)
     }
     if let failure { value["error"] = failure }
-    return .value(value)
+    return value
   }
 
   /// Waits: spins the run loop on main (XCTest replies route through it), sleeps elsewhere.

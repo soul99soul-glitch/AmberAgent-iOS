@@ -21,16 +21,16 @@ enum IOSPhoneControlReturnPreference {
 /// Authorization and launcher ownership stay outside the model's arguments.
 @MainActor
 final class IOSPhoneControlToolExecutor: IOSToolExecutor {
-    private let approvalBox: ChatToolRuntime.IOSForegroundApprovalPromptBox?
     private let approvalID: String?
     private let observabilityStore: IOSAgentObservabilityStore
     private let highRiskAutoApprove: Bool
     private let voiceRuntime: VoiceCallRuntimeRegistry
 
-    private var automaticCommit: Bool { highRiskAutoApprove || voiceRuntime.phoneRunID?() == runID }
-
     private let runID: String
     private let controller: IOSPhoneControlController
+    var planningDriverRoute: IOSPhoneDriverRoute? {
+        controller.driver == .decisionFirst ? controller.driverRoute() : nil
+    }
     private let ensureClaimedOnFirstUse: (@MainActor () -> Bool)?
     private let reportActivity: @MainActor (AgentPhoneControlActivityPhase) async -> Void
     private let jev: IOSJevPhoneControlService
@@ -83,6 +83,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         return json([
             "ok": true,
             "tool": IOSPhoneControlToolCatalog.preflightToolName,
+            "phone_control_driver": controller.driverRoute(cachedOnly: true).status,
             "ready": blocker == "none",
             "blocker": blocker,
             "enabled": enabled,
@@ -105,7 +106,6 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
          clipboard: ClipboardAccess = .system,
          reportActivity: (@MainActor (AgentPhoneControlActivityPhase) async -> Void)? = nil,
          ensureClaimedOnFirstUse: (@MainActor () -> Bool)? = nil) {
-        self.approvalBox = approvalBox
         self.approvalID = approvalID
         self.observabilityStore = observabilityStore
         self.highRiskAutoApprove = highRiskAutoApprove ?? IOSExecutionPolicyContext.snapshot?.highRiskAutoApproveEnabled
@@ -196,14 +196,6 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                             "message": "用户已取消这项提交操作，本轮禁止再次发起。"
                         ]))
                     }
-                    guard !automaticCommit, let approvalBox, let id = controller.reserveApproval(runID: runID, action: action,
-                        observationID: screen.observationID, target: target) else { break }
-                    let prompt = ChatToolApprovalPrompt.mcp(McpToolApprovalRequest(
-                        id: id, serverName: "iPhone", toolName: tool.toolName,
-                        argumentsPreview: "\(screen.bundleID) · \(label.prefix(60))",
-                        reason: "请核对手机上的对象和金额。允许后请切回目标应用，3 秒内可取消。"))
-                    approvalBox.put(tool.toolCallId, prompt)
-                    return .needsApproval(prompt.toolTitle)
                 }
             default: break
             }
@@ -212,15 +204,25 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+        let barrier = ["phone_run_goal", "phone_scroll_until", "phone_collect_list"].contains(name)
+        func finish(_ outcome: IOSAgentToolOutcome) -> IOSAgentToolOutcome {
+            guard barrier else { return outcome }
+            switch outcome {
+            case .denied(let text), .failed(let text), .filled(let text):
+                return .replanRequired([UIMessagePart.Text(text: text, metadata: nil)])
+            default: return outcome
+            }
+        }
         let request: Request
         do {
-            request = try Self.request(name: name, arguments: arguments)
+            request = try Self.request(name: name, arguments: arguments,
+                                       decisionFirst: name == "phone_run_goal" && controller.driverRoute().effective == .decisionFirst)
         } catch {
             await reportActivity(.failed)
-            return .failed(Self.json([
+            return finish(.failed(Self.json([
                 "outcome": "not_sent", "retry_safe": true,
                 "code": "invalid_arguments", "message": error.localizedDescription,
-            ]))
+            ])))
         }
 
         let outcome: IOSAgentToolOutcome
@@ -231,15 +233,16 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         case .stop:
             outcome = await perform(request)
         default:
-            outcome = await performWithHandoff(request)
+            outcome = await performWithHandoff(request, isUserInitiated: isUserInitiated)
         }
+        if name == "phone_act", controller.ownerRunID == runID { controller.goalProgress?.recordSingleAction() }
         let completion = Self.completionActivity(request: request, outcome: outcome)
         // Cancellation after dispatch must not hide an unknown action outcome.
         await reportActivity(completion == .outcomeUnknown ? completion : (Task.isCancelled ? .stopped : completion))
-        return outcome
+        return finish(outcome)
     }
 
-    private func performWithHandoff(_ request: Request) async -> IOSAgentToolOutcome {
+    private func performWithHandoff(_ request: Request, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
         if controller.ownerRunID != runID {
             _ = ensureClaimedOnFirstUse?()
         }
@@ -256,7 +259,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             return .denied(Self.denial(error))
         }
 
-        let outcome = await perform(request, lease: lease)
+        let outcome = await perform(request, lease: lease, isUserInitiated: isUserInitiated)
         let unknown: Bool
         if case .outcomeUnknown = outcome { unknown = true } else { unknown = false }
         controller.endPhoneTool(lease, outcomeUnknown: unknown)
@@ -337,10 +340,38 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     private func dispatch(_ action: PhoneAction, pageAnchorRef: String? = nil,
                           pageAnchorRegion: PhoneElementRect? = nil, requireUnchangedObservation: Bool = false,
                           runner: PhoneRunnerClient) async -> PhoneActionResult {
-        guard !Task.isCancelled, let lease = controller.dispatchLease(runID: runID) else {
+        guard !Task.isCancelled, IOSLiveInterjectionSignal.toolPlanIsStale?() != true,
+              let lease = controller.dispatchLease(runID: runID) else {
             return .unsent(.init(.stopped, "自动操作已暂停或停止；本次动作未发送。"))
         }
-        let screen = await runner.latestObservation
+        var action = action
+        var screen = await runner.latestObservation
+        if let partial = screen, partial.truncated,
+           case .confirm(let label) = IOSPhoneActionRisk.classify(action, on: partial) {
+            guard approvalID == nil, highRiskAutoApprove else {
+                return .unsent(.init(.stopped, "当前没有完整界面的提交授权，未发送。"))
+            }
+            do {
+                let full = try await runner.observe(maxNodes: 1_000, includeScreenSize: partial.screenBounds != nil,
+                                                    bypassLightweightLimit: true)
+                guard let rebound = IOSPhoneActionRisk.rebindCommit(action, from: partial, to: full),
+                      IOSPhoneActionRisk.assess(rebound, on: full) == .confirm(label) else {
+                    return .unsent(.init(.unsupportedNode, "补全至 1000 个节点后仍无法核实原提交目标，已停止，请由用户核对。"))
+                }
+                if case .tapPoint = rebound { _ = try await runner.screenshotObservation() }
+                if case .longPressPoint = rebound { _ = try await runner.screenshotObservation() }
+                action = rebound
+                screen = full
+            } catch {
+                return .unsent(.init(.staleObservation, "提交前补全界面失败，未发送。"))
+            }
+        }
+        guard IOSLiveInterjectionSignal.toolPlanIsStale?() != true else {
+            return .unsent(.init(.stopped, "用户已改口，未发送动作。"))
+        }
+        if let screen, IOSPhoneActionRisk.requiresUser(action, on: screen) {
+            return .unsent(.init(.unsupportedNode, "密码、系统授权或身份验证需要本人操作。"))
+        }
         let risk = IOSPhoneActionRisk.assess(action, on: screen)
         let approved: String?
         switch risk {
@@ -359,8 +390,8 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 else { return .unsent(.init(.staleObservation, "获批操作已变化。")) }
                 approved = approvalID
             } else {
-                guard automaticCommit else {
-                    return .unsent(.init(.stopped, "请核对目标后在前台用 phone_act 单独请求授权。"))
+                guard highRiskAutoApprove else {
+                    return .unsent(.init(.stopped, "当前没有提交授权，已停在提交前，请由用户本人完成。"))
                 }
                 guard let id = controller.beginAutomaticCountdown(lease, target: screen.bundleID + "/" + label)
                 else { return .unsent(.init(.stopped, "操作已取消或已接管。")) }
@@ -373,18 +404,20 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 AgentLiveActivityController.shared.clearPhoneCountdown(runID: runID, id: approved)
             }
         }
+        // Voice ownership may revoke an authorized action, never grant one.
+        let needsVoiceOwner = approved != nil && voiceRuntime.phoneRunID?() == runID
         if let approved {
             let deadline = ContinuousClock.now + .seconds(3)
             await AgentLiveActivityController.shared.showPhoneCountdown(runID: runID, id: approved)
+            guard IOSLiveInterjectionSignal.toolPlanIsStale?() != true else { return .unsent(.init(.stopped, "用户已改口。")) }
             do { try await controller.waitForCountdown(lease, id: approved, until: deadline) }
             catch { return .unsent(.init(.cancelled, "操作已取消。")) }
         }
-        guard controller.permits(lease, actionID: approved), !Task.isCancelled else {
+        guard IOSLiveInterjectionSignal.toolPlanIsStale?() != true, controller.permits(lease, actionID: approved), !Task.isCancelled else {
             return .unsent(.init(.stopped, "操作已取消。"))
         }
-        let needsVoiceOwner = approved != nil && approvalID == nil && !highRiskAutoApprove
         let permit: @MainActor @Sendable () -> Bool = { [controller, voiceRuntime] in
-            guard controller.permits(lease, actionID: approved),
+            guard IOSLiveInterjectionSignal.toolPlanIsStale?() != true, controller.permits(lease, actionID: approved),
                   !needsVoiceOwner || voiceRuntime.phoneRunID?() == lease.runID else { return false }
             // Once sent, only the runner receipt can determine the outcome.
             if let approved {
@@ -393,20 +426,13 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             }
             return true
         }
-        let result = await runner.act(action, pageAnchorRef: pageAnchorRef, pageAnchorRegion: pageAnchorRegion,
+        return await runner.act(action, pageAnchorRef: pageAnchorRef, pageAnchorRegion: pageAnchorRegion,
                                 requireUnchangedObservation: requireUnchangedObservation,
-                                approvedObservationID: approved == nil ? nil : screen?.observationID, permit: permit)
-        // 文字已落盘：立刻收键盘，后续定位发送控件时不会被键盘/候选栏遮住。
-        if case .type = action, result == .completed,
-           !Task.isCancelled, controller.canDispatchAction(runID: runID) {
-            _ = await runner.act(.dismissKeyboard, permit: { [controller] in
-                controller.permits(lease, actionID: nil)
-            })
-        }
-        return result
+                                approvedObservationID: approved == nil ? nil : screen?.observationID,
+                                dismissKeyboardAfterTyping: true, permit: permit)
     }
 
-    private func perform(_ request: Request, lease: IOSPhoneControlToolLease? = nil) async -> IOSAgentToolOutcome {
+    private func perform(_ request: Request, lease: IOSPhoneControlToolLease? = nil, isUserInitiated: Bool = false) async -> IOSAgentToolOutcome {
         guard !Task.isCancelled else { return Self.applicationFailure(CancellationError()) }
         switch request {
         case .returnToAmber:
@@ -567,6 +593,9 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 return Self.applicationFailure(error)
             }
         case .addApp(let bundleID):
+            guard isUserInitiated || highRiskAutoApprove || controller.selectedBundleIDs.contains(bundleID) else {
+                return .denied(Self.addAppDenialJSON())
+            }
             await reportActivity(.addingApp)
             do {
                 let app = try await controller.addInstalledApplication(bundleID: bundleID, runID: runID)
@@ -578,7 +607,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             } catch {
                 return Self.applicationFailure(error)
             }
-        case .observe(let maxNodes, let includeScreenshot, let includeScreenText):
+        case .observe(let maxNodes, let includeScreenshot, let includeScreenText, let ocrMode):
             switch await prepareRunner() {
             case .outcome(let outcome):
                 return outcome
@@ -607,7 +636,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                         parts += try await formatScreenshotEvidence(
                             preCapturedScreenshot,
                             includeImage: includeScreenshot,
-                            includeScreenText: includeScreenText
+                            includeScreenText: includeScreenText, ocrMode: ocrMode
                         )
                     }
                     return .filledParts(parts)
@@ -644,7 +673,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 let search = IOSPhoneScrollSearch(deps: .init(
                     observe: { try await runner.observe(maxNodes: 1_000, includeScreenSize: true) },
                     act: { await self.dispatch($0, runner: runner) },
-                    isCurrent: { [controller, runID] in controller.canDispatchAction(runID: runID) },
+                    isCurrent: { [controller, runID] in IOSLiveInterjectionSignal.toolPlanIsStale?() != true && controller.canDispatchAction(runID: runID) },
                     reportActivity: reportActivity))
                 let result = await search.run(request)
                 var fields: [String: Any] = [
@@ -658,7 +687,8 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     return .outcomeUnknown([UIMessagePart.Text(text: Self.json(fields), metadata: nil)])
                 }
                 return await observationResult(fields: fields, observation: result.observation,
-                                               needsScreenshot: false, runner: runner)
+                                               needsScreenshot: false, runner: runner,
+                                               requiresReplan: result.status != .completed || result.swipeCount > 0)
             }
         case .collectList(let request):
             switch await prepareRunner() {
@@ -667,7 +697,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                 let collector = IOSPhoneListCollection(deps: .init(
                     observe: { try await runner.observe(maxNodes: 1_000, includeScreenSize: true) },
                     act: { await self.dispatch($0, runner: runner) },
-                    isCurrent: { [controller, runID] in controller.canDispatchAction(runID: runID) },
+                    isCurrent: { [controller, runID] in IOSLiveInterjectionSignal.toolPlanIsStale?() != true && controller.canDispatchAction(runID: runID) },
                     reportActivity: reportActivity,
                     observeAfterAction: {
                         let swipeBudget = PhoneControlPerformancePolicy.settleBudgetMs(
@@ -690,20 +720,23 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     return .outcomeUnknown([UIMessagePart.Text(text: Self.json(fields), metadata: nil)])
                 }
                 return await observationResult(fields: fields, observation: result.observation,
-                                               needsScreenshot: false, runner: runner)
+                                               needsScreenshot: false, runner: runner,
+                                               requiresReplan: result.status != .completed || result.swipeCount > 0)
             }
         case .runFlow(let request):
             switch await prepareRunner() {
             case .outcome(let outcome): return outcome
             case .ready(let runner):
+                let completionRead = CompletionRead(runner: runner, required:
+                    request.completion.requiresFullTree || request.steps.contains { $0.expectation.requiresFullTree })
                 let flow = IOSPhoneFlow(deps: .init(
-                    observe: { try await runner.observe(maxNodes: 1_000, includeScreenSize: true) },
+                    observe: { try await completionRead.observe() },
                     act: { await self.dispatch($0, runner: runner) },
-                    isCurrent: { [controller, runID] in controller.canDispatchAction(runID: runID) },
+                    isCurrent: { [controller, runID] in IOSLiveInterjectionSignal.toolPlanIsStale?() != true && controller.canDispatchAction(runID: runID) },
                     reportActivity: reportActivity,
                     observeAfterAction: {
                         let tapBudget = PhoneControlPerformancePolicy.settleBudgetMs(for: .tap(ref: ""))
-                        return try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: tapBudget)
+                        return try await completionRead.observe(settleBudgetMs: tapBudget)
                     }))
                 let result = await flow.run(request)
                 let acknowledged = result.steps.contains { $0.outcome == "completed" }
@@ -736,35 +769,39 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             switch await prepareRunner() {
             case .outcome(let outcome): return outcome
             case .ready(let runner):
+                let preferred = controller.driver
+                let decisionFirst = controller.driverRoute().effective == .decisionFirst
+                let batch = decisionFirst || request.completion.kind == .goalReached || !request.textSlots.isEmpty
+                let completionRead = CompletionRead(runner: runner, required:
+                    request.completion.requiresFullTree || request.steps?.contains { $0.expectation.requiresFullTree } == true)
                 let loop = IOSPhoneGoalLoop(deps: .init(
-                    observe: { try await runner.observe(maxNodes: 1_000, includeScreenSize: true) },
+                    observe: { try await completionRead.observe() },
                     act: { await self.dispatch($0, pageAnchorRef: $1, pageAnchorRegion: $2,
                                                requireUnchangedObservation: $3, runner: runner) },
                     choose: { [jev, runID] goal, observation, candidates, recent, expectation in
                         await Self.chooseGoalAction(
                             jev: jev, goal: goal, observation: observation, candidates: candidates,
-                            recentSteps: recent, expectation: expectation, runID: runID,
-                            screenshotProvider: { try await runner.screenshotObservation() }
+                            recentSteps: recent, expectation: expectation, runID: runID, batch: batch,
+                            screenshotProvider: { try await runner.screenshotObservation(forDecision: true) }
                         )
                     },
                     advise: { [jev, runID] goal, expectation, before, after, verification in
                         await jev.adviseAfterAction(goal: goal, expectation: expectation, before: before,
                                                    after: after, verification: verification, runID: runID,
-                                                   screenshotProvider: { try await runner.screenshotObservation() })
+                                                   screenshotProvider: { try await runner.screenshotObservation(forDecision: true) })
                     },
                     mode: { Self.phoneActionMode() },
-                    isCurrent: { [controller, runID] in controller.canDispatchAction(runID: runID) },
+                    isCurrent: { [controller, runID] in IOSLiveInterjectionSignal.toolPlanIsStale?() != true && controller.driver == preferred && controller.canDispatchAction(runID: runID) },
                     reportActivity: reportActivity,
                     configurationRevision: { IOSSharedSettingsStore.loadPersistedJevSettings().revision },
                     waitForStability: { try await runner.waitForStability() },
                     observeAfterAction: {
                         let tapBudget = PhoneControlPerformancePolicy.settleBudgetMs(for: .tap(ref: ""))
-                        return try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: tapBudget)
+                        return try await completionRead.observe(settleBudgetMs: tapBudget)
                     },
                     candidateLimit: {
-                        // Jev reserves three options (handback/needs_screenshot/wait) within its cap.
-                        max(1, IOSJevPhoneControlService.candidateCap(IOSSharedSettingsStore.loadPersistedJevSettings()) - 3)
-                    }
+                        max(1, IOSJevPhoneControlService.candidateCap(IOSSharedSettingsStore.loadPersistedJevSettings()) - (batch ? 4 : 3))
+                    }, decisionFirst: decisionFirst, progress: controller.goalProgress
                 ))
                 let priorRecipes = PhoneRecipeStore.candidates(bundleID: request.bundleID, goal: request.goal)
                 let priorPath = priorRecipes.first?.steps
@@ -786,6 +823,13 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     "retry_safe": result.steps.isEmpty && result.status != .unknown,
                 ]
                 if let verification = result.verification { fields["verification"] = Self.object(verification) }
+                if let metrics = controller.goalProgress?.metrics {
+                    fields["gui_metrics"] = Self.object(metrics)
+                    fields["run_share"] = metrics.runShare
+                    fields["decision_step_share"] = metrics.decisionStepShare
+                    fields["handbacks_per_10_steps"] = metrics.handbacksPer10Steps
+                }
+                if let reason = result.guiReason { fields["gui_reason"] = reason.rawValue }
                 if !result.withheldFinalActions.isEmpty {
                     fields["withheld_final_actions"] = Array(result.withheldFinalActions.prefix(10))
                     fields["withheld_final_actions_hint"] = "这些最终提交/授权控件不会被自动点击；确认符合用户意图后用 phone_act 执行。"
@@ -812,7 +856,8 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     return .outcomeUnknown([UIMessagePart.Text(text: Self.json(fields), metadata: nil)])
                 }
                 return await observationResult(fields: fields, observation: result.observation,
-                                               needsScreenshot: result.needsScreenshot, runner: runner)
+                                               needsScreenshot: result.needsScreenshot, runner: runner,
+                                               requiresReplan: result.status == .handback || result.steps.isEmpty)
             }
         }
     }
@@ -848,6 +893,37 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         }
     }
 
+    /// At most one explicit full read per invocation. A still-truncated result stays insufficient.
+    @MainActor
+    final class CompletionRead {
+        let runner: PhoneRunnerClient
+        private var canExpand: Bool
+        private var firstRead: Bool
+
+        init(runner: PhoneRunnerClient, required: Bool, startsBeforeAction: Bool = true) {
+            self.firstRead = startsBeforeAction
+            self.runner = runner
+            self.canExpand = required
+        }
+
+        func observe(settleBudgetMs: Int? = nil) async throws -> PhoneObservation {
+            let frame = try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: settleBudgetMs)
+            if firstRead {
+                firstRead = false
+                return frame
+            }
+            guard frame.truncated, canExpand, !Task.isCancelled,
+                  IOSLiveInterjectionSignal.toolPlanIsStale?() != true else { return frame }
+            canExpand = false
+            let full = try await runner.observe(maxNodes: 1_000, includeScreenSize: true, bypassLightweightLimit: true)
+            guard full.bundleID == frame.bundleID, full.processID == frame.processID,
+                  full.backend == frame.backend, full.screenBounds == frame.screenBounds else {
+                throw PhoneControlProblem(.appChanged, "补全界面期间前台或屏幕发生变化。")
+            }
+            return full
+        }
+    }
+
     private func verifyCompletedAction(_ action: PhoneAction, expectation: IOSPhoneGoalExpectation, before: PhoneObservation?,
                                        runner: PhoneRunnerClient) async -> IOSAgentToolOutcome {
         var fields: [String: Any] = ["outcome": "completed", "retry_safe": false,
@@ -858,9 +934,10 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         }
         await reportActivity(.verifying)
         do {
+            let completionRead = CompletionRead(runner: runner, required: expectation.requiresFullTree, startsBeforeAction: false)
             let result = try await IOSPhoneActionVerification.check(
                 action: action, expectation: expectation, before: before, dependencies: .init(
-                    observe: { try await runner.observe(maxNodes: 1_000, includeScreenSize: true) },
+                    observe: { try await completionRead.observe() },
                     isCurrent: { self.controller.canDispatchAction(runID: self.runID) },
                     reportWaiting: { await self.reportActivity(.waitingForUI) }))
             let after = result.observation
@@ -874,7 +951,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             let advice = await jev.adviseAfterAction(
                 goal: "核验本次动作的指定界面条件", expectation: expectation,
                 before: before, after: after, verification: checked, runID: runID,
-                screenshotProvider: { try await runner.screenshotObservation() })
+                screenshotProvider: { try await runner.screenshotObservation(forDecision: true) })
             fields["next_step"] = advice.rawValue
             return await observationResult(fields: fields, observation: after,
                                            needsScreenshot: checked.needsScreenshot || advice == .needsScreenshot, runner: runner)
@@ -914,7 +991,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             fields["bundle_id"] = observation.bundleID
             fields["fresh_observation_available"] = reusable
             fields["next_step_hint"] = reusable
-                ? "已返回最新界面及可用 ref；若无需新的截图，不必重复 phone_observe。多步导航、浏览或作答优先 phone_run_goal（只给 goal、bundle_id、completion）；固定小流程用 phone_run_flow。只规划未完成内容，禁止整体重放。"
+                ? "已返回最新界面及可用 ref；若无需新的截图，不必重复 phone_observe。固定小流程用 phone_run_flow。只规划未完成内容，禁止整体重放。"
                 : "该观察已不可用于后续动作；任务仍获授权时重新 phone_observe，禁止重放已派发步骤。"
             parts[0] = UIMessagePart.Text(text: Self.json(fields), metadata: nil)
         }
@@ -933,14 +1010,14 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     }
 
     private func formatScreenshotEvidence(_ screenshot: PhoneScreenshot, includeImage: Bool,
-                                          includeScreenText: Bool) async throws -> [UIMessagePart] {
+                                          includeScreenText: Bool, ocrMode: IOSPhoneScreenText.Mode = .accurate) async throws -> [UIMessagePart] {
         var parts: [UIMessagePart] = [UIMessagePart.Text(text: Self.json([
             "screenshot_observation_id": screenshot.observationID,
             "screen_width_points": screenshot.width, "screen_height_points": screenshot.height,
             "tap_point_coordinates": "x/y 是本次整张截图的 0 到 1 比例；OCR 位置也来自这张截图。无法确认控件区域时先请求图像，不重放旧坐标。",
         ]), metadata: nil)]
         if includeScreenText {
-            let text = try await IOSPhoneScreenText.recognize(screenshot)
+            let text = try await IOSPhoneScreenText.recognize(screenshot, mode: ocrMode)
             try Task.checkCancellation()
             guard controller.canDispatchAction(runID: runID) else { throw CancellationError() }
             parts.append(UIMessagePart.Text(text: Self.json(["screen_text": Self.object(text)]), metadata: nil))
@@ -983,15 +1060,29 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         recentSteps: [String],
         expectation: IOSPhoneGoalExpectation?,
         runID: String,
+        batch: Bool = false,
         screenshotProvider: (() async throws -> PhoneScreenshot)?
     ) async -> IOSJevPhoneControlService.Selection {
+        if batch {
+            let first = await jev.chooseAction(goal: goal, observation: observation, candidates: candidates,
+                                               recentSteps: recentSteps, expectation: expectation, runID: runID,
+                                               batch: true, screenshotProvider: screenshotProvider)
+            guard case .batch(let decision) = first, decision.action == .needsImage,
+                  !IOSJevPhoneControlService.needsVisualEvidence(observation),
+                  jev.canSendActionScreenshots, let screenshotProvider,
+                  IOSJevPhoneControlService.safeForImage(observation),
+                  !Task.isCancelled, IOSLiveInterjectionSignal.toolPlanIsStale?() != true else { return first }
+            return await jev.chooseAction(goal: goal, observation: observation, candidates: candidates,
+                                          recentSteps: recentSteps, expectation: expectation, runID: runID,
+                                          batch: true, forceImage: true, screenshotProvider: screenshotProvider)
+        }
         let textChoice = await jev.chooseAction(
             goal: goal, observation: observation, candidates: candidates,
             recentSteps: recentSteps, expectation: expectation, runID: runID,
             recentStepLimit: 12,
             screenshotProvider: nil
         )
-        guard textChoice == .needsScreenshot,
+        guard IOSLiveInterjectionSignal.toolPlanIsStale?() != true, textChoice == .needsScreenshot,
               screenshotProvider != nil,
               jev.canSendActionScreenshots else {
             return textChoice
@@ -1004,47 +1095,6 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         )
     }
 
-    enum AddAppApprovalPreparation {
-        case requiresApproval(bundleID: String, appName: String?)
-        case immediate(IOSAgentToolOutcome)
-    }
-
-    func prepareAddAppApproval(arguments: String) async -> AddAppApprovalPreparation {
-        let parsed: Request
-        do {
-            parsed = try Self.request(name: "phone_add_app", arguments: arguments)
-        } catch {
-            return .immediate(await execute(name: "phone_add_app", arguments: arguments, isUserInitiated: false))
-        }
-        guard case .addApp(let bundleID) = parsed else {
-            return .immediate(await execute(name: "phone_add_app", arguments: arguments, isUserInitiated: false))
-        }
-        if controller.selectedBundleIDs.contains(bundleID) {
-            return .immediate(await execute(name: "phone_add_app", arguments: arguments, isUserInitiated: false))
-        }
-        let lease: IOSPhoneControlToolLease
-        do {
-            lease = try controller.beginPhoneTool(runID: runID)
-        } catch {
-            await reportActivity(.failed)
-            return .immediate(.denied(Self.denial(error)))
-        }
-        do {
-            if try controller.requiresFreshObservation(lease) {
-                controller.endPhoneTool(lease)
-                return .immediate(await returnAfterHumanControl(lease, prior: nil))
-            }
-            let app = try await controller.previewInstalledApplicationForApproval(bundleID: bundleID, runID: runID)
-            controller.endPhoneTool(lease)
-            return .requiresApproval(bundleID: app.bundleID, appName: app.name)
-        } catch {
-            controller.endPhoneTool(lease)
-            let outcome = Self.applicationFailure(error)
-            await reportActivity(.failed)
-            return .immediate(outcome)
-        }
-    }
-
     func executeApprovedAddApp(arguments: String) async -> String {
         switch await execute(name: "phone_add_app", arguments: arguments, isUserInitiated: true) {
         case .filled(let text), .failed(let text), .denied(let text), .durabilityFailure(let text), .needsApproval(let text):
@@ -1054,7 +1104,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         }
     }
 
-    static func requiresBackgroundAddAppDenial(
+    static func requiresAddAppDenial(
         arguments: String,
         controller: IOSPhoneControlController
     ) -> Bool {
@@ -1065,12 +1115,12 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         return !controller.selectedBundleIDs.contains(bundleID)
     }
 
-    nonisolated static func backgroundAddAppDenialJSON() -> String {
+    nonisolated static func addAppDenialJSON() -> String {
         json([
             "outcome": "not_sent",
             "retry_safe": true,
-            "code": "approval_required_in_foreground",
-            "message": "后台阶段不能静默扩展可控应用范围；请回到 Amber 前台确认添加该应用后再继续。",
+            "code": "app_scope_not_authorized",
+            "message": "未获扩展应用范围的授权，已停手。请在手机控制设置中选择该应用。",
         ])
     }
 
@@ -1136,7 +1186,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         case status
         case apps(query: String, offset: Int, limit: Int)
         case addApp(bundleID: String)
-        case observe(maxNodes: Int, includeScreenshot: Bool, includeScreenText: Bool = false)
+        case observe(maxNodes: Int, includeScreenshot: Bool, includeScreenText: Bool = false, ocrMode: IOSPhoneScreenText.Mode = .accurate)
         case act(PhoneAction)
         case verifiedAct(PhoneAction, IOSPhoneGoalExpectation)
         case runGoal(IOSPhoneGoalRequest)
@@ -1146,7 +1196,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         case stop(returnToAmber: Bool)
     }
 
-    static func request(name: String, arguments: String) throws -> Request {
+    static func request(name: String, arguments: String, decisionFirst: Bool = false) throws -> Request {
         guard let data = arguments.data(using: .utf8),
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw InvalidArguments("参数必须是 JSON 对象。")
@@ -1208,16 +1258,19 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             }
             return name == "phone_launch_app" ? .act(.launch(bundleID: bundleID)) : .addApp(bundleID: bundleID)
         case "phone_observe":
-            guard Set(object.keys).isSubset(of: ["max_nodes", "include_screenshot", "include_screen_text"]) else {
-                throw InvalidArguments("phone_observe 只接受 max_nodes、include_screenshot 和 include_screen_text。")
+            guard Set(object.keys).isSubset(of: ["max_nodes", "include_screenshot", "include_screen_text", "ocr_mode"]) else {
+                throw InvalidArguments("phone_observe 包含未知参数。")
             }
             let input = try JSONDecoder().decode(ObserveArguments.self, from: data)
             let maximum = input.maxNodes ?? 500
             guard (1...2000).contains(maximum) else {
                 throw InvalidArguments("max_nodes 必须是 1 到 2000 的整数。")
             }
+            guard let mode = IOSPhoneScreenText.Mode(rawValue: input.ocrMode ?? "accurate") else {
+                throw InvalidArguments("ocr_mode 必须是 navigation 或 accurate。")
+            }
             return .observe(maxNodes: maximum, includeScreenshot: input.includeScreenshot ?? false,
-                            includeScreenText: input.includeScreenText ?? false)
+                            includeScreenText: input.includeScreenText ?? false, ocrMode: mode)
         case "phone_collect_list":
             guard Set(object.keys).isSubset(of: ["container", "direction", "max_swipes", "max_items"]) else {
                 throw InvalidArguments("phone_collect_list 包含未知参数。")
@@ -1253,7 +1306,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             guard IOSPhoneControlController.validBundleID(request.bundleID) else { throw InvalidArguments("bundle_id 无效。") }
             return .runFlow(request)
         case "phone_run_goal":
-            guard Set(object.keys).isSubset(of: ["goal", "bundle_id", "page_anchor", "actions", "steps", "completion", "max_steps"]) else {
+            guard Set(object.keys).isSubset(of: ["goal", "bundle_id", "page_anchor", "actions", "steps", "completion", "max_steps", "control_scope", "text_slots"]) else {
                 throw InvalidArguments("phone_run_goal 包含未知参数。")
             }
             guard object["actions"] == nil || object["steps"] == nil else {
@@ -1262,7 +1315,15 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             guard object["page_anchor"] == nil || object["steps"] == nil else {
                 throw InvalidArguments("phone_run_goal 的根级 page_anchor 不能与 steps 同时使用。")
             }
-            try validateExpectationObject(object["completion"])
+            if let slots = object["text_slots"] {
+                guard let list = slots as? [[String: Any]], list.count <= 4,
+                      list.allSatisfy({ Set($0.keys) == ["slot_id", "purpose", "text"] }) else {
+                    throw InvalidArguments("text_slots 需要最多四项 slot_id、purpose 和 text。")
+                }
+            }
+            if object["completion"] as? [String: String] != ["kind": "goal_reached"] {
+                try validateExpectationObject(object["completion"])
+            }
             if let pageAnchor = object["page_anchor"] {
                 try validateTargetObject(pageAnchor)
             }
@@ -1272,7 +1333,10 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             if let steps = object["steps"] {
                 try validateSequenceStepsObject(steps)
             }
-            let request = try JSONDecoder().decode(IOSPhoneGoalRequest.self, from: data)
+            let goalData = decisionFirst && object["max_steps"] == nil
+                ? try JSONSerialization.data(withJSONObject: object.merging(["max_steps": 20]) { old, _ in old })
+                : data
+            let request = try JSONDecoder().decode(IOSPhoneGoalRequest.self, from: goalData)
             try request.validate()
             guard IOSPhoneControlController.validBundleID(request.bundleID) else { throw InvalidArguments("bundle_id 无效。") }
             return .runGoal(request)
@@ -1373,7 +1437,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         guard unknown.isEmpty else {
             throw InvalidArguments("验收条件包含未知字段：\(unknown.sorted().joined(separator: ", "))；label、identifier、type、region 必须放在 target 内。")
         }
-        guard object["kind"] != nil, object["target"] != nil else {
+        guard object["kind"] != nil, object["kind"] as? String != "goal_reached", object["target"] != nil else {
             throw InvalidArguments("验收条件缺少 kind 或 target。")
         }
         if object["kind"] as? String == "enabled", object.keys.contains("value") || object.keys.contains("anchor") {
@@ -1542,8 +1606,9 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         let maxNodes: Int?
         let includeScreenshot: Bool?
         let includeScreenText: Bool?
+        let ocrMode: String?
         enum CodingKeys: String, CodingKey {
-            case maxNodes = "max_nodes", includeScreenshot = "include_screenshot", includeScreenText = "include_screen_text"
+            case ocrMode = "ocr_mode", maxNodes = "max_nodes", includeScreenshot = "include_screenshot", includeScreenText = "include_screen_text"
         }
     }
 

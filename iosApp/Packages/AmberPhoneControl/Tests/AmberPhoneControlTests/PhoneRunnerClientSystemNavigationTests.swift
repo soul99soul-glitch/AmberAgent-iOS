@@ -6,7 +6,7 @@ private let springboardActive = Fixture.Reply.json(
 )
 
 private var springboardObservation: [Fixture.Reply] {
-    [springboardActive, .json("GET", "/source", Fixture.tree, headers: ["X-IPU-Pid": "8"]), springboardActive]
+    [springboardActive, .json("GET", "/source", Fixture.tree, headers: ["X-IPU-Pid": "8", "X-IPU-Visual-Guard": "1"]), springboardActive]
 }
 
 extension PhoneRunnerClientTests {

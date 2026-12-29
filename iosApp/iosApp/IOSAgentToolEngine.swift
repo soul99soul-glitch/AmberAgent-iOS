@@ -201,7 +201,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
     }
 
     private func phoneRequestParams(
-        _ params: TextGenerationParams, providerSetting: ProviderSetting
+        _ params: TextGenerationParams, providerSetting: ProviderSetting, messages: [UIMessage]
     ) async -> TextGenerationParams {
         #if os(iOS)
         guard phoneAutomaticReasoning, let runId = ledgerRunId else { return params }
@@ -210,7 +210,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         }
         return IOSPhoneAutomationRequestPolicy.requestParams(
             params, provider: providerSetting,
-            automaticReasoning: phoneAutomaticReasoning, activePhoneSession: active
+            automaticReasoning: phoneAutomaticReasoning, activePhoneSession: active, messages: messages
         )
         #else
         return params
@@ -554,17 +554,22 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                         break request
                     }
                 }
+                let hasGoal = effectiveParams.tools.contains { $0.name == "phone_run_goal" }
+                let phone = hasGoal ? executors["phone_run_goal"] as? IOSPhoneControlToolExecutor : nil
+                let route = await phone?.planningDriverRoute
+                let projectedParams = IOSPhoneAutomationRequestPolicy.projectTools(effectiveParams, route: route)
                 let plannedMessages = IOSPhoneAutomationRequestPolicy.requestMessages(
-                    working,
-                    tools: effectiveParams.tools,
-                    goalPlanningActive: IOSPhoneAutomationRequestPolicy.liveGoalPlanningActiveProvider()
+                    working, tools: projectedParams.tools,
+                    goalPlanningActive: hasGoal && (route?.effective == .decisionFirst || IOSPhoneAutomationRequestPolicy.liveGoalPlanningActiveProvider()),
+                    decisionFirst: route?.effective == .decisionFirst
                 )
                 #else
+                let projectedParams = effectiveParams
                 let plannedMessages = working
                 #endif
                 var requestMessages = try await prepareRequestMessages?(plannedMessages) ?? plannedMessages
                 requestMessages = requestMessagesWithCurrentTime(requestMessages)
-                let requestParams = await phoneRequestParams(effectiveParams, providerSetting: providerSetting)
+                let requestParams = await phoneRequestParams(projectedParams, providerSetting: providerSetting, messages: working)
                 let preparedRequest = try await providerStep.prepareStepRequest(
                     providerSetting: providerSetting,
                     params: requestParams
@@ -1073,9 +1078,10 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
             let preparedMessages = try await prepareRequestMessages?(summaryMessages) ?? summaryMessages
             var requestMessages = [Self.toolLoopGuardFinalizationInstruction()]
                 + requestMessagesWithCurrentTime(preparedMessages)
+            let summaryParams = await phoneRequestParams(params, providerSetting: providerSetting, messages: messages)
             let preparedRequest = try await providerStep.prepareStepRequest(
                 providerSetting: providerSetting,
-                params: params.replacingTools([])
+                params: summaryParams.replacingTools([])
             )
             let transcriptCapabilities = PromptTranscriptCapabilities.companion.resolve(
                 setting: preparedRequest.providerSetting,

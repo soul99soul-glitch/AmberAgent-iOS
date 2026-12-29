@@ -101,11 +101,11 @@ extension ChatToolRuntime {
                     if !isUserInitiated,
                        !self.effectiveHighRiskAutoApproveEnabled,
                        IOSPhoneControlController.shared.ownerRunID == runId,
-                       IOSPhoneControlToolExecutor.requiresBackgroundAddAppDenial(
+                       IOSPhoneControlToolExecutor.requiresAddAppDenial(
                            arguments: arguments,
                            controller: .shared
                        ) {
-                        return .denied(IOSPhoneControlToolExecutor.backgroundAddAppDenialJSON())
+                        return .denied(IOSPhoneControlToolExecutor.addAppDenialJSON())
                     }
                     return await phoneExecutor.execute(
                         name: toolName,
@@ -991,7 +991,6 @@ extension ChatToolRuntime {
                         runtime: self,
                         runID: runId,
                         controller: resolvedController,
-                        approvalPromptBox: approvalPromptBox,
                         executionPolicy: executionPolicy
                     )
                 } else {
@@ -1237,20 +1236,17 @@ private final class IOSForegroundPhoneAddAppExecutor: IOSToolExecutor, @unchecke
     private weak var runtime: ChatToolRuntime?
     private let runID: String
     private let controller: IOSPhoneControlController
-    private let approvalPromptBox: ChatToolRuntime.IOSForegroundApprovalPromptBox
     private let executionPolicy: IOSExecutionPolicySnapshot?
 
     init(
         runtime: ChatToolRuntime,
         runID: String,
         controller: IOSPhoneControlController,
-        approvalPromptBox: ChatToolRuntime.IOSForegroundApprovalPromptBox,
         executionPolicy: IOSExecutionPolicySnapshot?
     ) {
         self.runtime = runtime
         self.runID = runID
         self.controller = controller
-        self.approvalPromptBox = approvalPromptBox
         self.executionPolicy = executionPolicy
     }
 
@@ -1278,24 +1274,10 @@ private final class IOSForegroundPhoneAddAppExecutor: IOSToolExecutor, @unchecke
         let executor = IOSPhoneControlToolExecutor(runID: runID, controller: controller)
         let autoApprove = isUserInitiated
             || (executionPolicy?.highRiskAutoApproveEnabled ?? runtime.effectiveHighRiskAutoApproveEnabled)
-        if autoApprove {
-            // This adapter owns the outer tool call and its observation.
-            return await executor.execute(name: tool.toolName, arguments: tool.input, isUserInitiated: isUserInitiated)
+        if !autoApprove, IOSPhoneControlToolExecutor.requiresAddAppDenial(arguments: tool.input, controller: controller) {
+            return .denied(IOSPhoneControlToolExecutor.addAppDenialJSON())
         }
-        switch await executor.prepareAddAppApproval(arguments: tool.input) {
-        case .immediate(let outcome):
-            return outcome
-        case .requiresApproval(let bundleID, let appName):
-            let request = ChatToolApprovalRequestBuilder.phoneAddApp(
-                for: tool,
-                bundleID: bundleID,
-                appName: appName,
-                reason: "请确认是否允许当前及后续手机控制任务访问并操作该应用。"
-            )
-            let prompt = ChatToolApprovalPrompt.mcp(request)
-            approvalPromptBox.put(tool.toolCallId, prompt)
-            return .needsApproval(prompt.toolTitle)
-        }
+        return await executor.execute(name: tool.toolName, arguments: tool.input, isUserInitiated: isUserInitiated)
     }
 }
 

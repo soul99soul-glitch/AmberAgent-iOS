@@ -326,6 +326,9 @@ struct DesktopSettingsView: View {
                         ForEach(DesktopAuxiliaryModelTask.allCases.filter { $0 != .voice }) { auxiliaryModelRow($0) }
                     }
                 }
+                #if !AMBER_MAC_PREVIEW
+                DesktopMacUIDecisionSection(decision: settings.macDecision)
+                #endif
                 Section("服务商") {
                     ForEach(settings.providers) { provider in
                         DesktopSettingsRow(provider.name, icon: "server.rack",
@@ -1464,5 +1467,45 @@ struct DesktopSettingsBackButton: View {
             .buttonStyle(.borderless).keyboardShortcut("[", modifiers: .command)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 22).padding(.top, 12)
+    }
+}
+
+struct DesktopMacUIDecisionSection: View {
+    @Bindable var decision: DesktopMacUIDecision
+    @State private var key = ""
+    @State private var error: String?
+    @State private var modelDraft = ""
+
+    var body: some View {
+        Section("桌面操作决策") {
+            Picker("模式", selection: $decision.mode) {
+                ForEach(IOSJevMode.allCases) { mode in
+                    Text(mode == .shadow ? "仅观察" : mode.displayName).tag(mode)
+                }
+            }
+            Picker("供应商", selection: $decision.provider) {
+                ForEach(IOSJevAPIStyle.allCases) { Text($0.displayName).tag($0) }
+            }
+            TextField("模型", text: $modelDraft, prompt: Text(decision.provider.modelPlaceholder))
+                .onChange(of: modelDraft) { _, value in
+                    if DesktopMacUIDecision.validModel(value) { decision.model = value }
+                }
+                .onChange(of: decision.model, initial: true) { _, value in modelDraft = value }
+            HStack {
+                SecureField("API Key", text: $key, prompt: Text(decision.provider.keyPlaceholder))
+                Button("保存") { save(key) }.disabled(key.isEmpty)
+                if decision.hasKey { Button("移除") { save("") } }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            Toggle("允许发送任务与桌面控件", isOn: $decision.controls)
+            Toggle("允许发送遮罩后的窗口截图", isOn: $decision.screenshots)
+                .disabled(!decision.controls || !decision.provider.supportsImages)
+        }
+        .onChange(of: decision.provider) { _, _ in key = ""; error = nil; modelDraft = decision.model }
+    }
+
+    private func save(_ value: String) {
+        do { try decision.saveKey(value); key = ""; error = nil }
+        catch { self.error = error.localizedDescription }
     }
 }

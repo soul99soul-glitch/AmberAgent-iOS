@@ -60,6 +60,14 @@ final class IOSPhoneScreenTextTests: XCTestCase {
         print("PHONE_OCR_FIXTURE items=\(result.items) ocr_ms=\(result.ocrMs)")
     }
 
+    func testNavigationOCRUsesOriginalNormalizedCoordinateSpace() async throws {
+        let screenshot = try makeScreenshot(lines: [.init(text: "Search", x: 90, top: 240)])
+        let result = try await IOSPhoneScreenText.recognize(screenshot, mode: .navigation)
+        let text = try XCTUnwrap(result.items.first { $0.text.lowercased() == "search" })
+        XCTAssertEqual(text.bbox.x, 0.1, accuracy: 0.03)
+        XCTAssertEqual(text.center.y, 270.0 / 1400, accuracy: 0.03)
+    }
+
     func testBlankScreenshotReportsNoTextWithoutInventingControls() async throws {
         let result = try await IOSPhoneScreenText.recognize(makeScreenshot(lines: [], observationID: "blank-screen"))
         XCTAssertEqual(result.observationID, "blank-screen")

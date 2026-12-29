@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 struct IOSPhoneControlSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    let sharedSettings: IOSSharedSettingsStore
+    @State private var presentsJevSettings = false
+    @State private var driverHint: String?
     @State private var controller: IOSPhoneControlController
     @State private var serviceInspection = IOSPhoneControlServiceInspection()
     @State private var bundleIDDraft = ""
@@ -17,7 +20,9 @@ struct IOSPhoneControlSettingsView: View {
         case preparingConnection, importing, pairing, removing, stopping, inspecting, checkingReadiness
     }
 
-    init(controller: IOSPhoneControlController = .shared, advancedPreparationExpanded: Bool = false) {
+    init(sharedSettings: IOSSharedSettingsStore, controller: IOSPhoneControlController = .shared,
+         advancedPreparationExpanded: Bool = false) {
+        self.sharedSettings = sharedSettings
         _controller = State(initialValue: controller)
         _advancedPreparationExpanded = State(initialValue: advancedPreparationExpanded)
     }
@@ -57,6 +62,9 @@ struct IOSPhoneControlSettingsView: View {
             serviceInspection.cancel()
             if operation == .checkingReadiness { controller.cancelReadinessCheck() }
         }
+        .sheet(isPresented: $presentsJevSettings) {
+            IOSJevSettingsView(sharedSettings: sharedSettings)
+        }
         .sheet(isPresented: $presentsAppPicker) {
             IOSPhoneControlAppPicker(controller: controller)
         }
@@ -92,6 +100,65 @@ struct IOSPhoneControlSettingsView: View {
         .padding(.bottom, 18)
     }
 
+    private var driverRow: some View {
+        HStack(spacing: 6) {
+            Text("操作主导").foregroundStyle(AmberTheme.foreground)
+            if let driverHint {
+                Button(driverHint) { presentsJevSettings = true }
+                    .font(.caption)
+                    .frame(minHeight: 44)
+                    .accessibilityHint("当前使用主 LLM，轻点设置快速判断模型")
+            }
+            Spacer(minLength: 0)
+            Menu {
+                Picker("操作主导", selection: Binding(
+                    get: { controller.driver },
+                    set: { controller.driver = $0 }
+                )) {
+                    ForEach(IOSPhoneControlDriver.allCases, id: \.self) { driver in
+                        Text(verbatim: driver.title).tag(driver)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(verbatim: controller.driver.title)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption)
+                }
+                .font(.subheadline)
+                .frame(minHeight: 44)
+            }
+            .accessibilityLabel("操作主导")
+            .accessibilityValue(Text(verbatim: controller.driver.title))
+            .accessibilityIdentifier("phoneControlDriver")
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(minHeight: 52)
+        .padding(.horizontal, 14)
+        .task(id: DriverHintInput(driver: controller.driver, revision: sharedSettings.jevSettings.revision,
+                                  visible: !presentsJevSettings && scenePhase == .active)) {
+            guard !presentsJevSettings else { return }
+            await refreshDriverHint()
+            if let remaining = IOSJevDecisionCoordinator.shared.status.cooldownRemaining {
+                try? await Task.sleep(for: .seconds(remaining))
+                if !Task.isCancelled { await refreshDriverHint() }
+            }
+        }
+    }
+
+    private struct DriverHintInput: Equatable {
+        let driver: IOSPhoneControlDriver
+        let revision: Int
+        let visible: Bool
+    }
+
+    private func refreshDriverHint() async {
+        let hint = await Task.detached { [driver = controller.driver, settings = sharedSettings.jevSettings] in
+            IOSPhoneDriverRoute.resolve(preferred: driver, settings: settings, cachedOnly: false).settingsHint
+        }.value
+        if !Task.isCancelled, driverHint != hint { driverHint = hint }
+    }
+
     private var enableSection: some View {
         VStack(spacing: 0) {
             AmberSectionLabel(text: "控制开关")
@@ -106,6 +173,11 @@ struct IOSPhoneControlSettingsView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .accessibilityIdentifier("phoneControlEnabled")
+
+                Divider()
+                    .overlay(AmberTheme.borderSoft)
+                    .padding(.leading, 14)
+                driverRow
 
                 Divider()
                     .overlay(AmberTheme.borderSoft)

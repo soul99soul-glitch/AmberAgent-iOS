@@ -19,13 +19,30 @@ extension ChatToolRuntime {
         ]
     }
 
+    private static let phoneModes: [String: IOSJevUseCase] = [
+        "jevPhoneActionsMode": .phoneActions,
+        "jevPhoneVerificationMode": .phoneVerification,
+    ]
+
+    // Each use case owns its scopes, including permission to transmit screenshots.
+    private static let phoneScopes: [String: (IOSJevUseCase, IOSJevDataScope)] = [
+        "jevPhoneTaskTextEnabled": (.phoneActions, .selectedTaskText),
+        "jevPhoneContentEnabled": (.phoneActions, .phoneContent),
+        "jevPhoneScreenshotsEnabled": (.phoneActions, .phoneScreenshots),
+        "jevPhoneVerificationTaskTextEnabled": (.phoneVerification, .selectedTaskText),
+        "jevPhoneVerificationContentEnabled": (.phoneVerification, .phoneContent),
+        "jevPhoneVerificationScreenshotsEnabled": (.phoneVerification, .phoneScreenshots),
+    ]
+
+    private static let phoneDriverFields = ["phoneControlDriver"] + phoneModes.keys.sorted() + phoneScopes.keys.sorted()
+
     private var editableDomains: [String: [String]] {
         [
             "providers": ["name","base_url","enabled","api_key","chat_completions_path","use_response_api","slot","model_id"],
             "ssh_hosts": ["name","host","port","username","auth_method","password","private_key","passphrase","key_id","jump_profile_id","kind","type","require_user_presence","defaultProfileId"],
             "cloud": ["provider","model_id","base_url","api_key","backgroundLookup","searchSources","credentials"],
             "display": ["pasteLongTextAsFile", "pasteLongTextThreshold"],
-            "settings": preferences.keys.sorted() +
+            "settings": preferences.keys.sorted() + Self.phoneDriverFields +
                 ["execJavaScriptEnabled","chatMaxToolResumeCount","terminalDefaultRuntime","terminalExperimentalRuntimesEnabled","phoneControl","phoneApplications","phoneConnectionMode","councilSeats",
                  "watchReplyLength","watchQuickAction","watchSelectedIDs","miniAppHostContext","miniAppHostWrite",
                  "enableWebSearch","searchResultSize","dynamicSubAgents"],
@@ -89,7 +106,7 @@ extension ChatToolRuntime {
                 "providers": "指定 id 修改服务商。用 slot 和 model_id 切换模型。",
                 "cloud": "云端仅报告密钥状态。credentials 按键名写入，空串清除。delete 清除主模型密钥。",
                 "display": "长文本转为附件默认关闭。阈值 100–10000 字，步长 100，默认 1000。超过才转为 .txt。",
-                "settings": "watchQuickAction 使用 id、title、prompt 或 id、delete=true。replyDeliveryMode 选 live 或 segmented。",
+                "settings": "watchQuickAction 使用 id、title、prompt 或 id、delete=true。replyDeliveryMode 选 live 或 segmented。phoneControlDriver 选 main_llm 或 decision_first，手机判断模式选 off、shadow 或 active。操作与效果检查的任务文字、界面文字和截图权限分别设置。",
                 "memory": "maxItems 为 1–40，maxPromptChars 为 256–12000。maxDailyRuns 和 dreamMaxDailyRuns 分别为每日自动提炼和整理次数上限。",
                 "sync": "clipboard 允许已配对设备在前台按需读写剪贴板。局域网加速由系统自动选择。",
                 "execution": "chatMaxToolResumeCount 是每轮工具循环上限，可选 \(SettingsStore.chatMaxToolResumeCountOptions)。子代理支持 1–60 分钟、1–10 路并发。",
@@ -237,7 +254,7 @@ extension ChatToolRuntime {
             if !mismatch.isEmpty { return ["ok": false, "error": "设置回读不一致", "fields": mismatch.sorted(), "after": summary(after)] }
         }
         if domain == "settings" {
-            for key in ["terminalDefaultRuntime", "terminalExperimentalRuntimesEnabled", "chatMaxToolResumeCount"] {
+            for key in ["terminalDefaultRuntime", "terminalExperimentalRuntimesEnabled", "chatMaxToolResumeCount"] + Self.phoneDriverFields {
                 if let requested = values[key] as? NSObject, !requested.isEqual(after[key]) {
                     throw InvalidEdit("设置回读不一致 \(key)")
                 }
@@ -246,6 +263,7 @@ extension ChatToolRuntime {
         let effective: String
         if domain == "voice_tts" && !Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy"]) ||
             values["slot"] as? String == "voice" { effective = "next_call" }
+        else if domain == "settings", !Set(values.keys).isDisjoint(with: Self.phoneDriverFields) { effective = "next_plan" }
         else if ["models", "providers", "memory", "search", "persona_bots", "jev", "cloud", "execution"].contains(domain) { effective = "next_turn" }
         else { effective = "immediate" }
         return ["ok": true, "domain": domain, "changed": changed.sorted(), "effective": effective,
@@ -323,6 +341,11 @@ extension ChatToolRuntime {
             result["searchResultSize"] = sharedSettings.searchResultSize
             result["dynamicSubAgents"] = sharedSettings.allowsDynamicSubAgents
             result["phoneControl"] = phoneControl.enabled
+            result["phoneControlDriver"] = phoneControl.driver.rawValue
+            for (key, use) in Self.phoneModes { result[key] = sharedSettings.jevSettings.mode(for: use).rawValue }
+            for (key, (use, scope)) in Self.phoneScopes {
+                result[key] = sharedSettings.jevSettings.allowedScopes(for: use).contains(scope)
+            }
             result["phoneApplications"] = phoneControl.selectedBundleIDs.sorted()
             result["phoneConnectionMode"] = phoneControl.connectionMode.rawValue
             result["execJavaScriptEnabled"] = settingsStore.execJavaScriptEnabled
@@ -500,9 +523,34 @@ extension ChatToolRuntime {
             throw InvalidEdit("分段呈现不支持自动展开思考")
         }
         var changes: [() -> Void] = []
+        if let value = values["phoneControlDriver"] {
+            guard let driver = IOSPhoneControlDriver(rawValue: value as? String ?? "") else {
+                throw InvalidEdit("phoneControlDriver 仅支持 main_llm 或 decision_first")
+            }
+            changes.append { self.phoneControl.driver = driver }
+        }
+        // Apply modes first because setMode establishes default scopes for a new use case.
+        var jev = sharedSettings.jevSettings
+        for (key, use) in Self.phoneModes {
+            guard let value = values[key] else { continue }
+            guard let mode = IOSJevMode(rawValue: value as? String ?? "") else { throw InvalidEdit("设置值无效 \(key)") }
+            jev.setMode(mode, for: use)
+        }
+        for (key, (use, scope)) in Self.phoneScopes {
+            guard let value = values[key] else { continue }
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw InvalidEdit("请提供布尔值 \(key)")
+            }
+            var scopes = jev.allowedScopes(for: use)
+            if number.boolValue { scopes.insert(scope) } else { scopes.remove(scope) }
+            jev.setScopes(scopes, for: use)
+        }
+        if jev.revision != sharedSettings.jevSettings.revision {
+            changes.append { self.sharedSettings.updateJevSettings(jev) }
+        }
         let options = ["appearance": IOSAppearanceMode.allCases.map(\.rawValue), "language": IOSAppLanguage.allCases.map(\.rawValue),
                        "chatFont": IOSChatFont.allCases.map(\.rawValue), "replyDeliveryMode": IOSChatReplyDeliveryMode.allCases.map(\.rawValue)]
-        for (key, value) in values {
+        for (key, value) in values where !Self.phoneDriverFields.contains(key) {
             let invalid = InvalidEdit("设置值无效 \(key)")
             if let (storageKey, fallback) = preferences[key] {
                 if key == "pasteLongTextThreshold" {

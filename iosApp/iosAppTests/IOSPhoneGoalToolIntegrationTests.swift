@@ -6,6 +6,34 @@ import XCTest
 
 @MainActor
 final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
+    func testCompletionReadExpandsOnlyOnceAndNeverClearsTruncatedEvidence() async throws {
+        var truncated = GoalHTTPFixture.observation
+        truncated[1].truncated = true
+        let fixture = GoalHTTPFixture(truncated + truncated + truncated)
+        defer { fixture.unregister() }
+        let read = IOSPhoneControlToolExecutor.CompletionRead(runner: try fixture.makeRunner(),
+                                                              required: true, startsBeforeAction: false)
+        let expanded = try await read.observe()
+        XCTAssertTrue(expanded.truncated)
+        XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 2)
+        let latest = try await read.observe()
+        XCTAssertTrue(latest.truncated)
+        XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 3)
+        let expectation = IOSPhoneGoalExpectation(kind: .absent, target: .init(label: "Draft"),
+                                                  anchor: .init(label: "Home"))
+        XCTAssertEqual(IOSPhoneGoalVerification.evaluate(expectation: expectation, before: expanded, after: latest).reason,
+                       "truncated_tree")
+    }
+
+    func testMissingArgumentsOnScreenChangingLoopsStopQueuedActions() async {
+        let executor = IOSPhoneControlToolExecutor(runID: "invalid-arguments", reportActivity: { _ in })
+        for name in ["phone_run_goal", "phone_scroll_until", "phone_collect_list"] {
+            guard case .replanRequired(let output) = await executor.execute(
+                name: name, arguments: "{}", isUserInitiated: false) else { return XCTFail(name) }
+            XCTAssertTrue((output.first as? UIMessagePart.Text)?.text.contains("not_sent") == true)
+        }
+    }
+
     func testScrollSearchParsesExactTargetsAndRejectsStaleCoordinates() throws {
         let valid: [String: Any] = ["target": ["label": "目标"], "container": ["identifier": "list"], "direction": "up"]
         XCTAssertEqual(try IOSPhoneControlToolExecutor.request(name: "phone_scroll_until", arguments: json(valid)),
@@ -411,11 +439,11 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
         )
         let fixture = GoalHTTPFixture(
             GoalHTTPFixture.observation(tree: firstTree)
-                + GoalHTTPFixture.tapWithoutAnchor(tree: firstTree)
+                + GoalHTTPFixture.tapWithoutAnchor()
                 + GoalHTTPFixture.observation(tree: secondTree)
-                + GoalHTTPFixture.tapWithoutAnchor(tree: secondTree)
+                + GoalHTTPFixture.tapWithoutAnchor()
                 + GoalHTTPFixture.observation(tree: thirdTree)
-                + GoalHTTPFixture.tapWithoutAnchor(tree: thirdTree)
+                + GoalHTTPFixture.tapWithoutAnchor()
                 + GoalHTTPFixture.observation(tree: finalTree)
         )
         defer { fixture.unregister() }
@@ -481,8 +509,8 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
             act: { action, pageAnchor, pageRegion, requireUnchanged in
                 XCTAssertNil(pageAnchor)
                 XCTAssertNil(pageRegion)
-                XCTAssertTrue(requireUnchanged,
-                              "Jev-selected root actions need a final unchanged-screen check before dispatch")
+                XCTAssertFalse(requireUnchanged,
+                              "Ordinary taps revalidate their target without a full tree read")
                 if case .tap(let ref) = action { actionRefs.append(ref) }
                 return await runner.act(action, pageAnchorRef: pageAnchor, pageAnchorRegion: pageRegion,
                                         requireUnchangedObservation: requireUnchanged)
@@ -538,8 +566,8 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
         XCTAssertEqual(result.metrics.selectionCalls, 1)
         XCTAssertEqual(result.metrics.reviewCalls, 0)
         XCTAssertEqual(result.metrics.localActions, 2)
-        XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 7,
-                       "Four full observations plus three dispatch-time source checks")
+        XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 4,
+                       "Only the four loop frames require a full observation")
         XCTAssertEqual(fixture.paths.filter { $0 == "/elements" }.count, 3)
         XCTAssertEqual(fixture.paths.filter { $0.hasSuffix("/click") }.count, 3)
     }
@@ -557,7 +585,7 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
                 GoalHTTPFixture.active,
             ] : []
             let fixture = GoalHTTPFixture(GoalHTTPFixture.observation + capture
-                + GoalHTTPFixture.tapWithoutAnchor(tree: beforeTree)
+                + GoalHTTPFixture.tapWithoutAnchor()
                 + GoalHTTPFixture.observation(tree: afterTree))
             defer { fixture.unregister() }
             let runner = try fixture.makeRunner()
@@ -630,9 +658,9 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
     func testLiveGoalWithoutCandidatesUsesJevSelectionAndRealRunnerUntilCompletion() async throws {
         let fixture = GoalHTTPFixture(
             GoalHTTPFixture.observation(tree: #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeStaticText","rawIdentifier":"question","label":"Question 1","value":"Question 1","isEnabled":"0","rect":{"x":20,"y":20,"width":200,"height":24},"children":[]},{"type":"XCUIElementTypeOther","rawIdentifier":"word","label":"go","isEnabled":"1","rect":{"x":20,"y":560,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeButton","rawIdentifier":"next","label":"Next","isEnabled":"1","rect":{"x":20,"y":700,"width":80,"height":44},"children":[]}]}}"#)
-            + GoalHTTPFixture.tapWithoutAnchor(tree: #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeStaticText","rawIdentifier":"question","label":"Question 1","value":"Question 1","isEnabled":"0","rect":{"x":20,"y":20,"width":200,"height":24},"children":[]},{"type":"XCUIElementTypeOther","rawIdentifier":"word","label":"go","isEnabled":"1","rect":{"x":20,"y":560,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeButton","rawIdentifier":"next","label":"Next","isEnabled":"1","rect":{"x":20,"y":700,"width":80,"height":44},"children":[]}]}}"#)
+            + GoalHTTPFixture.tapWithoutAnchor()
             + GoalHTTPFixture.observation(tree: #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeStaticText","rawIdentifier":"question","label":"Question 1","value":"Question 1","isEnabled":"0","rect":{"x":20,"y":20,"width":200,"height":24},"children":[]},{"type":"XCUIElementTypeStaticText","rawIdentifier":"word","label":"go","isEnabled":"1","rect":{"x":20,"y":280,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeButton","rawIdentifier":"next","label":"Next","isEnabled":"1","rect":{"x":20,"y":700,"width":80,"height":44},"children":[]}]}}"#)
-            + GoalHTTPFixture.tapWithoutAnchor(tree: #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeStaticText","rawIdentifier":"question","label":"Question 1","value":"Question 1","isEnabled":"0","rect":{"x":20,"y":20,"width":200,"height":24},"children":[]},{"type":"XCUIElementTypeStaticText","rawIdentifier":"word","label":"go","isEnabled":"1","rect":{"x":20,"y":280,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeButton","rawIdentifier":"next","label":"Next","isEnabled":"1","rect":{"x":20,"y":700,"width":80,"height":44},"children":[]}]}}"#)
+            + GoalHTTPFixture.tapWithoutAnchor()
             + GoalHTTPFixture.observation(tree: #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeStaticText","rawIdentifier":"question","label":"Question 1","value":"Question 1","isEnabled":"0","rect":{"x":20,"y":20,"width":200,"height":24},"children":[]},{"type":"XCUIElementTypeStaticText","rawIdentifier":"word","label":"go","isEnabled":"1","rect":{"x":20,"y":280,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeStaticText","rawIdentifier":"done","label":"Done","isEnabled":"1","rect":{"x":20,"y":700,"width":80,"height":44},"children":[]}]}}"#)
         )
         defer { fixture.unregister() }
@@ -675,7 +703,7 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
             act: { action, pageAnchor, pageRegion, requireUnchanged in
                 XCTAssertNil(pageAnchor, "Live candidates do not invent a page anchor")
                 XCTAssertNil(pageRegion)
-                XCTAssertTrue(requireUnchanged)
+                XCTAssertFalse(requireUnchanged)
                 actions.append(action)
                 return await runner.act(action, pageAnchorRef: pageAnchor, pageAnchorRegion: pageRegion,
                                         requireUnchangedObservation: requireUnchanged)
@@ -714,18 +742,17 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
         XCTAssertTrue(selectedDescriptions[0].contains("label=go"))
         XCTAssertTrue(selectedDescriptions[1].contains("label=Next"))
         XCTAssertEqual(actions.count, 2)
-        XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 5,
-                       "Live mode has three loop observations plus one pre-mutation source check per action")
+        XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 3,
+                       "Live mode only reads the initial screen and two post-action frames")
         XCTAssertEqual(fixture.paths.filter { $0.hasSuffix("/click") }.count, 2)
     }
 
-    func testBothGoalModesRejectChangedSourceBeforeMutationAfterJevSelection() async throws {
+    func testBothGoalModesRejectAmbiguousFreshTargetBeforeMutationAfterJevSelection() async throws {
         for live in [false, true] {
             let changedTree = #"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":400,"height":800},"children":[{"type":"XCUIElementTypeButton","rawIdentifier":"popup","label":"Close","isEnabled":"1","rect":{"x":160,"y":500,"width":80,"height":44},"children":[]},{"type":"XCUIElementTypeButton","rawIdentifier":"home","label":"Changed page","isEnabled":"1","rect":{"x":20,"y":700,"width":80,"height":44},"children":[]}]}}"#
             let fixture = GoalHTTPFixture(GoalHTTPFixture.observation + [
                 GoalHTTPFixture.active,
-                .init(path: "/elements", body: #"{"value":[{"element-6066-11e4-a52e-4f735466cecf":"FRESH"}]}"#),
-                .init(path: "/source", body: changedTree),
+                .init(path: "/elements", body: #"{"value":[{"element-6066-11e4-a52e-4f735466cecf":"FRESH"},{"element-6066-11e4-a52e-4f735466cecf":"SECOND"}]}"#),
                 GoalHTTPFixture.active,
                 .init(path: "/source", body: changedTree),
                 .init(path: "/window/size", body: #"{"value":{"width":400,"height":800}}"#),
@@ -738,10 +765,10 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
             let loop = IOSPhoneGoalLoop(deps: .init(
                 observe: { try await runner.observe(includeScreenSize: true) },
                 act: { action, pageAnchor, pageRegion, requireUnchanged in
-                    XCTAssertTrue(selected, "The source check must run after Jev returns")
+                    XCTAssertTrue(selected, "The target lookup must run after Jev returns")
                     XCTAssertNil(pageAnchor)
                     XCTAssertNil(pageRegion)
-                    XCTAssertTrue(requireUnchanged)
+                    XCTAssertFalse(requireUnchanged)
                     return await runner.act(action, pageAnchorRef: pageAnchor, pageAnchorRegion: pageRegion,
                                             requireUnchangedObservation: requireUnchanged)
                 },
@@ -776,8 +803,8 @@ final class IOSPhoneGoalToolIntegrationTests: XCTestCase {
             XCTAssertEqual(result.reasonCode, .decisionHandback)
             XCTAssertTrue(result.steps.isEmpty)
             XCTAssertEqual(result.metrics.recoveries, 1)
-            XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 3,
-                           "Initial read, pre-mutation context check, then one fresh re-read")
+            XCTAssertEqual(fixture.paths.filter { $0 == "/source" }.count, 2,
+                           "Initial read, then one fresh re-read after the ambiguous lookup")
             XCTAssertFalse(fixture.paths.contains { $0.hasSuffix("/click") },
                            "A changed page must stop before the real click")
         }
@@ -806,6 +833,7 @@ private final class GoalHTTPFixture: @unchecked Sendable {
         var path: String
         var body: String
         var error: URLError.Code? = nil
+        var truncated = false
     }
     static let active = Reply(path: "/wda/activeAppInfo", body: #"{"value":{"bundleId":"app.test","pid":42}}"#)
     static var observation: [Reply] { [active,
@@ -864,10 +892,9 @@ private final class GoalHTTPFixture: @unchecked Sendable {
          .init(path: "/element/FRESH/click", body: #"{"value":null}"#)]
     }
 
-    static func tapWithoutAnchor(tree: String) -> [Reply] {
+    static func tapWithoutAnchor() -> [Reply] {
         [active,
          .init(path: "/elements", body: #"{"value":[{"element-6066-11e4-a52e-4f735466cecf":"FRESH"}]}"#),
-         .init(path: "/source", body: tree),
          active,
          .init(path: "/element/FRESH/click", body: #"{"value":null}"#)]
     }
@@ -916,7 +943,7 @@ private final class GoalHTTPProtocol: URLProtocol, @unchecked Sendable {
         let reply = fixture.reply(to: request)
         if let error = reply.error { client?.urlProtocol(self, didFailWithError: URLError(error)); return }
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
-            "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0",
+            "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": reply.truncated ? "1" : "0",
         ])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(reply.body.utf8))

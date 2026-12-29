@@ -66,17 +66,64 @@ final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
         XCTAssertEqual(summary.last?.id, user.id)
     }
 
-    func testActivePhoneSessionPreservesUserReasoningAndOnlyLowersForDeterministicFlowOrExplicitLowLatency() {
+    func testDecisionPreferencePrioritizesGoalOnlyWithinVisibleToolsAndCleansUpOnFallback() {
+        let params = Self.params()
+        var settings = IOSJevSettings()
+        settings.setPinnedModelVersion("jev-phone-fixture-v1")
+        settings.setMode(.active, for: .phoneActions)
+        let active = IOSPhoneDriverRoute(preferred: .decisionFirst, settings: settings, keyConfigured: true,
+                                         coordinator: (nil, false))
+        let decision = IOSPhoneAutomationRequestPolicy.projectTools(params, route: active)
+        XCTAssertEqual(decision.tools.first?.name, "phone_run_goal")
+        XCTAssertEqual(decision.tools.map(\.name).sorted(), params.tools.map(\.name).sorted())
+        let planned = IOSPhoneAutomationRequestPolicy.requestMessages(
+            [F.userMessage("帮我搜索")], tools: decision.tools, decisionFirst: true)
+        XCTAssertTrue(planned.first?.toText().contains("goal_reached") == true)
+        let cooldown = IOSPhoneDriverRoute(preferred: .decisionFirst, settings: settings, keyConfigured: true,
+                                           coordinator: (5, false))
+        let fallback = IOSPhoneAutomationRequestPolicy.projectTools(params, route: cooldown)
+        XCTAssertEqual(fallback.tools.map(\.name), params.tools.map(\.name).filter { $0 != "phone_run_goal" })
+        XCTAssertTrue(IOSPhoneAutomationRequestPolicy.projectTools(fallback, route: active) === fallback)
+        let merged = ChatRuntimeContextBuilder.coalescingSystemMessages(planned)
+        let replanned = IOSPhoneAutomationRequestPolicy.requestMessages(merged, tools: fallback.tools)
+        XCTAssertTrue(replanned.first?.toText().contains("phone_run_flow") == true)
+        XCTAssertFalse(replanned.contains { $0.toText().contains("goal_reached") })
+    }
+
+    func testOnlyImmediateLoopHandbackRestoresDefaultReasoning() {
+        let params = Self.params()
+        let provider = F.makeProviderSetting()
+        func level(_ messages: [UIMessage]) -> ReasoningLevel {
+            IOSPhoneAutomationRequestPolicy.requestParams(
+                params, provider: provider, automaticReasoning: true,
+                activePhoneSession: true, messages: messages).reasoningLevel
+        }
+        func receipt(_ reason: String) -> UIMessage {
+            F.assistantMessage(parts: [UIMessagePart.Tool(
+                toolCallId: "goal", toolName: "phone_run_goal", input: "{}",
+                output: [UIMessagePart.Text(text: #"{"status":"handback","reason_code":"\#(reason)"}"#, metadata: nil)],
+                approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)])
+        }
+        for reason in ["loop_detected", "oscillation"] {
+            let handback = receipt(reason)
+            XCTAssertEqual(level([handback]), .high)
+            XCTAssertEqual(level([handback, receipt("completed")]), .low)
+            XCTAssertEqual(level([handback, F.userMessage("oscillation")]), .low)
+        }
+    }
+
+    func testAutomaticReasoningLowersActivePhoneRequestsOnly() {
         let provider = F.makeProviderSetting()
         for chosen in [ReasoningLevel.high, .xhigh, .auto_, .medium] {
             let params = Self.params(reasoning: chosen)
-            let unchanged = IOSPhoneAutomationRequestPolicy.requestParams(
+            let active = IOSPhoneAutomationRequestPolicy.requestParams(
                 params, provider: provider, automaticReasoning: true, activePhoneSession: true)
-            XCTAssertTrue(unchanged === params, "General active phone session must preserve user reasoning \(chosen.name)")
-            XCTAssertEqual(unchanged.reasoningLevel, chosen)
+            XCTAssertEqual(active.reasoningLevel, .low)
+            XCTAssertEqual(params.reasoningLevel, chosen)
+            XCTAssertTrue(IOSPhoneAutomationRequestPolicy.requestParams(
+                params, provider: provider, automaticReasoning: true, activePhoneSession: false) === params)
         }
 
-        // Narrow exception 1: pure deterministic phone_run_flow batch only.
         let flowOnlyTools = IOSPhoneControlToolCatalog.declarations.filter { $0.name == "phone_run_flow" }
         let flowParams = Self.params(reasoning: .high, tools: flowOnlyTools)
         let loweredFlow = IOSPhoneAutomationRequestPolicy.requestParams(
@@ -91,13 +138,6 @@ final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
         XCTAssertEqual(loweredFlow.customBody.count, flowParams.customBody.count)
         XCTAssertTrue(zip(loweredFlow.customBody, flowParams.customBody).allSatisfy { $0 === $1 })
         XCTAssertEqual(flowParams.reasoningLevel, .high)
-
-        // Narrow exception 2: user explicitly enabled low-latency mode.
-        let generalParams = Self.params(reasoning: .high)
-        let explicitLowLatency = IOSPhoneAutomationRequestPolicy.requestParams(
-            generalParams, provider: provider, automaticReasoning: false, activePhoneSession: true,
-            explicitLowLatencyMode: true)
-        XCTAssertEqual(explicitLowLatency.reasoningLevel, .low)
     }
 
     func testExplicitReasoningAndUnsupportedOrUnavailableModelsStayUnchanged() {
@@ -109,13 +149,11 @@ final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
         }
         for params in [Self.params(modelID: "deepseek-chat"), Self.params(abilities: []), Self.params(tools: [])] {
             XCTAssertTrue(IOSPhoneAutomationRequestPolicy.requestParams(
-                params, provider: provider, automaticReasoning: true, activePhoneSession: true,
-                explicitLowLatencyMode: true) === params)
+                params, provider: provider, automaticReasoning: true, activePhoneSession: true) === params)
         }
         let off = Self.params(reasoning: .off)
         XCTAssertTrue(IOSPhoneAutomationRequestPolicy.requestParams(
-            off, provider: provider, automaticReasoning: true, activePhoneSession: true,
-            explicitLowLatencyMode: true) === off)
+            off, provider: provider, automaticReasoning: true, activePhoneSession: true) === off)
     }
 
     static func params(

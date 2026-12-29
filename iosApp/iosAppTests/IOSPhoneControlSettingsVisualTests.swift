@@ -5,9 +5,38 @@ import CryptoKit
 
 @MainActor
 final class IOSPhoneControlSettingsVisualTests: XCTestCase {
+    func testDriverPreferenceAndFallbackRow() async throws {
+        let suite = "DriverVisual.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = IOSSharedSettingsStore(userDefaults: defaults)
+        let controller = IOSPhoneControlController(defaults: defaults, credentials: MemoryPairingStore(data: nil),
+                                                   localTunnel: PhoneControlTunnelStub())
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        for (driver, width) in [(IOSPhoneControlDriver.mainLLM, 393.0), (.decisionFirst, 320.0)] {
+            controller.driver = driver
+            window.frame = CGRect(x: 0, y: 0, width: width, height: 850)
+            window.rootViewController = UIHostingController(rootView:
+                IOSPhoneControlSettingsView(sharedSettings: settings, controller: controller)
+                    .environment(\.locale, Locale(identifier: "zh_Hans")))
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .milliseconds(250))
+            window.layoutIfNeeded()
+            try capture(window, name: "phone-driver-\(driver.rawValue)")
+        }
+    }
+
     func testSettingsAtNormalAndAccessibilityWidths() async throws {
         let suite = "PhoneSettingsVisual.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = IOSSharedSettingsStore(userDefaults: defaults)
         let languageKey = IOSAppLanguagePreference.defaultsKey
         let previousLanguage = UserDefaults.standard.object(forKey: languageKey)
         UserDefaults.standard.set("zh-Hans", forKey: languageKey)
@@ -65,7 +94,7 @@ final class IOSPhoneControlSettingsVisualTests: XCTestCase {
             window.overrideUserInterfaceStyle = style
             window.frame = CGRect(x: 0, y: 0, width: width, height: 900)
             window.rootViewController = UIHostingController(rootView:
-                IOSPhoneControlSettingsView(controller: controller, advancedPreparationExpanded: expanded)
+                IOSPhoneControlSettingsView(sharedSettings: settings, controller: controller, advancedPreparationExpanded: expanded)
                     .environment(\.locale, Locale(identifier: "zh_Hans"))
                     .environment(\.dynamicTypeSize, type))
             window.makeKeyAndVisible()
@@ -91,7 +120,7 @@ final class IOSPhoneControlSettingsVisualTests: XCTestCase {
                 window.frame = CGRect(x: 0, y: 0, width: width, height: 900)
                 window.overrideUserInterfaceStyle = suffix == "normal" ? .dark : .light
                 window.rootViewController = UIHostingController(rootView:
-                    IOSPhoneControlSettingsView(controller: controller)
+                    IOSPhoneControlSettingsView(sharedSettings: settings, controller: controller)
                         .environment(\.locale, Locale(identifier: "zh_Hans"))
                         .environment(\.dynamicTypeSize, type))
                 window.makeKeyAndVisible()
@@ -152,6 +181,7 @@ final class IOSPhoneControlSettingsVisualTests: XCTestCase {
         ] {
             let suite = "PhoneSettingsConnectionVisual.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let settings = IOSSharedSettingsStore(userDefaults: defaults)
             defer { defaults.removePersistentDomain(forName: suite) }
             defaults.set(true, forKey: IOSPhoneControlController.enabledPreferenceKey)
             if mode == .existingVPN {
@@ -188,7 +218,7 @@ final class IOSPhoneControlSettingsVisualTests: XCTestCase {
             window.overrideUserInterfaceStyle = type.isAccessibilitySize ? .light : .dark
             window.frame = CGRect(x: 0, y: 0, width: width, height: 900)
             window.rootViewController = UIHostingController(rootView:
-                IOSPhoneControlSettingsView(controller: controller, advancedPreparationExpanded: expanded)
+                IOSPhoneControlSettingsView(sharedSettings: settings, controller: controller, advancedPreparationExpanded: expanded)
                     .environment(\.locale, Locale(identifier: "zh_Hans"))
                     .environment(\.dynamicTypeSize, type))
             window.makeKeyAndVisible()

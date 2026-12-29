@@ -31,13 +31,22 @@ final class IOSJevPhoneImageTests: XCTestCase {
         let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
         let width = try XCTUnwrap(properties[kCGImagePropertyPixelWidth as String] as? Int)
         let height = try XCTUnwrap(properties[kCGImagePropertyPixelHeight as String] as? Int)
-        XCTAssertEqual(max(width, height), 1_568)
+        XCTAssertEqual(max(width, height), 896)
         XCTAssertGreaterThanOrEqual(min(width, height), 280)
         let orientation = (properties[kCGImagePropertyOrientation as String] as? Int) ?? 1
         XCTAssertEqual(orientation, 1)
         let jfif = properties[kCGImagePropertyJFIFDictionary as String] as? [String: Any]
         XCTAssertNotEqual(jfif?[kCGImagePropertyJFIFIsProgressive as String] as? Bool, true)
         XCTAssertEqual(image.contentBounds, [0, 0, 1, 1])
+    }
+
+    func testSetOfMarksAddsEvidenceWithoutMovingImage() async throws {
+        let screenshot = PhoneScreenshot(data: try jevPhonePNG(), observationID: "marked", width: 402, height: 874)
+        let original = try await IOSJevPhoneImage.prepare(from: screenshot)
+        let marked = try await IOSJevPhoneImage.prepare(
+            from: screenshot, marks: [.init(index: 21, rect: .init(x: 20, y: 30, width: 44, height: 44))])
+        XCTAssertEqual(marked.contentBounds, original.contentBounds)
+        XCTAssertNotEqual(marked.asset.data, original.asset.data)
     }
 
     func testThinScreenshotPadsWithoutCroppingAndDescribesContentBounds() async throws {
@@ -47,12 +56,12 @@ final class IOSJevPhoneImageTests: XCTestCase {
         let source = try XCTUnwrap(CGImageSourceCreateWithData(image.asset.data as CFData, nil))
         let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         XCTAssertEqual(decoded.width, 280)
-        XCTAssertEqual(decoded.height, 1_568)
+        XCTAssertEqual(decoded.height, 896)
         XCTAssertGreaterThan(image.contentBounds[0], 0)
         XCTAssertEqual(image.contentBounds[1], 0)
         XCTAssertLessThan(image.contentBounds[2], 1)
         XCTAssertEqual(image.contentBounds[3], 1)
-        XCTAssertEqual(image.contentBounds[2] - image.contentBounds[0], 78.0 / 280, accuracy: 0.01)
+        XCTAssertEqual(image.contentBounds[2] - image.contentBounds[0], 45.0 / 280, accuracy: 0.01)
     }
 
     func testSmallPhoneImageMeetsMinimumSize() async throws {

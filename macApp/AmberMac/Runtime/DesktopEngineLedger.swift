@@ -29,7 +29,7 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
             await tasks.publish(try await journal.value(runID))
             switch result {
             case .ready: return .ready
-            case .replay(let payload): return .replay(resultPayload: payload)
+            case .replay(let payload, let replan): return .replay(resultPayload: payload, requiresReplan: replan)
             case .blocked(let reason): return .blocked(reason: reason)
             }
         } catch { return .blocked(reason: "无法保存工具准备记录，工具未执行。") }
@@ -66,7 +66,7 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
             $0.transactions[index].state = outcome == "paused_for_approval" ? "waiting_user" : "finished"
             $0.transactions[index].outcome = outcome
             // The model sees the live frame, never archive its tree or image in the journal.
-            $0.transactions[index].resultPayload = $0.transactions[index].name == DesktopMacUITools.snapshot ? nil : resultPayload
+            $0.transactions[index].resultPayload = Self.receipt($0.transactions[index].name, resultPayload)
         }
     }
 
@@ -88,8 +88,27 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
             $0.transactions[index].state = state.rawValue
             $0.transactions[index].outcome = outcome
             // The model sees the live frame, never archive its tree or image in the journal.
-            $0.transactions[index].resultPayload = $0.transactions[index].name == DesktopMacUITools.snapshot ? nil : resultPayload
+            $0.transactions[index].resultPayload = Self.receipt($0.transactions[index].name, resultPayload)
         }
+    }
+
+    static func receipt(_ name: String, _ payload: String?) -> String? {
+        guard DesktopMacUITools.contains(name), let payload else { return payload }
+        guard let parts = try? IosToolOutputJsonBridge.shared.decode(json: payload),
+              let text = (parts.first as? UIMessagePart.Text)?.text,
+              let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return nil }
+        let keys: Set<String> = ["ok", "status", "code", "via", "effect", "verification", "cancelled",
+                                 "fresh_observation_available", "traversal_incomplete", "output_trimmed", "mask_coverage"]
+        var safe = object.filter { keys.contains($0.key) && ($0.value is NSNumber || $0.value is String) }
+        if let id = object["snapshot_id"] as? String, UUID(uuidString: id) != nil { safe["snapshot_id"] = id }
+        if let counters = object["metrics"] as? [String: Any],
+           let bytes = try? JSONSerialization.data(withJSONObject: counters),
+           let metrics = try? JSONDecoder().decode(GUILoopMetrics.self, from: bytes),
+           let encoded = try? JSONEncoder().encode(metrics) {
+            safe["metrics"] = try? JSONSerialization.jsonObject(with: encoded)
+        }
+        guard !safe.isEmpty, let receipt = try? DesktopMacUITools.json(safe) else { return nil }
+        return IosToolOutputJsonBridge.shared.encode(parts: [UIMessagePart.Text(text: receipt, metadata: nil)])
     }
 
     private func change(_ update: @escaping @Sendable (inout DesktopAgentTask) throws -> Void) async -> Bool {

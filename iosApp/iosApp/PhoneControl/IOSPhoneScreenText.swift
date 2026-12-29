@@ -59,19 +59,29 @@ enum IOSPhoneScreenText {
         }
     }
 
-    static func recognize(_ screenshot: PhoneScreenshot) async throws -> Result {
+    enum Mode: String, Sendable { case navigation, accurate }
+
+    static func recognize(_ screenshot: PhoneScreenshot, mode: Mode = .accurate) async throws -> Result {
         try Task.checkCancellation()
         let recognition = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let started = ProcessInfo.processInfo.systemUptime
             guard let imageSource = CGImageSourceCreateWithData(screenshot.data as CFData, nil),
-                  CGImageSourceGetType(imageSource) as String? == "public.png",
-                  let image = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-                throw Error.invalidPNG
+                  CGImageSourceGetType(imageSource) as String? == "public.png" else { throw Error.invalidPNG }
+            let image: CGImage?
+            switch mode {
+            case .accurate:
+                image = CGImageSourceCreateImageAtIndex(imageSource, 0, nil)
+            case .navigation:
+                image = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 896
+                ] as CFDictionary)
             }
+            guard let image else { throw Error.invalidPNG }
 
             let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
+            request.recognitionLevel = mode == .navigation ? .fast : .accurate
             request.usesLanguageCorrection = false
             let supported = Set(try request.supportedRecognitionLanguages())
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"].filter(supported.contains)

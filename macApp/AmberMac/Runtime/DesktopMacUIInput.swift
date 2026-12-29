@@ -12,6 +12,14 @@ final class DesktopMacUIInput: @unchecked Sendable {
     private var pressed: [(Int, () -> Void)] = []
     private var moves: [(Double, CGFloat, CGFloat)] = []
     private var loop: CFRunLoop?
+    private var continuous = false
+    func keepMonitor(_ value: Bool) {
+        Self.lock.withLock {
+            continuous = value
+            if !value, phase == .idle { stopMonitor() }
+        }
+    }
+
     private var sent = false
     var yielded: Bool { Self.lock.withLock { failure == .user_yielded } }
     var partial: Bool { Self.lock.withLock { sent } }
@@ -24,7 +32,7 @@ final class DesktopMacUIInput: @unchecked Sendable {
             phase = .armed
             token = .random(in: 1 ... .max)
             sent = false
-            moves.removeAll()
+            if !continuous { moves.removeAll() }
             return token
         }
     }
@@ -62,6 +70,10 @@ final class DesktopMacUIInput: @unchecked Sendable {
     private func releaseAll() {
         for entry in pressed.reversed() { entry.1() }
         pressed.removeAll()
+        if !continuous || failure != nil { stopMonitor() }
+    }
+
+    private func stopMonitor() {
         if let loop { CFRunLoopStop(loop); self.loop = nil }
     }
 
@@ -102,10 +114,13 @@ final class DesktopMacUIInput: @unchecked Sendable {
         }
     }
 
-    func observe(_ id: Int64, tag: Int64, pid: Int64, escape: Bool, dx: CGFloat, dy: CGFloat, time: Double) {
+    func observe(_ id: Int64, tag: Int64, pid: Int64, escape: Bool, dx: CGFloat, dy: CGFloat, time: Double, source: CFRunLoop? = nil) {
         Self.lock.withLock {
-            guard id == token, phase == .executing else { return }
-            if tag == id && pid == Int64(getpid()) { return }
+            if let source {
+                guard source === loop else { return }
+            } else if id != token { return }
+            guard phase == .executing || (continuous && loop != nil) else { return }
+            if tag != 0 && pid == Int64(getpid()) && (tag == token || continuous) { return }
             if escape { interrupt(.user_yielded); return }
             moves.removeAll { time - $0.0 > 0.150 }
             moves.append((time, dx, dy))
@@ -115,31 +130,32 @@ final class DesktopMacUIInput: @unchecked Sendable {
         }
     }
 
-    private final class Monitor: Sendable {
+    private final class Monitor: @unchecked Sendable {
         let input: DesktopMacUIInput
-        let id: Int64
-        init(_ input: DesktopMacUIInput, _ id: Int64) { self.input = input; self.id = id }
+        let loop: CFRunLoop
+        init(_ input: DesktopMacUIInput, _ loop: CFRunLoop) { self.input = input; self.loop = loop }
         func handle(_ type: CGEventType, event: CGEvent) {
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                 DesktopMacUIInput.lock.withLock {
-                    if input.token == id { input.interrupt(.monitor_unavailable) }
+                    if input.loop === loop { input.interrupt(.monitor_unavailable) }
                 }
                 return
             }
             let key = type == .keyDown
             if key && event.getIntegerValueField(.keyboardEventKeycode) != 53 { return }
-            input.observe(id, tag: event.getIntegerValueField(.eventSourceUserData),
+            input.observe(0, tag: event.getIntegerValueField(.eventSourceUserData),
                           pid: event.getIntegerValueField(.eventSourceUnixProcessID), escape: key,
                           dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY),
-                          time: Double(event.timestamp) / 1e9)
+                          time: Double(event.timestamp) / 1e9, source: loop)
         }
     }
 
     func installMonitor(_ id: Int64) async throws {
         guard CGPreflightListenEventAccess() else { throw MacUIError.monitor_unavailable }
+        if Self.lock.withLock({ continuous && loop != nil }) { try begin(id); return }
         let ready: Bool = await withCheckedContinuation { continuation in
             Thread.detachNewThread { [self] in
-                let context = Monitor(self, id)
+                let context = Monitor(self, CFRunLoopGetCurrent()!)
                 let pointer = Unmanaged.passUnretained(context).toOpaque()
                 var taps = [CFMachPort]()
                 defer {
@@ -168,7 +184,7 @@ final class DesktopMacUIInput: @unchecked Sendable {
                 }
                 continuation.resume(returning: active)
                 if active {
-                    while Self.lock.withLock({ token == id && failure == nil }) {
+                    while Self.lock.withLock({ loop === current && failure == nil }) {
                         CFRunLoopRunInMode(.defaultMode, 0.25, false)
                     }
                 }
@@ -216,9 +232,14 @@ final class DesktopMacUIInput: @unchecked Sendable {
         try commit(id) { Self.post(event, tag: id) }
     }
 
+    static let namedKeys: [String: CGKeyCode] = [
+        "return":36,"tab":48,"space":49,"delete":51,"left":123,"right":124,"down":125,"up":126,
+        "escape":53,"home":115,"end":119,"pageup":116,"pagedown":121,
+        "f1":122,"f2":120,"f3":99,"f4":118,"f5":96,"f6":97,"f7":98,"f8":100,"f9":101,"f10":109,"f11":103,"f12":111
+    ]
+
     @MainActor static func keyCode(_ key: String) throws -> CGKeyCode {
-        let named: [String: CGKeyCode] = ["return":36,"tab":48,"space":49,"delete":51,"left":123,"right":124,"down":125,"up":126]
-        if let code = named[key] { return code }
+        if let code = namedKeys[key] { return code }
         let source = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue()
         guard let ptr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { throw MacUIError.unsupported_action }
         let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue()

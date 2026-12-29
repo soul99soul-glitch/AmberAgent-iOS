@@ -7,7 +7,8 @@ import ImageIO
 /// Every model step re-sends the whole history, so a 50-step phone run used to upload
 /// every screenshot again on each step. Only the latest `keepRecentToolResults` tool
 /// results that carry real images keep them; older ones get a deterministic text
-/// placeholder while their text output stays. The persisted conversation is never touched.
+/// placeholder. Only the latest phone UI tree keeps its controls. Separate receipts,
+/// list data and OCR text stay intact. The persisted conversation is never touched.
 ///
 /// Prefix stability: tool results are only ever appended, so the kept window only moves
 /// forward. A result loses its image once and keeps the same placeholder in every later
@@ -29,6 +30,20 @@ enum IOSToolImageRequestBudget {
     static let placeholderPrefix = "[较早的截图已省略"
     static var missingBlobMetadataKey: String { ConversationBlobsKt.MISSING_BLOB_METADATA_KEY }
     static let missingBlobText = "[截图文件缺失]"
+    static let oldPhoneTree = "[较早的手机界面树已省略]"
+
+    /// Match PhoneObservation.compactText, never general tool output or receipt JSON.
+    private static func isPhoneTree(_ part: UIMessagePart) -> Bool {
+        guard let text = (part as? UIMessagePart.Text)?.text, text.hasPrefix("app=") else { return false }
+        let header = text.prefix { $0 != "\n" }
+        return header.contains(" pid=") && header.contains(" observation=") && header.contains(" truncated=")
+    }
+
+    fileprivate struct Replacement: Equatable {
+        var placeholder: String?
+        var keepLatest = false
+        var foldedTrees: [Int] = []
+    }
 
     static func placeholderText(step: Int) -> String {
         "\(placeholderPrefix)：第 \(step) 步]"
@@ -96,32 +111,37 @@ enum IOSToolImageRequestBudget {
         // Per-message scans are cached weakly by immutable UIMessage identity so
         // 2,000+ historical messages do not re-bridge `message.parts` on every update.
         var located: [(message: Int, part: Int, kind: Kind, hasMissing: Bool, imageCount: Int)] = []
+        var trees: [(message: Int, part: Int, output: Int)] = []
         for (messageIndex, message) in messages.enumerated() {
-            let hits = Memo.shared.scanHits(for: message)
-            if !hits.isEmpty {
-                for hit in hits {
-                    located.append((messageIndex, hit.part, hit.kind, hit.hasMissing, hit.imageCount))
-                }
+            let scan = Memo.shared.scanHits(for: message)
+            for hit in scan.hits {
+                located.append((messageIndex, hit.part, hit.kind, hit.hasMissing, hit.imageCount))
+            }
+            for tree in scan.trees {
+                trees.append((messageIndex, tree.part, tree.output))
             }
         }
         // The kept window holds the latest results with real images only.
         let imageOrdinals = located.indices.filter { located[$0].kind == .image }
         let kept = Set(imageOrdinals.suffix(max(keepRecent, 0)))
 
-        var replacements: [Int: [Int: (placeholder: String?, keepLatest: Bool)]] = [:]
+        var replacements: [Int: [Int: Replacement]] = [:]
         for (ordinal, entry) in located.enumerated() {
             switch entry.kind {
             case .image where !kept.contains(ordinal):
                 let tool = messages[entry.message].parts[entry.part] as? UIMessagePart.Tool
                 let summary = tool.flatMap { compactSummary(for: $0) }
-                replacements[entry.message, default: [:]][entry.part] = (placeholderText(step: ordinal + 1, summary: summary), false)
+                replacements[entry.message, default: [:]][entry.part] = Replacement(placeholder: placeholderText(step: ordinal + 1, summary: summary))
             case .image where entry.imageCount > 1:
-                replacements[entry.message, default: [:]][entry.part] = (placeholderText(step: ordinal + 1), true)
+                replacements[entry.message, default: [:]][entry.part] = Replacement(placeholder: placeholderText(step: ordinal + 1), keepLatest: true)
             case .image where entry.hasMissing, .missingOnly:
-                replacements[entry.message, default: [:]][entry.part] = (nil, false)
+                replacements[entry.message, default: [:]][entry.part] = Replacement()
             default:
                 break
             }
+        }
+        for tree in trees.dropLast() {
+            replacements[tree.message, default: [:]][tree.part, default: Replacement()].foldedTrees.append(tree.output)
         }
         guard !replacements.isEmpty else { return messages }
 
@@ -129,7 +149,7 @@ enum IOSToolImageRequestBudget {
             guard let parts = replacements[messageIndex] else { return message }
             let newParts: [UIMessagePart] = message.parts.enumerated().map { partIndex, part in
                 guard let replacement = parts[partIndex], let tool = part as? UIMessagePart.Tool else { return part }
-                return Memo.shared.transformed(tool, placeholder: replacement.placeholder, keepLatest: replacement.keepLatest)
+                return Memo.shared.transformed(tool, replacement: replacement)
             }
             return UIMessage(
                 id: message.id,
@@ -174,12 +194,14 @@ enum IOSToolImageRequestBudget {
     }
 
     /// Missing blobs always become `missingBlobText`; real images become `placeholder` when given.
-    fileprivate static func replacingImages(
-        in tool: UIMessagePart.Tool, placeholder: String?, keepLatest: Bool
+    fileprivate static func replacingFrames(
+        in tool: UIMessagePart.Tool, replacement: Replacement
     ) -> UIMessagePart.Tool {
-        var keep = keepLatest
-        func replace(in tool: UIMessagePart.Tool) -> UIMessagePart.Tool {
-            let output = tool.output.reversed().map { part -> UIMessagePart in
+        var keep = replacement.keepLatest
+        let placeholder = replacement.placeholder
+        func replace(in tool: UIMessagePart.Tool, foldedTrees: [Int] = []) -> UIMessagePart.Tool {
+            let output = tool.output.enumerated().reversed().map { index, part -> UIMessagePart in
+                if foldedTrees.contains(index) { return UIMessagePart.Text(text: oldPhoneTree, metadata: nil) }
                 if let image = part as? UIMessagePart.Image {
                     if isMissingBlobPlaceholder(image) { return UIMessagePart.Text(text: missingBlobText, metadata: nil) }
                     if keep {
@@ -196,7 +218,7 @@ enum IOSToolImageRequestBudget {
             }
             return PromptTranscript.shared.doCopyTool(tool: tool, input: tool.input, output: Array(output.reversed()))
         }
-        return replace(in: tool)
+        return replace(in: tool, foldedTrees: replacement.foldedTrees)
     }
 
     /// Identity caches so repeated budgeting hands back the same Kotlin objects: the
@@ -206,21 +228,17 @@ enum IOSToolImageRequestBudget {
         static let shared = Memo()
 
         private final class ToolEntry: NSObject {
-            let placeholder: String?
-            let keepLatest: Bool
+            let replacement: Replacement
             let result: UIMessagePart.Tool
-            init(placeholder: String?, keepLatest: Bool, result: UIMessagePart.Tool) {
-                self.placeholder = placeholder
-                self.keepLatest = keepLatest
+            init(replacement: Replacement, result: UIMessagePart.Tool) {
+                self.replacement = replacement
                 self.result = result
             }
         }
 
-        private final class MessageScanEntry: NSObject {
-            let hits: [(part: Int, kind: Kind, hasMissing: Bool, imageCount: Int)]
-            init(hits: [(part: Int, kind: Kind, hasMissing: Bool, imageCount: Int)]) {
-                self.hits = hits
-            }
+        final class MessageScanEntry: NSObject {
+            var hits: [(part: Int, kind: Kind, hasMissing: Bool, imageCount: Int)] = []
+            var trees: [(part: Int, output: Int)] = []
         }
 
         private let lock = NSLock()
@@ -240,32 +258,36 @@ enum IOSToolImageRequestBudget {
 
         func recordRun() { lock.withLock { runs += 1 } }
 
-        func scanHits(for message: UIMessage) -> [(part: Int, kind: Kind, hasMissing: Bool, imageCount: Int)] {
-            if let entry = lock.withLock({ messageScans.object(forKey: message) }) {
-                return entry.hits
-            }
-            var hits: [(part: Int, kind: Kind, hasMissing: Bool, imageCount: Int)] = []
+        func scanHits(for message: UIMessage) -> MessageScanEntry {
+            if let entry = lock.withLock({ messageScans.object(forKey: message) }) { return entry }
+            let entry = MessageScanEntry()
             for (partIndex, part) in message.parts.enumerated() {
                 guard let tool = part as? UIMessagePart.Tool else { continue }
-                let scan = IOSToolImageRequestBudget.scan(tool.output)
+                let output = tool.output
+                if IOSPhoneControlToolCatalog.isPhoneTool(name: tool.toolName) {
+                    for index in output.indices where IOSToolImageRequestBudget.isPhoneTree(output[index]) {
+                        entry.trees.append((partIndex, index))
+                    }
+                }
+                let scan = IOSToolImageRequestBudget.scan(output)
                 if scan.imageCount > 0 {
-                    hits.append((partIndex, .image, scan.missing, scan.imageCount))
+                    entry.hits.append((partIndex, .image, scan.missing, scan.imageCount))
                 } else if scan.missing {
-                    hits.append((partIndex, .missingOnly, true, 0))
+                    entry.hits.append((partIndex, .missingOnly, true, 0))
                 } else if scan.placeholder {
-                    hits.append((partIndex, .dropped, false, 0))
+                    entry.hits.append((partIndex, .dropped, false, 0))
                 }
             }
-            lock.withLock { messageScans.setObject(MessageScanEntry(hits: hits), forKey: message) }
-            return hits
+            lock.withLock { messageScans.setObject(entry, forKey: message) }
+            return entry
         }
 
-        func transformed(_ tool: UIMessagePart.Tool, placeholder: String?, keepLatest: Bool) -> UIMessagePart.Tool {
-            if let entry = lock.withLock({ tools.object(forKey: tool) }), entry.placeholder == placeholder, entry.keepLatest == keepLatest {
+        func transformed(_ tool: UIMessagePart.Tool, replacement: Replacement) -> UIMessagePart.Tool {
+            if let entry = lock.withLock({ tools.object(forKey: tool) }), entry.replacement == replacement {
                 return entry.result
             }
-            let result = IOSToolImageRequestBudget.replacingImages(in: tool, placeholder: placeholder, keepLatest: keepLatest)
-            lock.withLock { tools.setObject(ToolEntry(placeholder: placeholder, keepLatest: keepLatest, result: result), forKey: tool) }
+            let result = IOSToolImageRequestBudget.replacingFrames(in: tool, replacement: replacement)
+            lock.withLock { tools.setObject(ToolEntry(replacement: replacement, result: result), forKey: tool) }
             return result
         }
 

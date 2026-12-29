@@ -1,6 +1,14 @@
 import AmberPhoneControl
 import Foundation
 
+extension SharedGUIDecisionLoopCore.Decision: Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.action == rhs.action && lhs.progress == rhs.progress
+            && lhs.progressConfidence == rhs.progressConfidence
+            && lhs.blocker == rhs.blocker && lhs.targetBox == rhs.targetBox
+    }
+}
+
 /// Jev selects among observed or caller-specified actions. It never creates refs, coordinates, input text,
 /// or evidence of completion; the executor and local verifier retain those responsibilities.
 @MainActor
@@ -17,6 +25,7 @@ final class IOSJevPhoneControlService {
 
     enum Selection: Equatable {
         case action(String)
+        case batch(SharedGUIDecisionLoopCore.Decision)
         case handback(String)
         case needsScreenshot
         case wait
@@ -59,43 +68,74 @@ final class IOSJevPhoneControlService {
         deps.settingsProvider().canSendPhoneScreenshots(for: .phoneActions)
     }
 
+    private static var stopped: Bool {
+        Task.isCancelled || IOSLiveInterjectionSignal.toolPlanIsStale?() == true
+    }
+
+    /// Use the current tree only. Covered/offscreen controls cannot make a sparse page look dense.
+    static func needsVisualEvidence(_ observation: PhoneObservation) -> Bool {
+        guard let bounds = IOSPhoneGoalVerification.validScreenBounds(observation) else { return false }
+        var labels = Set<String>()
+        for (index, node) in observation.nodes.enumerated() {
+            guard IOSPhoneGoalVerification.hasVisibleFrame(node, within: bounds) else { continue }
+            // A large parent with accessible children is usually a layout container.
+            let leaf = index + 1 == observation.nodes.count || observation.nodes[index + 1].depth <= node.depth
+            if leaf, ["XCUIElementTypeOther", "XCUIElementTypeImage", "XCUIElementTypeWebView"].contains(node.type),
+               node.rect.width * node.rect.height >= bounds.width * bounds.height * 0.35 { return true }
+            guard interactiveTypes.contains(node.type), node.ref != nil, node.enabled,
+                  let label = (node.label ?? node.identifier)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !label.isEmpty else { continue }
+            if !labels.insert(label).inserted { return true }
+        }
+        return labels.count < 12
+    }
+
     func chooseAction(goal: String, observation: PhoneObservation, candidates: [Candidate],
                       recentSteps: [String], expectation: IOSPhoneGoalExpectation? = nil,
                       runID: String,
-                      recentStepLimit: Int = 5,
+                      recentStepLimit: Int = 5, batch: Bool = false, forceImage: Bool = false,
                       screenshotProvider: (() async throws -> PhoneScreenshot)? = nil) async -> Selection {
-        guard !Task.isCancelled else { return .handback("cancelled") }
+        guard !Self.stopped else { return .handback("cancelled") }
         let settings = deps.settingsProvider()
         guard settings.effectiveMode(for: .phoneActions) != .off else { return .handback("mode_off") }
         guard settings.canSend(useCase: .phoneActions, required: Self.scopes) else {
             return .handback("scope_not_allowed")
         }
+        let verifyGoal = batch && expectation?.kind == .goalReached
+        if batch && candidates.isEmpty && !verifyGoal { return .handback("no_executable_candidates") }
         let ids = Set(candidates.map(\.id))
         guard ids.count == candidates.count,
               ids.allSatisfy({ !$0.isEmpty }), ids.isDisjoint(with: Self.reservedOptions) else {
             return .handback("invalid_candidates")
         }
-        guard candidates.count + Self.reservedOptions.count <= Self.candidateCap(settings) else {
+        guard candidates.count + (batch ? 4 : Self.reservedOptions.count) <= Self.candidateCap(settings) else {
             return .handback("candidate_budget_exceeded")
         }
         let screenshot: PreparedScreenshot?
+        let includeImage = !batch || (settings.canSendPhoneScreenshots(for: .phoneActions)
+            && (forceImage || Self.needsVisualEvidence(observation)))
         do {
             screenshot = try await prepareScreenshot(observation: observation, useCase: .phoneActions,
-                                                     settings: settings, provider: screenshotProvider)
+                                                     settings: settings, provider: includeImage ? screenshotProvider : nil,
+                                                     candidates: batch ? candidates : [])
         } catch {
             return .handback(Self.screenshotFailureReason(error))
         }
         let assets = screenshot?.assets ?? [:]
         let requiredScopes = screenshot == nil ? Self.scopes : Self.scopes.union([.phoneScreenshots])
+        guard !Self.stopped else { return .handback("cancelled") }
         // Large pages (long lists, ~1000 AX nodes) must still reach Jev: the request is fitted
         // to both the state and the whole-request byte limits instead of failing.
         let fitted = Self.fitRequest(
             useCase: .phoneActions, settings: settings, instructions: Self.actionInstructions, assets: assets,
+            batch: batch, verifyGoal: verifyGoal,
             descriptionCaps: Self.descriptionCaps(candidateCount: candidates.count, settings: settings),
             options: { cap in
                 var options = Dictionary(uniqueKeysWithValues: candidates.map {
-                    ($0.id, Optional(Self.capped($0.description, maxBytes: cap)))
+                    let mark = batch ? $0.nodeIndex.map { "e\($0) " } ?? "" : ""
+                    return ($0.id, Optional(Self.capped(mark + $0.description, maxBytes: cap)))
                 })
+                if batch { return options }
                 options["handback"] = "Return to the main model when no offered action is clearly appropriate."
                 options["needs_screenshot"] = "The UI tree lacks enough information; ask the main model for visual inspection."
                 options["wait"] = "The UI explicitly indicates loading or an animation; wait for a fresh observation."
@@ -106,20 +146,24 @@ final class IOSJevPhoneControlService {
                            after: observation, expectation: expectation, verification: nil, budget: budget,
                            recentStepLimit: recentStepLimit, screenshot: screenshot?.state)
             })
-        let state: String, question: IOSJevQuestion
+        let state: String, plan: QuestionPlan
         switch fitted {
-        case .fitted(let fittedState, let fittedQuestion): (state, question) = (fittedState, fittedQuestion)
+        case .fitted(let fittedState, let fittedPlan): (state, plan) = (fittedState, fittedPlan)
         case .failed(let reason): return .handback(reason)
         }
-        let options = Set(candidates.map(\.id)).union(Self.reservedOptions)
-        let outcome = await decide(useCase: .phoneActions, state: state, question: question,
+        guard !Self.stopped else { return .handback("cancelled") }
+        let outcome = await decide(useCase: .phoneActions, state: state, questions: plan.questions,
                                    runID: runID, settings: settings, requiredScopes: requiredScopes, assets: assets)
-        guard !Task.isCancelled else { return .handback("cancelled") }
+        guard !Self.stopped else { return .handback("cancelled") }
         guard settingsAreCurrent(settings, useCase: .phoneActions, requiredScopes: requiredScopes) else {
             return .handback("config_changed")
         }
         guard settings.effectiveMode(for: .phoneActions) == .active else { return .handback("shadow") }
-        guard let choice = Self.choice(from: outcome, options: options, settings: settings) else {
+        if case .batch(let core) = plan {
+            guard case .applied(let response) = outcome else { return .handback(Self.failureReason(outcome)) }
+            return .batch(core.parse(response.answers))
+        }
+        guard let choice = Self.choice(from: outcome, options: ids.union(Self.reservedOptions), settings: settings) else {
             return .handback(Self.failureReason(outcome))
         }
         switch choice {
@@ -135,7 +179,7 @@ final class IOSJevPhoneControlService {
                            verification: IOSPhoneGoalVerificationResult, runID: String,
                            beforeScreenshot: PhoneScreenshot? = nil,
                            screenshotProvider: (() async throws -> PhoneScreenshot)? = nil) async -> Advice {
-        guard !Task.isCancelled else { return .handback }
+        guard !Self.stopped else { return .handback }
         let localAdvice = Self.localAdvice(before: before, after: after, verification: verification)
         // Already-proven success needs no remote judgment. Advice never mutates verification.
         guard verification.status != .satisfied else { return localAdvice }
@@ -150,6 +194,7 @@ final class IOSJevPhoneControlService {
         do {
             screenshot = try await prepareScreenshot(observation: after, useCase: .phoneVerification,
                                                      settings: settings, provider: screenshotProvider)
+            guard !Self.stopped else { return .handback }
             if screenshot != nil, Self.supportsBeforeAfterScreenshots(settings), let before,
                let previous = beforeScreenshot ?? lastScreenshot,
                previous.observationID == before.observationID {
@@ -159,7 +204,7 @@ final class IOSJevPhoneControlService {
                                                           phase: .before)
             }
         } catch {
-            guard !Task.isCancelled else { return .handback }
+            guard !Self.stopped else { return .handback }
             return mode == .shadow ? localAdvice : .handback
         }
         let assets = (screenshot?.assets ?? [:]).merging(beforeShot?.assets ?? [:]) { current, _ in current }
@@ -176,12 +221,13 @@ final class IOSJevPhoneControlService {
                            expectation: expectation, verification: verification, budget: budget,
                            screenshot: screenshot?.state, beforeScreenshot: beforeShot?.state)
             })
-        guard case .fitted(let state, let question) = fitted else {
+        guard !Self.stopped else { return .handback }
+        guard case .fitted(let state, let plan) = fitted else {
             return mode == .shadow ? localAdvice : .handback
         }
-        let outcome = await decide(useCase: .phoneVerification, state: state, question: question,
+        let outcome = await decide(useCase: .phoneVerification, state: state, questions: plan.questions,
                                    runID: runID, settings: settings, requiredScopes: requiredScopes, assets: assets)
-        guard !Task.isCancelled,
+        guard !Self.stopped,
               settingsAreCurrent(settings, useCase: .phoneVerification, requiredScopes: requiredScopes) else {
             return .handback
         }
@@ -237,12 +283,12 @@ final class IOSJevPhoneControlService {
         return .handback
     }
 
-    private func decide(useCase: IOSJevUseCase, state: String, question: IOSJevQuestion,
+    private func decide(useCase: IOSJevUseCase, state: String, questions: [IOSJevQuestion],
                         runID: String, settings: IOSJevSettings, requiredScopes: Set<IOSJevDataScope>,
                         assets: [String: IOSJevImageAsset]) async -> IOSJevDecisionOutcome {
         await deps.coordinator.decide(
             useCase: useCase, requiredScopes: requiredScopes, state: state,
-            questions: [question], assets: assets,
+            questions: questions, assets: assets,
             context: .init(runId: runID, turnBudgetKey: runID,
                            inputHash: IOSJevToolDiscoveryService.stableHash(state)),
             cacheKey: nil,
@@ -268,8 +314,20 @@ final class IOSJevPhoneControlService {
     /// Upper bound for one candidate description on the wire (UTF-8 bytes).
     static let maxDescriptionBytes = 600
 
+    private enum QuestionPlan {
+        case single(IOSJevQuestion)
+        case batch(SharedGUIDecisionLoopCore)
+
+        var questions: [IOSJevQuestion] {
+            switch self {
+            case .single(let question): [question]
+            case .batch(let core): core.questions
+            }
+        }
+    }
+
     private enum Fit {
-        case fitted(state: String, question: IOSJevQuestion)
+        case fitted(state: String, plan: QuestionPlan)
         case failed(String)
     }
 
@@ -312,6 +370,7 @@ final class IOSJevPhoneControlService {
     /// mandatory evidence that cannot fit at all fails the request.
     private static func fitRequest(useCase: IOSJevUseCase, settings: IOSJevSettings, instructions: String,
                                    assets: [String: IOSJevImageAsset],
+                                   batch: Bool = false, verifyGoal: Bool = false,
                                    descriptionCaps: [Int], options: (Int) -> [String: String?],
                                    state: (Int) -> String?) -> Fit {
         let header = "## \(useCase.rawValue).single\n"
@@ -322,13 +381,27 @@ final class IOSJevPhoneControlService {
             : min(48 * 1_024, settings.policy.maxStateBytes)
         let stateCeiling = max(0, stateLimit - 128)
         for cap in descriptionCaps {
-            let question = IOSJevQuestion.choice(id: "next_step", options: options(cap),
-                                                 instructions: untrustedDataRule + " " + instructions)
-            var wire = question
-            wire.id = "single." + question.id
+            let plan: QuestionPlan
+            if batch {
+                guard let core = try? SharedGUIDecisionLoopCore(
+                    candidates: options(cap), minimumConfidence: settings.policy.phoneActionsMinConfidence,
+                    doneThreshold: verifyGoal ? 0.8 : nil, style: settings.apiStyle
+                ) else { return .failed("invalid_candidates") }
+                // Never split questions about one frame into multiple coordinator requests.
+                guard core.questions.count <= settings.policy.maxQuestions else { return .failed("invalid_request") }
+                plan = .batch(core)
+            } else {
+                plan = .single(.choice(id: "next_step", options: options(cap),
+                                       instructions: untrustedDataRule + " " + instructions))
+            }
+            let wire = plan.questions.map { question in
+                var prefixed = question
+                prefixed.id = "single." + question.id
+                return prefixed
+            }
             func bodyBytes(_ text: String) -> Int? {
                 (try? IOSJevClient.encodedRequestBody(model: settings.activeModelVersion, state: header + text,
-                                                     questions: [wire], style: settings.apiStyle, assets: assets))?.count
+                                                     questions: wire, style: settings.apiStyle, assets: assets))?.count
             }
             // Image references must occur once in the real state, so measure the complete
             // request rather than estimating asset overhead with an empty placeholder.
@@ -336,7 +409,7 @@ final class IOSJevPhoneControlService {
             for _ in 0..<6 {
                 guard budget > 0, let text = state(budget) else { break }
                 guard let bytes = bodyBytes(text) else { return .failed("invalid_request") }
-                if bytes <= requestLimit { return .fitted(state: text, question: question) }
+                if bytes <= requestLimit { return .fitted(state: text, plan: plan) }
                 // Every state byte costs at least one body byte (escaping only adds).
                 budget = min(budget, text.utf8.count) - (bytes - requestLimit)
             }
@@ -372,13 +445,22 @@ final class IOSJevPhoneControlService {
         case configurationChanged = "config_changed"
     }
 
+    static func safeForImage(_ observation: PhoneObservation) -> Bool {
+        !observation.truncated && !observation.nodes.contains { $0.type.contains("SecureTextField") }
+            && !observation.alerts.contains(where: IOSPhoneGoalLoop.isPermissionPrompt)
+    }
+
     private func prepareScreenshot(observation: PhoneObservation, useCase: IOSJevUseCase,
                                    settings: IOSJevSettings,
                                    provider: (() async throws -> PhoneScreenshot)?,
-                                   phase: ScreenshotPhase = .after) async throws -> PreparedScreenshot? {
+                                   phase: ScreenshotPhase = .after,
+                                   candidates: [Candidate] = []) async throws -> PreparedScreenshot? {
         guard settings.canSendPhoneScreenshots(for: useCase), let provider else { return nil }
-        try Task.checkCancellation()
+        // Never send a screenshot of a secure input page.
+        guard Self.safeForImage(observation) else { return nil }
+        guard !Self.stopped else { throw CancellationError() }
         let screenshot = try await provider()
+        guard !Self.stopped else { throw CancellationError() }
         let requiredScopes = Self.scopes.union([.phoneScreenshots])
         guard settingsAreCurrent(settings, useCase: useCase, requiredScopes: requiredScopes) else {
             throw ScreenshotFailure.configurationChanged
@@ -388,7 +470,17 @@ final class IOSJevPhoneControlService {
            screenshot.width != bounds.width || screenshot.height != bounds.height {
             throw ScreenshotFailure.stale
         }
-        let image = try await IOSJevPhoneImage.prepare(from: screenshot)
+        var marks: [IOSJevPhoneImage.Mark] = []
+        if let bounds = IOSPhoneGoalVerification.validScreenBounds(observation) {
+            for index in Set(candidates.compactMap(\.nodeIndex)).sorted() where observation.nodes.indices.contains(index) {
+                let node = observation.nodes[index]
+                if IOSPhoneGoalVerification.hasVisibleFrame(node, within: bounds) {
+                    marks.append(.init(index: index, rect: node.rect))
+                }
+            }
+        }
+        let image = try await IOSJevPhoneImage.prepare(from: screenshot, marks: marks)
+        guard !Self.stopped else { throw CancellationError() }
         guard settingsAreCurrent(settings, useCase: useCase, requiredScopes: requiredScopes) else {
             throw ScreenshotFailure.configurationChanged
         }
@@ -396,6 +488,9 @@ final class IOSJevPhoneControlService {
         let reference = "image-" + UUID().uuidString.lowercased()
         var state = ScreenshotState(image: reference, observationID: screenshot.observationID,
                                     contentBounds: image.contentBounds)
+        if !marks.isEmpty {
+            state.description += " Blue eN labels match node indices in the options and tree, not phone UI."
+        }
         if phase == .before {
             state.description = "Screenshot taken before the action, for the before observation. Screen bounds map to contentBounds within this image; padding is not phone UI."
         }
@@ -448,9 +543,9 @@ final class IOSJevPhoneControlService {
         let screenBounds: [Double]?
         let screenStability: PhoneScreenStability?
         var omittedNodes: Int
-        var nodes: [NodeState]
+        var nodes: [String]
 
-        init(_ observation: PhoneObservation, phase: String, onScreen: Int, required: [NodeState]) {
+        init(_ observation: PhoneObservation, phase: String, onScreen: Int, required: [String]) {
             self.phase = phase
             observationID = observation.observationID
             bundleID = observation.bundleID
@@ -463,28 +558,24 @@ final class IOSJevPhoneControlService {
         }
     }
 
-    private struct NodeState: Encodable {
-        let type: String
-        let identifier: String?
-        let label: String?
-        let value: String?
-        let enabled: Bool
-        let focused: Bool
-        let rect: [Double]
-
-        init(_ node: PhoneObservationNode, textLimit: Int? = nil) {
-            func limited(_ value: String?) -> String? {
-                guard let value, let textLimit, value.count > textLimit else { return value }
-                return String(value.prefix(textLimit)) + "… [text truncated]"
+    /// A single escaped line per node inside the JSON envelope. No opaque runner refs.
+    private static func row(_ node: PhoneObservationNode, index: Int, textLimit: Int? = nil) -> String {
+        func quoted(_ value: String) -> String {
+            if let textLimit, value.count > textLimit {
+                return String(reflecting: String(value.prefix(textLimit)) + "… [text truncated]")
             }
-            type = node.type
-            identifier = limited(node.identifier)
-            label = limited(node.label)
-            value = limited(node.value)
-            enabled = node.enabled
-            focused = node.focused
-            rect = [node.rect.x, node.rect.y, node.rect.width, node.rect.height]
+            return String(reflecting: value)
         }
+        let type = node.type.hasPrefix("XCUIElementType") ? String(node.type.dropFirst("XCUIElementType".count)) : node.type
+        var result = "e\(index) \(type)"
+        if let label = node.label { result += " " + quoted(label) }
+        if let id = node.identifier { result += " #" + quoted(id) }
+        if let value = node.value, type != "SecureTextField" { result += " =" + quoted(IOSCredentialRedactor.redactCredentials(value)) }
+        if !node.enabled { result += " disabled" }
+        if node.focused { result += " focused" }
+        let rect = node.rect
+        let coordinates = [rect.x, rect.y, rect.width, rect.height].map { Int(exactly: $0).map { String($0) } ?? String($0) }
+        return result + " @(" + coordinates.joined(separator: ",") + ")"
     }
 
     private static let interactiveTypes: Set<String> = [
@@ -527,7 +618,7 @@ final class IOSJevPhoneControlService {
         }
         let required: [[Int]] = source.indices.map { position in
             guard let expectation else { return [] }
-            let targets = [expectation.target] + (expectation.anchor.map { [$0] } ?? [])
+            let targets = [expectation.target, expectation.anchor].compactMap { $0 }
             return onScreen[position].filter { index in
                 let node = source[position].nodes[index]
                 return targets.contains { target in
@@ -578,7 +669,7 @@ final class IOSJevPhoneControlService {
         let observations = source.indices.map { position in
             ObservationState(source[position], phase: position == afterIndex ? "after" : "before",
                              onScreen: onScreen[position].count,
-                             required: required[position].map { NodeState(source[position].nodes[$0]) })
+                             required: required[position].map { row(source[position].nodes[$0], index: $0) })
         }
         var state = State(goal: goal, candidates: candidates.map(\.id), expectation: expectation,
                           verification: verification, recentSteps: [],
@@ -589,14 +680,14 @@ final class IOSJevPhoneControlService {
         encoder.outputFormatting = [.sortedKeys]
         guard let initial = try? encoder.encode(state), initial.count <= budget else { return nil }
         var byteCount = initial.count
-        var selected: [[(index: Int, node: NodeState)]] = source.map { _ in [] }
+        var selected: [[(index: Int, node: String)]] = source.map { _ in [] }
 
         // Array entries are encoded independently with the same escaping rules. Track
         // their exact contribution instead of re-encoding the growing state per node.
         func digits(_ value: Int) -> Int { String(value).utf8.count }
         func include(_ entry: Entry) {
             let limit = entry.tier <= 1 ? 512 : 200
-            let node = NodeState(source[entry.position].nodes[entry.index], textLimit: limit)
+            let node = row(source[entry.position].nodes[entry.index], index: entry.index, textLimit: limit)
             guard let encoded = try? encoder.encode(node) else { return }
             let observation = state.observations[entry.position]
             let addedBytes = encoded.count

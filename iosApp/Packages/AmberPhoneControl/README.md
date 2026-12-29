@@ -25,7 +25,13 @@ let guarded = await client.act(.tap(ref: selectedRef), pageAnchorRef: pageAnchor
 - `observe()` only reads the UI tree. `screenshot()` remains an explicit, standalone PNG request.
 - `waitForStability()` explicitly calls the runner's bounded `/wda/settle` endpoint after a
   transition. It consumes old references; call `observe()` afterwards. `stable` and `blank`
-  describe the captured screen, not business success. Ordinary clicks do not wait automatically.
+  describe the captured screen, not business success.
+- A runner advertising `X-IPU-Amber-Act: 1` on the current tree combines ordinary element lookup,
+  one action, bounded settling and a read-only follow-up in `POST /amber/act`. A matching immediate
+  `observe(maxNodes: 1_000)` consumes that tree once after checking the foreground process.
+  `X-IPU-Window-Size` carries oriented points. Older runners use the original routes. Losing a
+  mutation receipt never triggers a retry on either route. For checks such as absence, explicitly
+  request `observe(maxNodes: 1_000, bypassLightweightLimit: true)` once and check `truncated`.
 - If a visible target is absent from the accessibility tree, call `screenshotObservation()` after
   `observe()`. It returns the PNG, that observation's ID, and full-screen width/height in points.
   Use `.tapPoint(observationID: screenshot.observationID, x: x, y: y)` with coordinates normalized
@@ -36,17 +42,18 @@ let guarded = await client.act(.tap(ref: selectedRef), pageAnchorRef: pageAnchor
 - `.swipePoint(observationID:startX:startY:endX:endY:)` uses the same fresh screenshot evidence
   and app/geometry checks. Both endpoints must be normalized to `[0, 1)` and distinct. It sends
   one `POST /swipe` lasting 300 ms; observe again to check the gesture's effect.
-- `act()` performs at most one mutation request. Element actions first match a fresh tree by exact
+- `act()` sends the requested mutation once. Optional keyboard dismissal needs a separate permit
+  and skips search fields and direct submissions. Legacy element actions match a fresh tree by exact
   type, identity, value and frame through plural `/elements`, then require a single result and
   recheck the foreground process. Passing `pageAnchorRef` for `tap`, `type`, `clear`, or element
   `swipe` adds one unique `/elements` check using the anchor's type, identity, label, and nonsecure
   value, without requiring its frame or enabled state. A missing, changed, ambiguous, or stale
   anchor returns `.unsent(.staleObservation)` before mutation; other action kinds reject the
   parameter as `.invalidAction`. Optional `pageAnchorRegion` keeps the anchor center inside a
-  screen-point rectangle without freezing its exact frame. `requireUnchangedObservation` is used
-  for live Jev decisions: one additional bounded `/source` read before dispatch checks process,
-  backend, completeness, and semantic tree content against the decision's observation. It ignores
-  unrelated frame/focus animation; the action target still has its existing exact-frame lookup.
+  screen-point rectangle without freezing its exact frame. Explicit `requireUnchangedObservation`
+  checks use one additional bounded `/source` read before dispatch to compare process,
+  backend, completeness, and semantic tree content against the decision's observation. This ignores
+  unrelated frame/focus animation. Approved observations require matching geometry as well.
   A changed page returns `.unsent` without clicking. Both options default off for existing callers.
   A new observation, failed screenshot, or action consumes previous
   references and visual evidence. An independent legacy `screenshot()` does not authorize a visual

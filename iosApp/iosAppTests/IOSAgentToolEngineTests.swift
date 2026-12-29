@@ -89,7 +89,7 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
             executors: ["phone_act": launchExecutor],
             configuration: .init(fastFirstReasoning: true, routerReasoningName: "OFF", workerReasoningName: "HIGH"),
             ledgerRunId: "phone-run-1",
-            phoneAutomaticReasoning: true,
+            phoneAutomaticReasoning: false,
             phoneSessionIsActive: { runID in
                 runID == "phone-run-1" && !launchExecutor.calls.isEmpty
             }

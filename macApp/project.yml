@@ -230,6 +230,7 @@ targets:
           - Runtime/DesktopSearchTransport.swift
           - Runtime/DesktopAgentProvider.swift
           - Runtime/DesktopEngineLedger.swift
+      - path: ../iosApp/SharedJev
       - path: Preview
         excludes:
           - Info.plist

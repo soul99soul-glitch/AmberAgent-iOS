@@ -238,6 +238,7 @@ enum IOSPhoneControlError: LocalizedError {
 @Observable
 final class IOSPhoneControlController {
     static let shared = IOSPhoneControlController(automationLines: .shared)
+    static let driverPreferenceKey = "app.amber.ios.phoneControl.driver.v1"
     static let enabledPreferenceKey = "app.amber.ios.phoneControl.enabled.v1"
     static let applicationNamesPreferenceKey = "app.amber.ios.phoneControl.applicationNames.v1"
     static let selectedBundleIDsPreferenceKey = "app.amber.ios.phoneControl.scope.v1"
@@ -245,6 +246,21 @@ final class IOSPhoneControlController {
 
     private(set) var connectionMode: IOSPhoneControlConnectionMode
     var isConnectionPrepared: Bool { connectionMode == .existingVPN || localTunnel.isPrepared }
+
+    var driver: IOSPhoneControlDriver {
+        didSet {
+            guard driver != oldValue else { return }
+            defaults.set(driver.rawValue, forKey: Self.driverPreferenceKey)
+            if let owner, owner.active, owner.activeTool != nil, owner.handoffState == .automated {
+                try? applyLiveCorrection(runID: owner.runID)
+            }
+        }
+    }
+
+    func driverRoute(cachedOnly: Bool = false) -> IOSPhoneDriverRoute {
+        IOSPhoneDriverRoute.resolve(preferred: driver, settings: IOSSharedSettingsStore.loadPersistedJevSettings(defaults: defaults),
+                                    cachedOnly: cachedOnly)
+    }
 
     var enabled: Bool {
         didSet {
@@ -283,6 +299,7 @@ final class IOSPhoneControlController {
     private(set) var statusMessage = "尚未启动手机控制任务"
     @ObservationIgnored weak var localVoiceSlot: ChatAsyncTaskSlot?
     private(set) var ownerRunID: String?
+    var goalProgress: IOSPhoneGoalProgress? { owner?.goalProgress }
     private(set) var pairingStatus: PhoneControlLaunchStatus?
     private(set) var readinessReport: IOSPhoneControlReadinessReport?
 
@@ -346,6 +363,8 @@ final class IOSPhoneControlController {
         self.onReturnToConversation = onReturnToConversation
         connectionMode = defaults.string(forKey: Self.connectionModePreferenceKey)
             .flatMap(IOSPhoneControlConnectionMode.init(rawValue:)) ?? .embedded
+        driver = defaults.string(forKey: Self.driverPreferenceKey)
+            .flatMap(IOSPhoneControlDriver.init(rawValue:)) ?? .mainLLM
         enabled = defaults.bool(forKey: Self.enabledPreferenceKey)
         let selected = Set(defaults.stringArray(forKey: Self.selectedBundleIDsPreferenceKey) ?? [])
         selectedBundleIDs = selected
@@ -599,6 +618,7 @@ final class IOSPhoneControlController {
     // Supersede unsent gestures immediately. The active tool still owns its receipt.
     func applyLiveCorrection(runID: String) throws {
         var context = try handoffOwner(runID: runID)
+        context.goalProgress = IOSPhoneGoalProgress()
         context.invalidatePlan(forCorrection: true)
         beginReobservation(context)
     }
@@ -1138,18 +1158,6 @@ final class IOSPhoneControlController {
         return sorted
     }
 
-    func previewInstalledApplicationForApproval(bundleID: String, runID: String) async throws -> PhoneControlInstalledApp {
-        _ = try activeOwner(runID: runID)
-        guard !isLoadingApplications else { throw IOSPhoneControlError.occupied }
-        if !hasApplicationCatalog { _ = try await loadInstalledApplications(runID: runID) }
-        try Task.checkCancellation()
-        guard Self.validBundleID(bundleID),
-              let app = installedApplications.first(where: { $0.bundleID == bundleID }) else {
-            throw IOSPhoneControlError.applicationNotFound
-        }
-        return app
-    }
-
     /// Exact IDs must come from this device's catalog. A model cannot authorize an invented ID.
     @discardableResult
     func addInstalledApplication(bundleID: String, runID: String? = nil) async throws -> PhoneControlInstalledApp {
@@ -1409,6 +1417,7 @@ final class IOSPhoneControlController {
         var takeoverGeneration = 0
         var needsFreshObservation = false
         var liveCorrection = false
+        var goalProgress = IOSPhoneGoalProgress()
 
         mutating func invalidatePlan(forCorrection: Bool) {
             approval = nil
