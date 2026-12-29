@@ -12,6 +12,7 @@ struct DesktopBoardView: View {
     @State private var items: [AmberControl.BoardItem] = []
     @State private var editingTasks = false
     @State private var editingTaskID: UUID?
+    @State private var pendingRecordID: UUID?
     @State private var message: String?
 
     private static let columnMinWidth: CGFloat = 240
@@ -48,9 +49,11 @@ struct DesktopBoardView: View {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-        .sheet(isPresented: $editingTasks) {
+        .sheet(isPresented: $editingTasks, onDismiss: {
+            if let id = pendingRecordID { pendingRecordID = nil; onOpenConversation(id) }
+        }) {
             DesktopScheduledTasksView(workspace: workspace, scheduler: scheduler, initialSelection: editingTaskID,
-                onOpenConversation: onOpenConversation)
+                onOpenConversation: { pendingRecordID = $0 })
         }
     }
 
@@ -188,7 +191,7 @@ struct DesktopBoardView: View {
         if conversation != nil || (item.kind == .schedule && task != nil) {
             HStack(spacing: 8) {
                 if let conversation, workspace.summaries.contains(where: { $0.id == conversation }) {
-                    Button("打开会话") { onOpenConversation(conversation) }.buttonStyle(.desktopActionPill)
+                    Button("查看记录") { onOpenConversation(conversation) }.buttonStyle(.desktopActionPill)
                 }
                 if item.kind == .schedule, let task {
                     Button("立即运行") { let error = scheduler.runNow(task); refresh(); message = error }.buttonStyle(.desktopTintedPill)

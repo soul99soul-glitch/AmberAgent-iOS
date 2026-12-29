@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import os
 
 struct DesktopTranscriptFocus: Equatable {
     let id = UUID()
@@ -32,10 +33,29 @@ final class DesktopTranscriptScrollBox {
     var lastScroll: ContinuousClock.Instant?
     var loadingOlderInFlight = false
     let follower = DesktopScrollFollower()
+    private var pendingJump: UUID?
+
+    func jumpAfterSend(enabled: Bool, scroll: @escaping @MainActor () -> Void) {
+        let token = UUID()
+        pendingJump = token
+        follower.stop()
+        followsBottom = enabled
+        // Resolve the edge after SwiftUI has inserted the new bubble and resized the composer.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, pendingJump == token else { return }
+            stopScrolling()
+            scroll()
+        }
+    }
+
+    func stopScrolling() {
+        pendingJump = nil
+        follower.stop()
+    }
 
     func pause() {
         followsBottom = false
-        follower.stop()
+        stopScrolling()
     }
 
     func phaseChanged(_ phase: ScrollPhase, enabled: Bool) {
@@ -47,7 +67,7 @@ final class DesktopTranscriptScrollBox {
             guard userScrolling else { return }
             userScrolling = false
             // A small upward drag is still an explicit request to read history.
-            if let geometry, geometry.bottom - geometry.offset <= 2, !loadingOlderInFlight {
+            if let geometry, geometry.atBottom, !loadingOlderInFlight {
                 followsBottom = enabled
             }
         default: break
@@ -64,6 +84,7 @@ final class DesktopTranscriptScrollBox {
 struct DesktopTranscriptScrollPositionModifier: ViewModifier {
     let box: DesktopTranscriptScrollBox
     let enabled: Bool
+    var localSendID: UUID? = nil
     var onUserScroll: (Bool) -> Void = { _ in }
     var onApproachTop: () -> Void = {}
     @Environment(\.desktopWindowVisible) private var windowVisible
@@ -89,7 +110,7 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.top, for: .sizeChanges)
             .onScrollGeometryChange(for: DesktopScrollFollower.Geometry.self) { geometry in
-                .init(offset: geometry.contentOffset.y, bottom: max(0, geometry.contentSize.height - geometry.containerSize.height))
+                .measure(geometry)
             } action: { previous, value in
                 if previous.offset != value.offset { box.lastScroll = .now }
                 box.geometry = value
@@ -105,14 +126,21 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
                 onUserScroll(box.userScrolling)
                 update()
             }
+            .onChange(of: localSendID) { _, id in
+                guard id != nil else { return }
+                box.jumpAfterSend(enabled: enabled) {
+                    showsReturn = false
+                    withTransaction(Transaction(animation: nil)) { position.scrollTo(edge: .bottom) }
+                }
+            }
             .onChange(of: enabled) { _, enabled in
-                box.followsBottom = enabled && !box.userScrolling && (box.geometry.map { $0.bottom - $0.offset <= 2 } ?? true)
+                box.followsBottom = enabled && !box.userScrolling && (box.geometry?.atBottom ?? true)
                 update()
             }
             .onChange(of: windowVisible) { update() }
             .onChange(of: reduceMotion) { update() }
             .onDisappear {
-                box.follower.stop()
+                box.stopScrolling()
                 box.userScrolling = false
                 onUserScroll(false)
             }
@@ -299,6 +327,7 @@ struct DesktopTranscript: View {
 
     var body: some View {
         let rows = visibleRows
+        let topicEnds = workspace.insights.topicEnds(conversation.id)
         let isMutationsDisabled = mutationsDisabled
         let specialistBot = workspace.specialistBots.find(conversationID: conversation.id)
         let resolvedAssistantName = specialistBot?.name
@@ -424,9 +453,11 @@ struct DesktopTranscript: View {
                                 if let targetUUID = UUID(uuidString: replyTo.eventId),
                                    workspace.hasOlderMessages(for: conversation.id) {
                                     let ownerID = conversation.id
+                                    let lastSend = workspace.lastLocalSendID
                                     scrollBox.pause()
                                     Task { @MainActor in
-                                        if await workspace.ensureMessageLoaded(targetUUID, in: ownerID), workspace.selectedID == ownerID {
+                                        if await workspace.ensureMessageLoaded(targetUUID, in: ownerID),
+                                           workspace.selectedID == ownerID, lastSend == workspace.lastLocalSendID {
                                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                                                 proxy.scrollTo(rowID(for: targetUUID), anchor: .center)
                                             }
@@ -463,6 +494,15 @@ struct DesktopTranscript: View {
                             .environment(\.genUIInvalidateRow, GenUIRowInvalidation(heights: rowHeights, id: message.rowIdentity))
                             .environment(\.genUITurnImages, turnImages(at: index, message: message))
                         }
+                        if topicEnds.contains(message.id) || !topicEnds.isDisjoint(with: message.variantIDs) {
+                            HStack(spacing: 12) {
+                                Rectangle().frame(height: 0.5)
+                                Text("新话题").font(.caption).fixedSize()
+                                Rectangle().frame(height: 0.5)
+                            }
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                            .padding(.vertical, 10)
+                        }
                         }
                         .padding(.top, row.timestampLabel == nil && row.turnChanged ? 6 : 0)
                     }
@@ -498,6 +538,7 @@ struct DesktopTranscript: View {
             }
             .modifier(DesktopTranscriptScrollPositionModifier(
                 box: scrollBox, enabled: workspace.settings.automaticallyFollowGeneration,
+                localSendID: workspace.lastLocalSendID,
                 onUserScroll: { workspace.transcriptIsUserScrolling = $0 },
                 onApproachTop: { triggerLoadOlder(anchorID: rows.first?.element.rowIdentity, proxy: proxy) }
             ))
@@ -512,6 +553,12 @@ struct DesktopTranscript: View {
                 }
             }
             .onChange(of: conversation.id, initial: true) {
+                if workspace.cloudSelf?.cloudChatSyncEnabled == true {
+                    let primary = workspace.resolvedMainConversationID == conversation.id
+                    let syncedTail = rows.last?.element.remoteResultID?.hasPrefix("chat.sync:") == true
+                    Logger(subsystem: "app.amber.macos", category: "DesktopChatSync")
+                        .debug("Transcript opened: primary=\(primary) syncedTail=\(syncedTail)")
+                }
                 rowHeights = DesktopRowHeights()
                 liveRows = nil
                 scrollBox.loadingOlderInFlight = false
@@ -728,9 +775,10 @@ struct DesktopTranscript: View {
         let ownerID = conversation.id
         scrollBox.loadingOlderInFlight = true
         scrollBox.pause()
+        let lastSend = workspace.lastLocalSendID
         Task { @MainActor in
             let added = await workspace.loadOlderMessages(for: ownerID)
-            if added > 0, workspace.selectedID == ownerID, let anchorID {
+            if added > 0, workspace.selectedID == ownerID, lastSend == workspace.lastLocalSendID, let anchorID {
                 proxy.scrollTo(anchorID, anchor: .top)
             }
             scrollBox.loadingOlderInFlight = false
@@ -814,9 +862,10 @@ struct DesktopTranscript: View {
         }
         guard workspace.hasOlderMessages(for: conversation.id) else { return }
         let ownerID = conversation.id
+        let lastSend = workspace.lastLocalSendID
         Task { @MainActor in
             let found = await workspace.ensureMessageLoaded(messageID, in: ownerID)
-            if found, workspace.selectedID == ownerID,
+            if found, workspace.selectedID == ownerID, lastSend == workspace.lastLocalSendID,
                let target = workspace.selectedConversation?.messages.first(where: { $0.id == messageID }) {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo(target.rowIdentity, anchor: .center) }
             }
@@ -1843,6 +1892,7 @@ struct DesktopAgentReactionMiniAvatar: View {
     let size: CGFloat
     var displayName: String = DesktopAgentSoulStore.defaultDisplayName
     var emoji: String? = nil
+    var avatarStore: DesktopAvatarStore = .shared
 
     var body: some View {
         ZStack {
@@ -1851,6 +1901,9 @@ struct DesktopAgentReactionMiniAvatar: View {
             if let emoji {
                 Text(String(emoji.prefix(1)))
                     .font(.system(size: size * 0.65))
+            } else if let asset = avatarStore.asset(for: .idle) {
+                DesktopDynamicAvatarView(asset: asset, slot: .idle, size: size, freeze: true)
+                    .id(asset.id)
             } else if let nsImage = NSImage(named: "AmberMark") {
                 Image(nsImage: nsImage)
                     .resizable()

@@ -2030,6 +2030,99 @@ private actor MockDeviceToolLoopTransport: DesktopCloudDeviceToolTransport {
 }
 
 @MainActor final class DesktopChatSyncTests: XCTestCase {
+    func testPrimaryMigrationPrefersSyncOverPinnedHistoryAndSurvivesRelaunch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "primary.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let storage = DesktopKMPConversationStorage(directory: root)
+        let synced = try XCTUnwrap(DesktopChatSyncMessage(clientMessageId: "remote", conversationKey: "primary",
+            role: "assistant", text: "云端", attachmentPlaceholders: [], createdAtMs: 1234,
+            originDeviceId: "phone").incoming(local: "mac"))
+        let main = try await storage.save(.init(messages: [synced]))
+        let legacy = try await storage.save(.init(title: "历史", messages: [.init(role: .user, text: "留存")], isPinned: true))
+        for _ in 0..<2 {
+            let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: DesktopKMPProvider())
+            await workspace.waitUntilLoaded()
+            XCTAssertEqual(workspace.selectedID, main.id)
+            workspace.openConversationRecord(legacy.id)
+            XCTAssertEqual(workspace.recordPreview?.id, legacy.id)
+            XCTAssertEqual(workspace.selectedID, main.id)
+            workspace.createConversation()
+            workspace.selectMainConversation()
+            XCTAssertEqual(workspace.chatTargets, [main.id: "primary"])
+            XCTAssertEqual(workspace.summaries.count, 2)
+            XCTAssertEqual(defaults.string(forKey: DesktopWorkspace.primaryConversationKey), main.id.uuidString)
+        }
+        let preserved = try await storage.load(legacy.id)
+        XCTAssertEqual(preserved?.messages.first?.text, "留存")
+        var older = try XCTUnwrap(DesktopChatSyncMessage(clientMessageId: "older", conversationKey: "primary",
+            role: "assistant", text: "之前", attachmentPlaceholders: [], createdAtMs: 1000,
+            originDeviceId: "phone").incoming(local: "mac"))
+        older.createdAt = Date(timeIntervalSince1970: 1)
+        _ = try await storage.save(.init(updatedAt: Date(timeIntervalSince1970: 1), messages: [older], isPinned: true))
+        defaults.removeObject(forKey: DesktopWorkspace.primaryConversationKey)
+        let migrated = DesktopWorkspace(settings: settings, storage: storage, provider: DesktopKMPProvider())
+        await migrated.waitUntilLoaded()
+        XCTAssertEqual(migrated.selectedID, main.id)
+    }
+
+    func testSyncedMainOpensInsteadOfLastDelegatedConversation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "sync.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let connection = DesktopCloudConnection(gatewayId: "g", name: "Test", addrs: [], port: 1,
+                                                fingerprint: "test", deviceId: "mac")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "local")
+        let cloud = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                          defaults: defaults, tokens: tokens, autoStartDeviceToolLoop: false)
+        let delegated = DesktopConversation(messages: [.init(role: .user, text: "来自设备")])
+        let main = DesktopConversation(messages: [])
+        let local = [delegated, main]
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(local),
+                                         provider: DesktopKMPProvider(), initialConversations: local)
+        let coordinator = DesktopMacDialogueCoordinator(fileURL: root.appendingPathComponent("journal.json"))
+        let receipt = try coordinator.submit(deviceId: "phone", requestId: "request", text: "任务", kind: "message").receipt
+        let task = try XCTUnwrap(receipt.workItemIds.first)
+        XCTAssertTrue(coordinator.markRunStarted(workItemId: task, localConversationID: delegated.id))
+        coordinator.settle(workItemId: task, outcome: "cancelled", text: "已取消")
+        workspace.attachMacDialogue(coordinator)
+        workspace.cloudSelf = cloud
+        XCTAssertEqual(workspace.resolvedMainConversationID, main.id)
+        cloud.setChatSync(true)
+        XCTAssertEqual(workspace.visibleFallbackConversationID, main.id)
+        XCTAssertNil(workspace.chatTargets[delegated.id])
+        let entries = try await workspace.manageExtendedData(domain: "conversation", action: "list", arguments: [:])
+        XCTAssertEqual(entries["total"] as? Int, 1)
+        let deletion = try await workspace.manageExtendedData(domain: "conversation", action: "delete",
+            arguments: ["id": main.id.uuidString, "_owner": delegated.id.uuidString])
+        XCTAssertEqual(deletion["status"] as? String, "unsupported")
+        XCTAssertEqual(workspace.resolvedMainConversationID, main.id)
+        XCTAssertFalse(workspace.sidebarResults.contains { $0.id == delegated.id })
+        workspace.openConversationRecord(delegated.id)
+        XCTAssertEqual(workspace.recordPreview?.id, delegated.id)
+        let incoming = try XCTUnwrap(DesktopChatSyncMessage(clientMessageId: "remote", conversationKey: "primary",
+            role: "assistant", text: "跨端回复", attachmentPlaceholders: [], createdAtMs: 1234,
+            originDeviceId: "phone").incoming(local: "mac"))
+        let applied = try await workspace.mergeChat([incoming], key: "primary", check: {})
+        XCTAssertTrue(applied)
+        XCTAssertEqual(workspace.selectedConversation?.messages.map(\.text), ["来自设备"])
+        workspace.selectMainConversation()
+        XCTAssertEqual(workspace.selectedID, main.id)
+        XCTAssertEqual(workspace.selectedConversation?.messages.map(\.text), ["跨端回复"])
+        workspace.recordPreview = nil
+        workspace.openConversationRecord(delegated.id)
+        XCTAssertEqual(workspace.selectedID, main.id)
+        XCTAssertEqual(workspace.recordPreview?.id, delegated.id)
+    }
+
     func testTerminalProjectionRedactionAndBatchLimits() throws {
         var message = DesktopMessage(role: .assistant, text: "sk-abcdefghijklmnop\0 " + String(repeating: "🙂", count: 20_000),
                                      state: .streaming, createdAt: Date())

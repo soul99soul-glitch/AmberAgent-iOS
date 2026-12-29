@@ -84,6 +84,38 @@ import XCTest
         XCTAssertThrowsError(try DesktopBackup.encode(value, password: nil))
     }
 
+    func testEmptyRestorePersistsChatAndKeepsMaterialFilesSeparate() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "restore.primary.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let storage = DesktopMemoryConversationStorage([])
+        let files = DesktopWorkspaceFiles(directory: root)
+        let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: Provider(),
+                                         initialConversations: [], files: files)
+        var backup = try payload([DesktopConversation(messages: [.init(role: .user, text: "原对话")])])
+        backup.preferences = .init(settings)
+        let data = try DesktopBackup.encode(backup, password: nil)
+        let task = try XCTUnwrap(workspace.importBackup(data: data, password: nil))
+        await task.value
+        let primary = try XCTUnwrap(workspace.primaryConversationID)
+        let materials = try XCTUnwrap(workspace.recordPreview?.id)
+        XCTAssertNotEqual(primary, materials)
+        XCTAssertEqual(workspace.selectedID, primary)
+        XCTAssertEqual(workspace.chatTargets, [primary: "primary"])
+        XCTAssertEqual(defaults.string(forKey: DesktopWorkspace.primaryConversationKey), primary.uuidString)
+        let directory = try XCTUnwrap(files.locations.existingDirectory(for: materials))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("configuration/preferences.json").path))
+        let reopened = DesktopWorkspace(settings: settings, storage: storage, provider: Provider(), files: files)
+        await reopened.waitUntilLoaded()
+        XCTAssertEqual(reopened.selectedID, primary)
+        XCTAssertTrue(reopened.recoveryMaterialIDs.contains(materials))
+    }
+
     func testRestoreCreatesNewOwnerAndKeepsOriginalAndFiles() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

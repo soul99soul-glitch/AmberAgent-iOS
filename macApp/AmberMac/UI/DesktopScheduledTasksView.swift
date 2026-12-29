@@ -172,8 +172,10 @@ struct DesktopScheduledTasksView: View {
                 Toggle("使用工具", isOn: binding.toolsEnabled)
                 Toggle("允许派发只读子代理", isOn: binding.subagentsEnabled)
                 Picker("结果写到", selection: outputBinding(binding)) {
-                    Text("每次新建会话").tag(UUID?.none)
-                    ForEach(workspace.summaries.prefix(50)) { summary in
+                    Text("独立执行记录").tag(UUID?.none)
+                    ForEach(workspace.summaries.filter {
+                        workspace.isChatDestination($0.id) || $0.id == outputBinding(binding).wrappedValue
+                    }) { summary in
                         Text("追加到「\(summary.title)」").lineLimit(1).tag(UUID?.some(summary.id))
                     }
                 }
@@ -248,7 +250,7 @@ struct DesktopScheduledTasksView: View {
                     }
                     Spacer()
                     if let id = run.conversationID, workspace.summaries.contains(where: { $0.id == id }) {
-                        Button("打开会话") { open(id) }.controlSize(.small)
+                        Button("查看记录") { open(id) }.controlSize(.small)
                     }
                 }
             }
@@ -320,7 +322,7 @@ struct DesktopScheduledTasksView: View {
     }
 
     private func open(_ id: UUID) {
-        if let onOpenConversation { onOpenConversation(id) } else { workspace.select(id) }
+        if let onOpenConversation { onOpenConversation(id) } else { workspace.openConversationRecord(id) }
         dismiss()
     }
 

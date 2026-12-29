@@ -67,12 +67,17 @@ struct DesktopDynamicAvatarView: View {
                         .transition(.opacity)
                 } else if let fallbackEmoji {
                     Text(String(fallbackEmoji.prefix(1))).font(.system(size: size * 0.54))
+                } else if freeze {
+                    Image("AmberMark").resizable().scaledToFill()
+                        .frame(width: size, height: size).clipShape(Circle())
                 }
             }
             .frame(width: size, height: size)
             .background {
-                DesktopWindowVisibility(requiresKeyWindow: true) { visible, _ in
-                    if windowVisible != visible { windowVisible = visible }
+                if !freeze {
+                    DesktopWindowVisibility(requiresKeyWindow: true) { visible, _ in
+                        if windowVisible != visible { windowVisible = visible }
+                    }
                 }
             }
             .task(id: key) { await play(key) }

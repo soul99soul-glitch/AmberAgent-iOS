@@ -15,7 +15,7 @@ extension DesktopWorkspace {
               !unsavedConversationIDs.contains(owner), !unsavedMetadataIDs.contains(owner),
               !agentTasks.records.contains(where: { $0.conversationID == owner && $0.approval != nil }),
               let conversation = conversations.first(where: { $0.id == owner }),
-              let boundary = DesktopContextBudget.compactionBoundary(conversation.messages),
+              let boundary = DesktopContextBudget.compactionBoundary(insights.currentTopic(conversation.messages, owner: owner)),
               autoCompaction.mayCompact(owner) else { return }
         // Measure what the next request would actually send: after a compaction that is the summary plus the
         // uncovered tail, so the same stored history does not trigger a fresh full summary every turn.
@@ -24,7 +24,7 @@ extension DesktopWorkspace {
             model: settings.selectedProvider?.selectedModel, extraText: settings.systemPrompt) else { return }
         // Nothing new to fold in: the existing summary already covers everything the boundary would.
         let covered = insights.value(.compact, for: conversation)?.sourceMessageIDs.count ?? 0
-        guard boundary + (insights.unloadedPrefixIDs[owner]?.count ?? 0) > covered else { return }
+        guard boundary + insights.topicPrefix(owner).count > covered else { return }
         do {
             let request = try requestConfiguration(.compaction)
             // Snapshot the checkpoint count *before* the attempt: "is there a summary?" is true forever once one
@@ -512,11 +512,7 @@ extension DesktopWorkspace {
     }
 
     var visibleFallbackConversationID: UUID? {
-        let hidden = externalConversationIDs.union(archivedConversationIDs)
-        let main = summaries.first { !hidden.contains($0.id) && specialistBots.find(conversationID: $0.id) == nil }
-        return main?.id ?? summaries.first {
-            !hidden.contains($0.id) && specialistBots.find(conversationID: $0.id)?.archived != true
-        }?.id
+        resolvedMainConversationID
     }
 
     func manageExtendedData(domain: String, action: String, arguments: [String: Any]) async throws -> [String: Any] {
@@ -549,7 +545,7 @@ extension DesktopWorkspace {
         }
         switch domain {
         case "conversation":
-            let excluded = specialistBotConversationIDs.union(externalConversationIDs)
+            let excluded = specialistBotConversationIDs.union(externalConversationIDs).union(executionRecordIDs)
             let archived = archivedConversationIDs
             func summary(_ item: DesktopConversationSummary) -> [String: Any] {
                 ["id": item.id.uuidString, "title": text(item.title), "pinned": item.isPinned,
@@ -575,6 +571,7 @@ extension DesktopWorkspace {
             switch action {
             case "archive", "unarchive":
                 let archive = action == "archive"
+                if archive && target == resolvedMainConversationID { return unsupported }
                 if archive { archivedConversationIDs.insert(target) } else { archivedConversationIDs.remove(target) }
                 refreshSidebar()
                 return ["ok": archivedConversationIDs.contains(target) == archive, "id": id, "archived": archivedConversationIDs.contains(target)]
@@ -584,6 +581,7 @@ extension DesktopWorkspace {
             case "pin", "unpin":
                 if current.isPinned != (action == "pin") { togglePin(target) }
             case "delete":
+                guard target != resolvedMainConversationID else { return unsupported }
                 guard target != owner, !generatingConversationIDs.contains(target), !hasBackgroundWriter(target) else {
                     return ["ok": false, "status": "busy"]
                 }

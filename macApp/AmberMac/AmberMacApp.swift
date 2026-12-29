@@ -64,9 +64,9 @@ struct AmberMacApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("新建会话") { workspace.createConversation() }
+                Button("开启新话题") { workspace.startNewTopic() }
                     .keyboardShortcut("n", modifiers: .command)
-                    .disabled(workspace.isLoading)
+                    .disabled(!workspace.canStartNewTopic)
                 Divider()
                 Button("导入会话…") { DesktopFileActions.importConversation(workspace) }
                     .keyboardShortcut("o", modifiers: .command)
@@ -79,9 +79,9 @@ struct AmberMacApp: App {
                 Button("命令面板…") { commandPaletteRequest += 1 }
                     .keyboardShortcut("k", modifiers: .command)
                 Divider()
-                Button("搜索会话") { searchRequest += 1 }
+                Button("查找历史记录") { searchRequest += 1 }
                     .keyboardShortcut("f", modifiers: .command)
-                Button("切换会话历史") { historyToggleRequest += 1 }
+                Button("切换角色列表") { historyToggleRequest += 1 }
                     .keyboardShortcut("\\", modifiers: .command)
                 Button("在会话中查找") { findRequest += 1 }
                     .keyboardShortcut("f", modifiers: [.command, .shift])

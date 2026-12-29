@@ -45,6 +45,72 @@ import XCTest
         return try XCTUnwrap(provider.requests.last)
     }
 
+    func testNewTopicKeepsHistoryButCutsBothRenderersAndSurvivesReload() async throws {
+        let settings = try settings()
+        let old = DesktopMessage(role: .user, text: "old-topic-929")
+        let original = DesktopConversation(messages: [old, .init(role: .assistant, text: "old-answer-929")])
+        let workspace = workspace(settings, conversation: original, provider: Provider())
+        await workspace.insights.waitUntilLoaded(original.id)
+        workspace.startNewTopic()
+        XCTAssertTrue(workspace.insights.prepare(messages: original.messages, conversationID: original.id).isEmpty)
+        await workspace.insights.waitUntilIdle(original.id)
+        XCTAssertFalse(workspace.canStartNewTopic)
+        XCTAssertEqual(workspace.selectedConversation?.messages, original.messages)
+        let handoff = await workspace.recentCrossDeviceContextMessages(for: original.id.uuidString)
+        XCTAssertTrue(handoff.isEmpty)
+        XCTAssertNil(workspace.buildPassiveCheckpointRequest(for: original))
+        let next = DesktopMessage(role: .user, text: "next-topic-303", createdAt: Date())
+        let history = original.messages + [next]
+        for version in [DesktopPromptRendererVersion.v1, .v2] {
+            let request = try workspace.requestMessages(history, conversationID: original.id,
+                configuration: XCTUnwrap(settings.selectedProvider), rendererVersion: version)
+            let body = request.map(\.text).joined()
+            XCTAssertTrue(body.contains(next.text))
+            XCTAssertFalse(body.contains(old.text) || body.contains("old-answer-929"))
+        }
+        let backup = try await workspace.insights.backupRecord(original.id)
+        let restored = DesktopConversationInsights()
+        try await restored.restoreRecord(XCTUnwrap(backup), for: original.id)
+        XCTAssertEqual(restored.prepare(messages: history, conversationID: original.id).map(\.id), [next.id])
+        XCTAssertEqual(history.ordinaryChat.map(\.id), history.map(\.id))
+    }
+
+    func testTopicHandlesSkewedClockVariantsAndUnloadedPrefix() async throws {
+        let settings = try settings()
+        var config = try XCTUnwrap(settings.selectedProvider)
+        config.models[0].supportsVision = false
+        try settings.saveProvider(config, apiKey: "test-key")
+        let image = DesktopMessage(role: .user, text: "old", images: [.init(url: "local.png")])
+        let tail = DesktopMessage(role: .assistant, text: "old answer", canonicalJSON: #"{"usage":{"promptTokens":90}}"#,
+                                  createdAt: Date().addingTimeInterval(1800))
+        let original = DesktopConversation(messages: [image, tail])
+        let workspace = workspace(settings, conversation: original, provider: Provider())
+        let insights = workspace.insights
+        await insights.waitUntilLoaded(original.id)
+        XCTAssertThrowsError(try workspace.requestConfiguration())
+        let previous = try XCTUnwrap(workspace.contextPresentationKey)
+        XCTAssertEqual(workspace.contextPresentation(for: previous)?.usage?.promptTokens, 90)
+        workspace.startNewTopic()
+        XCTAssertTrue(insights.topicEnds(original.id).contains(tail.id))
+        XCTAssertTrue(insights.needsPrefixIDs(original.id))
+        await insights.waitUntilIdle(original.id)
+        XCTAssertNoThrow(try workspace.requestConfiguration())
+        let key = try XCTUnwrap(workspace.contextPresentationKey)
+        XCTAssertNil(workspace.contextPresentation(for: key)?.usage)
+        let slow = DesktopMessage(role: .user, text: "new-slow-clock", createdAt: Date().addingTimeInterval(-600))
+        var variant = DesktopMessage(role: .assistant, text: "alternate")
+        variant.variantIDs = [tail.id, variant.id]
+        let history = [image, variant, slow]
+        XCTAssertEqual(insights.prepare(messages: history, conversationID: original.id).map(\.id), [slow.id])
+        let request = try workspace.requestMessages(history, conversationID: original.id, configuration: config)
+        XCTAssertTrue(request.contains { $0.text.contains(slow.text) })
+        insights.unloadedPrefixIDs[original.id] = [image.id]
+        XCTAssertTrue(insights.topicPrefix(original.id).isEmpty)
+        insights.unloadedPrefixIDs[original.id] = [image.id, tail.id, variant.id]
+        XCTAssertEqual(Array(insights.topicPrefix(original.id)), [variant.id])
+        XCTAssertEqual(insights.prepare(messages: [slow], conversationID: original.id).map(\.id), [slow.id])
+    }
+
     func testQuoteReachesCanonicalProviderInputWithoutChangingSavedMessage() throws {
         let settings = try settings()
         let provider = DesktopKMPProvider()

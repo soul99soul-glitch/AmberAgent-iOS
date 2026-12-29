@@ -20,6 +20,7 @@ struct DesktopOlderMessagesPage: Codable, Equatable, Sendable {
 protocol DesktopConversationStorage: Sendable {
     func loadAll() async throws -> [DesktopConversation]
     func listSummaries() async throws -> [DesktopConversationSummary]
+    func syncedConversationIDs() async -> Set<UUID>
     func search(_ query: String) async throws -> [DesktopConversationSearchResult]
     func load(_ id: UUID) async throws -> DesktopConversation?
     func loadHotWindow(_ id: UUID, minTail: Int, hardCap: Int) async throws -> DesktopConversationWindow?
@@ -48,6 +49,8 @@ protocol DesktopConversationStorage: Sendable {
 }
 
 extension DesktopConversationStorage {
+    func syncedConversationIDs() async -> Set<UUID> { [] }
+
     func olderMessageIDs(_ id: UUID, beforeSeq: Int64) async throws -> [UUID] {
         try await loadOlderMessages(id, beforeSeq: beforeSeq, limit: Int(Int32.max)).messages.map(\.id)
     }
@@ -177,6 +180,9 @@ extension DesktopConversationStorage {
     }
     private func remember(_ conversation: DesktopConversation) {
         for message in conversation.messages { candidates[conversation.id, default: [:]][message.id] = message }
+    }
+    func syncedConversationIDs() async -> Set<UUID> {
+        Set(values.filter { $0.messages.contains { $0.remoteResultID?.hasPrefix("chat.sync:") == true } }.map(\.id))
     }
     func loadAll() async throws -> [DesktopConversation] { values }
     func save(_ conversation: DesktopConversation) async throws -> DesktopConversation {

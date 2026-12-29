@@ -180,18 +180,20 @@ struct DesktopCommandPaletteView: View {
             })
         }
 
-        all.append(PaletteItem(
-            id: "act.new_chat",
-            category: "会话动作",
-            title: "新建对话",
-            subtitle: "创建一条空白会话并聚焦输入框",
-            badge: "⌘N",
-            symbol: "square.and.pencil"
-        ) {
-            workspace.createConversation()
+        all.append(PaletteItem(id: "nav.primary", category: "对话", title: "返回主助手",
+                               subtitle: "Amber", badge: nil, symbol: "bubble.left") {
+            workspace.selectMainConversation()
             onDismiss()
             onFocusComposer()
         })
+        if workspace.canStartNewTopic {
+            all.append(PaletteItem(id: "act.new_topic", category: "对话", title: "开启新话题",
+                                   subtitle: "保留历史，从这里重新开始", badge: "⌘N", symbol: "plus.message") {
+                workspace.startNewTopic()
+                onDismiss()
+                onFocusComposer()
+            })
+        }
 
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return all }

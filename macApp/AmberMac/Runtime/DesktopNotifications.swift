@@ -67,7 +67,7 @@ enum DesktopNotificationAction {
                 case "busy_in_other_conversation": workspace.errorMessage = "另一段对话正在通话，请先结束当前通话。"
                 default: break
                 }
-            } else if workspace.summaries.contains(where: { $0.id == id }) { workspace.select(id) }
+            } else if workspace.summaries.contains(where: { $0.id == id }) { workspace.openConversationRecord(id) }
             else { workspace.errorMessage = "通知对应的会话已删除，任务记录仍可在工作台查看。" }
         }
         routingTask = task

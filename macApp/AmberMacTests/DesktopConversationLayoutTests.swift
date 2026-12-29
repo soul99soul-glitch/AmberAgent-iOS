@@ -54,6 +54,79 @@ final class DesktopConversationLayoutTests: XCTestCase {
         XCTAssertTrue(box.followsBottom)
     }
 
+    @MainActor func testReturnFromHistoryFollowsStreamingGrowth() async throws {
+        try await checkSendFromHistory(follow: true)
+    }
+
+    @MainActor func testSendReturnsFromHistoryEvenWithGenerationFollowingDisabled() async throws {
+        try await checkSendFromHistory(follow: false)
+    }
+
+    @MainActor private func checkSendFromHistory(follow: Bool) async throws {
+        let workspace = DesktopWorkspace.uiFixture()
+        workspace.settings.automaticallyFollowGeneration = follow
+        let owner = try XCTUnwrap(workspace.selectedID)
+        workspace.conversations[0].messages = (0..<24).map { DesktopMessage(role: .user, text: "早先的消息 \($0)") }
+        let focus = DesktopTranscriptFocus(conversationID: owner, messageID: workspace.conversations[0].messages[3].id)
+        let host = NSHostingView(rootView: DesktopSelectedTranscript(workspace: workspace, focusRequest: focus, findRequest: 0)
+            .frame(width: 660, height: 270))
+        let window = NSWindow(contentRect: .init(x: -20000, y: 0, width: 660, height: 270),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil; workspace.stop() }
+        func findScroll(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = findScroll(child) { return scroll }
+            }
+            return nil
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        let scroll = try XCTUnwrap(findScroll(host))
+        let document = try XCTUnwrap(scroll.documentView)
+        func distance() -> CGFloat { document.bounds.height - scroll.documentVisibleRect.maxY }
+        XCTAssertGreaterThan(distance(), 80)
+        workspace.draft = "从历史发出\n一条新的消息"
+        _ = DesktopSendShortcut.returnKey.handleReturn(in: NSTextView(), modifiers: []) { workspace.send() }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(workspace.draft.isEmpty)
+        XCTAssertEqual(workspace.lastLocalSendID, workspace.selectedConversation?.messages.last(where: { $0.role == .user })?.id)
+        XCTAssertLessThanOrEqual(abs(distance()), 2)
+        let settled = scroll.documentVisibleRect.minY
+        let sentHeight = document.bounds.height
+        workspace.apply([.snapshot(text: String(repeating: "流式回复\n", count: 25) + "<amber-split/>继续", reasoning: "")], for: owner)
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertGreaterThan(document.bounds.height, sentHeight + 80)
+        if follow {
+            XCTAssertLessThanOrEqual(abs(distance()), 2)
+        } else {
+            XCTAssertEqual(scroll.documentVisibleRect.minY, settled, accuracy: 2)
+        }
+    }
+
+    @MainActor func testUserScrollCancelsDeferredSendJump() async {
+        let box = DesktopTranscriptScrollBox()
+        box.geometry = .init(offset: 100, bottom: 410)
+        box.jumpAfterSend(enabled: true) { XCTFail("上滑后不能再执行待处理的滚底") }
+        box.phaseChanged(.interacting, enabled: true)
+        box.phaseChanged(.idle, enabled: true)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        XCTAssertFalse(box.followsBottom)
+    }
+
+    @MainActor func testScrollPositionWithContentMarginsAndHeightGrowth() {
+        func measure(_ height: CGFloat, _ y: CGFloat) -> DesktopScrollFollower.Geometry {
+            .measure(ScrollGeometry(contentOffset: CGPoint(x: 0, y: y), contentSize: CGSize(width: 660, height: height),
+                contentInsets: EdgeInsets(top: 30, leading: 0, bottom: 50, trailing: 0),
+                containerSize: CGSize(width: 660, height: 190)))
+        }
+        XCTAssertEqual(measure(600, 70), .init(offset: 100, bottom: 410))
+        XCTAssertTrue(measure(600, 379.5).atBottom)
+        XCTAssertFalse(measure(650, 380).atBottom)
+        XCTAssertEqual(measure(650, 430), .init(offset: 460, bottom: 460))
+    }
+
     @MainActor func testSendAndFinalBubbleAppearOnceInHostedTranscript() async throws {
         let workspace = DesktopWorkspace.uiFixture()
         let owner = try XCTUnwrap(workspace.selectedID)

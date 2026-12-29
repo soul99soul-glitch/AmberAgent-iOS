@@ -135,8 +135,8 @@ import XCTest
 
     func testSwitchConversationKeepsStreamAndDraftWithOriginalOwner() async throws {
         let second = DesktopConversation(title: "第二个会话")
-        let (workspace, provider, storage) = try setup([second])
-        workspace.createConversation()
+        let (workspace, provider, storage) = try setup([DesktopConversation(), second])
+        XCTAssertNotEqual(workspace.selectedID, second.id)
         let original = try XCTUnwrap(workspace.selectedID)
         workspace.draft = "第一个问题"
         workspace.send()
@@ -310,8 +310,8 @@ import XCTest
 
     func testFailureRemainsOwnedByOriginalConversation() async throws {
         let second = DesktopConversation(title: "另一个会话")
-        let (workspace, provider, _) = try setup([second])
-        workspace.createConversation()
+        let (workspace, provider, _) = try setup([DesktopConversation(), second])
+        XCTAssertNotEqual(workspace.selectedID, second.id)
         let original = try XCTUnwrap(workspace.selectedID)
         workspace.draft = "问题"
         workspace.send()

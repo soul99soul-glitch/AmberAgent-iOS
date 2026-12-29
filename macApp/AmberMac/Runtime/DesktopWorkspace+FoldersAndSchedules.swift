@@ -436,11 +436,19 @@ extension DesktopWorkspace {
                 let value = try await withTaskCancellationHandler { try await operation.value } onCancel: { operation.cancel() }
                 guard await flush() else { throw DesktopRuntimeError.message("现有会话尚未保存，请先导出会话备份并检查磁盘。") }
                 let restored = try await backupCoordinator.restore(value)
+                let needsPrimary = resolvedMainConversationID == nil
+                if let materials = restored.knowledgeConversationID { recoveryMaterialIDs.insert(materials) }
                 for conversation in restored.conversations {
                     insertLoadedConversation(conversation)
                     updateSummary(conversation)
                 }
-                if let id = restored.knowledgeConversationID ?? restored.conversations.first?.id { select(id) }
+                if needsPrimary {
+                    await restorePrimaryConversation()
+                    if let primaryConversationID { select(primaryConversationID) }
+                }
+                if let id = restored.knowledgeConversationID ?? (needsPrimary ? nil : restored.conversations.first?.id) {
+                    openConversationRecord(id)
+                }
                 backupStatusMessage = note?(restored) ?? restored.message
             } catch is CancellationError { backupStatusMessage = "恢复已取消，现有内容已保留。" }
             catch { backupErrorMessage = "恢复失败：" + error.localizedDescription }
@@ -490,15 +498,11 @@ extension DesktopWorkspace {
                 }
                 await persistence?.value
                 let saved = try await storage.save(conversation)
-                saveDraft()
+                let wasEmpty = resolvedMainConversationID == nil
                 insertLoadedConversation(saved, atFront: true)
                 updateSummary(saved)
-                selectedID = saved.id
-                showsTaskBoard = false
-                reloadFiles()
-                insights.load(saved.id)
-                draft = ""
-                pendingAttachments = []
+                if wasEmpty { primaryConversationID = saved.id }
+                openConversationRecord(saved.id)
             } catch { errorMessage = "导入失败。请选择 Amber 导出的完整会话 JSON；已有会话未更改。" }
         }
     }
@@ -573,7 +577,7 @@ extension DesktopWorkspace {
         let request: (DesktopProviderConfiguration, String)
         let user: DesktopMessage
         do {
-            let hasImages = conversations[index].messages.contains { !$0.images.isEmpty }
+            let hasImages = insights.currentTopic(conversations[index].messages, owner: conversationID).contains { !$0.images.isEmpty }
             let configuration: DesktopProviderConfiguration?
             if let modelID = task.modelID {
                 configuration = settings.configuration(forModelID: modelID)

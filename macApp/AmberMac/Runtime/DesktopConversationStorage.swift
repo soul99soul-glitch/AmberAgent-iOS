@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 @preconcurrency import Shared
 
 actor DesktopKMPConversationStorage: DesktopConversationStorage {
@@ -16,6 +17,31 @@ actor DesktopKMPConversationStorage: DesktopConversationStorage {
     func loadAll() async throws -> [DesktopConversation] {
         try DesktopJSON.decode([DesktopConversation].self, from: await repository.loadAll())
             .map { try interactionSidecar.hydrate($0) }
+    }
+
+    // Migration hint only. Don't decode every old conversation (including attachments) at launch.
+    func syncedConversationIDs() async -> Set<UUID> {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        let file = directory.appendingPathComponent("amber-conversations.db")
+        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [] }
+        sqlite3_busy_timeout(db, 1000)
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let query = """
+            SELECT DISTINCT conversation_id FROM messages
+            WHERE instr(node_json, 'chat.sync:') > 0 AND EXISTS (
+              SELECT 1 FROM json_each(node_json, '$.messages[' || COALESCE(json_extract(node_json, '$.selectIndex'), 0) || '].parts')
+              WHERE json_extract(value, '$.metadata."amber.remote_result_id"') GLOB 'chat.sync:*')
+            """
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return [] }
+        var ids = Set<UUID>()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let raw = sqlite3_column_text(statement, 0), let id = UUID(uuidString: String(cString: raw)) {
+                ids.insert(id)
+            }
+        }
+        return ids
     }
 
     func listSummaries() async throws -> [DesktopConversationSummary] {

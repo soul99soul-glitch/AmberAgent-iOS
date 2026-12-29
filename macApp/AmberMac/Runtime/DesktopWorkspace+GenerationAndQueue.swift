@@ -143,8 +143,7 @@ extension DesktopWorkspace {
 
     func startInspectorTodo(_ item: DesktopPersonalTodoItem) async {
         guard personalTodos.findById(item.id) == item, !item.isDoneBucket else { return }
-        if let owner = item.conversationId.flatMap(UUID.init(uuidString:)),
-           conversations.contains(where: { $0.id == owner }) || summaries.contains(where: { $0.id == owner }) {
+        if let owner = item.conversationId.flatMap(UUID.init(uuidString:)), isChatDestination(owner) {
             select(owner)
         } else if let owner = resolvedMainConversationID { select(owner) }
         if let target = selectedID {
@@ -230,6 +229,7 @@ extension DesktopWorkspace {
             }
             announceInsertion(message, in: id, localSend: composerSend)
             conversations[index].messages.append(message)
+            lastLocalSendID = message.id
             if let continuation {
                 intelligentUIHost.recordReceipt(continuation, userMessageID: message.id)
             }
@@ -290,13 +290,13 @@ extension DesktopWorkspace {
         draft = ""
         drafts[owner] = nil
         if let conversation = conversations.first(where: { $0.id == owner }) {
-            active.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: conversation.messages,
+            active.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: insights.currentTopic(conversation.messages, owner: conversation.id),
                                          latest: text, isAddition: true)
             if active.immediateAckEnabled {
                 active.personaStatus?.refreshImmediateAck(
                     soul: agentSoul,
                     systemPrompt: settings.systemPrompt,
-                    history: conversation.messages,
+                    history: insights.currentTopic(conversation.messages, owner: conversation.id),
                     latest: text,
                     enabledCapabilityDomains: active.immediateAckDomains,
                     isAddition: true
@@ -589,7 +589,8 @@ extension DesktopWorkspace {
         let prefixIDs = messages.map(\.id)
         // Exclude uncommitted in-flight assistant/tool messages owned by other concurrent tasks in this conversation
         // so this task's request history never contains an empty streaming assistant message or dangling tool call.
-        var providerHistory = messages.filter { !otherOwnedIDs.contains($0.id) }
+        let topic = insights.currentTopic(messages, owner: conversationID)
+        var providerHistory = topic.filter { !otherOwnedIDs.contains($0.id) }
         if let generativeUiRepairHistory {
             providerHistory = generativeUiRepairHistory
         } else if roundtripId != nil, let anchor = triggerUserMessageID,
@@ -673,6 +674,7 @@ extension DesktopWorkspace {
             providerHistory = try requestMessages(
                 providerHistory,
                 conversationID: conversationID,
+                historyIsCurrentTopic: true,
                 configuration: configuration,
                 continuityContext: continuityContext,
                 roundtripSystemPrompt: roundtripPrompt,
@@ -784,7 +786,7 @@ extension DesktopWorkspace {
             if !isPluginWake && specialistBots.find(conversationID: conversationID) == nil && !generativeUiRepairAttempted {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
                 if let latest = resolvedUserMessage, autoGreetContinuityId == nil {
-                    let history = messages.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
+                    let history = topic.filter { $0.id != latest.id && !otherOwnedIDs.contains($0.id) }
                     let latestInput = statusInput ?? latest.textForEditing
                     state.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: history,
                                                 latest: latestInput, isAddition: false)
@@ -2051,7 +2053,7 @@ extension DesktopWorkspace {
         pendingTask: String? = nil,
         uploadedArtifacts: [HandoffArtifactRef] = []
     ) -> HandoffContinuityPacket {
-        let dialogueMessages = conversation.messages.ordinaryChat
+        let dialogueMessages = insights.currentTopic(conversation.messages, owner: conversation.id).ordinaryChat
         let recentSummaryLines = dialogueMessages.suffix(4).compactMap { msg -> String? in
             let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
@@ -2109,7 +2111,7 @@ extension DesktopWorkspace {
                 previewText: String(pin.text.prefix(180))
             ))
         }
-        for msg in conversation.messages.suffix(10) {
+        for msg in insights.currentTopic(conversation.messages, owner: conversation.id).suffix(10) {
             guard let card = msg.crossDeviceCard, card.kind == .file || card.kind == .screen else { continue }
             let cid = card.cardId
             guard seenArtifactIds.insert(cid).inserted else { continue }
@@ -2172,7 +2174,7 @@ extension DesktopWorkspace {
     }
 
     func buildPassiveCheckpointRequest(for conversation: DesktopConversation) -> DeviceSessionCheckpointPutRequest? {
-        let dialogueMessages = conversation.messages.ordinaryChat
+        let dialogueMessages = insights.currentTopic(conversation.messages, owner: conversation.id).ordinaryChat
         let recentMessages: [HandoffRecentMessage] = dialogueMessages.suffix(DeviceCheckpointStore.maxRecentMessages).compactMap { msg in
             let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
@@ -2266,44 +2268,17 @@ extension DesktopWorkspace {
         persist(conversations[index])
     }
 
-    /// Resolves the target conversation for in-place handoff continuation:
-    /// prefers the currently selected main conversation; if none is selected (or it's a specialist bot / unavailable),
-    /// reuses an existing blank main conversation or silently creates an empty one.
-    private func resolveHandoffTargetConversationID(switchToChatSurface: Bool) -> UUID? {
-        let botIDs = specialistBotConversationIDs
-        if let current = selectedID,
-           !botIDs.contains(current),
-           conversations.contains(where: { $0.id == current }) {
-            if switchToChatSurface {
-                activeSurface = .chat
-                cloudDialoguePresented = false
-            }
-            return current
-        }
-        if let lastMain = lastMainConversationID,
-           !botIDs.contains(lastMain),
-           conversations.contains(where: { $0.id == lastMain }) {
-            select(lastMain)
-            if switchToChatSurface {
-                activeSurface = .chat
-                cloudDialoguePresented = false
-            }
-            return lastMain
-        }
-        if let existingBlank = conversations.first(where: { !botIDs.contains($0.id) && $0.messages.isEmpty }) {
-            select(existingBlank.id)
-            if switchToChatSurface {
-                activeSurface = .chat
-                cloudDialoguePresented = false
-            }
-            return existingBlank.id
-        }
-        createConversation()
+    private func resolveHandoffTargetConversationID(switchToChatSurface: Bool) async -> UUID? {
+        await waitUntilLoaded()
+        if resolvedMainConversationID == nil { createConversation() }
+        guard let id = resolvedMainConversationID else { return nil }
+        await loadConversation(id)?.value
+        guard resolvedMainConversationID == id, conversations.contains(where: { $0.id == id }) else { return nil }
         if switchToChatSurface {
-            activeSurface = .chat
+            select(id)
             cloudDialoguePresented = false
         }
-        return selectedID
+        return id
     }
 
     /// §1: Unified single entry — continues an incoming explicit handoff inside the current conversation.
@@ -2334,7 +2309,7 @@ extension DesktopWorkspace {
             return owner.id
         }
 
-        guard let targetID = resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface) else {
+        guard let targetID = await resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface) else {
             return nil
         }
 
@@ -2497,7 +2472,7 @@ extension DesktopWorkspace {
         guard store.acceptingCheckpointKeys.insert(key).inserted else { return nil }
         defer { store.acceptingCheckpointKeys.remove(key) }
 
-        guard let targetID = resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface),
+        guard let targetID = await resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface),
               let currentIndex = conversations.firstIndex(where: { $0.id == targetID }) else {
             return nil
         }
@@ -2898,7 +2873,8 @@ extension DesktopWorkspace {
             conv = selectedConversation
         }
         guard let conv else { return [] }
-        return conv.messages.ordinaryChat
+        await insights.waitUntilLoaded(conv.id)
+        return insights.currentTopic(conv.messages, owner: conv.id).ordinaryChat
             .suffix(max(1, limit))
             .compactMap { msg in
                 let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2985,9 +2961,10 @@ extension DesktopWorkspace {
                 if !conversations.contains(where: { $0.id == owner }) { insertLoadedConversation(loaded) }
             }
             targetID = owner
+        } else if let existingOwner {
+            targetID = existingOwner.id
         } else {
-            guard let owner = existingOwner?.id
-                ?? resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface) else { return nil }
+            guard let owner = await resolveHandoffTargetConversationID(switchToChatSurface: switchToChatSurface) else { return nil }
             targetID = owner
         }
         let existingMessage = conversations.first(where: { $0.id == targetID })?

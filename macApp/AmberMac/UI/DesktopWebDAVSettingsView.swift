@@ -40,7 +40,7 @@ struct DesktopWebDAVSettingsView: View {
                     Toggle("跨端对话文字同步", isOn: Binding(get: { cloud.cloudChatSyncEnabled }, set: cloud.setChatSync))
                     Toggle("全量记忆同步与分身对账", isOn: Binding(get: { cloud.cloudFullMemorySyncEnabled }, set: cloud.setFullMemorySync))
                     if let error = cloud.lastMemorySyncError { Text(error).foregroundStyle(DesktopTheme.danger) }
-                    LabeledContent("待办、记忆、规则与人设") {
+                    LabeledContent(cloud.cloudChatSyncEnabled ? "对话、待办、记忆、规则与人设" : "待办、记忆、规则与人设") {
                         Button(cloud.isSyncingUnifiedData ? "同步中…" : "立即同步") {
                             Task { await cloud.syncAllCrossDeviceData() }
                         }.disabled(cloud.isSyncingUnifiedData)

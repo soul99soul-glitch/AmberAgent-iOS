@@ -115,6 +115,10 @@ struct DesktopInspectorTaskRow: View {
                 if let token = item.token {
                     Button(workspace.selectedSupplementRunID == token ? "取消补充" : "补充") {
                         guard let active = workspace.activeTasks[token] else { return }
+                        guard workspace.isChatDestination(active.conversationID) else {
+                            workspace.openConversationRecord(active.conversationID)
+                            return
+                        }
                         workspace.select(active.conversationID)
                         workspace.cloudDialoguePresented = false
                         workspace.toggleSupplementTarget(token)

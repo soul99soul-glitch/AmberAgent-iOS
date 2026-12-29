@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
 @testable import AmberMac
@@ -53,6 +54,28 @@ final class DesktopDynamicAvatarTests: XCTestCase {
         try store.clear(.working)
         XCTAssertEqual(store.asset(for: .handoff), idle)
         XCTAssertFalse(FileManager.default.fileExists(atPath: working.url.path))
+    }
+
+    @MainActor func testReactionAvatarUsesIdleGIFPoster() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = DesktopAvatarStore(directory: root)
+        let source = root.appendingPathComponent("poster.gif")
+        try gif().write(to: source)
+        try await store.importImage(source, into: .idle)
+        let view = NSHostingView(rootView: DesktopAgentReactionMiniAvatar(size: 16, avatarStore: store))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 16, height: 16),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        try await Task.sleep(for: .milliseconds(200))
+        view.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let center = try XCTUnwrap(rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.deviceRGB))
+        XCTAssertEqual(center.redComponent, 0.2, accuracy: 0.1)
+        XCTAssertEqual(center.alphaComponent, 1, accuracy: 0.01)
     }
 
     func testStabilizerPreventsRapidPingPongAndDecoderCachesFourSlots() async throws {

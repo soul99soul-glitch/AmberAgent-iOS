@@ -68,20 +68,50 @@ extension DesktopWorkspace {
         Set(specialistBots.bots.map(\.conversationID))
     }
 
+    var executionRecordIDs: Set<UUID> {
+        var ids = dialogueRunConversationIDs.union(macDialogue?.executionConversationIDs ?? [])
+        for task in scheduler?.tasks ?? [] where task.output == .newConversation {
+            ids.formUnion(task.recentRuns.compactMap(\.conversationID))
+            if let active = scheduledRunTaskConversations[task.id] { ids.insert(active) }
+        }
+        return ids
+    }
+
+    var recoveryMaterialIDs: Set<UUID> {
+        get { Set((settings.defaults.stringArray(forKey: "desktop.recoveryMaterialIDs") ?? []).compactMap(UUID.init(uuidString:))) }
+        set { settings.defaults.set(newValue.map(\.uuidString).sorted(), forKey: "desktop.recoveryMaterialIDs") }
+    }
+
+    private var mainExclusions: Set<UUID> {
+        specialistBotConversationIDs.union(externalConversationIDs).union(archivedConversationIDs).union(executionRecordIDs).union(recoveryMaterialIDs)
+    }
+
     var resolvedMainConversationID: UUID? {
-        let botIDs = specialistBotConversationIDs.union(externalConversationIDs).union(archivedConversationIDs)
-        if let last = lastMainConversationID,
-           !botIDs.contains(last),
-           summaries.contains(where: { $0.id == last }) || conversations.contains(where: { $0.id == last }) {
-            return last
+        let excluded = mainExclusions
+        if let main = primaryConversationID, !excluded.contains(main),
+           summaries.contains(where: { $0.id == main }) || conversations.contains(where: { $0.id == main }) {
+            return main
         }
-        if let selected = selectedID, !botIDs.contains(selected) {
-            return selected
+        return summaries.first { !excluded.contains($0.id) }?.id
+            ?? conversations.first { !excluded.contains($0.id) }?.id
+    }
+
+    // One migration per local library. Keep old rows, sync keys and per-message identities intact.
+    func restorePrimaryConversation() async {
+        let excluded = mainExclusions
+        let candidates = summaries.filter { !excluded.contains($0.id) }
+        if let raw = settings.defaults.string(forKey: Self.primaryConversationKey),
+           let id = UUID(uuidString: raw), candidates.contains(where: { $0.id == id }) {
+            primaryConversationID = id
+            return
         }
-        if let firstMain = summaries.first(where: { !botIDs.contains($0.id) })?.id {
-            return firstMain
-        }
-        return conversations.first(where: { !botIDs.contains($0.id) })?.id
+        let synced = candidates.count > 1 ? await storage.syncedConversationIDs() : []
+        primaryConversationID = candidates.filter { synced.contains($0.id) }
+            .max { $0.updatedAt.timeIntervalSince($1.updatedAt) < 0 }?.id ?? candidates.first?.id
+    }
+
+    func isChatDestination(_ id: UUID) -> Bool {
+        id == resolvedMainConversationID || specialistBots.find(conversationID: id)?.archived == false
     }
 
     func setPreferredMainHost(_ host: DesktopChatHostRoute) {
@@ -206,10 +236,6 @@ extension DesktopWorkspace {
         let hasConversation = summaries.contains { $0.id == convID }
         _ = try specialistBots.delete(id: id, deferAvatarCleanup: hasConversation)
 
-        if wasViewing {
-            showMainConversation(mainID)
-        }
-
         if hasConversation {
             delete(convID, onStorageSuccess: {
                 self.specialistBots.removeUnusedAvatar(existing.avatarAsset)
@@ -217,6 +243,8 @@ extension DesktopWorkspace {
                 try self.specialistBots.restore(existing)
             })
         }
+        // The deleted bot must leave the candidate list before resolving an empty workspace.
+        if wasViewing { showMainConversation(mainID) }
     }
 
     // MARK: - Bot Relay Async Dispatch & Per-Target Queue

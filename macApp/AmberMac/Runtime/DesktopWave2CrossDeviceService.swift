@@ -775,6 +775,8 @@ extension DesktopCloudSelfStore {
         guard let client = activeCloudClient, !isSyncingUnifiedData else { return }
         isSyncingUnifiedData = true
         defer { isSyncingUnifiedData = false }
+        let syncChat = cloudChatSyncEnabled
+        if syncChat { chatSync.schedule(self) }
         let todosOK = await syncCloudTodos()
         guard activeCloudClient === client else { return }
         if hasAnyMemorySyncEnabled { await syncMemoryNow() }
@@ -782,15 +784,19 @@ extension DesktopCloudSelfStore {
         await refreshRules()
         guard activeCloudClient === client else { return }
         await syncSoulNow()
+        if syncChat { await chatSync.worker?.value }
         guard activeCloudClient === client else { return }
 
         var pending: [String] = []
+        let includedChat = syncChat && cloudChatSyncEnabled
+        if includedChat && (chatSync.workspace == nil || chatSync.needsRetry) { pending.append("对话") }
         if !todosOK { pending.append("待办") }
         if hasAnyMemorySyncEnabled && lastMemorySyncError != nil { pending.append("记忆") }
         if rulesError != nil || isRefreshingRules || isMutatingRule { pending.append("规则") }
         if lastSoulSyncError != nil { pending.append("人设") }
         lastUnifiedSyncAt = Date()
-        let synced = hasAnyMemorySyncEnabled ? "待办、记忆、规则与人设已同步" : "待办、规则与人设已同步，记忆同步已关闭"
+        let synced = (includedChat ? "对话、" : "") +
+            (hasAnyMemorySyncEnabled ? "待办、记忆、规则与人设已同步" : "待办、规则与人设已同步，记忆同步已关闭")
         let summary = pending.isEmpty ? synced : "以下内容暂未同步：\(pending.joined(separator: "、"))"
         lastUnifiedSyncSummary = summary
         notice = .init(text: summary, isError: !pending.isEmpty)

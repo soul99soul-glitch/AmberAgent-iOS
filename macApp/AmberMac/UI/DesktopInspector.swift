@@ -621,6 +621,8 @@ struct DesktopInspectorActivityTab: View {
     @State private var creatingSchedule = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var openedLetter: DesktopExternalLetter?
+
     private var timelineGroups: [(title: String, items: [TimelineEntry])] {
         var entries: [TimelineEntry] = []
 
@@ -643,7 +645,11 @@ struct DesktopInspectorActivityTab: View {
                     title: task.title.isEmpty ? "工具执行任务" : task.title,
                     detail: detail,
                     kind: .toolTask(task.status),
-                    action: onOpenTasks
+                    action: {
+                        if workspace.executionRecordIDs.contains(task.conversationID) {
+                            workspace.openConversationRecord(task.conversationID)
+                        } else { onOpenTasks() }
+                    }
                 )
             )
         }
@@ -689,6 +695,9 @@ struct DesktopInspectorActivityTab: View {
         let todos = workspace.personalTodos.list().filter { !$0.isDoneBucket && $0.kind == .todo }
         let schedules = workspace.scheduler?.tasks ?? []
         let groups = timelineGroups
+        let executions = workspace.executionRecordIDs.subtracting(workspace.externalConversationIDs)
+        let records = workspace.summaries.filter { executions.contains($0.id) }
+        let letters = workspace.externalLetters + workspace.archivedExternalLetters
         let modules = DesktopActivityModule.ranked(
             todos: todos.map { Date(timeIntervalSince1970: Double($0.updatedAtMs) / 1000) }.max(),
             schedules: schedules.map { $0.lastRun?.finishedAt ?? $0.lastRun?.startedAt ?? $0.createdAt }.max(),
@@ -699,6 +708,39 @@ struct DesktopInspectorActivityTab: View {
             }
             ForEach(runs) { item in
                 DesktopInspectorTaskRow(item: item, workspace: workspace, focus: onFocusComposer)
+            }
+            if !records.isEmpty || !letters.isEmpty {
+                DesktopInspectorCard(title: "委派与来信", glyph: .botPlane, tone: .jade, badge: nil) {
+                    DisclosureGroup("执行记录 · \(records.count + letters.count)") {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(records) { record in
+                                Button { workspace.recordPreview = record } label: {
+                                    Label(record.title, systemImage: "desktopcomputer")
+                                }
+                            }
+                            ForEach(letters) { letter in
+                                Button { openedLetter = letter } label: {
+                                    Label(letter.sender + " · " + letter.text, systemImage: "envelope")
+                                }
+                            }
+                        }.lineLimit(2).buttonStyle(.plain).padding(.top, 8)
+                    }
+                }
+                .sheet(item: $openedLetter) { letter in
+                    VStack(spacing: 12) {
+                        HStack {
+                            Text("外部来信").font(.headline)
+                            Spacer()
+                            Button("完成") { openedLetter = nil }.keyboardShortcut(.cancelAction)
+                        }
+                        ScrollView {
+                            if let current = (workspace.externalLetters + workspace.archivedExternalLetters)
+                                .first(where: { $0.id == letter.id }) {
+                                DesktopExternalLetterDetail(workspace: workspace, letter: current)
+                            } else { Text("来信已移除") }
+                        }
+                    }.padding().frame(width: 490, height: 400)
+                }
             }
             ForEach(modules, id: \.self) { module in
                 switch module {

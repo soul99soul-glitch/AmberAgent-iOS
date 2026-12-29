@@ -47,8 +47,8 @@ struct DesktopAgentTasksView: View {
                         .font(.system(size: 12)).foregroundStyle(task.status.color)
                 }
                 Spacer(minLength: 12)
-                Button(workspace.summaries.contains(where: { $0.id == task.conversationID }) ? "打开会话" : "原会话已删除") {
-                    workspace.select(task.conversationID); dismiss()
+                Button(workspace.summaries.contains(where: { $0.id == task.conversationID }) ? "查看记录" : "原会话已删除") {
+                    workspace.openConversationRecord(task.conversationID); dismiss()
                 }
                 .disabled(!workspace.summaries.contains(where: { $0.id == task.conversationID }))
                 if task.status == .running || task.status == .waiting {
@@ -351,6 +351,58 @@ struct DesktopToolApprovalSettings: View {
             }
             .pickerStyle(.menu).disabled(!tasks.toolsEnabled)
             .help(tasks.trustProfile.shortDescription)
+        }
+    }
+}
+
+
+/// Historical messages are presented without a composer or a change of chat owner.
+struct DesktopRecordDetail: View {
+    let workspace: DesktopWorkspace
+    let record: DesktopConversationSummary
+    @Environment(\.dismiss) private var dismiss
+    @State private var snapshot: DesktopConversation?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(record.title).font(.headline).lineLimit(1)
+                Spacer()
+                if let directory = workspace.files.locations.existingDirectory(for: record.id),
+                   FileManager.default.fileExists(atPath: directory.path) {
+                    Button("在访达中打开文件夹") { NSWorkspace.shared.open(directory) }
+                }
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if failed {
+                Text("暂时无法读取这条记录。")
+            } else if let snapshot {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(snapshot.messages.filter { !$0.isHiddenFromTimeline }) { message in
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(message.role == .user ? "请求" : "回复").font(.caption).foregroundStyle(.secondary)
+                                if !message.text.isEmpty { Text(verbatim: message.text).textSelection(.enabled) }
+                                ForEach(message.tools) { tool in
+                                    Label(DesktopToolHumanDetailFormatter.humanTitle(for: tool.name, arguments: tool.input),
+                                          systemImage: "wrench.and.screwdriver").font(.callout)
+                                }
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            } else { ProgressView() }
+            Spacer(minLength: 0)
+        }
+        .padding(20).frame(width: 560, height: 500)
+        .task(id: record.id) {
+            if workspace.conversations.contains(where: { $0.id == record.id }) {
+                snapshot = try? await workspace.completeConversationSnapshot(for: record.id)
+            } else {
+                snapshot = try? await workspace.storage.load(record.id)
+            }
+            failed = snapshot == nil
         }
     }
 }

@@ -354,20 +354,8 @@ extension DesktopWorkspace {
     var chatTargets: [UUID: String] {
         var targets: [UUID: String] = [:]
         for bot in specialistBots.bots { targets[bot.conversationID] = "bot:" + bot.id }
-        if let main = syncPrimaryID { targets[main] = "primary" }
+        if let main = resolvedMainConversationID { targets[main] = "primary" }
         return targets
-    }
-
-    private var syncPrimaryID: UUID? {
-        var excluded = specialistBotConversationIDs
-        excluded.formUnion(dialogueRunConversationIDs)
-        if let macDialogue { excluded.formUnion(macDialogue.executionConversationIDs) }
-        for task in scheduler?.tasks ?? [] where task.output == .newConversation {
-            excluded.formUnion(task.recentRuns.compactMap(\.conversationID))
-            if let active = scheduledRunTaskConversations[task.id] { excluded.insert(active) }
-        }
-        if let main = resolvedMainConversationID, !excluded.contains(main) { return main }
-        return summaries.first { !excluded.contains($0.id) }?.id
     }
 
     func chatSyncBusy(_ id: UUID) -> Bool {
@@ -400,11 +388,11 @@ extension DesktopWorkspace {
     func mergeChat(_ messages: [DesktopMessage], key: String, liveIDs: Set<UUID> = [], check: () throws -> Void) async throws -> Bool {
         let owner: UUID
         if key == "primary" {
-            if let main = syncPrimaryID { owner = main }
+            if let main = resolvedMainConversationID { owner = main }
             else {
                 let main = DesktopConversation()
                 insertLoadedConversation(main, atFront: true)
-                lastMainConversationID = main.id
+                primaryConversationID = main.id
                 if selectedID == nil { selectedID = main.id }
                 owner = main.id
             }

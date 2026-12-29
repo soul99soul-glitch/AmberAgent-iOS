@@ -739,7 +739,9 @@ final class DesktopVoiceCallSession {
                 agentName: self.agentDisplayName,
                 soulMarkdown: identity.instructions
             )
-            let history = workspace.conversations.first { $0.id == activeConversationID }?.messages ?? []
+            let history = workspace.conversations.first { $0.id == activeConversationID }.map {
+                workspace.insights.currentTopic($0.messages, owner: $0.id)
+            } ?? []
             let initialItems = DesktopCodexRealtimePromptBuilder.buildInitialItems(from: history)
             resolvedTransport = DesktopCodexRealtimeVoiceTransport(
                 signalingClient: signalingClient,

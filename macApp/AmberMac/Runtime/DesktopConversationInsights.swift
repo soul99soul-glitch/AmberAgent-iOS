@@ -21,14 +21,34 @@ struct DesktopInsightValue: Codable, Equatable, Sendable {
     var createdAt = Date()
 }
 
+private struct DesktopTopicEnd: Codable, Sendable {
+    let messageID: UUID
+    let date: Date
+    var visibleID: UUID?
+
+    func following(_ messages: [DesktopMessage]) -> [DesktopMessage] {
+        if let index = messages.lastIndex(where: { $0.id == messageID || $0.variantIDs.contains(messageID) }) {
+            return Array(messages.dropFirst(index + 1))
+        }
+        // The anchor may be outside a hot window, or removed by an explicit branch edit.
+        return Array(messages.drop(while: { ($0.effectiveCreatedAt ?? .distantFuture) <= date }))
+    }
+}
+
 private struct DesktopInsightRecord: Codable, Sendable {
+    var topicEnds: [DesktopTopicEnd] = []
+
+    func currentTopic(_ messages: [DesktopMessage]) -> [DesktopMessage] {
+        topicEnds.last?.following(messages) ?? messages
+    }
+
     var recap: DesktopInsightValue?
     var suggestions: DesktopInsightValue?
     /// Version-1 single slot: kept so older files, backups and 「恢复完整上下文」 keep working.
     var compact: DesktopInsightValue?
     var compacts: [DesktopCompactCheckpoint] = []
 
-    private enum CodingKeys: String, CodingKey { case recap, suggestions, compact, compacts }
+    private enum CodingKeys: String, CodingKey { case recap, suggestions, compact, compacts, topicEnds }
 
     init(recap: DesktopInsightValue? = nil, suggestions: DesktopInsightValue? = nil,
          compact: DesktopInsightValue? = nil, compacts: [DesktopCompactCheckpoint] = []) {
@@ -37,6 +57,7 @@ private struct DesktopInsightRecord: Codable, Sendable {
 
     init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        topicEnds = try values.decodeIfPresent([DesktopTopicEnd].self, forKey: .topicEnds) ?? []
         // Version-1 files have no `compacts`, so a missing list is the migration case.
         recap = try values.decodeIfPresent(DesktopInsightValue.self, forKey: .recap)
         suggestions = try values.decodeIfPresent(DesktopInsightValue.self, forKey: .suggestions)
@@ -124,8 +145,8 @@ final class DesktopConversationInsights {
     // The unloaded part of the selected branch. Only IDs are retained, never a second transcript.
     var unloadedPrefixIDs: [UUID: [UUID]] = [:]
 
-    func hasCompaction(_ id: UUID) -> Bool {
-        records[id]?.compact != nil || records[id]?.compacts.isEmpty == false
+    func needsPrefixIDs(_ id: UUID) -> Bool {
+        latestEnd(id) != nil || records[id]?.compact != nil || records[id]?.compacts.isEmpty == false
     }
 
     func didPrepend(_ messages: [DesktopMessage], to id: UUID) {
@@ -136,7 +157,7 @@ final class DesktopConversationInsights {
 
     func presentationIDs(for owner: UUID) -> [UUID?] {
         let record = records[owner]
-        return [record?.recap?.id, record?.suggestions?.id, record?.compact?.id, record?.compacts.last?.id]
+        return [record?.recap?.id, record?.suggestions?.id, record?.compact?.id, record?.compacts.last?.id, pendingTopics[owner]?.messageID ?? record?.topicEnds.last?.messageID]
     }
     @ObservationIgnored var onArchived: ((UUID, DesktopCompactCheckpoint) -> Void)?
     @ObservationIgnored private let store: DesktopInsightStore
@@ -207,17 +228,43 @@ final class DesktopConversationInsights {
     /// The active chained checkpoint, with a version-1 single slot migrated on read.
     nonisolated func savedCheckpoint(for conversation: DesktopConversation) async throws -> DesktopCompactCheckpoint? {
         guard let record = try await store.load(conversation.id) else { return nil }
-        return DesktopCompactChain.active(record.compacts, legacy: record.compact, messageIDs: conversation.messages.map(\.id))
+        return DesktopCompactChain.active(record.compacts, legacy: record.compact, messageIDs: record.currentTopic(conversation.messages).map(\.id))
+    }
+
+    // The user may send the next turn before the atomic sidecar write returns.
+    private var pendingTopics: [UUID: DesktopTopicEnd] = [:]
+
+    private func latestEnd(_ owner: UUID) -> DesktopTopicEnd? {
+        pendingTopics[owner] ?? records[owner]?.topicEnds.last
+    }
+
+    func currentTopic(_ messages: [DesktopMessage], owner: UUID) -> [DesktopMessage] {
+        guard let end = latestEnd(owner), unloadedPrefixIDs[owner]?.contains(end.messageID) != true else { return messages }
+        return end.following(messages)
+    }
+
+    func topicEnds(_ owner: UUID) -> Set<UUID> {
+        var ids = Set(records[owner]?.topicEnds.map { $0.visibleID ?? $0.messageID } ?? [])
+        if let end = pendingTopics[owner] { ids.insert(end.visibleID ?? end.messageID) }
+        return ids
+    }
+
+    func topicPrefix(_ id: UUID) -> ArraySlice<UUID> {
+        let prefix = unloadedPrefixIDs[id] ?? []
+        guard let end = latestEnd(id) else { return prefix[...] }
+        guard let i = prefix.lastIndex(of: end.messageID) else { return [] }
+        return prefix[(i + 1)...]
     }
 
     func checkpoint(for conversation: DesktopConversation, completeHistory: Bool = false) -> DesktopCompactCheckpoint? {
-        checkpoint(for: conversation.id, messages: conversation.messages, completeHistory: completeHistory)
+        let topic = currentTopic(conversation.messages, owner: conversation.id)
+        return checkpoint(for: conversation.id, topic: topic, completeHistory: completeHistory)
     }
 
-    private func checkpoint(for id: UUID, messages: [DesktopMessage], completeHistory: Bool = false) -> DesktopCompactCheckpoint? {
-        guard let record = records[id] else { return nil }
-        let prefix = completeHistory ? [] : unloadedPrefixIDs[id] ?? []
-        return DesktopCompactChain.active(record.compacts, legacy: record.compact, messageIDs: prefix + messages.map(\.id))
+    private func checkpoint(for id: UUID, topic: [DesktopMessage], completeHistory: Bool = false) -> DesktopCompactCheckpoint? {
+        guard pendingTopics[id] == nil, let record = records[id] else { return nil }
+        let prefix = completeHistory ? [] : Array(topicPrefix(id))
+        return DesktopCompactChain.active(record.compacts, legacy: record.compact, messageIDs: prefix + topic.map(\.id))
     }
 
     /// How many checkpoints this conversation recorded. Used to tell a productive compaction from a failed retry.
@@ -230,15 +277,16 @@ final class DesktopConversationInsights {
                 sourceMessageIDs: checkpoint.coveredMessageIDs, createdAt: checkpoint.createdAt)
         }
         guard let value = records[conversation.id]?[kind] else { return nil }
-        return conversation.messages.map(\.id) == value.sourceMessageIDs ? value : nil
+        return currentTopic(conversation.messages, owner: conversation.id).map(\.id) == value.sourceMessageIDs ? value : nil
     }
 
     func prepare(messages: [DesktopMessage], conversationID: UUID) -> [DesktopMessage] {
-        projection(messages: messages, conversationID: conversationID).messages
+        projectTopic(currentTopic(messages, owner: conversationID), conversationID: conversationID).messages
     }
 
-    func projection(messages: [DesktopMessage], conversationID: UUID) -> (messages: [DesktopMessage], checkpointID: UUID?) {
-        guard let checkpoint = checkpoint(for: conversationID, messages: messages) else { return (messages, nil) }
+    // The caller already sliced the history. Never apply date fallback to an anchor-free suffix.
+    func projectTopic(_ messages: [DesktopMessage], conversationID: UUID) -> (messages: [DesktopMessage], checkpointID: UUID?) {
+        guard let checkpoint = checkpoint(for: conversationID, topic: messages) else { return (messages, nil) }
         let covered = Set(checkpoint.coveredMessageIDs)
         return ([DesktopCompactChain.injection(checkpoint)] + messages.filter { !covered.contains($0.id) }, checkpoint.id)
     }
@@ -256,13 +304,14 @@ final class DesktopConversationInsights {
         // A cold store has no record in memory yet, so `previous` must be read *after* the load starts and
         // completes; otherwise the chain silently restarts from the whole prefix on the first compaction.
         load(owner)
+        let current = currentTopic(conversation.messages, owner: owner)
         let source: [DesktopMessage]
         var previous: DesktopCompactCheckpoint?
         var segment: [DesktopMessage] = []
         if kind == .compact {
-            let boundary = DesktopContextBudget.compactionBoundary(conversation.messages) ?? 0
-            source = Array(conversation.messages.prefix(boundary))
-            guard source.count >= 2, source.count < conversation.messages.count else {
+            let boundary = DesktopContextBudget.compactionBoundary(current) ?? 0
+            source = Array(current.prefix(boundary))
+            guard source.count >= 2, source.count < current.count else {
                 errors[owner] = "需要更多完整对话才能压缩；最近两轮会保留原文。"
                 return
             }
@@ -274,7 +323,7 @@ final class DesktopConversationInsights {
                 errors[owner] = "较早对话已被当前摘要覆盖，不需要再次压缩。"
                 return
             }
-        } else { source = conversation.messages }
+        } else { source = current }
         guard !source.isEmpty, source.allSatisfy({ $0.state != .streaming }) else {
             errors[owner] = "请等待当前回复结束后再生成。"
             return
@@ -296,6 +345,9 @@ final class DesktopConversationInsights {
                 await loads[owner]?.value
                 try Task.checkCancellation()
                 guard !readFailures.contains(owner) else { throw DesktopRuntimeError.message("请先重试读取辅助记录。") }
+                guard currentTopic(conversation.messages, owner: owner).map(\.id) == current.map(\.id) else {
+                    throw DesktopRuntimeError.message("话题已更新，请重新生成。")
+                }
                 if kind == .compact, previous == nil {
                     // The record only arrived with that load: recompute the chain instead of re-summarising the
                     // whole prefix as if there were no previous handoff.
@@ -395,6 +447,7 @@ final class DesktopConversationInsights {
     }
 
     func cancel(_ id: UUID) {
+        pendingTopics[id] = nil
         tokens[id] = nil
         runs[id]?.cancel(); runs[id] = nil
         tasks[id]?.cancel()
@@ -403,15 +456,20 @@ final class DesktopConversationInsights {
 
     func cancelAll() { for id in Array(activeOwners) { cancel(id) } }
 
-    func clearCompaction(_ conversationID: UUID) {
+    func clearCompaction(_ conversationID: UUID, startingTopicAfter anchor: DesktopMessage? = nil, visibleID: UUID? = nil) {
         guard !activeOwners.contains(conversationID), !removed.contains(conversationID) else { return }
         load(conversationID)
+        if let anchor {
+            pendingTopics[conversationID] = .init(messageID: anchor.id,
+                date: max(Date(), anchor.effectiveCreatedAt ?? .distantPast), visibleID: visibleID)
+        }
         let token = UUID()
         tokens[conversationID] = token
         activeOwners.insert(conversationID)
         tasks[conversationID] = Task {
             defer {
                 if tokens[conversationID] == token {
+                    pendingTopics[conversationID] = nil
                     tokens[conversationID] = nil; tasks[conversationID] = nil
                     activeOwners.remove(conversationID)
                 } else if tokens[conversationID] == nil { tasks[conversationID] = nil }
@@ -423,10 +481,16 @@ final class DesktopConversationInsights {
                 var record = records[conversationID] ?? DesktopInsightRecord()
                 record.compact = nil
                 record.compacts = []
+                if let end = pendingTopics[conversationID] {
+                    guard record.topicEnds.last?.messageID != end.messageID else { return }
+                    record.topicEnds.append(end)
+                    record.suggestions = nil
+                    record.recap = nil
+                }
                 try await store.save(record, id: conversationID)
                 if tokens[conversationID] == token { records[conversationID] = record; errors[conversationID] = nil }
             } catch {
-                if tokens[conversationID] == token { errors[conversationID] = "恢复完整上下文失败，请重试。" }
+                if tokens[conversationID] == token { errors[conversationID] = anchor == nil ? "恢复完整上下文失败，请重试。" : "新话题保存失败，请重试。" }
             }
         }
     }

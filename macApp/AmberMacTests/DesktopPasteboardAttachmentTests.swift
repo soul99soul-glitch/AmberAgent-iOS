@@ -240,8 +240,11 @@ import XCTest
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let firstID = try XCTUnwrap(workspace.selectedID)
-        workspace.createConversation()
-        let secondID = try XCTUnwrap(workspace.selectedID)
+        let second = DesktopConversation()
+        workspace.insertLoadedConversation(second)
+        workspace.updateSummary(second)
+        let secondID = second.id
+        XCTAssertNotEqual(firstID, secondID)
         workspace.select(firstID)
 
         // 1. 会话A发起流式生成

@@ -61,6 +61,8 @@ enum DesktopWorkspaceSurface: Equatable, Sendable {
 @MainActor @Observable
 final class DesktopWorkspace {
     let bubbleArrivals = DesktopBubbleArrivals()
+    // Only a direct submission may reclaim scrolling. Queue delivery and replay can arrive while reading.
+    var lastLocalSendID: UUID?
 
     func announceInsertion(_ message: DesktopMessage, in owner: UUID, localSend: Bool = false) {
         guard owner == selectedID, !message.isHiddenFromTimeline else { return }
@@ -217,7 +219,15 @@ final class DesktopWorkspace {
     private(set) var botCollaboration: DesktopBotCollaborationCoordinator!
     var preferredMainHost: DesktopChatHostRoute = .local
     var cloudDialoguePresented = false
-    @ObservationIgnored var lastMainConversationID: UUID?
+    static let primaryConversationKey = "desktop.primaryConversationID.v1"
+    var primaryConversationID: UUID? {
+        didSet {
+            if let primaryConversationID {
+                settings.defaults.set(primaryConversationID.uuidString, forKey: Self.primaryConversationKey)
+            }
+        }
+    }
+    var recordPreview: DesktopConversationSummary?
     @ObservationIgnored var botDispatchQueues: [UUID: [DesktopPendingBotDispatch]] = [:]
     @ObservationIgnored var botCompletionCallbacks: [UUID: @MainActor (String?, UUID?) async -> Void] = [:]
     @ObservationIgnored private var botDispatcher: DesktopWorkspaceBotDispatcher!
@@ -481,8 +491,7 @@ final class DesktopWorkspace {
         }
         if let botId = entry.authorBotId, specialistBots.find(id: botId) != nil {
             selectSpecialistBot(botId)
-        } else if let convID = entry.conversationId,
-                  summaries.contains(where: { $0.id == convID }) || conversations.contains(where: { $0.id == convID }) {
+        } else if let convID = entry.conversationId, isChatDestination(convID) {
             select(convID)
         } else {
             selectMainConversation()
@@ -820,12 +829,19 @@ final class DesktopWorkspace {
             summaries = DesktopConversationSummary.ordered(initialConversations.map(DesktopConversationSummary.init))
             refreshSidebar()
             let botIDs = specialistBotConversationIDs
-            selectedID = initialConversations.first(where: { !botIDs.contains($0.id) })?.id ?? initialConversations.first?.id
+            let available = initialConversations.filter {
+                !botIDs.contains($0.id) && !archivedConversationIDs.contains($0.id) && !recoveryMaterialIDs.contains($0.id)
+            }
+            let saved = settings.defaults.string(forKey: Self.primaryConversationKey).flatMap(UUID.init(uuidString:))
+            selectedID = available.first { $0.id == saved }?.id
+                ?? available.filter { $0.messages.contains { $0.remoteResultID?.hasPrefix("chat.sync:") == true } }
+                    .max { $0.updatedAt.timeIntervalSince($1.updatedAt) < 0 }?.id
+                ?? available.first?.id ?? initialConversations.first { botIDs.contains($0.id) }?.id
             if let selectedID {
                 if botIDs.contains(selectedID) {
                     self.specialistBots.setActiveViewedConversation(selectedID)
                 } else {
-                    lastMainConversationID = selectedID
+                    primaryConversationID = selectedID
                 }
             }
             isLoading = false
@@ -882,9 +898,9 @@ final class DesktopWorkspace {
         let values = DesktopInsightKind.allCases.compactMap { kind in
             insights.value(kind, for: conversation).map { (kind, $0) }
         }
-        let messages = conversation.messages.filter { $0.state != .streaming }
+        let messages = insights.currentTopic(conversation.messages, owner: key.owner).filter { $0.state != .streaming }
         let presentation = ContextPresentation(
-            owner: key.owner, historyTokens: DesktopContextBudget.estimate(insights.prepare(messages: messages, conversationID: key.owner)),
+            owner: key.owner, historyTokens: DesktopContextBudget.estimate(insights.projectTopic(messages, conversationID: key.owner).messages),
             usage: DesktopTokenUsage.latest(in: messages), insights: Dictionary(uniqueKeysWithValues: values))
         contextPresentationCache = (key, presentation)
         return presentation
@@ -968,12 +984,12 @@ final class DesktopWorkspace {
             if isStorageReadOnlyLegacyFallback { errorMessage = Self.readOnlyMessage }
             refreshSidebar()
             let botIDs = specialistBotConversationIDs
+            await scheduler?.waitUntilLoaded()
+            await restorePrimaryConversation()
             selectedID = visibleFallbackConversationID
             if let selectedID {
                 if botIDs.contains(selectedID) {
                     specialistBots.setActiveViewedConversation(selectedID)
-                } else {
-                    lastMainConversationID = selectedID
                 }
             }
             reloadFiles()
@@ -998,7 +1014,7 @@ final class DesktopWorkspace {
                 isStorageReadOnlyLegacyFallback = await storage.isReadOnlyLegacyFallback()
                 await insights.waitUntilLoaded(id)
                 var prefixIDs: [UUID]?
-                if window.hasOlder, insights.hasCompaction(id) {
+                if window.hasOlder, insights.needsPrefixIDs(id) {
                     prefixIDs = try? await storage.olderMessageIDs(id, beforeSeq: window.windowStartSeq)
                 }
                 var value = window.conversation
@@ -1023,7 +1039,7 @@ final class DesktopWorkspace {
                     conversationErrors[id] = nil
                     if selectedID == id { errorMessage = nil }
                 }
-                if window.hasOlder, insights.hasCompaction(id), prefixIDs == nil {
+                if window.hasOlder, insights.needsPrefixIDs(id), prefixIDs == nil {
                     recordError("无法核对早期消息，本次未使用历史摘要。", owner: id)
                 }
                 refreshIntelligentUIReceipts(for: id)
@@ -1185,7 +1201,7 @@ final class DesktopWorkspace {
     func waitUntilSearchComplete() async { await searchTask?.value }
 
     func refreshSidebar() {
-        let botIDs = specialistBotConversationIDs.union(externalConversationIDs).union(archivedConversationIDs)
+        let botIDs = specialistBotConversationIDs.union(externalConversationIDs).union(archivedConversationIDs).union(executionRecordIDs)
         let regularSummaries = summaries.filter { !botIDs.contains($0.id) }
         let query = normalizedSearch
         if query.isEmpty { sidebarResults = regularSummaries.map(\.presentation); return }
@@ -1292,15 +1308,39 @@ final class DesktopWorkspace {
         contextHistoryVersions[value.id, default: 0] &+= 1
     }
 
+    var canStartNewTopic: Bool {
+        guard !isLoading, !isManagingBackup, !isStorageReadOnlyLegacyFallback, activeSurface == .chat,
+              !cloudDialoguePresented, !voiceCall.isActive, let conversation = selectedConversation,
+              isChatDestination(conversation.id), !chatSyncBusy(conversation.id),
+              !insights.activeOwners.contains(conversation.id),
+              !instructionQueue.contains(where: { $0.conversationID == conversation.id }),
+              let tail = conversation.messages.last(where: { !$0.isHiddenFromTimeline }) else { return false }
+        let ends = insights.topicEnds(conversation.id)
+        return !ends.contains(tail.id) && ends.isDisjoint(with: tail.variantIDs)
+    }
+
+    func startNewTopic() {
+        guard canStartNewTopic, let owner = selectedID, let tail = selectedConversation?.messages.last else { return }
+        let visible = selectedConversation?.messages.last { !$0.isHiddenFromTimeline }
+        insights.clearCompaction(owner, startingTopicAfter: tail, visibleID: visible?.id)
+        pendingReplyDrafts[owner] = nil
+        pendingAutoGreetByConversation[owner] = nil
+        DesktopContinuityContextRecord.remove(for: owner, defaults: cloudSelf?.defaults ?? .standard)
+    }
+
     func createConversation() {
         guard allowConversationWrite() else { return }
         guard !isLoading else { return }
+        if let existing = resolvedMainConversationID {
+            select(existing)
+            return
+        }
         let wasViewingBot = isViewingSpecialistBot
         saveDraft()
         let conversation = DesktopConversation()
         insertLoadedConversation(conversation, atFront: true)
         selectedID = conversation.id
-        lastMainConversationID = conversation.id
+        primaryConversationID = conversation.id
         activeSurface = .chat
         specialistBots.setActiveViewedConversation(nil)
         if wasViewingBot { cloudDialoguePresented = preferredMainHost == .cloud }
@@ -1311,6 +1351,15 @@ final class DesktopWorkspace {
         persist(conversation)
     }
 
+    func openConversationRecord(_ id: UUID) {
+        if isChatDestination(id) {
+            select(id)
+        } else if !externalConversationIDs.contains(id) {
+            recordPreview = summaries.first { $0.id == id }
+        }
+    }
+
+    // Low-level selection for a known owner. User-facing links resolve via openConversationRecord.
     func select(_ id: UUID) {
         guard summaries.contains(where: { $0.id == id }) || conversations.contains(where: { $0.id == id }) else { return }
         touchLoadedConversation(id)
@@ -1318,14 +1367,8 @@ final class DesktopWorkspace {
         let wasViewingBot = isViewingSpecialistBot
         let isBot = specialistBots.find(conversationID: id) != nil
         if isBot {
-            if !wasViewingBot, let current = selectedID {
-                lastMainConversationID = current
-            }
             if cloudDialoguePresented { cloudDialoguePresented = false }
-        } else {
-            if wasViewingBot { cloudDialoguePresented = preferredMainHost == .cloud }
-            lastMainConversationID = id
-        }
+        } else if wasViewingBot { cloudDialoguePresented = preferredMainHost == .cloud }
         if selectedID != id {
             saveDraft()
             selectedID = id
@@ -1571,7 +1614,9 @@ final class DesktopWorkspace {
             if media.isEmpty { userText = chatText }
             let hasImages = media.contains { $0.kind == .image }
                 || (!media.contains { $0.kind == .video || $0.kind == .audio }
-                    && conversations.first(where: { $0.id == owner })?.messages.contains(where: { !$0.images.isEmpty }) == true)
+                    && conversations.first(where: { $0.id == owner }).map {
+                        insights.currentTopic($0.messages, owner: $0.id).contains { !$0.images.isEmpty }
+                    } == true)
             if let modelID = specialistBots.find(conversationID: owner)?.modelID {
                 guard let selected = settings.configuration(forModelID: modelID) else {
                     throw DesktopRuntimeError.message("专职 Bot 的模型不可用。")
@@ -1635,9 +1680,16 @@ final class DesktopWorkspace {
                 conversationErrors[id] = nil
                 if selectedID == id, errorMessage == previous { errorMessage = nil }
             }
-            let task = titles.generate(conversation: conversation, configuration: request.0, apiKey: request.1, provider: provider) { [weak self] title in
+            var topic = conversation
+            topic.messages = insights.currentTopic(conversation.messages, owner: id)
+            guard !topic.messages.isEmpty else {
+                recordError("请先在新话题中发送消息。", owner: id)
+                return nil
+            }
+            let task = titles.generate(conversation: topic, configuration: request.0, apiKey: request.1, provider: provider) { [weak self] title in
                 guard let self, !isManagingBackup, let current = conversations.first(where: { $0.id == id }),
                       current.title == conversation.title,
+                      insights.currentTopic(current.messages, owner: id).map(\.id) == topic.messages.map(\.id),
                       current.messages.map(\.id) == conversation.messages.map(\.id),
                       current.messages.map(\.text) == conversation.messages.map(\.text) else { return false }
                 rename(id, title: title)
@@ -1766,7 +1818,7 @@ final class DesktopWorkspace {
 
     /// History as the model sees it: compaction applied, a turn-invariant system prefix, dynamic context
     /// folded into the triggering user turn (v2) or legacy v1 format, then a deterministic budget fit.
-    func requestMessages(_ history: [DesktopMessage], conversationID: UUID,
+    func requestMessages(_ history: [DesktopMessage], conversationID: UUID, historyIsCurrentTopic: Bool = false,
                                  configuration: DesktopProviderConfiguration,
                                  continuityContext: String = "",
                                  roundtripSystemPrompt: String = "",
@@ -1782,7 +1834,7 @@ final class DesktopWorkspace {
                                  timeZone: TimeZone = .current,
                                  rendererVersion: DesktopPromptRendererVersion? = nil,
                                  activeProceduralRules: [DesktopProceduralRule]? = nil) throws -> [DesktopMessage] {
-        let history = history.map { $0.voiceHistoryMessage.chatContextMessage }
+        let history = (historyIsCurrentTopic ? history : insights.currentTopic(history, owner: conversationID)).map { $0.voiceHistoryMessage.chatContextMessage }
         let delivered = transientUserPrompt.isEmpty && specialistBots.loadFailure == nil
             && specialistBots.find(conversationID: conversationID) == nil
             ? cloudSelf?.storylinePage?.deliveredContext ?? "" : ""
@@ -1855,7 +1907,7 @@ final class DesktopWorkspace {
         let model = configuration.selectedModel
         let knowledgeEnabled = plugins.isCoreEnabled(.knowledge) && specialistBots.loadFailure == nil
         let nowMs = Int64((now.timeIntervalSince1970 * 1_000).rounded())
-        let projection = insights.projection(messages: history, conversationID: conversationID)
+        let projection = insights.projectTopic(history, conversationID: conversationID)
         let preparedHistory = projection.messages.filter { !$0.isVoiceCallSummary }
         let triggeringIndex = eventPrompt.isEmpty ? preparedHistory.lastIndex(where: { $0.role == .user }) : nil
         let triggeringUser = triggeringIndex.map { preparedHistory[$0] }
@@ -2123,7 +2175,7 @@ final class DesktopWorkspace {
         let retryPrompt = generativeUiRetryPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let overhead = [stableSystem, memoryContext, continuityContext, timePrefix, retryPrompt]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let projection = insights.projection(messages: history, conversationID: conversationID)
+        let projection = insights.projectTopic(history, conversationID: conversationID)
         let fit = DesktopContextBudget.fitting(projection.messages.filter { !$0.isVoiceCallSummary },
             model: model, extraText: overhead, checkpointID: projection.checkpointID)
         var messages = fit.messages

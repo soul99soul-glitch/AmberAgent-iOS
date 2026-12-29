@@ -466,7 +466,17 @@ extension DesktopReasoningCard {
 /// - Never latches a stale max target above the real bottom when heights settle/collapse.
 /// - Stops immediately when the user scrolls away.
 @MainActor final class DesktopScrollFollower {
-    struct Geometry: Equatable { var offset: CGFloat; var bottom: CGFloat }
+    struct Geometry: Equatable {
+        var offset: CGFloat
+        var bottom: CGFloat
+        var atBottom: Bool { bottom - offset <= 2 }
+
+        static func measure(_ geometry: ScrollGeometry) -> Self {
+            // ScrollPosition.y starts at zero. SwiftUI already excludes both margins from containerSize.
+            .init(offset: geometry.contentOffset.y + geometry.contentInsets.top,
+                  bottom: max(0, geometry.contentSize.height - geometry.containerSize.height))
+        }
+    }
 
     private var target: CGFloat = 0
     private var virtual: CGFloat?
@@ -504,7 +514,7 @@ extension DesktopReasoningCard {
             pendingSnap = nil
             virtual = nil
         }
-        if virtual == nil {
+        if timer == nil || virtual == nil {
             virtual = actual
             velocity = 0
         } else if let current = virtual {
