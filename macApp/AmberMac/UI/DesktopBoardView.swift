@@ -1,7 +1,7 @@
 import SwiftUI
 @preconcurrency import GatewayCore
 
-/// 任务: scheduled tasks, their runs and the gateway's Claude Code / Codex sessions, in four columns.
+/// Amber schedules, runs and approvals in four columns.
 /// Wide windows lay the columns side by side; narrow ones stack them.
 struct DesktopBoardView: View {
     let workspace: DesktopWorkspace
@@ -61,7 +61,7 @@ struct DesktopBoardView: View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("任务").font(DesktopTheme.serif(size: 22, weight: .semibold)).foregroundStyle(DesktopTheme.ink)
-                Text("定时任务与 Claude Code、Codex 会话。Mac 睡眠时不会运行，醒来后按设置补跑。")
+                Text("Mac 睡眠时不运行定时任务，醒来后按设置补跑。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
             }
             Spacer()

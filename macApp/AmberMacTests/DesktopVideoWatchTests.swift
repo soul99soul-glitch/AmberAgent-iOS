@@ -261,6 +261,10 @@ struct DesktopVideoWatchTests {
         service.binaries = .init(downloader: nil, ffmpeg: nil, ffprobe: nil)
         let missing = await service.watch([:], remote: false, localFile: file)
         #expect(!missing.ok && missing.limitations.contains { $0.contains("转写") })
+        #expect(missing.limitations.contains { $0.contains("TinyASR") })
+        // A cloud configuration must not even probe a broken local installation.
+        service.tinyASR = DesktopTinyASR(executable: file.deletingLastPathComponent().appendingPathComponent("missing-cli"),
+                                         modelDirectory: file.deletingLastPathComponent())
         actor Probe {
             var url: URL?
             func record(_ value: URL) { url = value }
@@ -433,5 +437,50 @@ extension DesktopVideoWatchTests {
         #expect(argv.contains("--download-sections *120-180 --max-filesize 25M"))
         try handle.truncate(atOffset: UInt64(Service.mediaLimit + 1))
         await #expect(throws: Service.Failure.self) { try await job.audio(range: 120..<180) }
+    }
+}
+
+extension DesktopVideoWatchTests {
+    @Test func remoteTimeAnchorReusesScopedTranscript() async throws {
+        var service = Service()
+        service.binaries = .init(downloader: nil, ffmpeg: nil, ffprobe: nil)
+        var args: Service.Arguments = ["url": .string("https://example.org/video"),
+            "prefetched_subtitles": .string("[00:02] 开始\n[05:01] 目标段\n[06:00] 结束")]
+        let owner = UUID().uuidString
+        let first = await service.watch(args, remote: true, requesterDeviceId: "phone", conversationId: owner)
+        let ref = try #require(first.source_ref)
+        args["source_ref"] = .string(ref)
+        args["focus"] = .string("time:300-320")
+        args["include_frames"] = .bool(false)
+        let second = await service.watch(args, remote: true, requesterDeviceId: "phone", conversationId: owner)
+        #expect(second.ok && second.focused && second.source_ref == ref)
+        #expect(second.transcript_excerpt == "[05:01] 目标段")
+        #expect(Service.offsetTranscript("[00:01] 目标段", by: 300) == second.transcript_excerpt)
+    }
+
+    @Test func tinyASRDoesNotAcceptRemoteInput() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cli = DesktopTinyASR(executable: dir.appendingPathComponent("missing"), modelDirectory: dir)
+        let address = try #require(URL(string: "https://example.org/download"))
+        await #expect(throws: Service.Failure.self) { try await cli.transcribe(address) }
+        #expect(!FileManager.default.fileExists(atPath: dir.path))
+    }
+}
+
+extension DesktopVideoWatchTests {
+    @MainActor @Test func tinyASRRetainsOneCancellableDownloadAcrossPageChanges() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cli = DesktopTinyASR(executable: root.appendingPathComponent("tinyasr"), modelDirectory: root)
+        let first = DesktopTinyASRDownloads.shared
+        first.start(.zh, using: cli)
+        let operation = try #require(first.operation)
+        let reopened = DesktopTinyASRDownloads.shared
+        reopened.start(.en, using: cli)
+        #expect(reopened.downloading == .zh && reopened.operation == operation)
+        reopened.operation?.cancel()
+        await operation.value
+        #expect(operation.isCancelled)
+        #expect(first.downloading == nil && first.operation == nil && first.error == nil)
+        #expect(!FileManager.default.fileExists(atPath: root.path))
     }
 }

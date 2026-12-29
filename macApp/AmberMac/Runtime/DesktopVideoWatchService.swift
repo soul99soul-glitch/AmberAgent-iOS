@@ -60,6 +60,7 @@ struct DesktopVideoWatchService: Sendable {
     typealias Progress = @MainActor @Sendable (String) -> Void
     var transcribe: (@Sendable (URL) async throws -> String)?
     var describe: (@Sendable (Data, String) async throws -> String)?
+    var tinyASR: DesktopTinyASR?
     var binaries = Binaries()
     var progress: Progress = { _ in }
 
@@ -99,7 +100,7 @@ struct DesktopVideoWatchService: Sendable {
         guard let video = localFile ?? url,
               (localFile != nil && !remote && localFile?.isFileURL == true) ||
                 (localFile == nil && url != nil && url?.user == nil && url?.password == nil && args["attachment_id"] == nil),
-              !remote || Set(args.keys).isSubset(of: ["url", "question", "focus_start_sec", "focus_end_sec", "source_ref",
+              !remote || Set(args.keys).isSubset(of: ["url", "question", "focus", "focus_start_sec", "focus_end_sec", "source_ref",
                                                        "include_frames", "prefetched_subtitles", "prefetched_title"]) else {
             failure.limitations = ["请提供公开 HTTP(S) 音视频链接，或本机会话的音视频附件。"]
             return failure
@@ -243,18 +244,29 @@ struct DesktopVideoWatchService: Sendable {
                                                        question: question)
         if !result.transcript_excerpt.isEmpty {
             result.evidence.append(evidence)
-        } else if let transcribe, canExtract, !Task.isCancelled {
-            await progress(Self.audioStatus)
+        } else if canExtract, !Task.isCancelled {
             do {
+                let recognize: @Sendable (URL) async throws -> String
+                if let transcribe {
+                    recognize = transcribe
+                } else {
+                    guard let tinyASR, try await !tinyASR.installed().isEmpty else { throw Failure.missingASR }
+                    recognize = { try await tinyASR.transcribe(job.localASRAudio($0)) }
+                }
+                await progress(Self.audioStatus)
                 let audio = try await job.audio(range: range)
                 try Task.checkCancellation()
-                let text = try await transcribe(audio).trimmedVideoText
+                let text = try await recognize(audio).trimmedVideoText
                 guard !text.isEmpty else { throw Failure.unavailable }
                 raw = Self.offsetTranscript(text, by: range?.lowerBound ?? 0)
                 result.transcript_excerpt = VideoReading.select(raw, focus: .overview, question: question)
                 result.evidence.append("asr")
                 if range != nil { result.extractedRange = range }
                 if result.outline.isEmpty { result.outline = VideoReading.outline(raw, highlights: [], duration: result.duration_seconds) }
+            } catch Failure.missingASR {
+                result.limitations.append(tinyASR == nil
+                    ? "无字幕或云端转写。请先安装 TinyASR 命令行工具，再到「语音与朗读」下载语言包。"
+                    : "无字幕或云端转写。可在「语音与朗读」下载 TinyASR 语言包。")
             } catch {
                 result.limitations.append("目标段无可用字幕，音轨无法按需提取或转写失败（上限 25 MiB）。")
             }
@@ -307,7 +319,7 @@ struct DesktopVideoWatchService: Sendable {
         }.joined(separator: "\n")
     }
 
-    enum Failure: Error { case unavailable }
+    enum Failure: Error { case unavailable, missingASR }
 
     static func seconds(_ value: Double?) -> Int? {
         guard let value, value.isFinite, value >= 0, value <= 31_536_000 else { return nil }
@@ -374,6 +386,7 @@ private extension String {
 extension DesktopVideoWatchService {
     @MainActor static func configured(_ settings: DesktopSettings?, pageImage: Bool = false) -> Self {
         var service = Self()
+        service.tinyASR = DesktopTinyASR.local
         guard let settings else { return service }
         let asr = settings.resolvedCloudAsrConfiguration(allowChatProviderFallback: false)
         if let endpoint = CloudWhisperASRService.buildTranscriptionEndpoint(baseUrl: asr.baseUrl),

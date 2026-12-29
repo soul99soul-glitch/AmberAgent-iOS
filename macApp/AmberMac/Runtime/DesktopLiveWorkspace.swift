@@ -204,9 +204,7 @@ import Foundation
                 return await bridge.executeScheduleControl(args: args)
             }
             if !isTestHost, cloudStore.connection != nil {
-                bridge.startLocalHookCollectionIfLegacyDaemonStopped()
                 bridge.scheduleTasksSnapshotPush(delaySeconds: 1.5)
-                bridge.scheduleExternalSessionsPush(delaySeconds: 2.0)
             }
         }
         cloudSelf?.deviceToolLoop?.executor.videoSettings = settings
@@ -254,7 +252,6 @@ import Foundation
                 )
             }
         }
-        // Not as a test host: the title model's key is a Keychain read, which prompts an unsigned test build.
         if !isTestHost {
             memoryPressureCoordinator = DesktopMemoryPressureCoordinator(workspace: self)
             workspaceRefreshTask = Task { @MainActor [weak self] in
@@ -262,15 +259,13 @@ import Foundation
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(20 * DesktopThermalPowerPolicy.shared.backgroundMultiplier))
                     guard !Task.isCancelled, let self else { return }
-                    self.writeBoardTitles()
                     await self.cloudSelf?.macCloudBridge?.reconcile()
                     if let cloud = self.cloudSelf, cloud.connection != nil {
-                        // §2.2: When SSE is live, skip redundant 20s full polling; keep external-sessions sync light.
+                        // §2.2: When SSE is live, skip redundant 20s full polling.
                         if cloud.sseState != .connected {
                             await cloud.refresh()
-                        } else {
-                            if cloud.chatSync.needsRetry { cloud.chatSync.schedule(cloud) }
-                            _ = await cloud.macCloudBridge?.pushExternalSessionsNow()
+                        } else if cloud.chatSync.needsRetry {
+                            cloud.chatSync.schedule(cloud)
                         }
                     }
                 }

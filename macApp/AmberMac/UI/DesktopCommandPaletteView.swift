@@ -150,7 +150,7 @@ struct DesktopCommandPaletteView: View {
                 id: "nav.task_board",
                 category: "工作区视图",
                 title: "打开任务看板",
-                subtitle: "查看定时任务与 Claude Code / Codex 会话",
+                subtitle: "查看任务进度、审批与定时任务",
                 badge: nil,
                 symbol: "clock"
             ) {

@@ -310,16 +310,10 @@ final class DesktopWorkspace {
         return sessions
     }
 
-    /// Queues titles for the gateway's untitled sessions (polled by the live app while the gateway is on).
-    func writeBoardTitles() {
-        guard gateway?.isEnabled == true else { return }
-        boardWriter?.queueTitles(gatewaySessions())
-    }
-
     /// The 「生成会话标题」 model and key for DesktopBoardWriter; nil when none resolves.
     func boardWriterRequest() -> (DesktopProviderConfiguration, String)? { try? requestConfiguration(.title) }
 
-    /// The task board: scheduled tasks, their runs, and the gateway's Claude Code / Codex sessions.
+    /// Amber scheduled tasks, their runs and delegated work.
     func boardItems(now: Date = Date()) -> [AmberControl.BoardItem] {
         guard let scheduler else { return [] }
         let live = scheduledRunTaskConversations.map { taskID, conversation in

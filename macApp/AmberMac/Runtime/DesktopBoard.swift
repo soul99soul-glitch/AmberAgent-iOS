@@ -1,8 +1,7 @@
 import Foundation
 @preconcurrency import GatewayCore
 
-/// Builds the task board shared by the Mac view and the phone: scheduled tasks, their recent runs, and the
-/// Claude Code / Codex sessions the gateway tracks. Pure, so grouping and ordering are unit-tested.
+/// Amber schedules, runs and approvals shared by the Mac board and paired devices.
 @MainActor enum DesktopBoard {
     /// What the board knows about a scheduled run that is in flight right now.
     struct LiveRun: Equatable {
@@ -61,10 +60,8 @@ import Foundation
             }
         }
 
-        for rec in sessions where rec.agent != .run && (rec.agent != .amber || rec.workItemId != nil) {
-            // No prompt ever submitted (e.g. a host's sub-second background call): nothing to name it by.
-            // Kept only while it waits on you, so a pending request is never hidden.
-            if rec.workItemId == nil, rec.generatedTitle == nil, rec.summary == nil, rec.state != .waiting { continue }
+        // Ordinary Amber runs already come from the scheduler. Only delegated work needs a registry row.
+        for rec in sessions where rec.agent == .amber && rec.workItemId != nil {
             let column: AmberControl.BoardItem.Column
             switch rec.state {
             case .waiting:
@@ -77,28 +74,20 @@ import Foundation
                 guard now.timeIntervalSince(rec.updatedAt) < doneWindow else { continue }
                 column = .done
             }
-            if rec.agent == .amber {
-                var approval: AmberControl.BoardItem.Approval?
-                if rec.state == .waiting, rec.waitReason == .permission,
-                   let tool = rec.waitingTool, let call = rec.waitingToolCallId {
-                    approval = .init(sessionKey: rec.key, toolCallId: call, tool: tool, detail: rec.waitingDetail,
-                                     highRisk: rec.waitingHighRisk ?? true, riskLevel: rec.waitingRiskLevel,
-                                     targetDevice: rec.waitingTargetDevice, targetSummary: rec.waitingTargetSummary,
-                                     diffPreview: rec.waitingDiffPreview, requiresLocalApproval: rec.waitingRequiresLocalApproval)
-                    approval?.conversationId = rec.remoteConversationId
-                    approval?.workItemId = rec.workItemId
-                }
-                items.append(.init(id: "session:\(rec.key)", kind: .run, column: column,
-                                   title: rec.summary ?? Registry.subject(for: rec),
-                                   detail: rec.state.label(rec.waitReason, abnormal: rec.abnormal), updatedAt: rec.updatedAt,
-                                   conversationId: rec.conversationId, failed: rec.abnormal, approval: approval))
-                continue
+            var approval: AmberControl.BoardItem.Approval?
+            if rec.state == .waiting, rec.waitReason == .permission,
+               let tool = rec.waitingTool, let call = rec.waitingToolCallId {
+                approval = .init(sessionKey: rec.key, toolCallId: call, tool: tool, detail: rec.waitingDetail,
+                                 highRisk: rec.waitingHighRisk ?? true, riskLevel: rec.waitingRiskLevel,
+                                 targetDevice: rec.waitingTargetDevice, targetSummary: rec.waitingTargetSummary,
+                                 diffPreview: rec.waitingDiffPreview, requiresLocalApproval: rec.waitingRequiresLocalApproval)
+                approval?.conversationId = rec.remoteConversationId
+                approval?.workItemId = rec.workItemId
             }
-            let source = [rec.agent.displayName, rec.host].compactMap { $0 }.joined(separator: " · ")
-            items.append(.init(id: "session:\(rec.key)", kind: .agentSession, column: column,
-                title: rec.generatedTitle ?? rec.summary ?? Registry.subject(for: rec),
-                detail: source + " · " + rec.state.label(rec.waitReason, abnormal: rec.abnormal), updatedAt: rec.updatedAt,
-                waitingForReply: rec.state == .waiting && rec.waitReason != .permission, failed: rec.abnormal))
+            items.append(.init(id: "session:\(rec.key)", kind: .run, column: column,
+                               title: rec.summary ?? Registry.subject(for: rec),
+                               detail: rec.state.label(rec.waitReason, abnormal: rec.abnormal), updatedAt: rec.updatedAt,
+                               conversationId: rec.conversationId, failed: rec.abnormal, approval: approval))
         }
 
         return items.sorted { a, b in

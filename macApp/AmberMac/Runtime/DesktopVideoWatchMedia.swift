@@ -20,6 +20,11 @@ extension DesktopVideoWatchService {
         }
 
         private func command(_ executable: URL, _ arguments: [String], timeout: Double = 15) async throws -> Data {
+            try await Self.run(executable, arguments, in: folder, timeout: timeout)
+        }
+
+        static func run(_ executable: URL, _ arguments: [String], in folder: URL, timeout: Double,
+                        modelDirectory: URL? = nil) async throws -> Data {
             try Task.checkCancellation()
             let output = folder.appendingPathComponent("stdout")
             try Data().write(to: output)
@@ -34,6 +39,7 @@ extension DesktopVideoWatchService {
             process.standardInput = FileHandle.nullDevice
             process.environment = ["HOME": folder.path, "TMPDIR": folder.path,
                                    "PATH": (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin"]
+            if let modelDirectory { process.environment?["TINYASR_MODEL_DIR"] = modelDirectory.path }
             let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
             try process.run()
             defer {
@@ -45,8 +51,20 @@ extension DesktopVideoWatchService {
                 }
             }
             while process.isRunning {
-                try await Task.sleep(for: .milliseconds(100))
-                guard ContinuousClock.now < deadline, Self.size(output) <= 12 * 1024 * 1024 else { throw Failure.unavailable }
+                do {
+                    try await Task.sleep(for: .milliseconds(100))
+                    guard ContinuousClock.now < deadline, Self.size(output) <= 12 * 1024 * 1024 else { throw Failure.unavailable }
+                } catch {
+                    if modelDirectory != nil, process.isRunning {
+                        // Let the installer discard its temporary file before the hard stop above.
+                        process.terminate()
+                        await Task.detached {
+                            for _ in 0..<20 where process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
+                        }.value
+                    }
+                    throw error
+                }
+                if modelDirectory != nil { continue } // A model download is not a 25 MiB media attachment.
                 for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey]) {
                     guard Self.size(file) <= mediaLimit else { throw Failure.unavailable }
                 }
@@ -119,16 +137,28 @@ extension DesktopVideoWatchService {
             return text.isEmpty ? nil : text
         }
 
+        private func encodeAudio(_ input: URL, to audio: URL, ffmpeg: URL, range: Range<Int>?) async throws {
+            var args = ["-nostdin", "-protocol_whitelist", "file"]
+            if let range { args += ["-ss", String(range.lowerBound)] }
+            args += ["-i", input.path]
+            if let range { args += ["-t", String(range.count)] }
+            args += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", audio.path]
+            _ = try await command(ffmpeg, args, timeout: 45)
+        }
+
+        // yt-dlp can fall back to WebM/Opus. AVAssetReader needs an Apple-readable track.
+        func localASRAudio(_ input: URL) async throws -> URL {
+            guard ["webm", "opus", "ogg", "mka"].contains(input.pathExtension.lowercased()),
+                  let ffmpeg = binaries.ffmpeg else { return input }
+            try await encodeAudio(input, to: folder.appendingPathComponent("normalized.m4a"), ffmpeg: ffmpeg, range: nil)
+            return try outputFile("normalized")
+        }
+
         func audio(range: Range<Int>? = nil) async throws -> URL {
             let audio = folder.appendingPathComponent("audio.m4a")
             if url.isFileURL {
                 if let ffmpeg = binaries.ffmpeg {
-                    var args = ["-nostdin", "-protocol_whitelist", "file"]
-                    if let range { args += ["-ss", String(range.lowerBound)] }
-                    args += ["-i", url.path]
-                    if let range { args += ["-t", String(range.count)] }
-                    args += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k", audio.path]
-                    _ = try await command(ffmpeg, args, timeout: 45)
+                    try await encodeAudio(url, to: audio, ffmpeg: ffmpeg, range: range)
                 } else {
                     let asset = AVURLAsset(url: url)
                     guard try await !asset.loadTracks(withMediaType: .audio).isEmpty,

@@ -460,9 +460,6 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-bridge-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
         let tasks = DesktopAgentTasks(defaults: defaults)
         await tasks.waitUntilLoaded()
         let scheduler = DesktopScheduler(
@@ -475,11 +472,16 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let transport = MockMacReportingTransport()
         var availability = DesktopCloudPhase2FeatureAvailability()
 
+        let previous = AmberControl.BoardItem(id: "session:codex:legacy", kind: .agentSession, column: .needsYou,
+                                              title: "旧会话", detail: "等待回复", updatedAt: Date(), waitingForReply: true)
+        let decoded = try JSONDecoder().decode(AmberControl.BoardItem.self, from: JSONEncoder().encode(previous))
+        XCTAssertEqual(decoded, previous)
+        let run = AmberControl.BoardItem(id: "session:amber:task", kind: .run, column: .needsYou,
+                                         title: "待审批", detail: "任务", updatedAt: Date())
         let bridge = DesktopCloudMacBridge(
-            paths: GatewayPaths(stateDir: dir),
             tasks: tasks,
             scheduler: scheduler,
-            boardProvider: { [] },
+            boardProvider: { [decoded, run] },
             transportProvider: { transport },
             availabilityProvider: { availability },
             availabilityUpdater: { mutate in mutate(&availability) },
@@ -576,12 +578,12 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         XCTAssertEqual(snap.schedules.first?.id, createdId)
         XCTAssertEqual(snap.schedules.first?.executionHost, "mac")
 
-        // 4) Hooks ingest + external sessions reporting
-        bridge.ingestHookEvent(GatewayEvent(agent: .claude, kind: .sessionStart, sessionId: "cc-1", cwd: "/tmp/demo"))
-        let sessionsOK = await bridge.pushExternalSessionsNow()
-        XCTAssertTrue(sessionsOK)
-        let lastExternal = await transport.lastExternalSessions
-        XCTAssertEqual(lastExternal?.sessions.first?.agent, "claude")
+        // 4) Legacy rows still decode, but neither snapshot channel may publish them.
+        XCTAssertEqual(snap.runs.map(\.id), [run.id])
+        let pushedAgain = await bridge.pushTasksSnapshotNow()
+        XCTAssertTrue(pushedAgain)
+        let requests = await transport.externalSessionRequests
+        XCTAssertEqual(requests.map(\.sessions), [[]], "only clear this device's old external sessions once")
 
         // 5) 404 silent degradation flips availability flags without throwing
         await transport.setReturn404(true)
@@ -1389,7 +1391,6 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let transport = MockMacReportingTransport()
         var availability = DesktopCloudPhase2FeatureAvailability()
         let bridge = DesktopCloudMacBridge(
-            paths: GatewayPaths(stateDir: tempDir),
             tasks: tasks,
             scheduler: scheduler,
             boardProvider: { [] },
@@ -1505,7 +1506,6 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         let transport = MockMacReportingTransport()
         var availability = DesktopCloudPhase2FeatureAvailability()
         let bridge = DesktopCloudMacBridge(
-            paths: GatewayPaths(stateDir: tmp),
             tasks: tasks,
             transportProvider: { transport },
             availabilityProvider: { availability },
@@ -1958,7 +1958,7 @@ private actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
     var reportedApprovals: [DesktopMacApprovalReportRequest] = []
     var resolvedApprovals: [(id: String, request: DesktopApprovalResolveRequest)] = []
     var lastTasksSnapshot: DesktopMacTasksSnapshotRequest?
-    var lastExternalSessions: DesktopMacExternalSessionsRequest?
+    var externalSessionRequests: [DesktopMacExternalSessionsRequest] = []
     var return404 = false
     var taskExpired = false
     func expireTaskOnce() { taskExpired = true }
@@ -1987,7 +1987,7 @@ private actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
 
     func postExternalSessions(_ request: DesktopMacExternalSessionsRequest) async throws -> DesktopMacExternalSessionsResponse {
         if return404 { throw DesktopCloudError.notFound }
-        lastExternalSessions = request
+        externalSessionRequests.append(request)
         return DesktopMacExternalSessionsResponse(accepted: true, count: request.sessions.count)
     }
 }

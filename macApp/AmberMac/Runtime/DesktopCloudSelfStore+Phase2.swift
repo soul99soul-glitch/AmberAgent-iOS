@@ -34,9 +34,7 @@ extension DesktopCloudSelfStore {
             await self?.macCloudBridge?.reconcile()
             await self?.refreshPeerSessionCheckpoints()
         }
-        macCloudBridge?.startLocalHookCollectionIfLegacyDaemonStopped()
         macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 1.0)
-        macCloudBridge?.scheduleExternalSessionsPush(delaySeconds: 1.5)
     }
 
     func stopPhase2Services() {
@@ -49,7 +47,7 @@ extension DesktopCloudSelfStore {
         deviceToolLoop?.setSSEConnected(false)
         lanAccelServer?.stop()
         lanAccelServer = nil
-        macCloudBridge?.stopLocalHookCollection()
+        macCloudBridge?.stopBoardReporting()
     }
 
     func startLanAccelServerIfNeeded() {

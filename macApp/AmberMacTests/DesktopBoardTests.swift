@@ -20,10 +20,11 @@ import XCTest
 
     /// Sessions as the gateway records them: fed through the real registry.
     private func session(_ id: String, _ state: TaskState, wait: WaitReason? = nil, ago: TimeInterval = 60, summary: String? = nil,
-                         generated: String? = nil, agent: AgentKind = .claude) -> SessionRecord {
+                         generated: String? = nil, agent: AgentKind = .claude, workItemId: String? = nil) -> SessionRecord {
         var registry = Registry()
         let at = now.addingTimeInterval(-ago)
         var start = GatewayEvent(agent: agent, kind: .promptSubmit, sessionId: id, cwd: "/Users/mi", timestamp: at, origin: .host)
+        start.workItemId = workItemId
         start.summary = summary
         start.host = "Synara"
         let presence = { Presence(screenLocked: false, idleSeconds: 0) }
@@ -54,19 +55,38 @@ import XCTest
             session("c", .stopped, ago: 8 * 86_400),
             session("d", .completed, ago: 120),
             session("e", .waiting, wait: .permission, ago: 40),
+            session("codex", .waiting, wait: .turnEnd, summary: "请回复", agent: .codex),
+            session("first", .waiting, wait: .permission, ago: 30, summary: "在 amber-macos 实现定时任务", agent: .amber, workItemId: "work:1"),
+            session("second", .waiting, wait: .permission, ago: 40, agent: .amber, workItemId: "work:2"),
+            session("third", .running, summary: "Amber 定时任务", agent: .amber, workItemId: "work:3"),
+            session("old", .stopped, ago: 8 * 86_400, agent: .amber, workItemId: "work:4"),
         ], now: now)
 
         XCTAssertEqual(items.map(\.column), [.needsYou, .needsYou, .running, .scheduled, .scheduled, .done, .done])
         XCTAssertEqual(items[1].title, "mi", "a session with no prompt is still shown while it waits on you")
         XCTAssertFalse(items.contains { $0.id == "session:claude:d" }, "a session with no prompt has nothing to show once it ends")
         XCTAssertEqual(items[0].title, "在 amber-macos 实现定时任务")
-        XCTAssertTrue(items[0].waitingForReply)
-        XCTAssertEqual(items[2].title, "Amber 定时任务", "a written title wins over the first prompt")
+        XCTAssertFalse(items.contains { $0.kind == .agentSession || $0.waitingForReply })
+        XCTAssertEqual(items[2].title, "Amber 定时任务")
+        XCTAssertEqual(items.filter { $0.column == .needsYou }.map(\.id), ["session:amber:first", "session:amber:second"])
+        XCTAssertEqual(items.filter { $0.column == .running }.map(\.id), ["session:amber:third"])
         XCTAssertEqual(items.filter { $0.column == .scheduled }.map(\.title), ["周报", "每日汇总"], "soonest first; disabled tasks are not scheduled")
         let done = items.filter { $0.column == .done }
         XCTAssertEqual(done.map(\.title), ["每日汇总", "每日汇总"], "newest first; skipped and >7 day items dropped")
         XCTAssertEqual(done[0].detail, "新增 3 个文件")
         XCTAssertTrue(done[1].failed)
+    }
+
+    func testExternalSessionsNeverCreateCardsOrBadges() {
+        for agent in [AgentKind.claude, .codex] {
+            let records = [
+                session("waiting", .waiting, wait: .turnEnd, summary: "等你回复", agent: agent),
+                session("approval", .waiting, wait: .permission, agent: agent),
+                session("running", .running, generated: "运行中", agent: agent),
+                session("done", .completed, summary: "已完成", agent: agent)
+            ]
+            XCTAssertTrue(DesktopBoard.build(tasks: [], live: [], paused: false, sessions: records, now: now).isEmpty)
+        }
     }
 
     func testLiveRunWaitingOnApprovalNeedsYouAndCarriesTheAnswerKey() throws {
@@ -129,20 +149,20 @@ import XCTest
     }
 
     func testStaleOrphanOpenSessionIsExcludedWhileTrackedProcessSessionRemains() {
-        var staleOrphan = session("stale-orphan", .waiting, wait: .turnEnd, ago: 25 * 3600, summary: "孤儿会话")
+        var staleOrphan = session("stale-orphan", .waiting, wait: .turnEnd, ago: 25 * 3600, summary: "孤儿会话", agent: .amber, workItemId: "work:1")
         staleOrphan.process = nil
 
-        var trackedLongRunning = session("tracked", .running, ago: 30 * 3600, summary: "有进程跟踪的长任务")
+        var trackedLongRunning = session("tracked", .running, ago: 30 * 3600, summary: "有进程跟踪的长任务", agent: .amber, workItemId: "work:2")
         trackedLongRunning.process = ProcessIdentity(pid: 999, startSec: 1, startUsec: 0)
 
-        let freshOrphan = session("fresh-orphan", .waiting, wait: .permission, ago: 2 * 3600, summary: "近期等待会话")
+        let freshOrphan = session("fresh-orphan", .waiting, wait: .permission, ago: 2 * 3600, summary: "近期等待会话", agent: .amber, workItemId: "work:3")
 
         let items = DesktopBoard.build(
             tasks: [], live: [], paused: false,
             sessions: [staleOrphan, trackedLongRunning, freshOrphan],
             now: now
         )
-        XCTAssertEqual(items.map(\.id), ["session:claude:fresh-orphan", "session:claude:tracked"])
+        XCTAssertEqual(items.map(\.id), ["session:amber:fresh-orphan", "session:amber:tracked"])
         XCTAssertEqual(items.map(\.column), [.needsYou, .running])
     }
 

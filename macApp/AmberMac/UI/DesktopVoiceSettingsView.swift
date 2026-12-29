@@ -38,6 +38,7 @@ struct DesktopVoiceSettingsView: View {
             voiceCallSection
             readingVoiceSection
             callPreferencesSection
+            DesktopTinyASRSettings()
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -951,5 +952,74 @@ private extension TtsEngineProfile {
             return match.label
         }
         return voiceId
+    }
+}
+
+// Model installation belongs to the app. Switching settings pages must retain the same cancel handle.
+@MainActor @Observable final class DesktopTinyASRDownloads {
+    static let shared = DesktopTinyASRDownloads()
+    private(set) var installed: [DesktopTinyASR.Language] = []
+    private(set) var downloading: DesktopTinyASR.Language?
+    private(set) var error: String?
+    @ObservationIgnored private(set) var operation: Task<Void, Never>?
+
+    func refresh(using cli: DesktopTinyASR) async {
+        guard operation == nil else { return }
+        do {
+            let languages = try await cli.installed()
+            guard operation == nil, !Task.isCancelled else { return }
+            installed = languages
+            error = nil
+        } catch {
+            if operation == nil, !Task.isCancelled { self.error = "无法读取语言包。" }
+        }
+    }
+
+    func start(_ language: DesktopTinyASR.Language, using cli: DesktopTinyASR) {
+        guard operation == nil else { return }
+        downloading = language
+        error = nil
+        operation = Task {
+            defer { downloading = nil; operation = nil }
+            do {
+                try Task.checkCancellation()
+                try await cli.download(language)
+                installed = try await cli.installed()
+            } catch {
+                if !Task.isCancelled { self.error = "下载失败，请重试。" }
+            }
+        }
+    }
+}
+
+private struct DesktopTinyASRSettings: View {
+    private let downloads = DesktopTinyASRDownloads.shared
+
+    var body: some View {
+        Section("音视频离线转写 · TinyASR") {
+            if let cli = DesktopTinyASR.local {
+                ForEach(DesktopTinyASR.Language.allCases, id: \.rawValue) { language in
+                    LabeledContent(language == .zh ? "中文" : "英语") {
+                        if downloads.installed.contains(language) {
+                            Text("已安装").foregroundStyle(.secondary)
+                        } else if downloads.downloading == language {
+                            ProgressView().controlSize(.small)
+                            Button("取消") { downloads.operation?.cancel() }
+                        } else {
+                            Button(language == .zh ? "下载 · 约 42 MB" : "下载 · 约 38 MB") {
+                                downloads.start(language, using: cli)
+                            }
+                            .disabled(downloads.downloading != nil)
+                        }
+                    }
+                }
+                if let error = downloads.error { Text(error).foregroundStyle(.secondary) }
+                Text("未配置云端转写时使用。")
+                    .foregroundStyle(.secondary)
+                    .task { await downloads.refresh(using: cli) }
+            } else {
+                Text("请先安装 tinyasr 命令行工具。").foregroundStyle(.secondary)
+            }
+        }
     }
 }

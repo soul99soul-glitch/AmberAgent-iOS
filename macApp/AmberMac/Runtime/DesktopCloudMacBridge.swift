@@ -1,7 +1,6 @@
 import Foundation
 import OSLog
 @preconcurrency import GatewayCore
-@preconcurrency import GatewayTransport
 @preconcurrency import SessionWatch
 
 /// Transport seam for Phase 2 §3.2 Mac -> Cloud reporting endpoints so unit tests can mock cloud replies.
@@ -16,25 +15,19 @@ protocol DesktopCloudMacReportingTransport: Sendable {
 
 extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
 
-/// Bridges Mac-local approvals, scheduled tasks/board state, and Claude Code/Codex Hooks
-/// into the unified cloud control plane (§3.2).
+/// Bridges Amber approvals and task board state into the cloud control plane.
 ///
 /// - Approvals: reports unattended Mac approvals to `POST /v2/devices/self/approvals`, mirrors
 ///   local Mac decisions to `POST /v2/approvals/{id}/resolve`, and applies cloud SSE
 ///   `approval.resolved` back to `DesktopAgentTasks` (including D6 remote biometric L3 approvals).
 /// - Tasks snapshot: pushes `PUT /v2/devices/self/tasks-snapshot` (<= 128 KiB, `executionHost: "mac"`).
-/// - Hooks: ingests local `amber-gateway hook claude|codex` events over Unix socket (when legacy
-///   47821 daemon is off) or mirrors `registry.json` (when legacy daemon is on), uploading
-///   `POST /v2/devices/self/external-sessions` (<= 64 KiB).
 /// - All endpoints degrade silently on HTTP 404.
 @MainActor final class DesktopCloudMacBridge {
     private static let progressLog = Logger(subsystem: "app.amber.macos", category: "TaskProgress")
     static let maxTasksSnapshotBytes = 128 * 1024
-    static let maxExternalSessionsBytes = 64 * 1024
 
     private weak var tasks: DesktopAgentTasks?
     private weak var scheduler: DesktopScheduler?
-    private let paths: GatewayPaths
     private var boardProvider: (@MainActor () -> [AmberControl.BoardItem])?
     private var transportProvider: (@MainActor () -> (any DesktopCloudMacReportingTransport)?)?
     private var availabilityProvider: (@MainActor () -> DesktopCloudPhase2FeatureAvailability)?
@@ -59,15 +52,11 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
     private var approvalReports: [String: Report] = [:]
     private var sendingApprovals: Set<String> = []
     private var reconciling = false
-    private var localHookServer: UnixSocketServer?
-    private let hookQueue = DispatchQueue(label: "app.amber.macos.cloudHooks")
-    private var localRegistry = Registry()
     private let sleepAssertion = IdleSleepAssertion()
     private var snapshotDebounceTask: Task<Void, Never>?
-    private var externalSessionsTask: Task<Void, Never>?
+    private var clearedLegacySessions = false
 
     init(
-        paths: GatewayPaths = .resolve(),
         tasks: DesktopAgentTasks? = nil,
         scheduler: DesktopScheduler? = nil,
         boardProvider: (@MainActor () -> [AmberControl.BoardItem])? = nil,
@@ -76,7 +65,6 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         availabilityUpdater: (@MainActor ((inout DesktopCloudPhase2FeatureAvailability) -> Void) -> Void)? = nil,
         deviceIdProvider: (@MainActor () -> String?)? = nil
     ) {
-        self.paths = paths
         self.tasks = tasks
         self.scheduler = scheduler
         self.boardProvider = boardProvider
@@ -86,32 +74,10 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         self.deviceIdProvider = deviceIdProvider
     }
 
-    func startLocalHookCollectionIfLegacyDaemonStopped() {
-        guard !paths.daemonRunning, localHookServer == nil else { return }
-        do {
-            try paths.ensureDirectories()
-            let server = UnixSocketServer(path: paths.socket.path, queue: hookQueue) { [weak self] data in
-                guard let event = try? GatewayJSON.decoder().decode(GatewayEvent.self, from: data) else { return false }
-                Task { @MainActor [weak self] in
-                    self?.ingestHookEvent(event)
-                }
-                return true
-            }
-            try server.start()
-            localHookServer = server
-            drainSpooledHooks()
-        } catch {
-            // If legacy daemon owns the socket, we mirror paths.registry instead.
-        }
-    }
-
-    func stopLocalHookCollection() {
-        localHookServer?.stop()
-        localHookServer = nil
+    func stopBoardReporting() {
         snapshotDebounceTask?.cancel()
         snapshotDebounceTask = nil
-        externalSessionsTask?.cancel()
-        externalSessionsTask = nil
+        clearedLegacySessions = false
         sleepAssertion.set(false)
     }
 
@@ -400,7 +366,10 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         let request = buildTasksSnapshotRequest()
         updateSleepAssertion(runs: request.runs)
         do {
-            _ = try await transport.putDeviceTasksSnapshot(request)
+            let response = try await transport.putDeviceTasksSnapshot(request)
+            if response.accepted, !Task.isCancelled {
+                await clearLegacySessionsIfNeeded(using: transport)
+            }
             return true
         } catch DesktopCloudError.notFound {
             availabilityUpdater? { $0.tasksSnapshotSupported = false }
@@ -434,7 +403,7 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         }
 
         let boardItems: [AmberControl.BoardItem] = boardProvider?() ?? []
-        let rawRuns = boardItems.map { item in
+        let rawRuns = boardItems.filter { $0.kind != .agentSession }.map { item in
             DesktopMacRunSnapshotItem(
                 id: item.id,
                 kind: item.kind.rawValue,
@@ -473,91 +442,18 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         sleepAssertion.set(hasActive)
     }
 
-    // MARK: - 3. Claude Code / Codex Hooks External Sessions (`POST /v2/devices/self/external-sessions`)
-
-    func ingestHookEvent(_ event: GatewayEvent) {
-        guard event.agent == .claude || event.agent == .codex else { return }
-        _ = localRegistry.ingest(event, config: GatewayConfig(), now: Date(), presence: PresenceProbe.current)
-        scheduleExternalSessionsPush()
-    }
-
-    func drainSpooledHooks() {
-        let spool = Spool(dir: paths.spoolDir)
-        guard !spool.isEmpty() else { return }
-        var changed = false
-        spool.drain { event in
-            guard event.agent == .claude || event.agent == .codex else { return }
-            _ = localRegistry.ingest(event, config: GatewayConfig(), now: Date(), presence: PresenceProbe.current)
-            changed = true
-        }
-        if changed { scheduleExternalSessionsPush() }
-    }
-
-    func scheduleExternalSessionsPush(delaySeconds: TimeInterval = 0.5) {
-        externalSessionsTask?.cancel()
-        externalSessionsTask = Task { @MainActor [weak self] in
-            if delaySeconds > 0 {
-                try? await Task.sleep(for: .seconds(delaySeconds))
-            }
-            guard !Task.isCancelled else { return }
-            await self?.pushExternalSessionsNow()
-        }
-    }
-
-    @discardableResult
-    func pushExternalSessionsNow() async -> Bool {
-        guard let transport = transportProvider?(),
-              availabilityProvider?().externalSessionsSupported ?? true else { return false }
-        let items = collectExternalSessions()
-        guard !items.isEmpty else { return true }
-        var bounded = items
-        let encoder = JSONEncoder()
-        while let data = try? encoder.encode(DesktopMacExternalSessionsRequest(sessions: bounded)),
-              data.count > Self.maxExternalSessionsBytes, bounded.count > 1 {
-            bounded.removeLast()
-        }
+    // The server replaces only this device's list. Clear stale rows once per connection,
+    // retrying a transient failure on the next snapshot, never on hook events.
+    private func clearLegacySessionsIfNeeded(using transport: any DesktopCloudMacReportingTransport) async {
+        guard !clearedLegacySessions, availabilityProvider?().externalSessionsSupported ?? true else { return }
         do {
-            _ = try await transport.postExternalSessions(DesktopMacExternalSessionsRequest(sessions: bounded))
-            return true
+            let result = try await transport.postExternalSessions(.init(sessions: []))
+            if !Task.isCancelled { clearedLegacySessions = result.accepted }
         } catch DesktopCloudError.notFound {
-            availabilityUpdater? { $0.externalSessionsSupported = false }
-            return false
+            if !Task.isCancelled { availabilityUpdater? { $0.externalSessionsSupported = false } }
         } catch {
-            return false
+            // A failed cleanup does not invalidate the Amber tasks snapshot.
         }
-    }
-
-    func collectExternalSessions() -> [DesktopMacExternalSessionItem] {
-        var combined: [String: SessionRecord] = [:]
-        if paths.daemonRunning {
-            let disk = RegistryStore(url: paths.registry).load()
-            for (k, v) in disk.sessions where v.agent == .claude || v.agent == .codex {
-                combined[k] = v
-            }
-        }
-        for (k, v) in localRegistry.sessions where v.agent == .claude || v.agent == .codex {
-            if let existing = combined[k] {
-                if v.updatedAt.timeIntervalSince(existing.updatedAt) >= 0 { combined[k] = v }
-            } else {
-                combined[k] = v
-            }
-        }
-        return combined.values
-            .sorted { $0.updatedAt.timeIntervalSince($1.updatedAt) > 0 }
-            .map { rec in
-                let subject = rec.generatedTitle ?? rec.title ?? rec.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? rec.key
-                return DesktopMacExternalSessionItem(
-                    agent: rec.agent.rawValue,
-                    key: rec.key,
-                    subject: subject,
-                    summary: rec.summary,
-                    state: rec.state.rawValue,
-                    waitReason: rec.waitReason?.rawValue,
-                    abnormal: rec.abnormal,
-                    monitored: rec.monitored,
-                    updatedAt: rec.updatedAt.timeIntervalSince1970
-                )
-            }
     }
 
     // MARK: - 4. `mac_schedule_control` Device Tool Execution

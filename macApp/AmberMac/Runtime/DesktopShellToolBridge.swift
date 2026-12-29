@@ -26,6 +26,10 @@ final class DesktopShellToolBridge: @unchecked Sendable {
         do {
             try FileManager.default.createSymbolicLink(atPath: cli, withDestinationPath: gateway.path)
             let socket = UnixSocketServer(path: endpoint, queue: queue, respond: { [weak self] in self?.respond($0) })
+            if let asr = DesktopTinyASR.local {
+                // Expose only the optional CLI in the command's private PATH, even for GUI launches.
+                try? FileManager.default.createSymbolicLink(atPath: directory + "/tinyasr", withDestinationPath: asr.executable.path)
+            }
             server = socket
             try socket.start()
         } catch {
@@ -60,6 +64,7 @@ final class DesktopShellToolBridge: @unchecked Sendable {
         task?.cancel()
         // Revoke even if a client has connected but has not finished writing.
         unlink(endpoint)
+        unlink(directory + "/tinyasr")
         unlink(cli)
         rmdir(directory)
         queue.async { [self] in server?.stop(); server = nil }

@@ -1302,6 +1302,7 @@ struct DesktopMacTaskOutputArtifact: Equatable, Sendable {
             parameters: .object(["type": .string("object"), "required": .array([.string("url")]),
                 "properties": .object([
                     "url": .object(["type": .string("string")]), "question": .object(["type": .string("string")]),
+                    "focus": .object(["type": .string("string")]),
                     "focus_start_sec": .object(["type": .string("integer")]), "focus_end_sec": .object(["type": .string("integer")]),
                     "include_frames": .object(["type": .string("boolean")]), "prefetched_title": .object(["type": .string("string")]),
                     "source_ref": .object(["type": .string("string")]),

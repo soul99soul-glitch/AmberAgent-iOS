@@ -184,7 +184,7 @@ struct DesktopPersonalTasksView: View {
                     }
                 }
                 .buttonStyle(.desktopActionPill)
-                .help("查看定时任务与外部会话看板")
+                .help("查看任务进度、审批与定时任务")
             }
         }
         .padding(.horizontal, 28)
