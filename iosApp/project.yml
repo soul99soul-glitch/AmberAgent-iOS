@@ -69,6 +69,7 @@ targets:
         excludes:
           - AmberSubscriptions.storekit
       - path: PhoneControlRuntime
+      - path: SharedJev
       - path: SharedWatch
       - path: SharedShare
       - path: WatchApp/WatchLocalStore.swift
@@ -472,6 +473,7 @@ targets:
           - AmberSubscriptions.storekit
           - Info.plist
       - path: PhoneControlRuntime
+      - path: SharedJev
       - path: SharedWatch
       - path: SharedShare
       - path: WatchApp/WatchLocalStore.swift

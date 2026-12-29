@@ -46,6 +46,7 @@ targets:
           copyFiles:
             destination: wrapper
             subpath: Contents/Library/LaunchAgents
+      - path: ../iosApp/SharedJev
       - path: ../iosApp/iosApp/IOSGeminiProvider.swift
       - path: ../iosApp/iosApp/IOSAntigravityOAuthClient.swift
       - path: ../iosApp/iosApp/ChatTurnGuidance.swift
@@ -299,6 +300,10 @@ targets:
     platform: macOS
     sources:
       - AmberMacTests
+      - path: ../iosApp/iosAppTests/Fixtures/Jev/JevTestSupport.swift
+      - path: ../iosApp/iosAppTests/IOSJevClientTests.swift
+      - path: ../iosApp/iosAppTests/IOSJevSettingsTests.swift
+      - path: ../iosApp/iosAppTests/SharedGUIDecisionLoopCoreTests.swift
     dependencies:
       - target: AmberMac
       - package: AmberGateway

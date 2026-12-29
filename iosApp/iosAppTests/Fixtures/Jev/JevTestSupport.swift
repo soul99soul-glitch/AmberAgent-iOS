@@ -1,5 +1,9 @@
 import Foundation
+#if os(macOS)
+@testable import AmberMac
+#else
 @testable import iosApp
+#endif
 
 // MARK: - Jev 测试共享支撑
 //

@@ -1,5 +1,9 @@
 import XCTest
+#if os(macOS)
+@testable import AmberMac
+#else
 @testable import iosApp
+#endif
 
 // IOSJevClientTests：typed 答案映射、响应校验（未知 ID / 错类型 / 缺题 / 非法
 // 数值 / 超大响应）、deadline 取消真实任务、重试截止、429 Retry-After、缓存

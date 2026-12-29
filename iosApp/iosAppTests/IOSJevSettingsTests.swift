@@ -1,6 +1,10 @@
 import XCTest
+#if os(macOS)
+@testable import AmberMac
+#else
 import UIKit
 @testable import iosApp
+#endif
 
 // IOSJevSettingsTests：默认 off、持久化 round-trip、active 无固定版本降级、
 // 范围判定、revision 递增、Keychain Key 存取闭环、指标上限与清除。
@@ -62,6 +66,7 @@ final class IOSJevSettingsTests: XCTestCase {
                       "收紧效果检查的数据范围不改变快速操作的范围")
     }
 
+    #if os(iOS)
     func testPhoneSettingsPersistScopeRevocationAndMode() {
         let defaults = isolatedDefaults()
         let store = IOSSharedSettingsStore(userDefaults: defaults)
@@ -104,6 +109,7 @@ final class IOSJevSettingsTests: XCTestCase {
         gateway.setProviderModel("typesafe-ai/jev")
         XCTAssertFalse(gateway.canSendPhoneScreenshots(for: .phoneActions))
     }
+    #endif
 
     func testLegacyPreviewPinDoesNotEnableActiveMode() throws {
         let settings = try JSONDecoder().decode(IOSJevSettings.self, from: Data("""
@@ -321,6 +327,7 @@ final class IOSJevSettingsTests: XCTestCase {
         XCTAssertEqual(settings.providerModelStyle, .geminiDecisions)
     }
 
+    #if os(iOS)
     func testKeychainSlotsAreIsolatedByServiceIdentifierAcrossAllSixProviders() {
         let defaults = isolatedDefaults()
         let store = IOSSharedSettingsStore(userDefaults: defaults)
@@ -364,6 +371,7 @@ final class IOSJevSettingsTests: XCTestCase {
         XCTAssertTrue(store.hasJevApiKey(for: .systemone))
         XCTAssertEqual(store.loadJevApiKey(for: .systemone), "key-for-typesafe.systemone")
     }
+    #endif
 
     /// 非原生供应商没有模型时不能报 active：否则 runtime_status 显示 active，
     /// 实际每次都被 model_unspecified 静默跳过。
@@ -575,6 +583,7 @@ final class IOSJevSettingsTests: XCTestCase {
         XCTAssertEqual(migrated.pinnedModelVersion, "jev-fixed-v2")
     }
 
+    #if os(iOS)
     // MARK: Store wiring
 
     func testStorePersistsAndUpdatesJevSettings() {
@@ -670,6 +679,7 @@ final class IOSJevSettingsTests: XCTestCase {
         _ = IOSCredentialSideTable.store(key: IOSCredentialSideTable.jevApiKey, value: " \n\r\u{200B} ")
         XCTAssertFalse(store.hasJevApiKey())
     }
+    #endif
 
     func testModelSettersStripEmbeddedNewlinesAndControlCharacters() {
         var settings = IOSJevSettings()
@@ -686,6 +696,7 @@ final class IOSJevSettingsTests: XCTestCase {
         XCTAssertEqual(settings.pinnedModelVersion, "jev-1.14.0")
     }
 
+    #if os(iOS)
     func testConnectionFailureTextProvidesRegionAndGatewayHintForHttp451() {
         let text = IOSJevSettingsView.connectionFailureText(reason: "http_451", apiStyle: .systemone)
         XCTAssertEqual(
@@ -863,6 +874,7 @@ final class IOSJevSettingsTests: XCTestCase {
         XCTAssertEqual(summary.last24hApplied, 1)
         XCTAssertEqual(summary.last24hFallback, 1)
     }
+    #endif
 
     // MARK: 置信弃权线（A3）
 
