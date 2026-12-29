@@ -194,7 +194,8 @@ import Foundation
                     guard let cloudStore else { return }
                     mutate(&cloudStore.phase2FeatureAvailability)
                 },
-                deviceIdProvider: { [weak cloudStore] in cloudStore?.connection?.deviceId }
+                deviceIdProvider: { [weak cloudStore] in cloudStore?.connection?.deviceId },
+                verifyPeer: { [weak cloudStore] peer in await cloudStore?.isPairedMacUIPeer(peer) == true }
             )
             cloudStore.macCloudBridge = bridge
             tasks.reportingBridge = bridge
@@ -206,6 +207,18 @@ import Foundation
             if !isTestHost, cloudStore.connection != nil {
                 bridge.scheduleTasksSnapshotPush(delaySeconds: 1.5)
             }
+        }
+        remoteMacUIAccess = { [weak self, weak dialogueCoordinator] work, call in
+            guard let cloud = self?.cloudSelf, let client = cloud.activeCloudClient else { return nil }
+            return MacUIAccess(verifyPeer: { [weak cloud] in
+                guard let sender = cloud?.deviceToolLoop?.macUIRequester(workItem: work, call: call) else { return false }
+                return await cloud?.isPairedMacUIPeer(sender) == true
+            }, allowed: { [weak self, weak cloud, weak dialogueCoordinator] in
+                guard let cloud, cloud.activeCloudClient === client, self?.agentTasks.toolsEnabled == true,
+                      dialogueCoordinator?.isStoppingOrTerminal(work) == false,
+                      cloud.deviceToolLoop?.macUIRequester(workItem: work, call: call) != nil else { return false }
+                return cloud.deviceToolConsent.macRunTask && cloud.deviceToolConsent.screenSnapshot
+            })
         }
         cloudSelf?.deviceToolLoop?.executor.videoSettings = settings
         cloudSelf?.deviceToolLoop?.executor.runBlock = { [weak self] call, name, inputs in
@@ -301,4 +314,14 @@ import Foundation
 @MainActor extension DesktopWorkspace {
     /// The tool-running provider in the live app (and agent tests); nil for previews and plain-text fakes.
     var agentProvider: DesktopAgentProvider? { provider as? DesktopAgentProvider }
+}
+
+private extension DesktopCloudSelfStore {
+    func isPairedMacUIPeer(_ peer: String) async -> Bool {
+        guard !peer.isEmpty, let client = activeCloudClient, let local = connection?.deviceId,
+              peer.caseInsensitiveCompare(local) != .orderedSame,
+              let peers = try? await client.fetchDeviceCapabilities(fullRoster: true, negotiate: collabEnabled)
+        else { return false }
+        return activeCloudClient === client && peers.contains { $0.deviceId == peer }
+    }
 }

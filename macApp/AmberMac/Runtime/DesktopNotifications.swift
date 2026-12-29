@@ -17,8 +17,8 @@ enum DesktopNotificationAction {
 
     /// Body text for an approval prompt in plain human language (no raw tool name or raw JSON).
     static func approvalBody(_ approval: DesktopToolApproval) -> String {
-        let title = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
-        let risk = DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 ? "（高风险，请打开 Amber 核对后批准）" : ""
+        let title = approval.hostSummary ?? DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
+        let risk = approval.metadata.riskLevel == .l3 ? "（高风险，请打开 Amber 核对后批准）" : ""
         let details = DesktopToolHumanDetailFormatter.humanDetailItems(for: approval.name, arguments: approval.arguments)
             .prefix(2)
             .map { "\($0.label)：\($0.value)" }
@@ -198,9 +198,10 @@ extension DesktopScheduleRunRecord {
     /// A scheduled run is waiting for an approval. High-risk tools get no「批准」button.
     @discardableResult
     func notifyApproval(runID: UUID, conversationID: UUID, taskName: String, approval: DesktopToolApproval) async -> Bool {
-        let highRisk = DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3
+        let highRisk = approval.metadata.riskLevel == .l3
         return await deliver(identifier: DesktopNotificationAction.approvalIdentifier(runID: runID),
-            title: "⏱ \(taskName) 等待批准", body: DesktopNotificationAction.approvalBody(approval),
+            title: approval.name == DesktopMacUITools.act ? "Mac 操作等待批准" : "⏱ \(taskName) 等待批准",
+            body: DesktopNotificationAction.approvalBody(approval),
             userInfo: ["runID": runID.uuidString.lowercased(), "conversationID": conversationID.uuidString.lowercased(),
                 "toolID": approval.id, "outcome": DesktopNotificationOutcome.needsApproval.rawValue],
             category: highRisk ? DesktopNotificationAction.highRiskApprovalCategory : DesktopNotificationAction.approvalCategory)

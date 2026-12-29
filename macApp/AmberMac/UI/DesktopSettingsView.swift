@@ -197,7 +197,7 @@ struct DesktopSettingsView: View {
     }
 
     private var tabs: some View {
-        NavigationSplitView {
+        HStack(spacing: 0) {
             List {
                 Section("基本") {
                     sidebarItem(1, icon: "gearshape")
@@ -218,9 +218,8 @@ struct DesktopSettingsView: View {
                 }
             }
             .listStyle(.sidebar).scrollContentBackground(.hidden).background(DesktopTheme.paperSide)
-            .navigationSplitViewColumnWidth(min: 168, ideal: 184, max: 210)
-            .navigationTitle("设置")
-        } detail: {
+            .frame(width: 184)
+            Rectangle().fill(DesktopTheme.hairline).frame(width: 1).allowsHitTesting(false)
             VStack(spacing: 0) {
                 recoveryNotice
                 settingsPage
@@ -228,8 +227,8 @@ struct DesktopSettingsView: View {
                     .frame(maxWidth: .infinity)
             }
             .background(DesktopTheme.paper)
-            .navigationTitle(Self.pageTitle(tab))
         }
+        .navigationTitle(Self.pageTitle(tab))
         .frame(minWidth: 810, idealWidth: 960, minHeight: 560, idealHeight: 720)
         .tint(DesktopTheme.accent)
         .preferredColorScheme(DesktopTheme.colorScheme(for: settings.appearance))

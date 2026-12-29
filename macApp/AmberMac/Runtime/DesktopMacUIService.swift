@@ -1,0 +1,863 @@
+import AppKit
+import ApplicationServices
+import Carbon
+import ScreenCaptureKit
+
+typealias MacUIError = DesktopMacUITools.Failure
+
+struct MacUIAccess: Sendable {
+    var verifyPeer: (@MainActor @Sendable () async -> Bool)?
+    let allowed: @MainActor @Sendable () -> Bool
+}
+
+struct MacUIWindow: Equatable, Sendable {
+    let id: String
+    let pid: pid_t
+    let launched: Date?
+    let bundle: String
+    let app: String
+    let frame: CGRect
+    var layer: Int = 0
+
+    static func protectedBundle(_ identifier: String) -> Bool {
+        let bundle = identifier.lowercased()
+        return bundle.isEmpty || ["app.amber.macos", "com.apple.securityagent", "com.apple.loginwindow",
+            "com.apple.usernotificationcenter", "com.apple.localauthentication.uiagent", "com.apple.coreservicesuiagent",
+            "com.apple.security.agent", "com.apple.tccd", "com.apple.authorizationhost"].contains(bundle)
+    }
+
+    var protected: Bool { pid == getpid() || Self.protectedBundle(bundle) }
+    var settings: Bool { bundle == "com.apple.systempreferences" }
+
+    // CGWindowList is front-to-back. Keep that order even for multiple windows in one app.
+    static func select(_ windows: [Self], id: String?, front: pid_t?, bundle: String? = nil) -> Self? {
+        windows.first { window in
+            guard window.layer == 0, !window.protected else { return false }
+            if let bundle, window.bundle != bundle { return false }
+            if let id { return window.id == id }
+            return bundle != nil || front == getpid() || window.pid == front
+        }
+    }
+
+    static func visible() -> [Self] {
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return info.compactMap { item in
+            guard let pid = item[kCGWindowOwnerPID as String] as? pid_t,
+                  let id = item[kCGWindowNumber as String] as? UInt32,
+                  let bounds = item[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds), !rect.isEmpty,
+                  (item[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { return nil }
+            // Keep overlays (including processes without a bundle) for hit testing only.
+            let app = NSRunningApplication(processIdentifier: pid)
+            return Self(id: String(id), pid: pid, launched: app?.launchDate, bundle: app?.bundleIdentifier ?? "",
+                        app: app?.localizedName ?? "", frame: rect, layer: item[kCGWindowLayer as String] as? Int ?? 0)
+        }
+    }
+}
+
+struct MacUINode: Sendable, Equatable {
+    var role: String
+    var label: String = ""
+    var bounds: CGRect?
+    var enabled = true
+    var focused = false
+    var hidden = false
+    var secure = false
+    var editable = false
+    var actions: [String] = []
+    var actionsKnown = true
+
+    mutating func readLabel(_ read: (String) -> String?) {
+        guard !hidden, !secure, role != kAXWindowRole else { return }
+        var attributes = [kAXTitleAttribute, kAXDescriptionAttribute]
+        if !editable && ["AXStaticText", "AXHeading", "AXMenuItem", "AXLink"].contains(role) {
+            attributes.append(kAXValueAttribute)
+        }
+        for attribute in attributes {
+            if let text = read(attribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                label = String(DesktopHistoryRedaction.redact(text).prefix(120))
+                break
+            }
+        }
+    }
+
+    var meaningful: Bool { editable || !label.isEmpty || !actions.isEmpty || focused }
+}
+
+struct MacUITree<Element: Hashable & Sendable>: Sendable {
+    struct Row: Sendable {
+        let ref: String
+        let parent: String?
+        let node: MacUINode
+        let element: Element
+    }
+    var rows: [Row] = []
+    var masks: [CGRect] = []
+    var truncated = false
+    var blockImage = false
+
+    static func read(root: Element, region: CGRect, inspect: (Element) -> MacUINode,
+                     children: (Element) -> [Element], expired: () -> Bool = { false }) -> Self {
+        var result = Self()
+        var seen = Set<Element>()
+        func visit(_ element: Element, parent: String?, depth: Int) {
+            guard depth <= 16, seen.count < 800, !expired() else { result.truncated = true; return }
+            guard seen.insert(element).inserted else { return }
+            let node = inspect(element)
+            guard !node.hidden else { return }
+            if node.secure {
+                if let rect = node.bounds { result.masks.append(rect) } else { result.blockImage = true }
+                if node.focused { result.blockImage = true }
+                return
+            }
+            var ancestor = parent
+            if depth > 0, node.meaningful, node.bounds.map(region.intersects) ?? true {
+                if result.rows.count < 150 {
+                    let ref = "e\(result.rows.count + 1)"
+                    result.rows.append(.init(ref: ref, parent: parent, node: node, element: element))
+                    ancestor = ref
+                } else { result.truncated = true }
+            }
+            for child in children(element) {
+                visit(child, parent: ancestor, depth: depth + 1)
+                if seen.count >= 800 || expired() { result.truncated = true; break }
+            }
+        }
+        visit(root, parent: nil, depth: 0)
+        return result
+    }
+}
+
+// AX objects are immutable handles. All blocking messaging is confined to this queue.
+struct MacAX: @unchecked Sendable, Hashable {
+    let raw: AXUIElement
+    static func == (a: Self, b: Self) -> Bool { CFEqual(a.raw, b.raw) }
+    func hash(into hasher: inout Hasher) { hasher.combine(CFHash(raw)) }
+    private static let queue = DispatchQueue(label: "app.amber.mac-ui.ax", qos: .userInitiated)
+
+    static func perform<T: Sendable>(_ work: @Sendable @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try work() }) }
+        }
+    }
+
+    func value(_ name: String) -> CFTypeRef? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(raw, name as CFString, &v) == .success else { return nil }
+        return v
+    }
+    func element(_ name: String) -> Self? {
+        guard let v = value(name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return Self(raw: v as! AXUIElement)
+    }
+    func list(_ name: String) -> [Self] {
+        var values: CFArray?
+        guard AXUIElementCopyAttributeValues(raw, name as CFString, 0, 801, &values) == .success else { return [] }
+        return (values as? [AXUIElement] ?? []).map(Self.init)
+    }
+    var frame: CGRect? {
+        var p = CGPoint.zero, s = CGSize.zero
+        guard let a = value(kAXPositionAttribute), let b = value(kAXSizeAttribute),
+              CFGetTypeID(a) == AXValueGetTypeID(), CFGetTypeID(b) == AXValueGetTypeID(),
+              AXValueGetValue(a as! AXValue, .cgPoint, &p), AXValueGetValue(b as! AXValue, .cgSize, &s),
+              p.x.isFinite, p.y.isFinite, s.width.isFinite, s.height.isFinite, s.width > 0, s.height > 0 else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+    static func application(_ pid: pid_t) -> Self {
+        let app = Self(raw: AXUIElementCreateApplication(pid))
+        AXUIElementSetMessagingTimeout(app.raw, 0.25)
+        return app
+    }
+    static func window(_ target: MacUIWindow) -> Self? {
+        let matches = application(target.pid).list(kAXWindowsAttribute).filter { $0.frame == target.frame }
+        return matches.count == 1 ? matches[0] : nil
+    }
+    func checkedFocus() throws -> Self? {
+        let focus = element(kAXFocusedUIElementAttribute)
+        guard focus?.secure != true else { throw MacUIError.secure_input }
+        return focus
+    }
+
+    func checkSensitiveDialog(in window: MacUIWindow) throws {
+        if window.settings, value(kAXModalAttribute) as? Bool == true || !list("AXSheets").isEmpty ||
+            (value(kAXSubroleAttribute) as? String) == kAXDialogSubrole { throw MacUIError.unsupported_action }
+    }
+
+    func recheckBeforeWrite(in window: MacUIWindow, bounds: CGRect?) throws {
+        guard AXIsProcessTrusted() else { throw MacUIError.ax_denied }
+        guard !IsSecureEventInputEnabled(), !secure else { throw MacUIError.secure_input }
+        let system = Self(raw: AXUIElementCreateSystemWide())
+        AXUIElementSetMessagingTimeout(system.raw, 0.2)
+        guard let active = system.element(kAXFocusedApplicationAttribute), active == Self.application(window.pid),
+              let root = element(kAXWindowAttribute), root == active.element(kAXFocusedWindowAttribute),
+              root.frame == window.frame, frame == bounds, value(kAXEnabledAttribute) as? Bool != false
+        else { throw MacUIError.target_changed }
+        try root.checkSensitiveDialog(in: window)
+    }
+
+    var secure: Bool {
+        (value(kAXRoleAttribute) as? String) == kAXSecureTextFieldSubrole ||
+        (value(kAXSubroleAttribute) as? String) == kAXSecureTextFieldSubrole ||
+        (value("AXProtectedContent") as? Bool == true)
+    }
+    func inspect() -> MacUINode {
+        AXUIElementSetMessagingTimeout(raw, 0.2)
+        var node = MacUINode(role: value(kAXRoleAttribute) as? String ?? "")
+        node.hidden = value("AXHidden") as? Bool == true
+        if node.hidden { return node }
+        node.bounds = frame
+        node.focused = value(kAXFocusedAttribute) as? Bool == true
+        node.secure = secure
+        if node.secure { return node }
+        node.enabled = value(kAXEnabledAttribute) as? Bool ?? true
+        var settable = DarwinBoolean(false)
+        AXUIElementIsAttributeSettable(raw, kAXSelectedTextAttribute as CFString, &settable)
+        node.editable = settable.boolValue || value("AXEditable") as? Bool == true || ["AXTextArea","AXTextField","AXSearchField"].contains(node.role)
+        node.readLabel { value($0) as? String }
+        var actions: CFArray?
+        let status = AXUIElementCopyActionNames(raw, &actions)
+        node.actionsKnown = status == .success || status == .actionUnsupported || status == .notImplemented
+        if status == .success {
+            node.actions = (actions as? [String] ?? []).filter { [kAXPressAction,kAXShowMenuAction,kAXRaiseAction].contains($0) }
+        }
+        return node
+    }
+}
+
+struct MacUIFrame: @unchecked Sendable {
+    let id = UUID().uuidString
+    let run: UUID
+    let scope: DesktopMacUITools.Observation
+    let windows: [MacUIWindow]
+    let window: MacUIWindow?
+    let display: CGDirectDisplayID?
+    let layout: [CGDirectDisplayID: CGRect]
+    let region: CGRect
+    let tree: MacUITree<MacAX>
+    let root: MacAX?
+    let focus: MacAX?
+    var frontPID: pid_t?
+    var image: CGImage?
+    var scale: CGFloat = 1
+
+    func validate(runID: UUID, snapshot: String) throws {
+        guard run == runID, id == snapshot else { throw MacUIError.stale_snapshot }
+    }
+    func validateTarget(_ current: [MacUIWindow], layout: [CGDirectDisplayID: CGRect], point: CGPoint? = nil) throws {
+        guard layout == self.layout, let window, current.contains(window),
+              current.first(where: { $0.pid == window.pid && $0.layer == 0 }) == window else { throw MacUIError.target_changed }
+        if let point {
+            guard region.contains(point), window.frame.contains(point) else { throw MacUIError.out_of_bounds }
+            guard current.first(where: { $0.frame.contains(point) }) == window else { throw MacUIError.target_changed }
+        }
+    }
+
+    func output(front: String?, warnings: [String]) throws -> (String, String?) {
+        func rect(_ r: CGRect) -> [CGFloat] { [r.minX, r.minY, r.width, r.height] }
+        let nodes = tree.rows.map { row -> [String: Any] in
+            let n = row.node
+            var item: [String: Any] = ["ref":row.ref, "role":n.role, "enabled":n.enabled, "focused":n.focused, "actions":n.actions]
+            item["parent"] = row.parent
+            if !n.label.isEmpty { item["label"] = n.label }
+            if let box = n.bounds?.intersection(region), !box.isEmpty {
+                item["bounds_pt"] = rect(box.offsetBy(dx: -region.minX, dy: -region.minY))
+            }
+            return item
+        }
+        var out: [String: Any] = ["ok":true, "scope":display != nil ? "display" : "window", "snapshot_id":id,
+            "front_app":front as Any, "frame_pt":rect(region), "nodes":nodes, "warnings":warnings,
+            "truncated":tree.truncated || windows.count > 100,
+            "windows":windows.prefix(100).map { ["window_id":$0.id, "bundle_id":$0.bundle, "app":$0.app, "bounds_pt":rect($0.frame)] as [String: Any] }]
+        if let display { out["display_id"] = String(display) } else { out["window_id"] = window?.id }
+        var url: String?
+        if let image {
+            guard let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor:0.78]) else {
+                throw MacUIError.capture_failed
+            }
+            out["image"] = ["width_px":image.width,"height_px":image.height,"scale":scale,"mime":"image/jpeg"]
+            url = "data:image/jpeg;base64," + data.base64EncodedString()
+        }
+        return (try DesktopMacUITools.json(out), url)
+    }
+}
+
+@MainActor final class DesktopMacUIService {
+    let run: UUID
+    let authorized: @MainActor @Sendable () -> Bool
+    let verifyPeer: (@MainActor @Sendable () async -> Bool)?
+    private(set) var frame: MacUIFrame?
+    let input = DesktopMacUIInput()
+    private var observing = false
+    private var writing = false
+    private var clicked: (window: MacUIWindow, point: CGPoint)?
+    private(set) var deliveryFailure: MacUIError?
+    let supportsImages: Bool
+    init(run: UUID, supportsImages: Bool, verifyPeer: (@MainActor @Sendable () async -> Bool)? = nil,
+         authorized: @escaping @MainActor @Sendable () -> Bool) {
+        self.run = run
+        self.verifyPeer = verifyPeer
+        self.supportsImages = supportsImages
+        self.authorized = authorized
+    }
+
+    static func layout() -> [CGDirectDisplayID: CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(32, &ids, &count) == .success else { return [:] }
+        return Dictionary(uniqueKeysWithValues: ids.prefix(Int(count)).map { ($0, CGDisplayBounds($0)) })
+    }
+
+    static func checkAccess(_ authorized: Bool) throws {
+        guard !Task.isCancelled else { throw MacUIError.cancelled }
+        guard authorized else { throw MacUIError.consent_revoked }
+    }
+
+    func verifyAccess() async throws {
+        try input.check()
+        try Self.checkAccess(authorized())
+        if let verifyPeer {
+            let verified = await verifyPeer()
+            try Self.checkAccess(verified && authorized())
+        }
+        if let frame {
+            if IsSecureEventInputEnabled() { throw MacUIError.secure_input }
+            if frame.image != nil && !CGPreflightScreenCaptureAccess() { throw MacUIError.screen_denied }
+            if frame.root != nil && !AXIsProcessTrusted() { throw MacUIError.ax_denied }
+        }
+    }
+
+    private var closingTurnSent = false
+
+    func checkClosingTurn() throws {
+        guard input.yielded else { return }
+        frame = nil
+        guard !closingTurnSent else { throw CancellationError() }
+        closingTurnSent = true
+    }
+
+    func checkModelDelivery() async throws {
+        do { try await verifyAccess() }
+        catch let reason as MacUIError {
+            deliveryFailure = reason
+            frame = nil
+            throw CancellationError()
+        }
+    }
+
+    func snapshot(_ request: DesktopMacUITools.Observation,
+                  visibleWindows: () -> [MacUIWindow] = MacUIWindow.visible) async throws -> (String, String?) {
+        try Self.checkAccess(authorized())
+        try input.check()
+        guard !observing, !writing else { throw MacUIError.busy }
+        observing = true
+        defer { observing = false }
+        frame = nil
+        try await verifyAccess()
+        let visible = visibleWindows()
+        if let id = request.id, !request.display, visible.contains(where: { $0.id == id && $0.protected }) {
+            throw MacUIError.unsupported_action
+        }
+        guard !IsSecureEventInputEnabled() else { throw MacUIError.secure_input }
+        let windows = visible.filter { $0.layer == 0 && !$0.protected }
+        let layout = Self.layout()
+        let front = NSWorkspace.shared.frontmostApplication
+        let pid = front?.processIdentifier
+        let selected = MacUIWindow.select(windows, id: request.display ? nil : request.id, front: pid)
+        let fallback = !request.display && request.id == nil && pid == getpid() && selected == nil
+        var warnings = fallback ? ["no_window_using_main_display"] : []
+        let display: CGDirectDisplayID?
+        let target: MacUIWindow?
+        let region: CGRect
+        if request.display || fallback {
+            guard let id = UInt32(request.id ?? String(CGMainDisplayID())), let bounds = layout[id] else { throw MacUIError.target_changed }
+            display = id
+            region = bounds
+            target = selected.flatMap { bounds.intersects($0.frame) ? $0 : nil }
+        } else {
+            guard let selected else { throw MacUIError.target_changed }
+            target = selected
+            display = nil
+            region = selected.frame
+        }
+        let ax = AXIsProcessTrusted()
+        let (root, focus, tree) = try await MacAX.perform { () -> (MacAX?, MacAX?, MacUITree<MacAX>) in
+            guard let target else { return (nil, nil, .init()) }
+            let focus = ax ? try MacAX.application(target.pid).checkedFocus() : nil
+            guard ax, let root = MacAX.window(target) else {
+                if target.settings { throw MacUIError.unsupported_action }
+                return (nil, focus, .init())
+            }
+            try root.checkSensitiveDialog(in: target)
+            let deadline = ContinuousClock.now + .seconds(3)
+            let tree = MacUITree.read(root: root, region: region, inspect: { $0.inspect() },
+                children: { $0.list(kAXChildrenAttribute) }, expired: { ContinuousClock.now >= deadline })
+            return (root, focus, tree)
+        }
+        if tree.rows.isEmpty { warnings.append(ax ? "ax_unavailable" : "ax_denied") }
+        if !tree.masks.isEmpty || tree.blockImage { warnings.append("redacted") }
+        var value = MacUIFrame(run: run, scope: request, windows: windows, window: target,
+            display: display, layout: layout, region: region, tree: tree, root: root,
+            focus: focus, frontPID: front?.processIdentifier)
+        try Self.checkAccess(authorized())
+        if request.wantsImage(empty: tree.rows.isEmpty, supported: supportsImages) {
+            if !supportsImages { warnings.append("image_unavailable") }
+            else if !CGPreflightScreenCaptureAccess() { warnings.append("screen_denied") }
+            else if tree.blockImage || IsSecureEventInputEnabled() { throw MacUIError.secure_input }
+            else {
+                do { (value.image, value.scale) = try await capture(value) }
+                catch { warnings.append("capture_failed") }
+            }
+        }
+        guard !tree.rows.isEmpty || value.image != nil || fallback else {
+            throw warnings.compactMap(MacUIError.init(rawValue:)).last ?? MacUIError.ax_unavailable
+        }
+        // Check local consent here; the remote pairing is revalidated at model delivery.
+        try input.check()
+        try Self.checkAccess(authorized())
+        guard layout == Self.layout(), target.map({ MacUIWindow.visible().contains($0) }) ?? true,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == front?.processIdentifier else { throw MacUIError.target_changed }
+        if IsSecureEventInputEnabled() { throw MacUIError.secure_input }
+        if value.image != nil && !CGPreflightScreenCaptureAccess() { throw MacUIError.screen_denied }
+        if value.root != nil && !AXIsProcessTrusted() { throw MacUIError.ax_denied }
+        let output = try value.output(front: front?.bundleIdentifier, warnings: warnings)
+        frame = value
+        return output
+    }
+
+    func capture(_ frame: MacUIFrame) async throws -> (CGImage, CGFloat) {
+        guard CGPreflightScreenCaptureAccess(), !IsSecureEventInputEnabled() else { throw MacUIError.screen_denied }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let filter: SCContentFilter
+        if let display = frame.display, let d = content.displays.first(where: { $0.displayID == display }) {
+            // Exclude Amber, authentication UI and Settings sheets even when another app is in front.
+            let excluded = content.applications.filter {
+                $0.processID == getpid() || MacUIWindow.protectedBundle($0.bundleIdentifier) ||
+                $0.bundleIdentifier == "com.apple.systempreferences"
+            }
+            filter = SCContentFilter(display: d, excludingApplications: excluded, exceptingWindows: [])
+        } else if frame.display == nil, let window = frame.window,
+                  let w = content.windows.first(where: { String($0.windowID) == window.id && $0.owningApplication?.processID == window.pid }),
+                  w.frame == frame.region {
+            filter = SCContentFilter(desktopIndependentWindow: w)
+        } else { throw MacUIError.target_changed }
+        let size = filter.contentRect.size, scale = CGFloat(filter.pointPixelScale)
+        guard size == frame.region.size, scale > 0 else { throw MacUIError.image_unavailable }
+        let ratio = min(scale, 1600 / max(size.width, size.height))
+        let config = SCStreamConfiguration()
+        config.width = max(1, Int((ratio * size.width).rounded()))
+        config.height = max(1, Int((ratio * size.height).rounded()))
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.includeChildWindows = false
+        try Self.checkAccess(authorized())
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        guard image.width == config.width, image.height == config.height else { throw MacUIError.capture_failed }
+        if frame.tree.masks.isEmpty { return (image, scale) }
+        guard let ctx = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw MacUIError.capture_failed }
+        ctx.draw(image, in: CGRect(x:0, y:0, width:image.width, height:image.height))
+        ctx.scaleBy(x: CGFloat(image.width) / size.width, y: CGFloat(image.height) / size.height)
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        for rect in frame.tree.masks {
+            ctx.fill(CGRect(x: rect.minX - frame.region.minX, y: frame.region.maxY - rect.maxY,
+                            width: rect.width, height: rect.height).insetBy(dx: -2, dy: -2))
+        }
+        guard let redacted = ctx.makeImage() else { throw MacUIError.capture_failed }
+        return (redacted, scale)
+    }
+}
+
+extension DesktopMacUIService {
+    typealias Plan = DesktopMacUITools.Plan
+
+    func cancel() {
+        input.cancel(.cancelled)
+        frame = nil
+    }
+
+    static func appKey(_ name: String) -> String {
+        let lower = name.lowercased().filter { !$0.isWhitespace }
+        return lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
+    }
+
+    static func matchesApplication(_ url: URL, key: String, localizedName: String? = nil) -> Bool {
+        guard url.pathExtension.lowercased() == "app" else { return false }
+        if localizedName.map(appKey) == key || appKey(url.lastPathComponent) == key ||
+            appKey(FileManager.default.displayName(atPath: url.path)) == key { return true }
+        guard let bundle = Bundle(url: url) else { return false }
+        if let displayName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+           appKey(displayName) == key { return true }
+        // The process language can differ from the user's query (e.g. Miwork Pro / 小米办公Pro).
+        let languages = key.contains(where: { !$0.isASCII }) ? ["zh-Hans", "zh_CN"] : ["en"]
+        for language in languages {
+            guard let strings = bundle.url(forResource: "InfoPlist", withExtension: "strings", subdirectory: nil, localization: language),
+                  let data = try? Data(contentsOf: strings),
+                  let names = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { continue }
+            if ["CFBundleDisplayName", "CFBundleName"].contains(where: { (names[$0] as? String).map(appKey) == key }) { return true }
+        }
+        return false
+    }
+
+    private static func installedApp(_ request: DesktopMacUITools.Request) throws -> DesktopMacUITools.Prepared {
+        let workspace = NSWorkspace.shared
+        let url: URL
+        if let name = request.appName {
+            // Managed apps may use an opaque file name and a localized display name.
+            let key = appKey(name)
+            guard !key.isEmpty else { throw MacUIError.invalid_args }
+            let fm = FileManager.default
+            let roots = fm.urls(for: .applicationDirectory, in: [.userDomainMask, .localDomainMask, .systemDomainMask])
+            let urls = (roots + roots.map { $0.appendingPathComponent("Utilities") }).flatMap {
+                (try? fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+            }
+            var matches = Set(urls.filter { matchesApplication($0, key: key) }.map { $0.resolvingSymlinksInPath() })
+            for app in workspace.runningApplications {
+                guard let path = app.bundleURL, matchesApplication(path, key: key, localizedName: app.localizedName) else { continue }
+                matches.insert(path.resolvingSymlinksInPath())
+            }
+            guard matches.count == 1, let match = matches.first else { throw MacUIError.app_not_found }
+            url = match
+        } else {
+            guard !MacUIWindow.protectedBundle(request.bundle) else { throw MacUIError.unsupported_action }
+            guard let match = workspace.urlForApplication(withBundleIdentifier: request.bundle) else { throw MacUIError.app_not_found }
+            url = match
+        }
+        guard url.isFileURL, url.pathExtension.lowercased() == "app",
+              let values = try? url.resourceValues(forKeys: [.isApplicationKey, .volumeIsLocalKey]),
+              values.isApplication == true, values.volumeIsLocal == true,
+              let identifier = Bundle(url: url)?.bundleIdentifier,
+              request.bundle.isEmpty || request.bundle == identifier else { throw MacUIError.app_not_found }
+        guard !MacUIWindow.protectedBundle(identifier) else { throw MacUIError.unsupported_action }
+        return .launch(url, bundle: identifier)
+    }
+
+    func prepare(_ raw: String) throws -> DesktopMacUITools.Prepared {
+        try input.check()
+        try Self.checkAccess(authorized())
+        let request = try DesktopMacUITools.Request(raw)
+        if request.action == .open_app { return try Self.installedApp(request) }
+        guard let frame else { throw MacUIError.stale_snapshot }
+        try frame.validate(runID: run, snapshot: request.snapshotID)
+        let window: MacUIWindow
+        if request.action == .focus_app {
+            guard let selected = MacUIWindow.select(frame.windows, id: request.window, front: nil, bundle: request.bundle)
+            else { throw MacUIError.target_changed }
+            window = selected
+        } else {
+            guard let w = frame.window else { throw MacUIError.target_changed }
+            window = w
+        }
+        guard !window.protected, window.launched != nil else { throw MacUIError.unsupported_action }
+        func resolve(_ target: DesktopMacUITools.Target?) throws -> (MacUINode?, CGPoint?) {
+            switch target {
+            case .ref(let ref):
+                guard let row = frame.tree.rows.first(where: { $0.ref == ref }), row.node.enabled,
+                      let box = row.node.bounds else { throw MacUIError.target_changed }
+                guard row.node.actionsKnown else { throw MacUIError.ax_unavailable }
+                let point = CGPoint(x: box.midX, y: box.midY)
+                guard frame.region.contains(point) else { throw MacUIError.out_of_bounds }
+                return (row.node, point)
+            case .point:
+                guard frame.image != nil else { throw MacUIError.image_unavailable }
+                return (nil, try target?.point(in: frame.region))
+            case nil:
+                return (frame.tree.rows.first(where: { $0.element == frame.focus })?.node, nil)
+            }
+        }
+        let (node, point) = try resolve(request.target)
+        if request.action == .type {
+            if node?.editable == false { throw MacUIError.unsupported_action }
+            if frame.root == nil || node == nil {
+                guard let clicked, clicked.window == window, frame.image != nil,
+                      point.map({ hypot($0.x - clicked.point.x, $0.y - clicked.point.y) <= 4 }) ?? true
+                else { throw MacUIError.target_changed }
+            }
+        }
+        return .window(Plan(request: request, window: window, node: node, point: point, end: try resolve(request.to).1))
+    }
+
+    private func checkWindow(_ f: MacUIFrame, _ p: Plan, point: CGPoint? = nil) throws {
+        try input.check()
+        try Self.checkAccess(authorized())
+        guard !IsSecureEventInputEnabled() else { throw MacUIError.secure_input }
+        let windows = MacUIWindow.visible()
+        if p.request.action == .focus_app {
+            guard windows.contains(p.window), f.layout == Self.layout() else { throw MacUIError.target_changed }
+        } else {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == p.window.pid else { throw MacUIError.target_changed }
+            try f.validateTarget(windows, layout: Self.layout(), point: point)
+        }
+        if let point, f.tree.masks.contains(where: { $0.contains(point) }) { throw MacUIError.secure_input }
+    }
+
+    private func validateReference(_ target: DesktopMacUITools.Target?, frame f: MacUIFrame, plan p: Plan) async throws -> MacAX? {
+        let typing = p.request.action == .type || p.request.action == .hotkey
+        let row = f.tree.rows.first { row in
+            if case .ref(let ref) = target { return row.ref == ref }
+            return typing && row.element == f.focus
+        }
+        guard AXIsProcessTrusted() else {
+            if f.root != nil || f.focus != nil || p.window.settings { throw MacUIError.ax_denied }
+            guard !typing || f.image != nil else { throw MacUIError.ax_unavailable }
+            return nil
+        }
+        return try await MacAX.perform {
+            let app = MacAX.application(p.window.pid)
+            let focus = try app.checkedFocus()
+            if case .point = target, let point = try target?.point(in: f.region) {
+                var hit: AXUIElement?
+                if AXUIElementCopyElementAtPosition(app.raw, Float(point.x), Float(point.y), &hit) == .success,
+                   let hit, MacAX(raw: hit).secure { throw MacUIError.secure_input }
+            }
+            guard let root = f.root else {
+                guard !p.window.settings, !typing || f.image != nil else { throw MacUIError.ax_unavailable }
+                return nil
+            }
+            guard MacAX.window(p.window) == root, app.element(kAXFocusedWindowAttribute) == root else {
+                throw MacUIError.target_changed
+            }
+            try root.checkSensitiveDialog(in: p.window)
+            if typing {
+                guard focus == f.focus else { throw MacUIError.target_changed }
+                if p.request.action == .type, case .point = target {
+                    guard let point = p.point, focus?.frame?.contains(point) == true else { throw MacUIError.target_changed }
+                }
+                if p.request.action == .type, row == nil, f.image == nil { throw MacUIError.ax_unavailable }
+            }
+            guard let row else { return nil }
+            let now = row.element.inspect()
+            guard !now.secure else { throw MacUIError.secure_input }
+            guard now.actionsKnown else { throw MacUIError.ax_unavailable }
+            guard now == row.node, now.enabled, !now.hidden,
+                  row.element.element(kAXWindowAttribute) == root else { throw MacUIError.target_changed }
+            return row.element
+        }
+    }
+
+    private func verifyPixels(_ f: MacUIFrame, plan: Plan, restored: Bool) async throws {
+        var points = [CGPoint]()
+        if case .point = plan.request.target, let point = plan.point { points.append(point) }
+        if case .point = plan.request.to, let point = plan.end { points.append(point) }
+        if f.root == nil, points.isEmpty, plan.request.action != .focus_app {
+            points.append(clicked?.point ?? CGPoint(x: plan.window.frame.midX, y: plan.window.frame.midY))
+        }
+        guard !points.isEmpty else { return }
+        guard let previous = f.image else { throw MacUIError.image_unavailable }
+        let (current, scale) = try await capture(f)
+        guard previous.width == current.width, previous.height == current.height, f.scale == scale else { throw MacUIError.target_changed }
+        func patch(_ image: CGImage, _ rect: CGRect) throws -> [UInt8] {
+            var pixels = [UInt8](repeating: 0, count: 16 * 16)
+            guard let crop = image.cropping(to: rect) else { throw MacUIError.target_changed }
+            try pixels.withUnsafeMutableBytes { bytes in
+                guard let ctx = CGContext(data: bytes.baseAddress, width:16, height:16, bitsPerComponent:8, bytesPerRow:16,
+                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { throw MacUIError.capture_failed }
+                ctx.draw(crop, in: CGRect(x:0,y:0,width:16,height:16))
+            }
+            return pixels
+        }
+        for point in points {
+            let x = (point.x - f.region.minX) * CGFloat(current.width) / f.region.width
+            let y = (point.y - f.region.minY) * CGFloat(current.height) / f.region.height
+            let rect = CGRect(x:x-16,y:y-16,width:32,height:32).intersection(CGRect(x:0,y:0,width:current.width,height:current.height))
+            let pair = try zip(patch(previous, rect), patch(current, rect))
+            guard pair.reduce(0, { $0 + abs(Int($1.0) - Int($1.1)) }) <= 256 * (restored ? 32 : 20) else { throw MacUIError.target_changed }
+        }
+    }
+
+    func act(_ prepared: DesktopMacUITools.Prepared, approved: Bool) async throws -> String {
+        try input.check()
+        if case .launch(let url, let bundle) = prepared {
+            try await verifyAccess()
+            guard !observing, !writing else { throw MacUIError.busy }
+            guard !IsSecureEventInputEnabled() else { throw MacUIError.secure_input }
+            guard !MacUIWindow.protectedBundle(bundle), Bundle(url: url)?.bundleIdentifier == bundle else {
+                throw MacUIError.unsupported_action
+            }
+            let id = try input.arm()
+            writing = true
+            defer { writing = false; input.finish(id) }
+            try input.begin(id)
+            frame = nil
+            clicked = nil
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.promptsUserIfNeeded = false
+            try input.commit(id) {}
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            } catch { throw MacUIError.outcome_unknown }
+            return "workspace"
+        }
+        guard case .window(let plan) = prepared, !plan.window.protected else { throw MacUIError.unsupported_action }
+        guard let f = frame else { throw MacUIError.stale_snapshot }
+        try f.validate(runID: run, snapshot: plan.request.snapshotID)
+        try await verifyAccess()
+        guard frame?.id == f.id, !observing else { throw MacUIError.stale_snapshot }
+        let id = try input.arm()
+        writing = true
+        var completed = false
+        defer {
+            input.finish(id)
+            writing = false
+            if input.partial || input.yielded {
+                frame = nil
+                clicked = nil
+                if completed, plan.request.action == .click, let point = plan.point { clicked = (plan.window, point) }
+            }
+        }
+        let workspace = NSWorkspace.shared
+        let front = workspace.frontmostApplication?.processIdentifier
+        let focusing = plan.request.action == .focus_app
+        let restoring = !focusing && front == getpid() && (approved || f.frontPID == getpid() || verifyPeer == nil)
+        guard focusing || restoring || front == plan.window.pid else { throw MacUIError.target_changed }
+        if focusing, front != f.frontPID, front != getpid(), front != plan.window.pid { throw MacUIError.target_changed }
+        guard !IsSecureEventInputEnabled() else { throw MacUIError.secure_input }
+        try Self.checkAccess(authorized())
+        let observer = workspace.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil, queue: nil) { [input] _ in input.cancel(.cancelled) }
+        defer { workspace.notificationCenter.removeObserver(observer) }
+        let lockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil
+        ) { [input] _ in input.cancel(.cancelled) }
+        defer { DistributedNotificationCenter.default().removeObserver(lockObserver) }
+        let via = try await input.dispatch {
+            if focusing || restoring {
+                let windows = MacUIWindow.visible()
+                guard windows.contains(plan.window), Self.layout() == f.layout,
+                      let app = NSRunningApplication(processIdentifier: plan.window.pid), app.launchDate == plan.window.launched,
+                      workspace.frontmostApplication?.processIdentifier == front else { throw MacUIError.target_changed }
+                let needsRaise = windows.first(where: { $0.pid == plan.window.pid && $0.layer == 0 }) != plan.window
+                if needsRaise && !AXIsProcessTrusted() { throw MacUIError.ax_denied }
+                try Self.checkAccess(authorized())
+                if plan.window.settings {
+                    try await MacAX.perform {
+                        guard let root = MacAX.window(plan.window) else { throw MacUIError.unsupported_action }
+                        try root.checkSensitiveDialog(in: plan.window)
+                    }
+                }
+                try input.check()
+                if focusing { try input.begin(id); try input.commit(id) {} }
+                guard app.activate(options: []) else { throw MacUIError.outcome_unknown }
+                if needsRaise {
+                    try await MacAX.perform { [input] in
+                        guard let root = MacAX.window(plan.window) else { throw MacUIError.target_changed }
+                        try input.check()
+                        guard AXUIElementPerformAction(root.raw, kAXRaiseAction as CFString) == .success else { throw MacUIError.outcome_unknown }
+                    }
+                }
+                for attempt in 0...16 {
+                    try input.check()
+                    if workspace.frontmostApplication?.processIdentifier == plan.window.pid,
+                       MacUIWindow.visible().first(where: { $0.pid == plan.window.pid && $0.layer == 0 }) == plan.window {
+                        if focusing { return "workspace" }
+                        break
+                    }
+                    guard attempt < 16 else { throw focusing ? MacUIError.outcome_unknown : .target_changed }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            }
+            try checkWindow(f, plan, point: plan.point)
+            if let end = plan.end { try checkWindow(f, plan, point: end) }
+            try await verifyPixels(f, plan: plan, restored: restoring)
+            if let end = plan.request.to { _ = try await validateReference(end, frame: f, plan: plan) }
+            let element = try await validateReference(plan.request.target, frame: f, plan: plan)
+            try await input.installMonitor(id)
+            try checkWindow(f, plan, point: plan.point)
+            if let element, let node = plan.node {
+                let action: String? = switch plan.request.action {
+                case .click: kAXPressAction
+                case .right_click: kAXShowMenuAction
+                default: nil
+                }
+                if let action, node.actions.contains(action) {
+                    try await MacAX.perform { [input] in
+                        try element.recheckBeforeWrite(in: plan.window, bounds: node.bounds)
+                        try input.commit(id) {}
+                        guard AXUIElementPerformAction(element.raw, action as CFString) == .success else { throw MacUIError.outcome_unknown }
+                    }
+                    try input.check()
+                    return "ax"
+                }
+                if plan.request.action == .type {
+                    let inserted = try await MacAX.perform { [input] in
+                        var writable = DarwinBoolean(false)
+                        let key = kAXSelectedTextAttribute as CFString
+                        let status = AXUIElementIsAttributeSettable(element.raw, key, &writable)
+                        guard status == .success || status == .attributeUnsupported || status == .notImplemented else {
+                            throw MacUIError.ax_unavailable
+                        }
+                        guard writable.boolValue else { return false }
+                        try element.recheckBeforeWrite(in: plan.window, bounds: node.bounds)
+                        try input.commit(id) {}
+                        guard AXUIElementSetAttributeValue(element.raw, key, plan.request.text as CFString) == .success else {
+                            throw MacUIError.outcome_unknown
+                        }
+                        return true
+                    }
+                    try input.check()
+                    if inserted { return "ax" }
+                    guard node.focused else { throw MacUIError.target_changed }
+                }
+            }
+            try await dispatch(plan, in: f, id: id)
+            try input.check()
+            return "cg"
+        }
+        completed = true
+        return via
+    }
+
+    private func dispatch(_ p: Plan, in f: MacUIFrame, id: Int64) async throws {
+        func validate(_ point: CGPoint?) throws {
+            try checkWindow(f, p, point: point)
+            guard CGPreflightPostEventAccess() else { throw MacUIError.post_denied }
+        }
+        try validate(p.point)
+        switch p.request.action {
+        case .click, .double_click, .right_click:
+            guard let point = p.point else { throw MacUIError.invalid_args }
+            for n in 1...(p.request.action == .double_click ? 2 : 1) {
+                if n > 1 { try await Task.sleep(for: .milliseconds(60)); try validate(point) }
+                let right = p.request.action == .right_click
+                try input.mouse(id, at: point, right: right, count: Int64(n), down: true)
+                try input.mouse(id, at: point, right: right, count: Int64(n), down: false)
+            }
+        case .drag:
+            guard let start = p.point, let end = p.end else { throw MacUIError.invalid_args }
+            try validate(end)
+            try input.mouse(id, at: start, right: false, count: 1, down: true)
+            for n in 1...20 {
+                try await Task.sleep(for: .milliseconds(12))
+                let t = CGFloat(n) / 20
+                let point = CGPoint(x: start.x + t * (end.x - start.x), y: start.y + t * (end.y - start.y))
+                try validate(point)
+                try input.drag(id, point: point)
+            }
+            try input.mouse(id, at: end, right: false, count: 1, down: false)
+        case .scroll:
+            guard let point = p.point else { throw MacUIError.invalid_args }
+            try input.scroll(id, at: point, dx: p.request.dx, dy: p.request.dy)
+        case .type:
+            var units = [UInt16]()
+            for scalar in p.request.text.unicodeScalars {
+                if units.count + scalar.utf16.count > 20 {
+                    try validate(p.point)
+                    try input.key(id, code: 0, flags: [], text: units)
+                    units.removeAll(keepingCapacity: true)
+                    await Task.yield()
+                }
+                units.append(contentsOf: scalar.utf16)
+            }
+            try validate(p.point)
+            try input.key(id, code: 0, flags: [], text: units)
+        case .hotkey:
+            var flags: CGEventFlags = []
+            if p.request.modifiers.contains("cmd") { flags.insert(.maskCommand) }
+            if p.request.modifiers.contains("ctrl") { flags.insert(.maskControl) }
+            if p.request.modifiers.contains("shift") { flags.insert(.maskShift) }
+            if p.request.modifiers.contains("option") { flags.insert(.maskAlternate) }
+            try input.key(id, code: DesktopMacUIInput.keyCode(p.request.key), flags: flags)
+        case .open_app, .focus_app: throw MacUIError.unsupported_action
+        }
+    }
+}

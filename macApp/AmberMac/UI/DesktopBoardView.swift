@@ -130,8 +130,8 @@ struct DesktopBoardView: View {
         guard item.kind == .run, item.column == .needsYou, let id = item.conversationId.flatMap(UUID.init(uuidString:)),
               let approval = workspace.agentTasks.records.first(where: { $0.conversationID == id && $0.status == .waiting })?.approval
         else { return nil }
-        return .init(sessionKey: "", toolCallId: approval.id, tool: approval.name, detail: DesktopGatewayReporter.excerpt(approval.arguments),
-            highRisk: DesktopToolRegistry.isHighRisk(approval.name))
+        return .init(sessionKey: "", toolCallId: approval.id, tool: approval.name, detail: approval.hostSummary ?? DesktopGatewayReporter.excerpt(approval.arguments),
+            highRisk: approval.metadata.riskLevel == .l3)
     }
 
     private func approvalBlock(_ item: AmberControl.BoardItem, _ approval: AmberControl.BoardItem.Approval) -> some View {

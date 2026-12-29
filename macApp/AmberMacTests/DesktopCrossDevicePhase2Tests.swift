@@ -11,6 +11,61 @@ import XCTest
 @MainActor
 final class DesktopCrossDevicePhase2Tests: XCTestCase {
 
+    func testDeviceRemovedInvalidatesPendingRosterAndVerifiesSelf() async throws {
+        let suite = "amber.device.removed.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            ApprovalStubURLProtocol.setHandler(nil)
+        }
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test")
+        let paired = DesktopCloudConnection(gatewayId: "test", name: "Test", addrs: [], port: 1,
+                                           fingerprint: "test", deviceId: "mac")
+        defaults.set(try JSONEncoder().encode(paired), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: tokens, autoStartDeviceToolLoop: false)
+        let peers: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = ["peer", "other"].map {
+            .init(deviceId: $0, deviceName: $0, platform: "ios", protocol: "1", appVersion: "1",
+                  tools: [], consent: [:], live: true, updatedAtMs: 1)
+        }
+        store.pairedDevicesCapabilities = peers
+        store.deviceListState = .loaded
+        let data = try JSONEncoder().encode(peers)
+        let started = expectation(description: "旧设备列表正在请求")
+        let release = DispatchSemaphore(value: 0)
+        ApprovalStubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v2/devices/capabilities")
+            started.fulfill()
+            _ = release.wait(timeout: .now() + 3)
+            return (200, data)
+        }
+        store.client = DesktopCloudClient(addrs: ["cloud.invalid"], port: 443, fingerprint: "test", token: "test",
+                                          protocolClasses: [ApprovalStubURLProtocol.self])
+        let query = Task { await store.refreshPairedDevicesCapabilities() }
+        await fulfillment(of: [started], timeout: 2)
+        await store.handleSSEFrame(.init(id:"1", event:"device.removed",
+            data: #"{"type":"device.removed","payload":{"deviceId":"peer"}}"#))
+        XCTAssertEqual(store.pairedDeviceListEntries.map(\.deviceId), ["other"])
+        release.signal()
+        await query.value
+        XCTAssertEqual(store.pairedDeviceListEntries.map(\.deviceId), ["other"])
+        XCTAssertEqual(store.connection, paired)
+        let verified = expectation(description: "本机收到移除提示后复核鉴权")
+        ApprovalStubURLProtocol.setHandler { request in
+            XCTAssertEqual(request.url?.path, "/v1/status")
+            verified.fulfill()
+            return (401, Data())
+        }
+        await store.handleSSEFrame(.init(id:"2", event:"device.removed", data: #"{"deviceId":"mac"}"#))
+        XCTAssertEqual(store.connection, paired)
+        await fulfillment(of: [verified], timeout: 2)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while store.connection != nil, ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertNil(store.connection)
+        XCTAssertTrue(store.pairedDevicesCapabilities.isEmpty)
+    }
+
     func testDeviceListDiscardsResponseAfterUnpair() async throws {
         let suite = "amber.xdev2.late-devices.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
@@ -1939,7 +1994,7 @@ private final class NoopScheduleActivity: DesktopScheduleActivity {
     func end() {}
 }
 
-private actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
+actor MockMacReportingTransport: DesktopCloudMacReportingTransport {
     var snapshots: [(DesktopTaskRoute, DesktopTaskProgress)] = []
     var decision: DesktopSSEApprovalResolvedPayload?
     var failNextReport = false

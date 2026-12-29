@@ -24,12 +24,12 @@ import Foundation
         for task in tasks {
             if let run = liveByTask[task.id] {
                 let approval = run.approval.map { approval -> AmberControl.BoardItem.Approval in
-                    let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+                    let meta = approval.metadata
                     return AmberControl.BoardItem.Approval(
                         sessionKey: run.sessionKey ?? "",
                         toolCallId: approval.id,
                         tool: approval.name,
-                        detail: DesktopGatewayReporter.excerpt(approval.arguments),
+                        detail: approval.hostSummary ?? DesktopGatewayReporter.excerpt(approval.arguments),
                         highRisk: meta.riskLevel == .l3,
                         riskLevel: meta.riskLevel.rawValue,
                         targetDevice: meta.targetDevice,

@@ -105,6 +105,8 @@ enum DesktopRemoteDelivery {
     enum DeviceListState { case idle, loading, loaded, failed }
     var deviceListState: DeviceListState = .idle
     @ObservationIgnored var fetchingRoster = false
+    @ObservationIgnored var rosterRevision = 0
+    var removingDeviceID: String?
     var pairedDevicesCapabilities: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [] {
         didSet {
             var names: [String: String] = [:]
@@ -472,6 +474,7 @@ enum DesktopRemoteDelivery {
         Task { [weak self] in await self?.refreshCollabUnread() }
         archiveSyncFailed = false
         fetchingRoster = false
+        removingDeviceID = nil
         deviceListState = .idle
         pairedDevicesCapabilities = []
         self.activeCloudToken = token
@@ -1364,6 +1367,8 @@ enum DesktopRemoteDelivery {
         isRefreshingRelay = false
         relayError = nil
         pairedDevicesCapabilities = []
+        removingDeviceID = nil
+        fetchingRoster = false
         deviceListState = .idle
         sync = nil
         rulesSync = nil

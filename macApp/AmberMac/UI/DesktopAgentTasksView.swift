@@ -151,7 +151,7 @@ struct DesktopToolApprovalCard: View {
                     .padding(.top, 8)
                     .disabled(decided)
                 } else {
-                    let humanTitle = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
+                    let humanTitle = approval.hostSummary ?? DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
                     let humanReason = DesktopToolHumanDetailFormatter.sanitizeApprovalText(
                         approval.reason,
                         fallbackTitle: "请核对以下操作内容后允许或拒绝。"
@@ -163,7 +163,7 @@ struct DesktopToolApprovalCard: View {
                         if !compact {
                             Text(humanTitle).font(.system(size: 12.5, weight: .medium)).foregroundStyle(DesktopTheme.inkSecondary)
                                 .lineLimit(1)
-                        } else if DesktopToolRegistry.isHighRisk(approval.name) {
+                        } else if approval.metadata.riskLevel == .l3 {
                             Text("高风险").font(.caption).foregroundStyle(DesktopTheme.danger)
                         }
                         Spacer(minLength: 8)
@@ -211,7 +211,7 @@ struct DesktopToolApprovalCard: View {
                             .fixedSize()
                             .help("选择批准范围后立即执行本次操作")
                         }
-                        if !compact && DesktopToolRegistry.isHighRisk(approval.name) {
+                        if !compact && approval.metadata.riskLevel == .l3 {
                             Text("高风险").font(.system(size: 11, weight: .medium)).foregroundStyle(DesktopTheme.danger)
                                 .padding(.horizontal, 6).frame(height: 18)
                                 .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(DesktopTheme.danger.opacity(0.5)))
@@ -269,7 +269,7 @@ struct DesktopToolApprovalCard: View {
     }
 
     private func details(_ approval: DesktopToolApproval) -> some View {
-        let humanTitle = DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
+        let humanTitle = approval.hostSummary ?? DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
         let humanReason = DesktopToolHumanDetailFormatter.sanitizeApprovalText(
             approval.reason,
             fallbackTitle: "请核对以下操作内容后允许或拒绝。"

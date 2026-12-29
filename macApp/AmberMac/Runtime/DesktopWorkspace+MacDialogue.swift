@@ -41,7 +41,7 @@ extension DesktopWorkspace {
         guard let coordinator = macDialogue,
               let workItemId = dialogueWorkItemByConversation[conversationID] else { return }
         if let approval {
-            let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+            let meta = approval.metadata
             let text = "等你确认 · " + DesktopHumanStatusPhrase.stepTitle(approval.name)
             coordinator.appendProcessEvent(
                 workItemId: workItemId,
@@ -197,6 +197,7 @@ extension DesktopWorkspace {
             return
         }
 
+        let macUIAccess = item.isDeviceToolTask ? remoteMacUIAccess?(workItemId, item.sourceRequestId) : nil
         let resolved = resolveDialogueConversation(for: item)
         let conversationID = resolved.id
         let isNew = resolved.isNew
@@ -332,6 +333,7 @@ extension DesktopWorkspace {
                         approvalPolicy: agentTasks.delegatedPolicy(for: conversationID),
                         isDeviceToolTask: item.isDeviceToolTask,
                         deviceCallId: item.isDeviceToolTask ? item.sourceRequestId : nil,
+                        macUIAccess: macUIAccess,
                         toolRounds: settings.agentToolRoundLimit,
                         runMinutes: settings.agentRunMinutes,
                         taskTitle: history.last(where: { $0.role == .user })?.text,
@@ -404,7 +406,9 @@ extension DesktopWorkspace {
         }
 
         let sources = gatewayReporter?.sources(forConversation: conversationID) ?? (refs: [], paths: [])
-        if outcomeUnknown || followupSaveFailed {
+        if lastOutcome.error == MacUIError.user_yielded.message {
+            coordinator.settle(workItemId: workItemId, outcome: "cancelled", text: MacUIError.user_yielded.message)
+        } else if outcomeUnknown || followupSaveFailed {
             coordinator.settle(workItemId: workItemId, outcome: "failed",
                                text: outcomeUnknown ? "工具执行结果需要在 Mac 上核对。" : "补充指令未能保存，请核对本次执行。",
                                outcomeUnknown: true, sourceRefs: sources.refs, sourcePaths: sources.paths)

@@ -257,6 +257,7 @@ final class DesktopWorkspace {
     var gateway: DesktopGateway?
     var gatewayReporter: DesktopGatewayReporter?
     var gatewayControl: DesktopGatewayControl?
+    @ObservationIgnored var remoteMacUIAccess: (@MainActor @Sendable (_ workItem: String, _ call: String) -> MacUIAccess?)?
     var macDialogue: DesktopMacDialogueCoordinator?
     var externalConversationIDs = Set<UUID>()
     var externalLetters: [DesktopExternalLetter] = []

@@ -730,7 +730,10 @@ extension DesktopWorkspace {
                     conversationID: conversationID,
                     toolsEnabled: effectiveToolsEnabled,
                     subagentsEnabled: effectiveSubagentsEnabled,
-                    disableTools: disableTools, genUIPolicy: genUIPolicy,
+                    disableTools: disableTools,
+                    allowMacUI: !isPluginWake && !resolvedIsVoiceDelegation && voiceCallID == nil && transientUserPrompt == nil &&
+                        autoGreetContinuityId == nil && resolvedUserMessage?.role == .user && resolvedUserMessage?.botRelay == nil,
+                    genUIPolicy: genUIPolicy,
                     relayHop: relayHop,
                     taskTitle: resolvedUserMessage?.text.isEmpty == false ? resolvedUserMessage?.text : resolvedTitle,
                     replyTools: replyTools, roundtripId: roundtripId,

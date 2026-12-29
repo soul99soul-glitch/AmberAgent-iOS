@@ -53,11 +53,12 @@ import Foundation
 
     func approval(conversationID: UUID, _ approval: DesktopToolApproval?) {
         if let approval {
-            let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+            let meta = approval.metadata
             send(.permissionRequest, conversationID: conversationID) {
+                if approval.name == DesktopMacUITools.act { $0.summary = meta.targetSummary }
                 $0.tool = approval.name
                 $0.toolCallId = approval.id
-                $0.detail = Self.excerpt(approval.arguments)
+                $0.detail = approval.hostSummary ?? Self.excerpt(approval.arguments)
                 $0.highRisk = meta.riskLevel == .l3
                 $0.riskLevel = meta.riskLevel.rawValue
                 $0.targetDevice = meta.targetDevice

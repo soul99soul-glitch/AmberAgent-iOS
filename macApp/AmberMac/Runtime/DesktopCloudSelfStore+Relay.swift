@@ -27,17 +27,18 @@ import Foundation
 
     func refreshPairedDevicesCapabilities() async {
         guard let client, !fetchingRoster else { return }
+        let revision = rosterRevision
         fetchingRoster = true
-        defer { if self.client === client { fetchingRoster = false } }
+        defer { if self.client === client, revision == rosterRevision { fetchingRoster = false } }
         let previous = deviceListState
         if previous != .loaded { deviceListState = .loading }
         do {
             let list = try await client.fetchDeviceCapabilities(fullRoster: true, negotiate: collabEnabled)
-            guard self.client === client else { return }
+            guard self.client === client, revision == rosterRevision else { return }
             if pairedDevicesCapabilities != list { pairedDevicesCapabilities = list }
             deviceListState = .loaded
         } catch {
-            guard self.client === client, !forgetIfRevoked(error) else { return }
+            guard self.client === client, revision == rosterRevision, !forgetIfRevoked(error) else { return }
             deviceListState = Task.isCancelled ? previous : .failed
         }
     }
@@ -51,6 +52,36 @@ import Foundation
               let peers = try? await client.fetchDeviceCapabilities(negotiate: collabEnabled) else { return false }
         return self.client === client && deviceToolConsent.macRunTask && !Task.isCancelled
             && peers.contains(where: { $0.deviceId == peer })
+    }
+
+    /// Invalidate in-flight roster reads before they can restore a removed peer.
+    func discardRemovedPeer(_ deviceId: String) {
+        rosterRevision &+= 1
+        fetchingRoster = false
+        pairedDevicesCapabilities.removeAll { $0.deviceId == deviceId }
+    }
+
+    func removeDevice(deviceId: String) async {
+        guard let client, let connection, removingDeviceID == nil else { return }
+        guard deviceId != connection.deviceId else {
+            notice = Notice(text: "移除本机请使用「断开连接」。", isError: true)
+            return
+        }
+        removingDeviceID = deviceId
+        defer { if self.client === client { removingDeviceID = nil } }
+        do {
+            try await client.removeDevice(deviceId: deviceId)
+            guard self.client === client else { return }
+            discardRemovedPeer(deviceId)
+            notice = nil
+            await refreshPairedDevicesCapabilities()
+        } catch {
+            guard self.client === client, !forgetIfRevoked(error), !Task.isCancelled else { return }
+            let message: String
+            if case DesktopCloudError.server(let text) = error { message = text }
+            else { message = "移除设备失败，请重试。" }
+            notice = Notice(text: message, isError: true)
+        }
     }
 
     @discardableResult
@@ -232,8 +263,9 @@ import Foundation
                 guard let client else {
                     return encodeResult(["ok": false, "error": "cloud_not_paired", "message": "当前尚未连接 Amber 云端，无法获取设备列表。"])
                 }
+                let revision = rosterRevision
                 let snapshots = try await client.fetchDeviceCapabilities(fullRoster: true, negotiate: collabEnabled)
-                guard self.client === client else {
+                guard self.client === client, revision == rosterRevision else {
                     return encodeResult(["ok": false, "error": "connection_changed", "message": "云端连接已变更，请重新获取设备列表。"])
                 }
                 pairedDevicesCapabilities = snapshots

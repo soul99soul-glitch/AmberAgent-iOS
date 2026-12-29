@@ -824,6 +824,7 @@ struct DesktopCloudSSEEnvelopeHeader: Decodable, Equatable, Sendable {
 }
 
 struct DesktopSSEApprovalResolvedPayload: Codable, Equatable, Sendable {
+    var expiresAtMs: Int64? = nil
     var runId: String? = nil
     var ownerDeviceId: String? = nil
     var trustedForeground: Bool? = nil

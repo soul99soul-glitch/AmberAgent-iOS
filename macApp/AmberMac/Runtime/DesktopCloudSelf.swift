@@ -619,17 +619,46 @@ actor DesktopCloudClient {
         return list
     }
 
+    private static func devicePath(_ id: String) throws -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, id != ".", id != "..",
+              let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw DesktopCloudError.invalidResponse
+        }
+        return "/v2/devices/\(encoded)"
+    }
+
+    func removeDevice(deviceId: String) async throws {
+        struct Receipt: Decodable {
+            let ok: Bool
+            let deviceId: String
+            let removed: Bool
+        }
+        let (status, data) = try await sendRaw("DELETE", Self.devicePath(deviceId))
+        if status == 200 {
+            let receipt: Receipt = try decode(data)
+            guard receipt.ok, receipt.removed, receipt.deviceId == deviceId else { throw DesktopCloudError.invalidResponse }
+            return
+        }
+        let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+        switch status {
+        case 404 where code == "device_not_found": return
+        case 404, 405: throw DesktopCloudError.server("当前云端暂不支持移除设备。")
+        case 400 where code == "cannot_remove_self": throw DesktopCloudError.server("移除本机请使用「断开连接」。")
+        case 401: throw DesktopCloudError.unauthorized
+        default: throw DesktopCloudError.server("移除设备失败，请重试。")
+        }
+    }
+
     func renameDevice(deviceId: String, name: String) async throws -> DeviceRenameResponse {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= Self.maxDeviceNameLength else {
             throw DesktopCloudError.server("设备名称需为 1 到 64 个字符")
         }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        let encodedId = deviceId.addingPercentEncoding(withAllowedCharacters: allowed) ?? deviceId
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let body = try encoder.encode(DeviceRenameRequest(name: trimmed))
-        let (status, data) = try await sendRaw("PATCH", "/v2/devices/\(encodedId)", rawBody: body)
+        let (status, data) = try await sendRaw("PATCH", Self.devicePath(deviceId), rawBody: body)
         if (200..<300).contains(status) {
             let decoded: DeviceRenameResponse = try decode(data)
             guard decoded.ok else {

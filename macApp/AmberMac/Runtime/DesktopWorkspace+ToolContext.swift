@@ -4,7 +4,7 @@ extension DesktopWorkspace {
     // A manually launched Recipe retains the same conversation, bot identity and relay
     // authorization as chat. Only chat supplies the hooks for its live generation.
     func toolRunContext(
-        conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool, disableTools: Bool = false,
+        conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool, disableTools: Bool = false, allowMacUI: Bool = false,
         genUIPolicy: DesktopGenUIRunPolicy = .disabled, relayHop: Int = 0, taskTitle: String? = nil,
         replyTools: DesktopReplyTools? = nil, roundtripId: String? = nil,
         storylineAnchor: DesktopMessage? = nil,
@@ -80,10 +80,15 @@ extension DesktopWorkspace {
             executeHealthTool = nil
             resolveEgressTarget = nil
         }
+        var macUIAccess: MacUIAccess?
+        if allowMacUI, !disableTools, roundtripId == nil, relayHop == 0 {
+            macUIAccess = MacUIAccess { [weak self] in self?.agentTasks.toolsEnabled == true }
+        }
         return DesktopRunContext(
             conversationID: conversationID,
             toolsEnabled: toolsEnabled,
             subagentsEnabled: subagentsEnabled,
+            macUIAccess: macUIAccess,
             genUIPolicy: genUIPolicy,
             toolRounds: settings.agentToolRoundLimit,
             runMinutes: settings.agentRunMinutes,

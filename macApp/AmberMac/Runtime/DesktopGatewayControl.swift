@@ -257,7 +257,7 @@ import Foundation
             ])
             return .failure(409, "这次审批已经结束")
         }
-        let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+        let meta = approval.metadata
         if allow && meta.requiresLocalApproval, let failure = proofFailure(request) {
             audit.record("amber-decision-result", [
                 "task": key,
@@ -328,7 +328,7 @@ import Foundation
         for run in tasks.records where run.status == .waiting {
             guard let approval = run.approval else { continue }
             let question = approval.question
-            let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+            let meta = approval.metadata
             let sessionKey = "amber:\(run.id.uuidString.lowercased())"
             items.append(
                 DesktopPendingApprovalItem(
@@ -388,13 +388,17 @@ import Foundation
             return .failure(404, "approval_not_found")
         }
 
+        if approval.name == DesktopMacUITools.act,
+           approvalId != unifiedApprovalId(runID: run.id, toolCallId: approval.id) {
+            return .failure(409, "stale_approval_id")
+        }
         let askUser = approval.question != nil
         if askUser && decision == "approve" { return .failure(400, "ask_user_requires_answer_or_deny") }
         if !askUser && decision == "answer" { return .failure(400, "tool_approval_requires_approve_or_deny") }
         let answer = req.answer.map { String(DesktopHistoryRedaction.redact($0).trimmingCharacters(in: .whitespacesAndNewlines).prefix(4_000)) }
         if decision == "answer" && answer?.isEmpty != false { return .failure(400, "empty_answer") }
         let allow = decision != "deny"
-        let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+        let meta = approval.metadata
         if allow && meta.requiresLocalApproval, let failure = proofFailure(request, body: req) {
             var response = AmberControl.Response.failure(
                 403, failure.1,

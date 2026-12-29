@@ -10,6 +10,17 @@ struct DesktopToolApproval: Identifiable, Codable, Equatable, Sendable {
     var name: String
     var arguments: String
     var reason: String
+    var hostRisk: DesktopToolRiskLevel?
+    var hostSummary: String?
+
+    var metadata: DesktopToolApprovalMetadata {
+        if name == DesktopMacUITools.act {
+            let level: DesktopToolRiskLevel = hostRisk == .l2 ? .l2 : .l3
+            return .init(riskLevel: level, targetDevice: "Mac", targetSummary: hostSummary ?? "Mac 操作",
+                         diffPreview: nil, requiresLocalApproval: level == .l3)
+        }
+        return DesktopToolRegistry.approvalMetadata(for: name, arguments: arguments)
+    }
 
     struct Question: Decodable {
         let question: String
@@ -236,7 +247,15 @@ struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
         return !allowedTools.contains(toolName)
     }
 
-    func autoApproves(_ toolName: String) -> Bool {
+    func autoApproves(_ toolName: String, hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
+        if toolName == DesktopMacUITools.act {
+            if hostRisk == .l3 {
+                return localMacAction && autoApproveHighRisk && followsMacProfile != true && allowedTools == nil
+            }
+            guard hostRisk == .l2 else { return false }
+            if followsMacProfile != true, let allowedTools, !allowedTools.contains(toolName) { return false }
+            return autoApproveOrdinary || autoApproveHighRisk
+        }
         if let allowedTools, !allowedTools.contains(toolName) { return false }
         return DesktopToolRegistry.isHighRisk(toolName) ? autoApproveHighRisk : (autoApproveOrdinary || autoApproveHighRisk)
     }
@@ -336,7 +355,7 @@ final class DesktopAgentTasks {
     }
 
     func canExtendApproval(_ run: DesktopAgentTask) -> Bool {
-        !independentRuns.contains(run.id) && effectiveProfile(for: run.conversationID) != .fullAutonomy
+        run.approval?.name != DesktopMacUITools.act && !independentRuns.contains(run.id) && effectiveProfile(for: run.conversationID) != .fullAutonomy
     }
 
     func delegatedPolicy(for owner: UUID) -> DesktopApprovalPolicy {
@@ -358,8 +377,8 @@ final class DesktopAgentTasks {
     }
 
     /// The single approval decision point. `policy` overrides the global switches (unattended runs pass their own).
-    func autoApproves(_ toolName: String, policy: DesktopApprovalPolicy? = nil) -> Bool {
-        !DesktopToolRegistry.alwaysAsks(toolName) && (policy ?? globalApprovalPolicy).autoApproves(toolName)
+    func autoApproves(_ toolName: String, policy: DesktopApprovalPolicy? = nil, hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
+        !DesktopToolRegistry.alwaysAsks(toolName) && (policy ?? globalApprovalPolicy).autoApproves(toolName, hostRisk: hostRisk, localMacAction: localMacAction)
     }
 
     /// Lets the model dispatch read-only sub-agents mid-conversation; needs the tool loop, so it runs through it.
@@ -492,6 +511,12 @@ final class DesktopAgentTasks {
         }
     }
 
+    @ObservationIgnored private var localMacDecisions: [UUID: String] = [:]
+    func decidedMacUIHere(_ run: UUID, call: String) -> Bool { localMacDecisions[run] == call }
+    func approvedMacUIHere(_ run: UUID, call: String) -> Bool {
+        decidedMacUIHere(run, call: call) && decision(runID: run, toolID: call) == true
+    }
+
     func decision(runID: UUID, toolID: String) -> Bool? { decisions[runID]?[toolID] }
 
     func answer(runID: UUID, toolID: String) -> String? { approvalAnswers[runID]?[toolID] }
@@ -518,7 +543,7 @@ final class DesktopAgentTasks {
     }
 
     private func applyDecision(
-        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?, scope: DesktopApprovalScope = .once, fromCloud: Bool = false
+        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?, scope: DesktopApprovalScope = .once, fromCloud: Bool = false, localUI: Bool = true
     ) -> Task<DesktopApprovalDecisionResult, Never>? {
         guard !invalidated.contains(runID), cancellations[runID] != nil,
               !allow || approval.name != "ask_user" || answer?.isEmpty == false,
@@ -532,7 +557,7 @@ final class DesktopAgentTasks {
                 }
                 guard cancellations[runID] != nil, !invalidated.contains(runID) else { return .stale }
                 if errorMessage == Self.decisionWriteError { errorMessage = nil }
-                if allow, approval.question == nil, !DesktopToolRegistry.alwaysAsks(approval.name), canExtendApproval(record) {
+                if allow, approval.name != DesktopMacUITools.act, approval.question == nil, !DesktopToolRegistry.alwaysAsks(approval.name), canExtendApproval(record) {
                     switch scope {
                     case .once: break
                     case .conversation: trustedConversations.insert(record.conversationID)
@@ -540,6 +565,7 @@ final class DesktopAgentTasks {
                     }
                 }
                 // Only the exact call id receives this one-use decision. Another call must ask again.
+                if localUI, approval.name == DesktopMacUITools.act { localMacDecisions[runID] = approval.id }
                 decisions[runID, default: [:]][approval.id] = allow
                 if allow, let answer { approvalAnswers[runID, default: [:]][approval.id] = answer }
                 publish(record)
@@ -579,12 +605,12 @@ final class DesktopAgentTasks {
         await loading?.value
         guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
               approval.id == toolID else { return .stale }
-        if allow, DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3 {
+        if allow, approval.metadata.riskLevel == .l3 {
             guard (fromCloud && verifiedIndependentRemoteActor) || (!fromCloud && verifiedGatewayApp) else { return .stale }
         }
         if deciding.contains(runID) { return .busy }
         // Waits for the decision to be written, so a remote caller's next status read already reflects it.
-        return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer, fromCloud: fromCloud)?.value ?? .stale
+        return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer, fromCloud: fromCloud, localUI: false)?.value ?? .stale
     }
 
     func finish(_ runID: UUID, status: DesktopAgentStatus, error: String? = nil) async {
@@ -604,6 +630,7 @@ final class DesktopAgentTasks {
         cancellations[runID] = nil
         decisions[runID] = nil
         approvalAnswers[runID] = nil
+        localMacDecisions[runID] = nil
     }
 
     func cancel(_ runID: UUID) {

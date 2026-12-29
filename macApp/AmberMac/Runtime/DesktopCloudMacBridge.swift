@@ -32,6 +32,7 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
     private var transportProvider: (@MainActor () -> (any DesktopCloudMacReportingTransport)?)?
     private var availabilityProvider: (@MainActor () -> DesktopCloudPhase2FeatureAvailability)?
     private var availabilityUpdater: (@MainActor ((inout DesktopCloudPhase2FeatureAvailability) -> Void) -> Void)?
+    private let verifyPeer: (@MainActor (String) async -> Bool)?
     private var deviceIdProvider: (@MainActor () -> String?)?
 
     private struct Report {
@@ -63,7 +64,8 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         transportProvider: (@MainActor () -> (any DesktopCloudMacReportingTransport)?)? = nil,
         availabilityProvider: (@MainActor () -> DesktopCloudPhase2FeatureAvailability)? = nil,
         availabilityUpdater: (@MainActor ((inout DesktopCloudPhase2FeatureAvailability) -> Void) -> Void)? = nil,
-        deviceIdProvider: (@MainActor () -> String?)? = nil
+        deviceIdProvider: (@MainActor () -> String?)? = nil,
+        verifyPeer: (@MainActor (String) async -> Bool)? = nil
     ) {
         self.tasks = tasks
         self.scheduler = scheduler
@@ -72,6 +74,7 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         self.availabilityProvider = availabilityProvider
         self.availabilityUpdater = availabilityUpdater
         self.deviceIdProvider = deviceIdProvider
+        self.verifyPeer = verifyPeer
     }
 
     func stopBoardReporting() {
@@ -168,13 +171,13 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         let context = run.route.flatMap { progress[$0] }
         if run.route != nil && (context == nil || context?.deviceId != deviceIdProvider?()) { return }
         let question = approval.question
-        let meta = DesktopToolRegistry.approvalMetadata(for: approval.name, arguments: approval.arguments)
+        let meta = approval.metadata
         var request = DesktopMacApprovalReportRequest(
             id: id, runId: run.id.uuidString.lowercased(), originConversationId: context?.origin,
             kind: question == nil ? "tool_approval" : "ask_user",
             conversationId: context?.origin ?? (run.route == nil ? run.conversationID.uuidString.lowercased() : nil),
             workItemId: context?.snapshot.workItemId, toolCallId: approval.id, toolName: approval.name,
-            detail: question?.question ?? DesktopGatewayReporter.excerpt(approval.arguments) ?? meta.targetSummary ?? approval.name,
+            detail: question?.question ?? approval.hostSummary ?? DesktopGatewayReporter.excerpt(approval.arguments) ?? meta.targetSummary ?? approval.name,
             riskLevel: meta.riskLevel.rawValue, highRisk: meta.riskLevel == .l3 || meta.requiresLocalApproval,
             requiresLocalApproval: meta.requiresLocalApproval, targetSummary: meta.targetSummary,
             diffPreview: meta.diffPreview, question: question?.question, options: question?.options)
@@ -308,7 +311,23 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
             guard let actorId, let selfId else { return false }
             return actorId.caseInsensitiveCompare(selfId) == .orderedSame
         }()
-        let isHighRiskL3 = DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments) == .l3
+        let isHighRiskL3 = approval.metadata.riskLevel == .l3
+        if approval.name == DesktopMacUITools.act {
+            guard let selfId, approvalReports[payload.id]?.uploaded == true,
+                  payload.toolCallId == approval.id, payload.runId.flatMap(UUID.init(uuidString:)) == run.id,
+                  payload.ownerDeviceId == selfId else { return .stale }
+            // An authenticated poll can close an expired waiter, never grant it.
+            if closedByCloud {
+                guard !allow, !Task.isCancelled else { return .stale }
+            } else {
+                guard !payload.isStatusOnlySync, !isSelfEcho, let actorId,
+                      ["approved", "denied", "rejected"].contains(normalizedStatus),
+                      !allow || !isHighRiskL3 || (payload.trustedForeground == true && payload.biometricVerified == true),
+                      await verifyPeer?(actorId) == true, !Task.isCancelled, selfId == deviceIdProvider?(),
+                      (payload.expiresAtMs ?? Int64.max) > Int64(Date().timeIntervalSince1970 * 1000),
+                      waitingRun(for: payload.id)?.approval == approval else { return .stale }
+            }
+        }
         let verifiedIndependentRemote: Bool
         if allow {
             if isSelfEcho {

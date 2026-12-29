@@ -426,6 +426,26 @@ extension DesktopCloudSelfStore {
             guard let proc = try? decoder.decode(DesktopSSEDialogueProcessPayload.self, from: payloadData) else { return true }
             liveDialogueProcessText = proc.statusText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : proc.statusText
 
+        case "device.removed":
+            guard let device = (payloadAny as? [String: Any])?["deviceId"] as? String, !device.isEmpty,
+                  let connection, let client else { return true }
+            if device == connection.deviceId {
+                // The event is a hint. Only a 401 for the same pairing can revoke local credentials.
+                Task { [weak self] in
+                    guard self?.client === client else { return }
+                    do { _ = try await client.status() }
+                    catch { if self?.client === client { self?.forgetIfRevoked(error) } }
+                }
+            } else {
+                discardRemovedPeer(device)
+                if deviceListState == .loading {
+                    Task { [weak self] in
+                        guard self?.client === client else { return }
+                        await self?.refreshPairedDevicesCapabilities()
+                    }
+                }
+            }
+
         case "device.presence":
             guard let snap = try? decoder.decode(DesktopCloudClient.PairedDeviceCapabilitiesSnapshot.self, from: payloadData) else { return true }
             pairedDevicesCapabilities = CrossDeviceInboxDeduplicator.mergeByID(

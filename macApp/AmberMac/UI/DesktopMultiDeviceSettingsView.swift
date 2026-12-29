@@ -20,6 +20,7 @@ struct DesktopMultiDeviceSettingsView: View {
     @State private var confirmsUnpairCloud = false
     @State private var localPermissionNotice: String?
     @State private var renameTargetDevice: CrossDeviceListEntry?
+    @State private var removalTarget: CrossDeviceListEntry?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -69,6 +70,22 @@ struct DesktopMultiDeviceSettingsView: View {
                     await cloudStore.renameDevice(deviceId: target.deviceId, name: newName)
                 }
             }
+        }
+        .onChange(of: cloudStore?.connection) { removalTarget = nil }
+        .alert("移除「\(removalTarget?.name ?? "")」？", isPresented: Binding(
+            get: { removalTarget != nil },
+            set: { if !$0 { removalTarget = nil } }
+        ), presenting: removalTarget) { device in
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) {
+                guard let store = cloudStore, let connection = store.connection else { return }
+                Task {
+                    guard store.connection == connection else { return }
+                    await store.removeDevice(deviceId: device.deviceId)
+                }
+            }
+        } message: { _ in
+            Text("移除后该设备将断开连接，需要重新扫码配对。")
         }
         .confirmationDialog("断开与 Amber 云端的连接？", isPresented: $confirmsUnpairCloud, titleVisibility: .visible) {
             Button("断开连接", role: .destructive) {
@@ -138,6 +155,9 @@ struct DesktopMultiDeviceSettingsView: View {
                 }
             }
             Section("权限") {
+                #if !AMBER_MAC_PREVIEW
+                DesktopMacUIPermissions()
+                #endif
                 if let tasks { DesktopToolApprovalSettings(tasks: tasks) }
                 if cloudStore != nil {
                     DesktopSettingsRow("允许其他设备访问本机", icon: "lock.shield") { page = .local }
@@ -211,7 +231,7 @@ struct DesktopMultiDeviceSettingsView: View {
                         }
                     }
                 }
-                Button("重命名…") { renameTargetDevice = device }
+                deviceManagementActions(device, store: store)
                 let labels = CrossDeviceCapabilityDisplay.deduplicatedHumanLabels(for: device.capabilities)
                 if !labels.isEmpty {
                     Menu("支持的能力") { ForEach(labels, id: \.self) { Text($0) } }
@@ -221,7 +241,14 @@ struct DesktopMultiDeviceSettingsView: View {
             .accessibilityLabel("\(device.name)的操作")
         }
         .frame(minHeight: 34)
-        .contextMenu { Button("重命名…") { renameTargetDevice = device } }
+        .contextMenu { deviceManagementActions(device, store: store) }
+    }
+
+    @ViewBuilder private func deviceManagementActions(_ device: CrossDeviceListEntry, store: DesktopCloudSelfStore) -> some View {
+        Button("重命名…") { renameTargetDevice = device }
+            .disabled(store.removingDeviceID == device.deviceId)
+        Button("移除设备", role: .destructive) { removalTarget = device }
+            .disabled(store.removingDeviceID != nil)
     }
 
     private func cloudDetail(_ store: DesktopCloudSelfStore) -> some View {
@@ -722,3 +749,68 @@ private struct DesktopCrossDeviceRenameSheet: View {
         }
     }
 }
+
+#if !AMBER_MAC_PREVIEW
+private struct DesktopMacUIPermissions: View {
+    @State private var ax = false
+    @State private var post = false
+    @State private var listen = true
+    @State private var screen = false
+    @State private var fallback: String?
+
+    private func refresh() {
+        ax = AXIsProcessTrusted()
+        post = CGPreflightPostEventAccess()
+        listen = CGPreflightListenEventAccess()
+        screen = CGPreflightScreenCaptureAccess()
+    }
+
+    private func open(_ pane: String, _ title: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + pane),
+           NSWorkspace.shared.open(url) { return }
+        fallback = "系统设置 → 隐私与安全性 → " + title
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+    }
+
+    var body: some View {
+        Group {
+            LabeledContent {
+                if ax && post { Text("已允许").foregroundStyle(.secondary) }
+                else {
+                    Button("去开启") {
+                        if !AXIsProcessTrusted() {
+                            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+                        } else if !CGPreflightPostEventAccess() { _ = CGRequestPostEventAccess() }
+                        refresh()
+                        if !ax || !post { open("Accessibility", "辅助功能") }
+                    }
+                }
+            } label: {
+                Text("辅助功能")
+                Text("操作键盘和鼠标")
+                if !listen {
+                    Button("开启输入监控以便急停") {
+                        if !CGRequestListenEventAccess() { open("ListenEvent", "输入监控") }
+                        refresh()
+                    }.buttonStyle(.link)
+                }
+            }
+            LabeledContent {
+                if screen { Text("已允许").foregroundStyle(.secondary) }
+                else {
+                    Button("去开启") {
+                        if !CGRequestScreenCaptureAccess() { open("ScreenCapture", "录屏与系统录音") }
+                        refresh()
+                    }
+                }
+            } label: {
+                Text("屏幕录制")
+                Text("查看窗口画面")
+            }
+            if let fallback { Text(fallback).font(.caption) }
+        }
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    }
+}
+#endif

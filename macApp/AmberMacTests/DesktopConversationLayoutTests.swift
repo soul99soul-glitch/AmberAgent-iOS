@@ -283,6 +283,7 @@ final class DesktopConversationLayoutTests: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.15))
             let host = controller.view
             host.layoutSubtreeIfNeeded()
+            XCTAssertFalse(window.toolbar?.items.contains { $0.itemIdentifier == .toggleSidebar } == true)
             XCTAssertLessThanOrEqual(host.bounds.width, 861, "page \(page)")
             XCTAssertGreaterThan(host.bounds.height, 500)
             let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))

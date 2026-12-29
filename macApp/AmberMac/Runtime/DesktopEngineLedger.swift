@@ -65,7 +65,8 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
             guard let index = $0.transactions.firstIndex(where: { $0.id == toolCallId }) else { throw DesktopRuntimeError.message("缺少工具开始记录。") }
             $0.transactions[index].state = outcome == "paused_for_approval" ? "waiting_user" : "finished"
             $0.transactions[index].outcome = outcome
-            $0.transactions[index].resultPayload = resultPayload
+            // The model sees the live frame, never archive its tree or image in the journal.
+            $0.transactions[index].resultPayload = $0.transactions[index].name == DesktopMacUITools.snapshot ? nil : resultPayload
         }
     }
 
@@ -86,7 +87,8 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
                   $0.transactions[index].state == expected.rawValue else { throw DesktopRuntimeError.message("工具状态已变化。") }
             $0.transactions[index].state = state.rawValue
             $0.transactions[index].outcome = outcome
-            $0.transactions[index].resultPayload = resultPayload
+            // The model sees the live frame, never archive its tree or image in the journal.
+            $0.transactions[index].resultPayload = $0.transactions[index].name == DesktopMacUITools.snapshot ? nil : resultPayload
         }
     }
 

@@ -532,6 +532,102 @@ final class DesktopCrossDeviceUnifiedContractTests: XCTestCase {
         XCTAssertTrue(try local.toggleCloudCardPinned(signalId: edited.signalId, cloudPinned: true))
     }
 
+    func testRemoveDeviceValidatesReceiptAndHandlesOldCloud() async throws {
+        let client = DesktopCloudClient(addrs: ["cloud.invalid"], port: 443, fingerprint: "test", token: "token",
+                                        protocolClasses: [DeviceRenameStubURLProtocol.self])
+        defer { DeviceRenameStubURLProtocol.setHandler(nil) }
+        let cases: [(Int, String, DesktopCloudError?)] = [
+            (200, #"{"ok":true,"deviceId":"peer/a","removed":true}"#, nil),
+            (404, #"{"error":"device_not_found"}"#, nil),
+            (400, #"{"error":"cannot_remove_self"}"#, .server("移除本机请使用「断开连接」。")),
+            (404, #"{"error":"not_found"}"#, .server("当前云端暂不支持移除设备。")),
+            (405, "", .server("当前云端暂不支持移除设备。")),
+            (200, #"{"ok":true,"deviceId":"other","removed":true}"#, .invalidResponse),
+            (200, #"{"ok":true,"deviceId":"peer/a","removed":false}"#, .invalidResponse),
+            (401, "", .unauthorized)
+        ]
+        for (status, json, expected) in cases {
+            DeviceRenameStubURLProtocol.setHandler { request, body in
+                XCTAssertEqual(request.httpMethod, "DELETE")
+                XCTAssertEqual(request.url?.path(percentEncoded: true), "/v2/devices/peer%2Fa")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer token")
+                XCTAssertNil(body)
+                return (status, Data(json.utf8))
+            }
+            do {
+                try await client.removeDevice(deviceId: "peer/a")
+                XCTAssertNil(expected)
+            } catch {
+                XCTAssertNotNil(expected)
+                XCTAssertEqual(error as? DesktopCloudError, expected)
+            }
+        }
+    }
+
+    func testRemovePeerKeepsSelfAndRefreshesOnlyAfterSuccess() async throws {
+        let suite = "test.mac.remove.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            DeviceRenameStubURLProtocol.setHandler(nil)
+        }
+        let tokens = DesktopCloudSelfTests.MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "token")
+        let connection = DesktopCloudConnection(gatewayId: "fixture", name: "Cloud", addrs: [], port: 443,
+                                                fingerprint: "test", deviceId: "local")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(settings: DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            searchSettings: DesktopSearchSettings(defaults: defaults), defaults: defaults, tokens: tokens, autoStartDeviceToolLoop: false)
+        store.client = DesktopCloudClient(addrs: ["cloud.invalid"], port: 443, fingerprint: "test", token: "token",
+                                          protocolClasses: [DeviceRenameStubURLProtocol.self])
+        let devices: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = ["local","old"].map {
+            .init(deviceId: $0, deviceName: $0, platform: "macos", protocol: "v2", appVersion: "1",
+                  tools: [], consent: [:], live: false, updatedAtMs: 1)
+        }
+        store.pairedDevicesCapabilities = devices
+        DeviceRenameStubURLProtocol.setHandler { _, _ in XCTFail("本机不可调用 DELETE"); return (500, Data()) }
+        await store.removeDevice(deviceId: "local")
+        XCTAssertTrue(store.notice?.text.contains("断开连接") == true)
+        let started = expectation(description: "同一请求只发一次")
+        let release = DispatchSemaphore(value: 0)
+        DeviceRenameStubURLProtocol.setHandler { request, _ in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            started.fulfill()
+            _ = release.wait(timeout: .now() + 3)
+            return (405, Data())
+        }
+        let first = Task { await store.removeDevice(deviceId: "old") }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(store.removingDeviceID, "old")
+        await store.removeDevice(deviceId: "old")
+        release.signal()
+        await first.value
+        XCTAssertEqual(store.pairedDevicesCapabilities, devices)
+        XCTAssertTrue(store.notice?.text.contains("暂不支持") == true)
+        for status in [200,404] {
+            store.pairedDevicesCapabilities = devices
+            let refresh = expectation(description: "移除后刷新")
+            let selfOnly = try JSONEncoder().encode([devices[0]])
+            DeviceRenameStubURLProtocol.setHandler { request, _ in
+                if request.httpMethod == "DELETE" {
+                    XCTAssertEqual(request.url?.path, "/v2/devices/old")
+                    return (status, Data((status == 200 ? #"{"ok":true,"deviceId":"old","removed":true}"# :
+                            #"{"error":"device_not_found"}"#).utf8))
+                }
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(request.url?.path, "/v2/devices/capabilities")
+                XCTAssertEqual(request.url?.query, "peerDirect=1")
+                refresh.fulfill()
+                return (200, selfOnly)
+            }
+            await store.removeDevice(deviceId: "old")
+            await fulfillment(of: [refresh], timeout: 1)
+            XCTAssertEqual(store.pairedDeviceListEntries.map(\.deviceId), ["local"])
+            XCTAssertNil(store.removingDeviceID)
+            XCTAssertEqual(store.connection, connection)
+        }
+    }
+
     // MARK: - Device Manual Rename (`PATCH /v2/devices/{deviceId}`)
 
     func testRenameDeviceSendsPatchUpdatesLocalStateAndTriggersRefresh() async throws {

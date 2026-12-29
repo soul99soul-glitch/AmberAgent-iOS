@@ -47,6 +47,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
         let callId: String
         let workItemId: String
         let targetDeviceId: String?
+        let requester: String?
         let startedAtMs: Int64
         let acceptance: Task<Void, Never>
     }
@@ -80,6 +81,11 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
                 await self?.announceCapabilities()
             }
         }
+    }
+
+    func macUIRequester(workItem: String, call: String) -> String? {
+        guard transport != nil, let pending = pendingMacRunTasks[workItem], pending.callId == call else { return nil }
+        return pending.requester
     }
 
     var isRunning: Bool { loopTask != nil || sseConnected }
@@ -296,7 +302,7 @@ extension DesktopCloudClient: DesktopCloudDeviceToolTransport {}
             pendingMacRunTasks[workItemId] = PendingMacRunTask(
                 callId: item.callId, workItemId: workItemId,
                 targetDeviceId: item.args["targetDeviceId"]?.stringValue ?? item.args["requesterDeviceId"]?.stringValue,
-                startedAtMs: startedAtMs, acceptance: acceptance
+                requester: item.requesterDeviceId, startedAtMs: startedAtMs, acceptance: acceptance
             )
             await acceptance.value
         } else {
