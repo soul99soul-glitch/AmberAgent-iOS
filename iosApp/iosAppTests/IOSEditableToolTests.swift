@@ -163,6 +163,23 @@ final class IOSEditableToolTests: XCTestCase {
         XCTAssertFalse(IOSSecretArgumentRedaction.redactedArgumentsJSON(input).contains("test-secret"))
     }
 
+    func testJevEndpointNeedsApprovalBeforeSwitchAndReset() async throws {
+        let rt = try runtime()
+        let original = rt.sharedSettings.jevSettings.resolvedEndpoint
+        let set = pending("app_config", ["action":"set", "domain":"jev", "values":["endpoint":"relay.example"]])
+        guard case .waitingForApproval = await execute(rt, set) else { return XCTFail("Missing address approval") }
+        XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint, original)
+        _ = await rt.finishMcpApproval(pending: set, allow: true)
+        XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint?.host, "relay.example")
+        let get = pending("app_config", ["action":"get", "domain":"jev"])
+        guard case .completed = await execute(rt, get) else { return XCTFail("Address read paused") }
+        let reset = pending("app_config", ["action":"set", "domain":"extensions", "values":["jev":["endpoint":""]]])
+        guard case .waitingForApproval = await execute(rt, reset) else { return XCTFail("Missing reset approval") }
+        XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint?.host, "relay.example")
+        _ = await rt.finishMcpApproval(pending: reset, allow: true)
+        XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint, original)
+    }
+
     func testManagedPermissionsAndDailyApproval() async throws {
         let rt = try runtime()
         let args: [String:Any] = ["action":"set","domain":"permissions","values":["mode":"fullAutonomy","autoApprovalGate":"off"]]

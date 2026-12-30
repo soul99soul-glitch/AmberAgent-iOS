@@ -20,7 +20,7 @@ enum IOSEditableTool {
         return [
             declaration("mcp_manage", "管理本机 MCP。按 name 局部修改 URL、认证头或启用状态，省略字段保留。自动重连并刷新工具。认证信息始终脱敏。",
                 #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","add","update","delete","set_enabled","reconnect"]},"name":{"type":"string"},"url":{"type":"string"},"transport":{"type":"string","enum":["streamable_http","sse"]},"headers":{"type":"object","additionalProperties":{"type":"string"}},"enabled":{"type":"boolean"}},"additionalProperties":false}"#),
-            declaration("app_config", "查看或修改 Amber 设置、权限、语音、SSH、云端、provider 和 API key。自动化模型用 models 域的 automation 槽和 reasoning.automation。先 list_domains 或 get 查询字段，values 只填变更项。凭据只返回配置状态。",
+            declaration("app_config", "查看或修改 Amber 设置、权限、语音、SSH、云端、provider 和 API key。自动化模型用 models 域的 automation 槽和 reasoning.automation。快速判断模型的接口地址用 jev 域的 endpoint，空串恢复默认。先 list_domains 或 get 查询字段，values 只填变更项。凭据只返回配置状态。",
                 #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"values":{"type":"object"}},"additionalProperties":false}"#),
             declaration("data_manage", """
                 按 domain/action 管理个人数据。id 指定目标，values 只放变更项。list 可用 state=active/archived/all。
@@ -69,7 +69,7 @@ enum IOSEditableTool {
         if action == "delete" || domain == "permissions" || domain == "ssh_hosts" { return true }
         if values["execJavaScriptEnabled"] as? Bool == true { return true }
         if domain == "sync" { return values.values.contains { $0 as? Bool == true } }
-        if domain == "jev", values["modes"] != nil || values["apiStyle"] != nil { return true }
+        if domain == "jev", values["modes"] != nil || values["apiStyle"] != nil || values["endpoint"] != nil { return true }
         if domain == "extensions" {
             return values["jev"] != nil || values["seatWebSearch"] as? Bool == true ||
                 values["pluginEnabled"] as? Bool == true || values["pluginEvent"] != nil
@@ -92,10 +92,23 @@ enum IOSEditableTool {
         return url?.string ?? ""
     }
 
+    static func jevEndpoints(_ jev: IOSJevSettings) -> Object {
+        ["endpoint": address(jev.resolvedEndpoint?.absoluteString ?? ""),
+         "defaultEndpoint": address(jev.defaultEndpoint?.absoluteString ?? ""),
+         "customEndpoint": address(jev.customEndpoint ?? "")]
+    }
+
     static func preview(_ name: String, _ args: Object) -> String {
         if name == "composer_draft" { return args["text"] as? String ?? "当前输入框草稿" }
         let values = args["values"] as? Object
         var keys = values?.keys.sorted() ?? args.keys.sorted()
+        if name == "app_config" {
+            let jev = args["domain"] as? String == "jev" ? values : values?["jev"] as? Object
+            if let raw = jev?["endpoint"] as? String {
+                let value = raw.trimmingCharacters(in: .whitespaces)
+                keys.append(value.isEmpty ? "恢复默认地址" : address(value.contains("://") ? value : "https://" + value))
+            }
+        }
         if name == "data_manage", args["domain"] as? String == "device" {
             keys = keys.map { key in
                 guard ["scope", "role"].contains(key), let value = values?[key] as? String else { return key }
@@ -303,10 +316,11 @@ extension ChatToolRuntime {
         @MainActor func snapshot() throws -> Fields {
             let limits = council.settings.limits
             let jev = sharedSettings.jevSettings
-            let quick: Fields = ["apiStyle": jev.apiStyle.rawValue, "providerModel": jev.providerModel,
+            var quick: Fields = ["apiStyle": jev.apiStyle.rawValue, "providerModel": jev.providerModel,
                                  "pinnedModelVersion": jev.pinnedModelVersion ?? "",
                                  "credential": ["credentialRef": "jev", "configured": sharedSettings.hasJevApiKey(),
                                                 "writable": true, "lastUpdatedAt": NSNull()] as Fields]
+            quick.merge(IOSEditableTool.jevEndpoints(jev)) { _, endpoint in endpoint }
             var result: Fields = [
                 "dynamicSubAgents": sharedSettings.allowsDynamicSubAgents,
                 "subAgentMaxConcurrentRuns": sharedSettings.subAgentMaxConcurrentRuns,
@@ -323,7 +337,7 @@ extension ChatToolRuntime {
         let before = try snapshot()
         if action == "get" {
             return ["ok": true, "fields": fields, "values": before,
-                    "hint": "用 id 指定插件，pluginEvent 传 trigger_id 或 hook_id 及 enabled 或调度参数。MCP 认证由 mcp_manage 维护。jev 可设置 apiStyle、providerModel 和 pinnedModelVersion。"]
+                    "hint": "用 id 指定插件，pluginEvent 传 trigger_id 或 hook_id 及 enabled 或调度参数。MCP 认证由 mcp_manage 维护。jev 可设置 apiStyle、endpoint、providerModel 和 pinnedModelVersion。endpoint 传空串恢复默认。"]
         }
         guard !values.isEmpty else { throw InvalidEdit("请提供扩展设置") }
         if let id {
@@ -350,7 +364,7 @@ extension ChatToolRuntime {
                 guard ChatToolCallParsing.jsonObject(output)?["ok"] as? Bool == true else { throw InvalidEdit("触发器保存失败") }
             } else { return unsupported }
         } else if let jev = values["jev"] as? Fields {
-            guard values.count == 1, !jev.isEmpty, Set(jev.keys).isSubset(of: ["apiStyle","providerModel","pinnedModelVersion"]),
+            guard values.count == 1, !jev.isEmpty, Set(jev.keys).isSubset(of: ["apiStyle","endpoint","providerModel","pinnedModelVersion"]),
                   jev.values.allSatisfy({ $0 is String }) else { return unsupported }
             let result = try await appConfig("set", ["domain": "jev", "values": jev], pending)
             guard result["ok"] as? Bool == true else { return result }

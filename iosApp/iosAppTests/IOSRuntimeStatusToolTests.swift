@@ -519,6 +519,26 @@ final class IOSRuntimeStatusToolTests: XCTestCase {
         XCTAssertEqual(jev["key_configured"] as? Bool, true)
         XCTAssertEqual(jev["supports_phone_screenshots"] as? Bool, true)
         XCTAssertFalse(output.contains("bailian-test-secret"))
+        XCTAssertNotNil(jev["endpoint_note"])
+        let address = "test.cn-beijing.maas.aliyuncs.com"
+        let url = "https://" + address + "/compatible-mode/v1/systemone"
+        let direct: [String: Any] = ["action":"set", "domain":"jev", "values":["endpoint":address]]
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", direct))
+        XCTAssertTrue(IOSEditableTool.preview("app_config", direct).contains(address))
+        _ = try await runtime.appConfig("set", direct, pending)
+        let read = try await runtime.appConfig("get", ["domain":"jev"], pending)
+        let configured = try XCTUnwrap(read["values"] as? [String: Any])
+        XCTAssertEqual(configured["endpoint"] as? String, url)
+        XCTAssertEqual(configured["customEndpoint"] as? String, url)
+        let status = await executeRuntimeStatus(runtime: runtime, toolCall: makeToolCall())
+        XCTAssertEqual(jevObject(parseJSON(status))["endpoint"] as? String, url)
+        let nested: [String: Any] = ["action":"set", "domain":"extensions", "values":["jev":["endpoint":""]]]
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", nested))
+        let reset = try await runtime.appConfig("set", nested, pending)
+        XCTAssertEqual(reset["ok"] as? Bool, true)
+        XCTAssertNil(settings.jevSettings.customEndpoint)
+        XCTAssertEqual(settings.jevSettings.resolvedEndpoint, settings.jevSettings.defaultEndpoint)
+        XCTAssertFalse(String(describing: reset).contains("bailian-test-secret"))
     }
 
     func testBackgroundExecutorReturnsSameContract() async throws {

@@ -57,7 +57,7 @@ extension ChatToolRuntime {
                           "heartbeatMaxDeliveriesPerDay","pulseEnabled","quietHoursEnabled","dailyMaxPushes",
                           "dailyMaxNotifications","commitmentExtractionEnabled","autoReactionsEnabled"],
             "voice_tts": ["autoReadout","speakerPrivacy","activeTtsProfileId","systemSpeechSpeed","callEngineMode","codexRealtimeVoice","geminiLiveVoice","geminiLiveModel","callInterruptMode","asrMode","cloudAsrBaseUrl","cloudAsrModel","cloudAsrLinkedProviderId","showLiveTranscriptInCall","customVocabulary","cloudAsrApiKey","geminiLive","profile","api_key"],
-            "jev": ["apiStyle","providerModel","pinnedModelVersion","modes","api_key"],
+            "jev": ["apiStyle","endpoint","providerModel","pinnedModelVersion","modes","api_key"],
             "persona_bots": ["name","instructions","tagline","avatarEmoji","avatarPath","userAddressing","avatarPresetId"],
             "permissions": ["mode","autoApprovalGate","policies"],
             "rules_automation": ["kind","title","instruction","scope","prompt","fire_at","event","requires_foreground","interval_minutes","watch_condition","stop_when_triggered"]
@@ -113,7 +113,7 @@ extension ChatToolRuntime {
                 "voice_tts": "callInterruptMode 可用 auto、headphones_only、push_to_talk。customVocabulary 为 Gemini 转写词表。profile 用 name、provider、model、baseUrl、voiceId，api_key 放在 profile 外。",
                 "persona_bots": "id=main 指主化身，无 id 新建专职助手。专职助手 avatarPath 填 /workspace 图片路径，更换时填写新路径，空字符串恢复默认。",
                 "rules_automation": "规则用 instruction；新计划用 kind=task、prompt 和 ISO8601 fire_at 或 event。delete 归档规则或取消计划。",
-                "jev": "apiStyle 可选 \(IOSJevAPIStyle.allCases.map(\.rawValue).joined(separator: "、"))。modes 按场景填写 off、shadow 或 active。"
+                "jev": "apiStyle 可选 \(IOSJevAPIStyle.allCases.map(\.rawValue).joined(separator: "、"))。endpoint 填域名或完整接口地址，空串恢复默认。modes 按场景填写 off、shadow 或 active。"
             ]
             return ["ok": true, "fields": fields, "values": before, "hint": tips[domain] ?? ""]
         }
@@ -368,6 +368,7 @@ extension ChatToolRuntime {
             var result: Fields = ["apiStyle": jev.apiStyle.rawValue, "providerModel": jev.providerModel,
                 "pinnedModelVersion": jev.pinnedModelVersion ?? "", "keyConfigured": sharedSettings.hasJevApiKey(),
                 "modes": Dictionary(uniqueKeysWithValues: IOSJevUseCase.allCases.map { ($0.rawValue, jev.mode(for: $0).rawValue) })]
+            result.merge(IOSEditableTool.jevEndpoints(jev)) { _, endpoint in endpoint }
             result["credential"] = credential("jev", sharedSettings.hasJevApiKey())
             return result
         case "providers":
@@ -669,9 +670,14 @@ extension ChatToolRuntime {
 
     private func writeJev(_ values: Fields) throws {
         var jev = sharedSettings.jevSettings
-        if let name = values["apiStyle"] as? String {
-            guard let style = IOSJevAPIStyle(rawValue: name) else { throw InvalidEdit("未知接口类型") }
+        if let raw = values["apiStyle"] {
+            guard let name = raw as? String, let style = IOSJevAPIStyle(rawValue: name) else { throw InvalidEdit("未知接口类型") }
             jev.setAPIStyle(style)
+        }
+        if let value = values["endpoint"] {
+            guard let address = value as? String, jev.setEndpoint(address) else {
+                throw InvalidEdit(jev.apiStyle == .bailianSystemone ? IOSJevSettings.missingWorkspace : IOSJevSettings.invalidEndpoint)
+            }
         }
         if let model = values["providerModel"] as? String {
             jev.setProviderModel(model)

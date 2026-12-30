@@ -276,6 +276,10 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
                 results[part.id] = .skipped(reason: "mode_off")
                 continue
             }
+            guard settings.resolvedEndpoint != nil else {
+                results[part.id] = .failed(reason: settings.endpointHint)
+                continue
+            }
             // 校验原文，避免拼接的分组标题掩盖空输入，或脚本空题影响同批其他请求。
             if settings.apiStyle == .geminiDecisions,
                part.state.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
@@ -534,7 +538,8 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
                 assets[reference] = asset
             }
         }
-        let input = IOSJevClient.RequestInput(endpoint: settings.resolvedEndpoint, apiKey: apiKey, model: settings.activeModelVersion, state: state, questions: questions, style: settings.apiStyle, assets: assets)
+        guard let endpoint = settings.resolvedEndpoint else { return .failed(settings.endpointHint) }
+        let input = IOSJevClient.RequestInput(endpoint: endpoint, apiKey: apiKey, model: settings.activeModelVersion, state: state, questions: questions, style: settings.apiStyle, assets: assets)
         let request: IOSJevClient.PreparedRequest
         do {
             request = try IOSJevClient.PreparedRequest(input)
@@ -814,10 +819,14 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
         guard configurationIsCurrent(epochBefore) else {
             return ConnectionTestResult(succeeded: false, modelVersion: nil, latencyMs: 0, errorReason: "config_changed", inputTokens: nil, outputTokens: nil)
         }
+        guard let endpoint = settings.resolvedEndpoint else {
+            return ConnectionTestResult(succeeded: false, modelVersion: nil, latencyMs: 0, errorReason: "missing_endpoint",
+                                        detail: settings.endpointHint, inputTokens: nil, outputTokens: nil)
+        }
         let state = "Connection test: state is a synthetic sentence used only to verify Jev connectivity."
         let question = IOSJevQuestion.noul(id: "connectivity", instructions: "Return yes with probability 1.0 if the state is readable.")
         let input = IOSJevClient.RequestInput(
-            endpoint: settings.resolvedEndpoint,
+            endpoint: endpoint,
             apiKey: IOSJevClient.sanitizedAPIKey(apiKey),
             model: modelVersion ?? settings.activeModelVersion,
             state: state,

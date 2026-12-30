@@ -14,6 +14,9 @@ struct IOSJevSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var apiKeyInput = ""
     @State private var providerModelInput = ""
+    @State private var endpointDraft: String?
+    @State private var endpointError: String?
+    @FocusState private var editingEndpoint: Bool
     @State private var pinnedModelInput = ""
     @State private var keyMessage: String?
     /// 两个连接按钮各持一个 spinner：共用一个布尔会让未点击的那一行也转圈。
@@ -58,13 +61,21 @@ struct IOSJevSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(IOSAppLocalization.string("完成", defaultValue: "完成")) { dismiss() }
+                    Button(IOSAppLocalization.string("完成", defaultValue: "完成")) { if commitEndpoint() { dismiss() } }
                         .font(.subheadline.weight(.semibold))
                 }
             }
         }
         .onAppear(perform: refreshDynamicState)
+        .onChange(of: sharedSettings.jevSettings.apiStyle) { _, _ in
+            // An agent can also switch the provider while the sheet is open.
+            endpointDraft = nil
+            endpointError = nil
+            connectionResult = nil
+            refreshDynamicState()
+        }
         .onDisappear {
+            commitEndpoint()
             commitProviderModel()
             commitPinnedModel()
         }
@@ -204,12 +215,55 @@ struct IOSJevSettingsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                 }
+                Divider().overlay(AmberTheme.borderSoft).padding(.leading, 14)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("接口地址").font(.caption).foregroundStyle(AmberTheme.muted)
+                    let address = endpointDraft ?? sharedSettings.jevSettings.resolvedEndpoint?.absoluteString ?? ""
+                    ZStack(alignment: .leading) {
+                        if address.isEmpty && sharedSettings.jevSettings.apiStyle == .bailianSystemone {
+                            Text(verbatim: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone")
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(AmberTheme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .allowsHitTesting(false)
+                        }
+                        TextField("接口地址", text: Binding(
+                            get: { endpointDraft ?? sharedSettings.jevSettings.resolvedEndpoint?.absoluteString ?? "" },
+                            set: { endpointDraft = $0; endpointError = nil; connectionResult = nil }
+                        ), prompt: Text(""), axis: .vertical)
+                            .lineLimit(1...3)
+                            .font(.subheadline.monospaced())
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($editingEndpoint)
+                            .onSubmit { commitEndpoint() }
+                            .onChange(of: editingEndpoint) { _, editing in if !editing { commitEndpoint() } }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { editingEndpoint = true }
+                    if let endpointError { Text(endpointError).font(.caption).foregroundStyle(AmberTheme.accentRed) }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 12)
             }
         }
     }
 
+    @discardableResult private func commitEndpoint() -> Bool {
+        guard let draft = endpointDraft else { return true }
+        var settings = sharedSettings.jevSettings
+        guard settings.setEndpoint(draft) else {
+            endpointError = settings.apiStyle == .bailianSystemone ? IOSJevSettings.missingWorkspace : IOSJevSettings.invalidEndpoint
+            return false
+        }
+        if settings != sharedSettings.jevSettings { sharedSettings.updateJevSettings(settings) }
+        endpointDraft = nil
+        endpointError = nil
+        return true
+    }
+
     private func updateAPIStyle(_ style: IOSJevAPIStyle) {
-        guard style != sharedSettings.jevSettings.apiStyle else { return }
+        guard style != sharedSettings.jevSettings.apiStyle, commitEndpoint() else { return }
         // 先提交两个输入框的未回车文本，再切形态刷新显示（防 typed 值被
         // 持久化值覆盖，也防隐藏字段的 stale 文本在 onDisappear 时串写）。
         commitProviderModel()
@@ -450,6 +504,7 @@ struct IOSJevSettingsView: View {
     }
 
     static func connectionFailureText(reason: String, apiStyle: IOSJevAPIStyle, detail: String? = nil) -> String {
+        if reason == "missing_endpoint" { return detail ?? IOSJevSettings.missingWorkspace }
         let hint: String
         if let detail, !detail.isEmpty {
             hint = detail
@@ -483,6 +538,11 @@ struct IOSJevSettingsView: View {
         // 也避免结束时的 refreshDynamicState 覆盖未提交文本。
         commitProviderModel()
         commitPinnedModel()
+        guard commitEndpoint() else { return }
+        guard sharedSettings.jevSettings.resolvedEndpoint != nil else {
+            connectionResult = ConnectionTestPresentation(succeeded: false, text: sharedSettings.jevSettings.endpointHint)
+            return
+        }
         let startedRevision = sharedSettings.jevSettings.revision
         let apiKey = sharedSettings.loadJevApiKey()
         guard !apiKey.isEmpty else {

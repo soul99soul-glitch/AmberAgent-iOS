@@ -22,16 +22,21 @@ enum DashScopeRealtimeWire {
         let workspace = options.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let sharedHost = ["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com"].contains(host)
         if sharedHost && !workspace.isEmpty && (options.isLive || options.isOmni38) {
-            guard workspace.utf8.count <= 63, workspace.first != "-", workspace.last != "-",
-                  workspace.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else { return nil }
-            let region = options.region ?? .beijing
-            parts.host = workspace + "." + region.rawValue + ".maas.aliyuncs.com"
+            guard let domain = workspaceHost(options) else { return nil }
+            parts.host = domain
             parts.scheme = "wss"
         } else if options.isLive && sharedHost { return nil }
         parts.path = options.isLive ? "/api-ws/v1/live" : "/api-ws/v1/realtime"
         parts.fragment = nil
         parts.queryItems = [URLQueryItem(name: "model", value: options.isLive ? DashScopeVoiceOptions.liveService : options.modelID)]
         return parts.url
+    }
+
+    static func workspaceHost(_ options: DashScopeVoiceOptions) -> String? {
+        let id = options.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard (1...63).contains(id.utf8.count), id.first != "-", id.last != "-",
+              id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else { return nil }
+        return id + "." + (options.region ?? .beijing).rawValue + ".maas.aliyuncs.com"
     }
 
     static func event(_ type: String, fields: [String: Any] = [:]) -> [String: Any] {
@@ -395,7 +400,7 @@ extension IOSSharedSettingsStore {
         for profile in voiceSettings.profiles where profile.provider == .cosyvoice {
             if let config = reuse("CosyVoice", resolvedTtsBaseUrl(for: profile), resolvedTtsApiKey(for: profile)) { return config }
         }
-        return reuse("百炼决策模型", IOSJevProvider.bailian.endpoint.absoluteString, loadJevApiKey(for: .bailianSystemone))
+        return reuse("百炼决策模型", DashScopeRealtimeWire.defaultBase, loadJevApiKey(for: .bailianSystemone))
     }
 }
 

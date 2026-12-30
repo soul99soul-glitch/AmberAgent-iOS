@@ -202,6 +202,36 @@ struct IOSJevProvider: Equatable, Sendable {
         .opencodeGo,
     ]
 
+    /// A host or a prefix of the official path is shorthand. Relay routes are explicit.
+    func normalizedEndpoint(_ input: String) -> URL? {
+        let value = input.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard !value.isEmpty, value.rangeOfCharacter(from: .controlCharacters) == nil,
+              !value.contains(where: { $0.isWhitespace }), !value.contains("\\") else { return nil }
+        let address = value.contains("://") ? value : "https://" + value
+        guard var parts = URLComponents(string: address, encodingInvalidCharacters: false),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.fragment == nil,
+              parts.port.map({ (1...65535).contains($0) }) ?? true,
+              let scheme = parts.scheme?.lowercased(),
+              scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].contains(host))
+        else { return nil }
+        // The endpoint is persisted in preferences. Credentials belong in Keychain.
+        let secrets = ["key", "api_key", "api-key", "apikey", "token", "access_token", "authorization"]
+        guard !(parts.queryItems ?? []).contains(where: { secrets.contains($0.name.lowercased()) }) else { return nil }
+        if !host.hasPrefix("[") {
+            guard host.utf8.count <= 253, host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ label in
+                (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" &&
+                    label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+            }) else { return nil }
+        }
+        let path = parts.percentEncodedPath
+        let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
+        if prefix.isEmpty || endpoint.path.hasPrefix(prefix + "/") { parts.path = endpoint.path }
+        if style == .bailianSystemone, host == "dashscope.aliyuncs.com",
+           parts.path == endpoint.path || prefix == endpoint.path { return nil }
+        return parts.url
+    }
+
     /// 历史默认模型。早期只有 Gateway 一种非原生形态，存量 `vercelModel` 可能
     /// 仍是这些值；切供应商时按"未自定义"处理，避免把旧 slug 发到新厂商。
     static let legacyDefaultModels: Set<String> = ["typesafe-ai/jev", "gemini-decision-1"]
@@ -600,8 +630,33 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
         apiStyle.supportsImages && (apiStyle != .vercelGateway || providerModel == Self.vercelDefaultModel)
     }
 
-    /// 当前 apiStyle 的出站 endpoint。
-    var resolvedEndpoint: URL { apiStyle.provider.endpoint }
+    private(set) var providerEndpoints: [String: String] = [:]
+    // Derived from voice settings on iOS, never saved as an explicit override.
+    var bailianVoiceEndpoint: URL?
+    var defaultEndpoint: URL? { apiStyle == .bailianSystemone ? bailianVoiceEndpoint : apiStyle.provider.endpoint }
+    var customEndpoint: String? { providerEndpoints[apiStyle.rawValue] }
+    var resolvedEndpoint: URL? {
+        guard let customEndpoint else { return defaultEndpoint }
+        return apiStyle.provider.normalizedEndpoint(customEndpoint)
+    }
+    static let missingWorkspace = "请填写百炼业务空间地址或让助手代填。"
+    static let invalidEndpoint = "请填写有效的 HTTPS 接口地址，本机可用 HTTP。"
+    var endpointHint: String { apiStyle == .bailianSystemone && customEndpoint == nil ? Self.missingWorkspace : Self.invalidEndpoint }
+
+    mutating func setEndpoint(_ input: String) -> Bool {
+        let address: String?
+        if input.allSatisfy({ $0 == " " }) {
+            address = nil
+        } else {
+            guard let url = apiStyle.provider.normalizedEndpoint(input) else { return false }
+            address = url.absoluteString
+        }
+        if customEndpoint != address {
+            providerEndpoints[apiStyle.rawValue] = address
+            bumpRevision()
+        }
+        return true
+    }
 
     init() {}
 
@@ -617,6 +672,7 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
         // 未知 apiStyle（未来新增形态的旧版本读盘）宽容回退 systemone，
         // 与 modes/scopes 的未知值丢弃策略一致，不整份丢设置。
         apiStyle = (try? container.decodeIfPresent(IOSJevAPIStyle.self, forKey: .apiStyle)) ?? .systemone
+        providerEndpoints = (try? container.decodeIfPresent([String: String].self, forKey: .providerEndpoints)) ?? [:]
         providerModel = IOSJevClient.sanitizedModelIdentifier(
             try container.decodeIfPresent(String.self, forKey: .providerModel) ?? ""
         )
@@ -656,6 +712,7 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
         try container.encode(revision, forKey: .revision)
         try container.encodeIfPresent(pinnedModelVersion, forKey: .pinnedModelVersion)
         try container.encode(apiStyle, forKey: .apiStyle)
+        if !providerEndpoints.isEmpty { try container.encode(providerEndpoints, forKey: .providerEndpoints) }
         try container.encode(providerModel, forKey: .providerModel)
         try container.encodeIfPresent(providerModelStyle, forKey: .providerModelStyle)
         // enum key 的字典会被 JSONEncoder 编成 array，必须转 String 键。
@@ -671,7 +728,7 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, revision, pinnedModelVersion, apiStyle
+        case schemaVersion, revision, pinnedModelVersion, apiStyle, providerEndpoints
         /// 存量设置文件里这个字段叫 vercelModel（当时只有 Gateway 一种非原生
         /// 形态）；映射到 providerModel 后语义扩到所有供应商，磁盘格式不变。
         case providerModel = "vercelModel"

@@ -86,6 +86,32 @@ final class IOSJevDecisionCoordinatorTests: XCTestCase {
 
     // MARK: Modes & scopes
 
+    func testBailianUsesSameWorkspaceForProbeAndDecisionsAndBlocksMissingHost() async throws {
+        var settings = makeSettings()
+        settings.setAPIStyle(.bailianSystemone)
+        let box = SettingsBox(settings)
+        let transport = JevStubTransport { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://ws.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone")
+            return (Data(), self.httpResponse(status: 400))
+        }
+        let coordinator = makeCoordinator(settings: box, transport: transport)
+        let (scopes, state, questions, context) = makeDecideCall()
+        func decide() async -> IOSJevDecisionOutcome {
+            await coordinator.decide(useCase: .toolDiscovery, requiredScopes: scopes, state: state, questions: questions, context: context, cacheKey: nil)
+        }
+        let missing = await coordinator.runConnectionTest(apiKey: "test")
+        XCTAssertFalse(missing.succeeded)
+        XCTAssertEqual(missing.detail, IOSJevSettings.missingWorkspace)
+        guard case .failed(let reason) = await decide() else { return XCTFail("Missing workspace") }
+        XCTAssertEqual(reason, IOSJevSettings.missingWorkspace)
+        XCTAssertEqual(transport.calls, 0)
+        XCTAssertTrue(settings.setEndpoint("ws.cn-beijing.maas.aliyuncs.com"))
+        box.set(settings)
+        _ = await coordinator.runConnectionTest(apiKey: "test")
+        _ = await decide()
+        XCTAssertEqual(transport.calls, 2)
+    }
+
     func testOffModeMakesZeroNetworkCalls() async {
         let box = SettingsBox(makeSettings(mode: .off))
         let transport = JevStubTransport { _ in (Data(), self.httpResponse(status: 200)) }

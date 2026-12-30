@@ -137,11 +137,23 @@ protocol IOSJevTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
 }
 
+// A custom endpoint must not forward provider headers or decision data to another origin.
+private final class JevRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let origin = task.originalRequest?.url, let url = request.url,
+              origin.scheme == url.scheme, origin.host == url.host, origin.port == url.port
+        else { completionHandler(nil); return }
+        completionHandler(request)
+    }
+}
+
 struct IOSJevURLSessionTransport: IOSJevTransport {
     let session: URLSession
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: JevRedirectPolicy())
         guard let http = response as? HTTPURLResponse else {
             throw IOSJevRequestError.transport("non-HTTP response")
         }
@@ -810,6 +822,9 @@ final class IOSJevClient {
             throw IOSJevRequestError.stateTooLarge(bytes: input.state.utf8.count)
         }
 
+        if input.style == .bailianSystemone, input.endpoint == IOSJevProvider.bailian.endpoint {
+            throw IOSJevRequestError.invalidRequest(IOSJevSettings.missingWorkspace)
+        }
         var request = URLRequest(url: input.endpoint)
         request.httpMethod = "POST"
         request.httpBody = bodyData

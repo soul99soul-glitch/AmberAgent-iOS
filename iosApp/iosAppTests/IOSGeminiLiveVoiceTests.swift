@@ -785,6 +785,33 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertEqual(GeminiLiveWireProtocol.parseServerMessage(idle, model: .extendedThinking), [.turnComplete])
     }
 
+    func testBailianDecisionInheritsOnlyOfficialVoiceWorkspace() throws {
+        let store = makeIsolatedSettingsStore()
+        var settings = store.jevSettings
+        settings.setAPIStyle(.bailianSystemone)
+        store.updateJevSettings(settings)
+        try store.saveDashScopeRealtime(apiKey: "fixture", baseUrl: "wss://proxy.example/live")
+        XCTAssertNil(store.jevSettings.resolvedEndpoint)
+        try store.saveDashScopeRealtime(apiKey: "fixture", baseUrl: "wss://ws.custom.maas.aliyuncs.com/api-ws/v1/live")
+        XCTAssertEqual(store.jevSettings.resolvedEndpoint?.host, "ws.custom.maas.aliyuncs.com")
+        var voice = store.voiceSettings
+        voice.dashScopeVoice.workspaceID = " ws-123 "
+        voice.dashScopeVoice.region = .singapore
+        store.voiceSettings = voice
+        let runtime = IOSSharedSettingsStore.loadPersistedJevSettings(defaults: store.defaults)
+        XCTAssertEqual(runtime.resolvedEndpoint?.host, "ws-123.ap-southeast-1.maas.aliyuncs.com")
+        XCTAssertEqual(runtime.resolvedEndpoint, store.jevSettings.resolvedEndpoint)
+        XCTAssertNil(runtime.customEndpoint)
+        settings = store.jevSettings
+        XCTAssertTrue(settings.setEndpoint("relay.example/decision"))
+        store.updateJevSettings(settings)
+        voice.dashScopeVoice.region = .beijing
+        store.voiceSettings = voice
+        XCTAssertEqual(store.jevSettings.resolvedEndpoint?.host, "relay.example")
+        XCTAssertEqual(store.jevSettings.defaultEndpoint?.host, "ws-123.cn-beijing.maas.aliyuncs.com")
+        XCTAssertEqual(store.resolvedDashScopeRealtime()?.baseUrl, "wss://ws.custom.maas.aliyuncs.com")
+    }
+
     func testDashScopeEndpointCredentialIsolationAndFallback() throws {
         let store = makeIsolatedSettingsStore()
         let address = "https://ws123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"

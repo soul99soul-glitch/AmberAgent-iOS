@@ -18,6 +18,38 @@ final class IOSJevSettingsTests: XCTestCase {
 
     // MARK: Settings semantics
 
+    func testDecisionEndpointsNormalizeAndPersistPerProvider() throws {
+        var settings = try JSONDecoder().decode(IOSJevSettings.self, from: Data(#"{"apiStyle":"bailianSystemone"}"#.utf8))
+        XCTAssertNil(settings.resolvedEndpoint)
+        for region in ["cn-beijing", "ap-southeast-1", "cn-hongkong", "ap-northeast-1", "us-east-1", "eu-central-1"] {
+            let host = "llm-123." + region + ".maas.aliyuncs.com"
+            for suffix in ["", "/", "/compatible-mode", "/compatible-mode/v1/"] {
+                XCTAssertTrue(settings.setEndpoint(host + suffix))
+                XCTAssertEqual(settings.resolvedEndpoint?.absoluteString, "https://" + host + "/compatible-mode/v1/systemone")
+            }
+        }
+        let relay = "https://relay.example:8443/custom/decide"
+        XCTAssertTrue(settings.setEndpoint(relay))
+        for invalid in ["http://example.org", "ftp://host", "https://a@b", "https://bad host", "host\n/path",
+                        "\t", "\thost", "https://host/path?api_key=secret", "https://", "https://bad..example", "dashscope.aliyuncs.com/compatible-mode/v1"] {
+            XCTAssertFalse(settings.setEndpoint(invalid), invalid)
+        }
+        XCTAssertEqual(settings.resolvedEndpoint?.absoluteString, relay)
+        settings.setAPIStyle(.geminiDecisions)
+        XCTAssertEqual(settings.resolvedEndpoint, IOSJevProvider.gemini.endpoint)
+        XCTAssertTrue(settings.setEndpoint("http://localhost:8080"))
+        XCTAssertEqual(settings.resolvedEndpoint?.absoluteString, "http://localhost:8080/v1beta/decisions")
+        XCTAssertTrue(settings.setEndpoint("http://127.0.0.1:8080/custom"))
+        settings = try JSONDecoder().decode(IOSJevSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(settings.resolvedEndpoint?.absoluteString, "http://127.0.0.1:8080/custom")
+        XCTAssertTrue(settings.setEndpoint(""))
+        XCTAssertEqual(settings.resolvedEndpoint, settings.defaultEndpoint)
+        settings.setAPIStyle(.bailianSystemone)
+        XCTAssertEqual(settings.resolvedEndpoint?.absoluteString, relay)
+        XCTAssertTrue(settings.setEndpoint(""))
+        XCTAssertNil(settings.resolvedEndpoint)
+    }
+
     func testDefaultSettingsAreAllOff() {
         let settings = IOSJevSettings()
         for useCase in IOSJevUseCase.allCases {
@@ -273,7 +305,7 @@ final class IOSJevSettingsTests: XCTestCase {
             ),
             Expectation(
                 style: .bailianSystemone,
-                endpoint: URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone")!,
+                endpoint: URL(string: "https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone")!,
                 model: "decision-model",
                 serviceIdentifier: "aliyun.bailian_decisions",
                 statusValue: "bailian_systemone",
@@ -296,6 +328,7 @@ final class IOSJevSettingsTests: XCTestCase {
         for item in expected {
             var settings = IOSJevSettings()
             settings.setAPIStyle(item.style)
+            if item.style == .bailianSystemone { XCTAssertTrue(settings.setEndpoint("ws-demo.cn-beijing.maas.aliyuncs.com")) }
             XCTAssertEqual(settings.resolvedEndpoint, item.endpoint, "\(item.style)")
             XCTAssertEqual(settings.recommendedModelForAPI, item.model, "\(item.style)")
             XCTAssertEqual(item.style.serviceIdentifier, item.serviceIdentifier, "\(item.style)")

@@ -287,6 +287,7 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
         for style in [IOSJevAPIStyle.bailianSystemone, .geminiDecisions] {
             var configured = imageSettings()
             configured.setAPIStyle(style)
+            if style == .bailianSystemone { XCTAssertTrue(configured.setEndpoint("llm-test.cn-beijing.maas.aliyuncs.com")) }
             let transport = JevStubTransport { request in
                 let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
                 let questions = try XCTUnwrap(body["questions"] as? [String: [String: Any]])

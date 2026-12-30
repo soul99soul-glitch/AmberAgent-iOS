@@ -1138,8 +1138,9 @@ final class IOSJevClientTests: XCTestCase {
     func testBailianSystemOneScreenshotAndInputOnlyUsage() async throws {
         var settings = IOSJevSettings()
         settings.setAPIStyle(.bailianSystemone)
+        XCTAssertTrue(settings.setEndpoint("llm-test.cn-beijing.maas.aliyuncs.com"))
         let transport = JevStubTransport { request in
-            XCTAssertEqual(request.url?.absoluteString, "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone")
+            XCTAssertEqual(request.url?.absoluteString, "https://llm-test.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone")
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer dash-key")
             XCTAssertNil(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images"))
@@ -1154,7 +1155,7 @@ final class IOSJevClientTests: XCTestCase {
             return (Data(response.utf8), jevResponse(200))
         }
         var input = IOSJevClient.RequestInput(
-            endpoint: settings.resolvedEndpoint, apiKey: "Bearer dash-key", model: settings.activeModelVersion,
+            endpoint: try XCTUnwrap(settings.resolvedEndpoint), apiKey: "Bearer dash-key", model: settings.activeModelVersion,
             state: "Look at ref-1", questions: [
                 .choice(id: "c", options: ["exit": nil, "open": "Open"], instructions: "Pick"),
                 .noul(id: "n", instructions: "Is it ready?"),

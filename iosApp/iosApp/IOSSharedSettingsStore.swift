@@ -157,12 +157,7 @@ final class IOSSharedSettingsStore {
         } else {
             self.capabilityGates = IOSCapabilityGateSettings()
         }
-        if let data = defaults.data(forKey: jevSettingsKey),
-           let decoded = try? JSONDecoder().decode(IOSJevSettings.self, from: data) {
-            self.jevSettings = decoded
-        } else {
-            self.jevSettings = IOSJevSettings()
-        }
+        self.jevSettings = Self.decodePersistedJevSettings(defaults: userDefaults, load: loadCredential)
         let stored = defaults.string(forKey: fullSettingsJsonKey).flatMap {
             try? IOSCredentialRedactor.decodeSettings($0, loadCredential: loadCredential, decode: Self.decodeSettings)
         }
@@ -427,14 +422,16 @@ final class IOSSharedSettingsStore {
 
     /// 更新并持久化 Jev 设置。revision 递增使在途判断的返回值失效、缓存失效。
     func updateJevSettings(_ settings: IOSJevSettings) {
-        let styleChanged = settings.apiStyle != jevSettings.apiStyle
+        var settings = settings
+        settings.bailianVoiceEndpoint = Self.voiceEndpoint(for: settings, defaults: defaults, load: loadCredential)
+        let routeChanged = settings.apiStyle != jevSettings.apiStyle || settings.resolvedEndpoint != jevSettings.resolvedEndpoint
         IOSJevDecisionCoordinator.shared.beginConfigurationChange()
         defer { IOSJevDecisionCoordinator.shared.endConfigurationChange() }
         jevSettings = settings
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: jevSettingsKey)
         }
-        if styleChanged {
+        if routeChanged {
             IOSJevDecisionCoordinator.shared.resetAuthState()
         }
         Self.invalidateJevPersistedSnapshot()
@@ -504,11 +501,25 @@ final class IOSSharedSettingsStore {
         return decodePersistedJevSettings(defaults: defaults)
     }
 
-    private static func decodePersistedJevSettings(defaults: UserDefaults) -> IOSJevSettings {
+    // Only inherit a workspace host, never a relay URL, credentials, or query parameters.
+    private static func voiceEndpoint(for settings: IOSJevSettings, defaults: UserDefaults, load: (String) -> String?) -> URL? {
+        guard settings.apiStyle == .bailianSystemone else { return nil }
+        if let host = DashScopeRealtimeWire.workspaceHost(readVoiceSettings(defaults: defaults).dashScopeVoice) {
+            return settings.apiStyle.provider.normalizedEndpoint(host)
+        }
+        guard let raw = load(IOSCredentialSideTable.dashScopeRealtimeCredentials),
+              let address = (try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8)))?["baseUrl"],
+              DashScopeRealtimeWire.officialBase(address), let host = URL(string: address)?.host?.lowercased(),
+              host.hasSuffix(".maas.aliyuncs.com"), host.split(separator: ".").count == 5 else { return nil }
+        return settings.apiStyle.provider.normalizedEndpoint(host)
+    }
+
+    private static func decodePersistedJevSettings(defaults: UserDefaults, load: (String) -> String? = IOSCredentialSideTable.load) -> IOSJevSettings {
         guard let data = defaults.data(forKey: "app.amber.ios.jevSettings.v1"),
-              let decoded = try? JSONDecoder().decode(IOSJevSettings.self, from: data) else {
+              var decoded = try? JSONDecoder().decode(IOSJevSettings.self, from: data) else {
             return IOSJevSettings()
         }
+        decoded.bailianVoiceEndpoint = voiceEndpoint(for: decoded, defaults: defaults, load: load)
         return decoded
     }
 
@@ -1406,6 +1417,11 @@ final class IOSSharedSettingsStore {
 
     func notifyVoiceSettingsChanged() {
         revision &+= 1
+        guard jevSettings.apiStyle == .bailianSystemone,
+              Self.voiceEndpoint(for: jevSettings, defaults: defaults, load: loadCredential) != jevSettings.bailianVoiceEndpoint else { return }
+        var updated = jevSettings
+        updated.bumpRevision()
+        updateJevSettings(updated)
     }
 
     // MARK: - SubAgent role overrides write-back
