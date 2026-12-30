@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Shared)
+@preconcurrency import Shared
+#endif
 
 struct DesktopSkillToolScope: Sendable {
     private(set) var allowed: Set<String>?
@@ -137,7 +140,7 @@ enum DesktopToolRegistry {
         DesktopToolDeclaration(name: "runtime_status", description: "只读查询 Mac 桌面操作决策的实际路由、降级原因及自动化模型与思考等级。",
             parametersJSON: #"{"type":"object","properties":{}}"#, needsApproval: false),
         DesktopToolDeclaration(name: "app_config",
-            description: "读取或更改本机设置。先 list_domains，再 get 指定 domain 的白名单，set/upsert 用 values 或 key/value。返回生效时机及回读值。凭据只查是否配置。",
+            description: "读取或更改本机设置。先 list_domains，再 get 指定 domain 的白名单，set/upsert 用 values 或 key/value。快速判断用 jev 域的 apiStyle 和 endpoint，填域名或完整网址，空串恢复默认。返回生效时机及回读值。凭据只查是否配置。",
             parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"value":{},"values":{"type":"object"}},"required":["action"],"additionalProperties":false}"#,
             needsApproval: false),
         DesktopToolDeclaration(name: "data_manage",
@@ -160,7 +163,17 @@ enum DesktopToolRegistry {
         delegateToDeclaration,
         DesktopCloudHealthTools.summaryDeclaration,
         DesktopCloudHealthTools.detailDeclaration,
-    ] + DesktopMacUITools.declarations
+    ] + DesktopMacUITools.declarations + imageDeclarations
+
+    private static var imageDeclarations: [DesktopToolDeclaration] {
+        #if canImport(Shared)
+        let tool = ToolKt.createImageGenToolDeclaration()
+        guard let schema = tool.parametersJsonSchema() else { return [] }
+        return [.init(name: tool.name, description: tool.description_, parametersJSON: schema, needsApproval: true)]
+        #else
+        return []
+        #endif
+    }
 
     static let deviceListDeclaration = DesktopToolDeclaration(
         name: CrossDeviceToolNames.deviceList,
@@ -363,9 +376,11 @@ enum DesktopToolRegistry {
         }
         if name == "app_config" {
             guard !["get", "list_domains"].contains(action) else { return false }
-            if domain == "settings", args["key"] as? String == "launchAtLogin" ||
-                (args["values"] as? [String: Any])?["launchAtLogin"] != nil { return true }
-            return ["permissions", "cloud", "sync", "providers", "extensions", "memory", "proactive",
+            if domain == "settings" {
+                let values = args["values"] as? [String: Any]
+                return ["launchAtLogin", "macUIProvider"].contains { args["key"] as? String == $0 || values?[$0] != nil }
+            }
+            return ["permissions", "cloud", "sync", "providers", "jev", "extensions", "memory", "proactive",
                     "ssh_hosts", "rules_automation", "execution"].contains(domain)
         }
         if name == "data_manage" {
@@ -665,7 +680,8 @@ extension DesktopToolRegistry {
         let collaborationsAllowed = !disabledCorePlugins.contains(.collaborations)
         let schedulesAllowed = scheduling && !disabledCorePlugins.contains(.taskBoard)
         if toolsEnabled {
-            return declarations
+            let base = disabledCorePlugins.contains(.imageGeneration) ? declarations.filter { $0.name != "generate_image" } : declarations
+            return base
                 + (knowledgeAllowed ? knowledgeDeclarations : [])
                 + (collaborationsAllowed ? collaborationDeclarations(subagents: subagentsEnabled) : [])
                 + DesktopMCPManager.declarations

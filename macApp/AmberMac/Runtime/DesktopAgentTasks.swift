@@ -499,9 +499,25 @@ final class DesktopAgentTasks {
         }
     }
 
-    func requestApproval(runID: UUID, approval: DesktopToolApproval) async throws {
+    @ObservationIgnored private var endpointTargets: [UUID: (callID: String, target: DesktopMacUIDecision.EndpointTarget)] = [:]
+
+    func consumeEndpointApproval(runID: UUID, callID: String, target: DesktopMacUIDecision.EndpointTarget) throws {
+        guard let pending = endpointTargets[runID], pending.callID == callID,
+              decision(runID: runID, toolID: callID) == true else {
+            throw DesktopRuntimeError.message("接口地址审批已失效，请重新确认。")
+        }
+        endpointTargets[runID] = nil
+        decisions[runID]?[callID] = nil
+        guard pending.target == target else {
+            throw DesktopRuntimeError.message("快速判断服务商或接口地址已变化，请重新确认。")
+        }
+    }
+
+    func requestApproval(runID: UUID, approval: DesktopToolApproval,
+                         endpointTarget: DesktopMacUIDecision.EndpointTarget? = nil) async throws {
         guard !invalidated.contains(runID) else { throw CancellationError() }
         let record = try await journal.change(runID) { $0.status = .waiting; $0.approval = approval }
+        endpointTargets[runID] = endpointTarget.map { (approval.id, $0) }
         publish(record)
         if record.route != nil || unattendedConversations[record.conversationID] != nil {
             reportingBridge?.reportApproval(record)
@@ -634,6 +650,7 @@ final class DesktopAgentTasks {
         decisions[runID] = nil
         approvalAnswers[runID] = nil
         localMacDecisions[runID] = nil
+        endpointTargets[runID] = nil
     }
 
     func cancel(_ runID: UUID) {

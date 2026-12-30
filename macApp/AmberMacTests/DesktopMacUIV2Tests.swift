@@ -204,13 +204,184 @@ import SwiftUI
         XCTAssertEqual(invalid["ok"] as? Bool, false)
     }
 
+    func testDecisionWorkspacePrecedenceAndVoiceIsolation() async throws {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let legacy = #"{"mode":"active","provider":"bailianSystemone","models":{"bailianSystemone":"decision-model"},"controls":true,"screenshots":true,"slots":{}}"#
+        defaults.set(Data(legacy.utf8), forKey: "desktop.cua.decision.v1")
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(), voiceSecrets: DesktopMemoryVoiceSecretStore())
+        let decision = settings.macDecision
+        XCTAssertEqual(decision.mode, .active)
+        XCTAssertTrue(decision.controls && decision.screenshots)
+        XCTAssertEqual(decision.reason, "missing_endpoint")
+        XCTAssertEqual(decision.status["endpoint_note"] as? String, IOSJevSettings.missingWorkspace)
+        XCTAssertNil(IOSJevAPIStyle.bailianSystemone.provider.normalizedEndpoint("DASHSCOPE-intl.aliyuncs.com"))
+        for bad in ["dashscope.aliyuncs.com", "https://DASHSCOPE.aliyuncs.com/relay", "host?api_key=hidden",
+                    "dashscope-intl.aliyuncs.com", "https://DASHSCOPE-intl.aliyuncs.com/relay"] {
+            XCTAssertThrowsError(try decision.setEndpoint(bad, for: .bailianSystemone))
+        }
+        try settings.saveProvider(.init(name: "通用", kind: .openAI, baseURL: "https://dashscope.aliyuncs.com", modelID: "chat"), apiKey: "")
+        XCTAssertNil(decision.resolvedEndpoint)
+        let runtime = DesktopMacUIDecision(defaults: defaults, credentials: DesktopMemoryCredentials())
+        runtime.bailianWorkspaceHost = decision.bailianWorkspaceHost
+        try runtime.saveKey("decision-test")
+        let transport = JevStubTransport { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://chat.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer decision-test")
+            return (jevMixedPayload(noul: ["done":0.1], choice: ["next":"a1","progress":"advancing","blocker":"none"]), jevResponse(200))
+        }
+        func choose() async throws {
+            _ = try await runtime.choose(goal: "go", lines: "e1", candidates: ["a1":"click e1"], semantic: true, image: nil, transport: transport)
+        }
+        do { try await choose(); XCTFail("Missing workspace must stop locally") }
+        catch MacUIError.decision_unavailable {}
+        XCTAssertEqual(transport.calls, 0)
+        try settings.saveProvider(.init(name: "专属", kind: .openAI,
+            baseURL: "https://chat.cn-beijing.maas.aliyuncs.com/v1", modelID: "chat"), apiKey: "")
+        XCTAssertEqual(decision.resolvedEndpoint?.absoluteString, "https://chat.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone")
+        try await choose()
+        XCTAssertEqual(transport.calls, 1)
+        try settings.saveDashScopeRealtime(apiKey: "voice", baseUrl: "https://voice.cn-beijing.maas.aliyuncs.com")
+        XCTAssertEqual(decision.resolvedEndpoint?.host, "voice.cn-beijing.maas.aliyuncs.com")
+        settings.voiceSettings.dashScopeVoice.workspaceID = "selected"
+        XCTAssertEqual(decision.resolvedEndpoint?.host, "selected.cn-beijing.maas.aliyuncs.com")
+        try decision.setEndpoint("relay.example/custom", for: .bailianSystemone)
+        XCTAssertEqual(decision.resolvedEndpoint?.host, "relay.example")
+        XCTAssertEqual(settings.resolvedDashScopeRealtime()?.baseUrl, "wss://voice.cn-beijing.maas.aliyuncs.com")
+        try decision.setEndpoint("", for: .bailianSystemone)
+        XCTAssertEqual(decision.resolvedEndpoint, decision.defaultEndpoint)
+    }
+
+    func testDecisionEndpointToolApprovalAndReadback() async throws {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(), voiceSecrets: DesktopMemoryVoiceSecretStore())
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        let set = #"{"domain":"jev","action":"set","values":{"apiStyle":"geminiDecisions","endpoint":"proxy.example?region=hidden"}}"#
+        let reset = #"{"domain":"jev","action":"upsert","key":"endpoint","value":""}"#
+        let get = #"{"domain":"jev","action":"get"}"#
+        XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("app_config", arguments: get))
+        for input in [set, reset] {
+            XCTAssertTrue(DesktopToolRegistry.requiresControlConfirmation("app_config", arguments: input))
+            let preview = try XCTUnwrap(settings.macDecision.approvalPreview(input)).arguments
+            XCTAssertTrue(DesktopToolRegistry.approvalMetadata(for: "app_config", arguments: preview).requiresLocalApproval)
+            XCTAssertFalse(preview.contains("hidden"))
+            XCTAssertTrue(preview.contains(input == set ? "proxy.example" : "恢复默认地址"))
+        }
+        func config(_ input: String) async throws -> [String:Any] {
+            let result = try await workspace.runControlTool("app_config", input: input, owner: UUID())
+            XCTAssertFalse(result.contains("hidden"))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String:Any])
+        }
+        let tasks = workspace.agentTasks
+        tasks.trustProfile = .fullAutonomy
+        let agent = DesktopAgentProvider(text: DesktopKMPProvider(), tasks: tasks, files: workspace.files,
+            knowledge: workspace.knowledge, mcp: workspace.mcp, collaborations: workspace.collaborations,
+            searchSettings: workspace.searchSettings)
+        agent.controlWorkspace = workspace
+        let owner = UUID()
+        let run = try await tasks.begin(conversationID: owner, title: "endpoint", cancel: {})
+        func edit() async throws -> (succeeded: Bool, message: String) {
+            try await agent.executeToolForTesting(runID: run, owner: owner, name: "app_config",
+                argumentsJSON: set, callID: "set-address", approvalPolicy: nil)
+        }
+        let gated = try await edit()
+        XCTAssertTrue(gated.message.hasPrefix("needs_approval:"))
+        XCTAssertEqual(settings.macDecision.provider, .systemone)
+        let pending = try XCTUnwrap(tasks.records.first { $0.id == run }?.approval)
+        XCTAssertFalse(pending.arguments.contains("hidden"))
+        XCTAssertTrue(pending.arguments.contains("proxy.example"))
+        _ = await tasks.decide(runID: run, allow: true)?.value
+        let change = try await edit()
+        XCTAssertTrue(change.succeeded)
+        XCTAssertFalse(change.message.contains("hidden"))
+        let current = try await config(get)
+        let values = try XCTUnwrap(current["values"] as? [String:Any])
+        XCTAssertEqual(values["endpoint"] as? String, "https://proxy.example/v1beta/decisions")
+        XCTAssertEqual(values["customEndpoint"] as? String, values["endpoint"] as? String)
+        XCTAssertEqual(values["defaultEndpoint"] as? String, IOSJevProvider.gemini.endpoint.absoluteString)
+        let status = try workspace.automationRuntimeStatus()
+        XCTAssertTrue(status.contains("proxy.example"))
+        XCTAssertFalse(status.contains("hidden"))
+        let invalid = try await config(#"{"domain":"jev","action":"set","values":{"apiStyle":"systemone","endpoint":"bad.example?token=hidden"}}"#)
+        XCTAssertEqual(invalid["status"] as? String, "invalid_value")
+        let restored = DesktopMacUIDecision(defaults: defaults, credentials: DesktopMemoryCredentials())
+        XCTAssertEqual(restored.provider, .geminiDecisions)
+        XCTAssertEqual(restored.resolvedEndpoint?.query, "region=hidden")
+        restored.provider = .systemone
+        XCTAssertEqual(restored.resolvedEndpoint, IOSJevProvider.typesafe.endpoint)
+        restored.provider = .geminiDecisions
+        XCTAssertEqual(restored.resolvedEndpoint?.host, "proxy.example")
+        let cleared = try await config(reset)
+        XCTAssertEqual(cleared["ok"] as? Bool, true)
+        XCTAssertEqual(settings.macDecision.resolvedEndpoint, IOSJevProvider.gemini.endpoint)
+    }
+
+    func testDecisionApprovalBindsImplicitEndpointAndGatesLegacyProviderWrites() async throws {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(),
+                                       voiceSecrets: DesktopMemoryVoiceSecretStore())
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: tasks)
+        tasks.trustProfile = .fullAutonomy
+        let agent = DesktopAgentProvider(text: DesktopKMPProvider(), tasks: tasks, files: workspace.files,
+            knowledge: workspace.knowledge, mcp: workspace.mcp, collaborations: workspace.collaborations,
+            searchSettings: workspace.searchSettings)
+        agent.controlWorkspace = workspace
+        let owner = UUID()
+        let run = try await tasks.begin(conversationID: owner, title: "decision", cancel: {})
+        func config(_ input: String, id: String) async throws -> (succeeded: Bool, message: String) {
+            try await agent.executeToolForTesting(runID: run, owner: owner, name: "app_config",
+                argumentsJSON: input, callID: id, approvalPolicy: nil)
+        }
+        let decision = settings.macDecision
+        let edit = #"{"domain":"jev","action":"set","key":"endpoint","value":"relay.test?region=hidden"}"#
+        let first = try await config(edit, id: "edit")
+        XCTAssertTrue(first.message.hasPrefix("needs_approval:"))
+        let preview = try XCTUnwrap(tasks.records.first { $0.id == run }?.approval?.arguments)
+        XCTAssertTrue(preview.contains("relay.test"))
+        XCTAssertFalse(preview.contains("hidden"))
+        decision.provider = .geminiDecisions
+        _ = await tasks.decide(runID: run, allow: true)?.value
+        let stale = try await config(edit, id: "edit")
+        XCTAssertFalse(stale.succeeded)
+        XCTAssertTrue(stale.message.contains("重新确认"))
+        XCTAssertEqual(decision.provider, .geminiDecisions)
+        XCTAssertEqual(decision.resolvedEndpoint, decision.defaultEndpoint)
+        decision.provider = .systemone
+        XCTAssertEqual(decision.resolvedEndpoint, decision.defaultEndpoint)
+        let again = try await config(edit, id: "edit")
+        XCTAssertTrue(again.message.hasPrefix("needs_approval:"))
+        _ = await tasks.decide(runID: run, allow: true)?.value
+        let accepted = try await config(edit, id: "edit")
+        XCTAssertTrue(accepted.succeeded)
+        XCTAssertEqual(decision.resolvedEndpoint?.absoluteString, "https://relay.test/v1/systemone?region=hidden")
+        let get = try await config(#"{"domain":"settings","action":"get","key":"macUIProvider"}"#, id: "get")
+        XCTAssertTrue(get.succeeded && get.message.contains("systemone"))
+        for input in [
+            #"{"domain":"jev","action":"set","key":"apiStyle","value":"geminiDecisions"}"#,
+            #"{"domain":"settings","action":"set","key":"macUIProvider","value":"geminiDecisions"}"#,
+            #"{"domain":"settings","action":"upsert","values":{"macUIProvider":"geminiDecisions","macUIControls":true}}"#
+        ] {
+            let gated = try await config(input, id: UUID().uuidString)
+            XCTAssertTrue(gated.message.hasPrefix("needs_approval:"))
+            XCTAssertEqual(decision.provider, .systemone)
+            XCTAssertFalse(decision.controls)
+            XCTAssertEqual(tasks.records.first { $0.id == run }?.approval?.metadata.requiresLocalApproval, true)
+            _ = await tasks.decide(runID: run, allow: false)?.value
+        }
+        await tasks.finish(run, status: .completed)
+    }
+
     func testOneDecisionRequestAndMissingRequiredAnswer() async throws {
         let d = DesktopMacUIDecision(defaults: UserDefaults(suiteName: UUID().uuidString)!, credentials: DesktopMemoryCredentials())
         d.mode = .active
         d.controls = true
         try d.saveKey("localTestKey")
         for complete in [true,false] {
-            let transport = JevStubTransport { _ in
+            if !complete { try d.setEndpoint("relay.example", for: d.provider) }
+            let transport = JevStubTransport { request in
+                XCTAssertEqual(request.url?.absoluteString, complete ? IOSJevProvider.typesafe.endpoint.absoluteString : "https://relay.example/v1/systemone")
                 var answer = ["next":"a1","progress":"advancing"]
                 if complete { answer["blocker"] = "none" }
                 return (jevMixedPayload(noul: ["done":0.1], choice: answer), jevResponse(200))

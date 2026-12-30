@@ -431,102 +431,39 @@ extension ChatToolRuntime {
         messages: [UIMessage] = []
     ) async -> [UIMessagePart] {
         let settings = sharedSettings.snapshot
-        if let model = settings.findModelById(uuid: settings.imageGenerationModelId),
-           let provider = ChatProviderConfiguration.provider(for: model, providers: settings.providers),
-           !provider.enabled {
-            return [UIMessagePart.Text(
-                text: ChatToolOutputFormatter.toolFailureJSON(
-                    toolName: "generate_image",
-                    reason: "生图服务商已停用，请先启用或选择其他生图模型。"
-                ),
-                metadata: nil
-            )]
-        }
-        let enrichedInput: String
-        switch ChatImageGenerationReference.enrichToolInput(toolCall.input, messages: messages) {
-        case .success(let input):
-            enrichedInput = input
-        case .failure(.attachedImageRequestedButMissing):
-            return [UIMessagePart.Text(
-                text: ChatToolOutputFormatter.toolFailureJSON(
-                    toolName: "generate_image",
-                    reason: "当前消息没有可垫的附图。请先上传参考图，或改用文字描述重新生成。"
-                ),
-                metadata: nil
-            )]
-        }
-        let resolvedToolCall = PromptTranscript.shared.doCopyTool(
-            tool: toolCall,
-            input: enrichedInput,
-            output: toolCall.output
-        )
-
         do {
-            switch codexImageConfig() {
-            case let .signedIn(codex, imageModelID, preferredRoutingModelID):
-                let request = try IOSImageGenerationRepository.shared.toolRequest(
-                    from: resolvedToolCall.input,
-                    modelId: imageModelID
-                )
-                let record = try await IOSImageGenerationRepository.shared.generateViaCodex(
-                    request: request,
-                    providerId: codex,
-                    preferredRoutingModelID: preferredRoutingModelID
-                )
-                var parts: [UIMessagePart] = record.files.map { file in
-                    UIMessagePart.Image(
-                        url: IOSImageGenerationRepository.chatImageURLString(filePath: file.path),
-                        metadata: nil
-                    )
+            let requested = try ChatImageGenerationReference.requestedModel(toolCall.input)
+            let repository = IOSImageGenerationRepository.shared
+            let config: ImageModelChoice
+            if let requested {
+                config = try ImageModelChoice.select(requested, from: ImageModelChoice.available(in: settings))
+            } else {
+                if let model = settings.findModelById(uuid: settings.imageGenerationModelId),
+                   let provider = ChatProviderConfiguration.provider(for: model, providers: settings.providers),
+                   !provider.enabled {
+                    throw IOSImageGenerationError.invalidOptions("生图服务商已停用，请先启用或选择其他生图模型。")
                 }
-                parts.append(UIMessagePart.Text(text: IOSImageGenerationRepository.shared.toolResultJSON(record: record), metadata: nil))
-                return parts
-            case .notSignedIn:
-                return [UIMessagePart.Text(
-                    text: ChatToolOutputFormatter.toolFailureJSON(
-                        toolName: "generate_image",
-                        reason: "请先在服务商设置里登录 Codex 后再生成或修改图片。"
-                    ),
-                    metadata: nil
-                )]
-            case .notSelected:
-                break
+                switch codexImageConfig() {
+                case let .signedIn(providerId, imageModelID, routing):
+                    let input = try ChatImageGenerationReference.enrichToolInput(toolCall.input, messages: messages).get()
+                    let request = try repository.toolRequest(from: input, modelId: imageModelID)
+                    let record = try await repository.generateViaCodex(request: request,
+                        providerId: providerId, preferredRoutingModelID: routing)
+                    return ChatImageGenerationReference.result(record, repository: repository)
+                case .notSignedIn:
+                    throw IOSImageGenerationError.invalidOptions("请先在服务商设置里登录 Codex 后再生成或修改图片。")
+                case .notSelected: break
+                }
+                guard let selected = resolvedImageGenerationConfig() else {
+                    throw IOSImageGenerationError.invalidOptions("请先在「默认模型 → 辅助任务」里设置生图模型。")
+                }
+                config = selected
             }
-            guard let config = resolvedImageGenerationConfig() else {
-                return [UIMessagePart.Text(
-                    text: ChatToolOutputFormatter.toolFailureJSON(
-                        toolName: "generate_image",
-                        reason: "请先在「默认模型 → 辅助任务」里设置生图模型。"
-                    ),
-                    metadata: nil
-                )]
-            }
-            let request = try IOSImageGenerationRepository.shared.toolRequest(
-                from: resolvedToolCall.input,
-                modelId: config.modelId
-            )
-            if request.sourceImageURL != nil {
-                return [UIMessagePart.Text(
-                    text: ChatToolOutputFormatter.toolFailureJSON(
-                        toolName: "generate_image",
-                        reason: "当前图片修改只支持 Codex 生图。"
-                    ),
-                    metadata: nil
-                )]
-            }
-            let record = try await IOSImageGenerationRepository.shared.generate(
-                request: request,
-                apiKey: config.apiKey,
-                baseURL: config.baseURL
-            )
-            var parts: [UIMessagePart] = record.files.map { file in
-                UIMessagePart.Image(
-                    url: IOSImageGenerationRepository.chatImageURLString(filePath: file.path),
-                    metadata: nil
-                )
-            }
-            parts.append(UIMessagePart.Text(text: IOSImageGenerationRepository.shared.toolResultJSON(record: record), metadata: nil))
-            return parts
+            let input = try ChatImageGenerationReference.enrichToolInput(toolCall.input, messages: messages).get()
+            var request = try repository.toolRequest(from: input, modelId: config.id, baseURL: config.baseURL)
+            request.googleNative = config.google
+            let record = try await repository.generate(request: request, apiKey: config.key, baseURL: config.baseURL)
+            return ChatImageGenerationReference.result(record, repository: repository)
         } catch {
             return [
                 UIMessagePart.Text(

@@ -2,10 +2,14 @@ import Foundation
 
 enum ChatGeneratedImageURL {
     static let scheme = "amber-image-generation"
-    private static let generatedImageDirectory: URL = FileManager.default
+    #if os(macOS)
+    static let generatedImageDirectory = URL.applicationSupportDirectory.appendingPathComponent("Amber/image-generation", isDirectory: true)
+    #else
+    static let generatedImageDirectory: URL = FileManager.default
         .urls(for: .documentDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("image-generation", isDirectory: true)
 
+    #endif
     static func resolvedImageURL(
         from raw: String,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }

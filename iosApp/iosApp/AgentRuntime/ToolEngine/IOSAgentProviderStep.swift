@@ -353,6 +353,7 @@ struct IOSAgentProviderStep: Sendable {
         // tracker reads request metadata and successful memory_tool outputs;
         // ordinary system/user text is never treated as an authorization source.
         citationTracker?.allowCitationIds(from: messages)
+        let messages = try await OutboundMedia.generatedImages(messages, model: request.params.model)
         switch request.mode {
         #if os(iOS)
         case .grokWeb:
@@ -396,7 +397,7 @@ struct IOSAgentProviderStep: Sendable {
                 )
             }
         case .blocking:
-            return try await Self.generateTextCancellably(
+            return try await Self.generatePreparedTextCancellably(
                 provider: provider,
                 providerSetting: request.providerSetting,
                 messages: messages,
@@ -621,10 +622,24 @@ struct IOSAgentProviderStep: Sendable {
         )
     }
 
+    // Background text requests never upload generated previews. Foreground blocking
+    // steps already projected their messages for the selected model in streamStep.
+    static func generateTextCancellably(
+        provider: any IOSAgentTextProvider,
+        providerSetting: ProviderSetting,
+        messages: [UIMessage],
+        params: TextGenerationParams
+    ) async throws -> MessageChunk {
+        let input = try await OutboundMedia.generatedImages(messages, vision: false)
+        return try await generatePreparedTextCancellably(
+            provider: provider, providerSetting: providerSetting, messages: input, params: params
+        )
+    }
+
     /// Races a blocking `IOSAgentTextProvider.generateText` call against Swift Task
     /// cancellation so KMP suspend bridges (which ignore Swift cancellation) cannot
     /// stall cancellation until network timeout.
-    static func generateTextCancellably(
+    private static func generatePreparedTextCancellably(
         provider: any IOSAgentTextProvider,
         providerSetting: ProviderSetting,
         messages: [UIMessage],

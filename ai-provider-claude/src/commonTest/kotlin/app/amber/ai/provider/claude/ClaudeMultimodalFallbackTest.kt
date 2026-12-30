@@ -16,6 +16,18 @@ import kotlin.test.assertTrue
 
 class ClaudeMultimodalFallbackTest {
     @Test
+    fun generatedImageStaysInToolResult() {
+        val tool = UIMessagePart.Tool(toolCallId = "img", toolName = "generate_image", input = "{}",
+            output = listOf(UIMessagePart.Image("data:image/jpeg;base64,/9j/2Q=="), UIMessagePart.Text("{}")))
+        val body = ClaudeKmpProvider().buildMessageRequest(ProviderSetting.Claude(apiKey = "fixture"),
+            listOf(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool))),
+            TextGenerationParams(model = Model(modelId = "claude-sonnet-4-6"))).body
+        val result = body["messages"]!!.jsonArray.last().jsonObject["content"]!!.jsonArray.first().jsonObject
+        assertEquals("tool_result", result["type"]!!.jsonPrimitive.content)
+        assertTrue(result["content"].toString().contains("/9j/2Q=="))
+    }
+
+    @Test
     fun historicalVideoAndAudioDegradeToTextBlocksWithoutEmptyContent() {
         val provider = ClaudeKmpProvider()
         val setting = ProviderSetting.Claude(apiKey = "sk-ant", baseUrl = "https://api.anthropic.com/v1")

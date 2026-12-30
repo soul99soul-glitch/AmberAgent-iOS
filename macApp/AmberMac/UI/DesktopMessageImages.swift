@@ -128,7 +128,9 @@ final class DesktopRemoteImageCache {
             data = local
         } else {
             let url: URL
-            if let parsed = URL(string: text), parsed.isFileURL { url = parsed }
+            if text.hasPrefix(ChatGeneratedImageURL.scheme + "://image-generation/"),
+               let local = ChatGeneratedImageURL.resolvedImageURL(from: text) { url = local }
+            else if let parsed = URL(string: text), parsed.isFileURL { url = parsed }
             else if text.hasPrefix("/") || text.hasPrefix("./") || text.hasPrefix("../") {
                 url = URL(fileURLWithPath: text)
             } else { return nil }

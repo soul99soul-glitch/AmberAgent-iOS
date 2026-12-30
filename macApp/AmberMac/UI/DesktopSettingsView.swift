@@ -1477,6 +1477,9 @@ struct DesktopMacUIDecisionSection: View {
     @State private var key = ""
     @State private var error: String?
     @State private var modelDraft = ""
+    @State private var endpointDraft: String?
+    @State private var endpointError: String?
+    @FocusState private var editingEndpoint: Bool
 
     var body: some View {
         Section("桌面操作决策") {
@@ -1485,8 +1488,25 @@ struct DesktopMacUIDecisionSection: View {
                     Text(mode == .shadow ? "仅观察" : mode.displayName).tag(mode)
                 }
             }
-            Picker("供应商", selection: $decision.provider) {
+            Picker("供应商", selection: Binding(get: { decision.provider }, set: { style in
+                if commitEndpoint() { decision.provider = style }
+            })) {
                 ForEach(IOSJevAPIStyle.allCases) { Text($0.displayName).tag($0) }
+            }
+            let endpoint = decision.resolvedEndpoint
+            TextField("接口地址", text: Binding(
+                get: { endpointDraft ?? endpoint?.absoluteString ?? "" },
+                set: { endpointDraft = $0; endpointError = nil }
+            ), prompt: Text("域名或完整网址"))
+                .autocorrectionDisabled()
+                .focused($editingEndpoint)
+                .onSubmit { commitEndpoint() }
+                .onChange(of: editingEndpoint) { _, editing in if !editing { commitEndpoint() } }
+                .help("清空恢复默认地址")
+            if let endpointError {
+                Text(endpointError).font(.caption).foregroundStyle(.red)
+            } else if endpoint == nil && endpointDraft == nil {
+                Text(IOSJevSettings.missingWorkspace).font(.caption).foregroundStyle(.secondary)
             }
             TextField("模型", text: $modelDraft, prompt: Text(decision.provider.modelPlaceholder))
                 .onChange(of: modelDraft) { _, value in
@@ -1503,7 +1523,23 @@ struct DesktopMacUIDecisionSection: View {
             Toggle("允许发送遮罩后的窗口截图", isOn: $decision.screenshots)
                 .disabled(!decision.controls || !decision.provider.supportsImages)
         }
-        .onChange(of: decision.provider) { _, _ in key = ""; error = nil; modelDraft = decision.model }
+        .onChange(of: decision.provider) { _, _ in
+            key = ""; error = nil; modelDraft = decision.model
+            endpointDraft = nil; endpointError = nil
+        }
+    }
+
+    @discardableResult private func commitEndpoint() -> Bool {
+        guard let endpointDraft else { return true }
+        do {
+            try decision.setEndpoint(endpointDraft, for: decision.provider)
+            self.endpointDraft = nil
+            endpointError = nil
+            return true
+        } catch {
+            endpointError = error.localizedDescription
+            return false
+        }
     }
 
     private func save(_ value: String) {

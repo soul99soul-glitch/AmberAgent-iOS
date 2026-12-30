@@ -576,6 +576,29 @@ class OpenAIKmpProviderRequestTest {
     }
 
     @Test
+    fun responsesFilterLocalImagesWithoutEmptyUserMessages() {
+        val local = UIMessagePart.Image(url = "amber-image-generation://image-generation/result.png")
+        val allowed = listOf("data:image/png;base64,YQ==", "http://example.org/a", "https://example.org/b")
+        val messages = listOf(
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Tool(
+                toolCallId = "image", toolName = "generate_image", input = "{}",
+                output = listOf(local, UIMessagePart.Text("receipt")),
+            ))),
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Image(url = "file:///private.png"))),
+            UIMessage(role = MessageRole.USER, parts = listOf(local) + allowed.map { UIMessagePart.Image(url = it) }),
+        )
+        for (mode in listOf(OpenAIAuthMode.API_KEY, OpenAIAuthMode.CODEX_OAUTH)) {
+            val input = provider.buildResponsesRequestBody(
+                providerSetting = setting.copy(authMode = mode, useResponseApi = true), messages = messages,
+                params = TextGenerationParams(model = toolModel(), tools = listOf(testTool())), stream = false,
+            ).getValue("input").jsonArray.map { it.jsonObject }
+            assertEquals("receipt", input.single { it["type"] == JsonPrimitive("function_call_output") }["output"]?.jsonPrimitive?.content)
+            val images = input.single { it["role"] == JsonPrimitive("user") }.getValue("content").jsonArray
+            assertEquals(allowed, images.map { it.jsonObject.getValue("image_url").jsonPrimitive.content })
+        }
+    }
+
+    @Test
     fun responsesKeepsActionSpecificPhoneArgumentsOptional() {
         val action = testTool().copy(name = "phone_act", parameters = {
             InputSchema.Obj(

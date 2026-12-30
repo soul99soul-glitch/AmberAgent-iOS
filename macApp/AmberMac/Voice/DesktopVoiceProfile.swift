@@ -342,6 +342,21 @@ extension DesktopSettings {
         voiceCredentialRevision &+= 1
     }
 
+    // Inherit only an official workspace host. Decision relays never supply voice settings.
+    func decisionWorkspaceHost() -> String? {
+        if let host = DashScopeRealtimeWire.workspaceHost(voiceSettings.dashScopeVoice) { return host }
+        func workspace(_ address: String) -> String? {
+            guard DashScopeRealtimeWire.officialBase(address), let host = URL(string: address)?.host?.lowercased(),
+                  host.hasSuffix(".maas.aliyuncs.com"), host.split(separator: ".").count == 5 else { return nil }
+            return host
+        }
+        _ = voiceCredentialRevision
+        if let raw = voiceSecrets.load(key: IOSCredentialSideTable.dashScopeRealtimeCredentials),
+           let saved = try? JSONDecoder().decode(DesktopRealtimeCredentials.self, from: Data(raw.utf8)),
+           let host = workspace(saved.baseUrl) { return host }
+        return providers.lazy.compactMap { workspace($0.baseURL) }.first
+    }
+
     func resolvedDashScopeRealtime() -> DesktopGeminiLiveConfiguration? {
         _ = voiceCredentialRevision
         func usableKey(_ raw: String?) -> String? {

@@ -55,6 +55,7 @@ targets:
       - path: ../iosApp/iosApp/IOSCodexOAuthClient.swift
       - path: ../iosApp/iosApp/IOSImageGenerationModels.swift
       - path: ../iosApp/iosApp/IOSImageGenerationRepository.swift
+      - path: ../iosApp/iosApp/ChatImageGenerationReference.swift
       - path: ../iosApp/iosApp/Chat/Media/ChatGeneratedImageURL.swift
       - path: ../iosApp/iosApp/Chat/Media/OutboundMedia.swift
       - path: ../iosApp/iosApp/Chat/Media/VideoReading.swift

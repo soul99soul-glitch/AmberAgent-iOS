@@ -183,7 +183,7 @@ private extension DesktopRunContext {
                 residentTools.append(DesktopCloudHealthTools.detailToolName)
             }
             if context.canAskUser { residentTools.append("ask_user") }
-            residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status"].contains($0) }
+            residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status", "generate_image"].contains($0) }
             if !context.isSpecialistBot {
                 residentTools.append("agent_soul_update")
                 residentTools.append(DesktopBotCollaborationConstants.botCreateToolName)
@@ -370,7 +370,8 @@ private extension DesktopRunContext {
                 return context.macUIAccess != nil && !context.isRoundtripTurn
                 #endif
             }
-            if ["app_config", "data_manage", "runtime_status"].contains(declaration.name) {
+            if declaration.name == "generate_image", controlWorkspace?.imageGeneration.isAvailable != true { return false }
+            if ["app_config", "data_manage", "runtime_status", "generate_image"].contains(declaration.name) {
                 return controlWorkspace != nil && context.toolsEnabled && !context.isSpecialistBot &&
                     !context.isDeviceToolTask && !context.isRoundtripTurn && context.approvalPolicy == nil
             }
@@ -503,6 +504,7 @@ private extension DesktopRunContext {
         let executor = wiring.executor
         let macInput = executor.macUI?.input
         let voiceFinished = DesktopRunSignal()
+        executor.imageMessages = UncheckedUIMessageBox(messages)
         let registry = executor.executorRegistry()
         var transport = DesktopEngineTransport(magpie: wiring.magpie)
         transport.promptCaching = wiring.promptCaching
@@ -522,6 +524,8 @@ private extension DesktopRunContext {
                 // The workspace retains leased entries until the next durable checkpoint acknowledges their IDs.
                 return (try? DesktopProviderBridge.shared.messages(json: DesktopJSON.encode(turns))) ?? []
             }, consumeEmittedImmediateAck: wiring.consumeEmittedImmediateAck, prepareRequestMessages: { values in
+                let snapshot = UncheckedUIMessageBox(values)
+                await MainActor.run { executor.imageMessages = snapshot }
                 guard await wiring.sink.checkpoint(values, persist: wiring.persistTurns) else { throw DesktopRuntimeError.message("工具会话保存失败，后续执行已停止。") }
                 // The shared engine handles voice termination only on iOS. Stop
                 // before the next provider call, after a durable checkpoint.
@@ -602,6 +606,7 @@ private extension DesktopRunContext {
             executeRelayTool: executeRelayTool,
             executeHealthTool: executeHealthTool,
             taintState: taintState)
+        if approvalPolicy == nil { executor.controlWorkspace = controlWorkspace }
         let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: argumentsJSON)
         guard let tool = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
             throw DesktopRuntimeError.message("无法构造测试工具调用。")
@@ -902,6 +907,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     let plugins: DesktopPluginStore?
     let blocks: DesktopBlockCatalog?
     @MainActor weak var videoSettings: DesktopSettings?
+    @MainActor var imageMessages = UncheckedUIMessageBox([])
     @MainActor var videoAttachments: [String: URL] = [:]
     @MainActor var pendingBlockVersions: [String: [DesktopBlockStack.Frame]] = [:]
     @MainActor var remoteAuthorization: (@MainActor @Sendable () -> Bool)?
@@ -1016,7 +1022,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     }
 
     func permitsNested(_ name: String) -> Bool {
-        !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
+        name != "generate_image" && !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
     }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
@@ -1369,9 +1375,17 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                     if !DesktopBlockStack.frames.isEmpty {
                         await MainActor.run { pendingBlockVersions[tool.toolCallId] = DesktopBlockStack.frames }
                     }
+                    var preview = macPlan == nil ? tool.input : "{}"
+                    var endpointTarget: DesktopMacUIDecision.EndpointTarget?
+                    if tool.toolName == "app_config", let controlWorkspace,
+                       let proposal = await controlWorkspace.settings.macDecision.approvalPreview(tool.input) {
+                        preview = proposal.arguments
+                        endpointTarget = proposal.target
+                    }
                     try await tasks.requestApproval(runID: runID, approval: DesktopToolApproval(id: tool.toolCallId,
-                        name: tool.toolName, arguments: macPlan == nil ? tool.input : "{}",
-                        reason: macPlan?.summary ?? approvalReason, hostRisk: macPlan?.level, hostSummary: macPlan?.summary))
+                        name: tool.toolName, arguments: preview,
+                        reason: macPlan?.summary ?? approvalReason, hostRisk: macPlan?.level, hostSummary: macPlan?.summary),
+                        endpointTarget: endpointTarget)
                     obs.recordEvent(kind: .approval, target: tool.toolName, outcome: "requested")
                     return .needsApproval("等待用户确认这一次操作。")
                 } catch { return .durabilityFailure("无法保存工具审批，工具未执行。") }
@@ -1392,6 +1406,13 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 output = try await executeBlock(name, arguments: tool.input)
             case "tool_search": output = await MainActor.run { exposure.executeToolSearch(argumentsJson: tool.input) }
             case "tools_list": output = await MainActor.run { exposure.executeToolsList() }
+            case "generate_image":
+                guard let controlWorkspace, !isSpecialistBot, approvalPolicy == nil,
+                      await controlWorkspace.plugins.isCoreEnabled(.imageGeneration) else {
+                    return .denied("当前会话未启用图片生成。")
+                }
+                do { return try await controlWorkspace.imageGeneration.generateForChat(tool.input, messages: imageMessages.value) }
+                catch let error as IOSImageGenerationError { return .failed(await DesktopImageGeneration.message(for: error)) }
             case "runtime_status":
                 guard let controlWorkspace else { return .denied("此操作仅限本机主助手。") }
                 output = try await MainActor.run { try controlWorkspace.automationRuntimeStatus(chat: self.automationChat) }
@@ -1399,7 +1420,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 guard let controlWorkspace, !isSpecialistBot, approvalPolicy == nil else {
                     return .denied("此操作仅限本机主助手。")
                 }
-                output = try await controlWorkspace.runControlTool(tool.toolName, input: tool.input, owner: owner)
+                output = try await controlWorkspace.runControlTool(tool.toolName, input: tool.input, owner: owner,
+                                                                   approval: (runID, tool.toolCallId))
             case "read_page":
                 let allowed = policy?.denies("watch_video") != true && scopeLock.withLock { skillScope.permits("watch_video") }
                 let canWatch = await MainActor.run {
@@ -1752,7 +1774,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             if tool.toolName == "mcp_call_tool" {
                 taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
             }
-            let preservesMessage = error is DesktopRuntimeError || error is DesktopCalendarError
+            let preservesMessage = error is DesktopRuntimeError || error is DesktopCalendarError ||
+                error is ChatImageGenerationReference.EnrichmentError
             return .failed(preservesMessage ? error.localizedDescription : "工具执行失败，请检查目标文件、网络或权限。")
         }
     }
@@ -1836,7 +1859,8 @@ enum DesktopControlOutput {
 }
 
 extension DesktopWorkspace {
-    func runControlTool(_ name: String, input: String, owner: UUID) async throws -> String {
+    func runControlTool(_ name: String, input: String, owner: UUID,
+                        approval: (runID: UUID, callID: String)? = nil) async throws -> String {
         guard specialistBots.find(conversationID: owner) == nil, !externalConversationIDs.contains(owner),
               var args = try JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any],
               let action = args["action"] as? String else { return #"{"ok":false,"status":"invalid_request"}"# }
@@ -1844,7 +1868,7 @@ extension DesktopWorkspace {
         let receipt: [String: Any]
         switch name {
         case "app_config":
-            receipt = try await manageAppConfig(domain: domain, action: action, arguments: args)
+            receipt = try await manageAppConfig(domain: domain, action: action, arguments: args, approval: approval)
         case "data_manage":
             args["_owner"] = owner.uuidString
             if ["todo", "bot", "note", "device"].contains(domain) {

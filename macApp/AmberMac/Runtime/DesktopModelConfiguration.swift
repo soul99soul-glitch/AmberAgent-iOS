@@ -522,6 +522,7 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     }
 
     private static func mediaDefaults(for modelID: String) -> (window: Int?, inputs: Set<DesktopInputModality>)? {
+        if IOSImageGenerationRequest.isQwenImage(modelID) || IOSImageGenerationRequest.isGeminiImage(modelID) { return (nil, [.text, .image]) }
         let id = DesktopThinkingPolicy.normalizedModelID(modelID)
         let leaf = id.split(separator: "/").last.map(String.init) ?? id
         if DesktopThinkingPolicy.isGlm54(leaf) || DesktopThinkingPolicy.isKimi32Flash(leaf) {

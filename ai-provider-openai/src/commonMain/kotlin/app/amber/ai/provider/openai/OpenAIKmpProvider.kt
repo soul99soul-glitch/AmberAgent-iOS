@@ -308,7 +308,8 @@ class OpenAIKmpProvider internal constructor(
 
     private fun isOpenAIImageModelId(modelId: String): Boolean =
         modelId.startsWith("gpt-image-", ignoreCase = true) ||
-            modelId.startsWith("chatgpt-image-", ignoreCase = true)
+            modelId.startsWith("chatgpt-image-", ignoreCase = true) ||
+            ModelRegistry.isQwenImage(modelId) || ModelRegistry.isGeminiImage(modelId)
 
     // @Throws is REQUIRED for the Swift-facing suspend boundary: without it, a
     // thrown exception (HTTP error, parse failure) is treated by Kotlin/Native as
@@ -837,9 +838,12 @@ class OpenAIKmpProvider internal constructor(
         })
     }
 
+    private fun UIMessagePart.Image.hasSendableUrl(): Boolean =
+        url.startsWith("data:") || url.startsWith("http://") || url.startsWith("https://")
+
     /** OpenAI image_url block from a `data:` base64 URL or an http(s) URL; null otherwise. */
     private fun UIMessagePart.Image.imageUrlBlock(): JsonObject? {
-        if (!(url.startsWith("data:") || url.startsWith("http://") || url.startsWith("https://"))) return null
+        if (!hasSendableUrl()) return null
         return buildJsonObject {
             put("type", "image_url")
             put("image_url", buildJsonObject { put("url", url) })
@@ -1752,8 +1756,11 @@ class OpenAIKmpProvider internal constructor(
         parts: List<UIMessagePart>,
         videoFiles: Map<String, String> = emptyMap(),
     ) {
-        if (parts.isEmpty()) return
-        val text = parts.singleOrNull() as? UIMessagePart.Text
+        val content = parts.filterNot {
+            it is UIMessagePart.Image && (role != MessageRole.USER || !it.hasSendableUrl())
+        }
+        if (content.isEmpty()) return
+        val text = content.singleOrNull() as? UIMessagePart.Text
 
         add(buildJsonObject {
             put("role", role.name.lowercase())
@@ -1761,7 +1768,7 @@ class OpenAIKmpProvider internal constructor(
                 put("content", text.text)
             } else {
                 putJsonArray("content") {
-                    parts.forEach { part ->
+                    content.forEach { part ->
                         when (part) {
                             is UIMessagePart.Text -> add(buildJsonObject {
                                 put("type", if (role == MessageRole.USER) "input_text" else "output_text")
@@ -1779,17 +1786,10 @@ class OpenAIKmpProvider internal constructor(
                                 put("file_id", videoFiles.getValue(part.url))
                             })
 
-                            is UIMessagePart.Image -> {
-                                // Android re-encodes to base64 via a platform helper; commonMain has
-                                // none. The iOS composer already passes a `data:`/http(s) URL, which
-                                // the Responses `input_image` accepts directly, so forward `url` as-is.
-                                if (role == MessageRole.USER && part.url.isNotBlank()) {
-                                    add(buildJsonObject {
-                                        put("type", "input_image")
-                                        put("image_url", part.url)
-                                    })
-                                }
-                            }
+                            is UIMessagePart.Image -> add(buildJsonObject {
+                                put("type", "input_image")
+                                put("image_url", part.url)
+                            })
 
                             else -> {}
                         }

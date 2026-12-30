@@ -1,9 +1,10 @@
 import XCTest
 import Observation
+@preconcurrency import Shared
 @testable import AmberMac
 
 @MainActor final class DesktopImageGenerationTests: XCTestCase {
-    private let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ZkAAAAASUVORK5CYII="
+    private let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
     private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true) }
     private func defaults() -> UserDefaults { UserDefaults(suiteName: "amber.image.tests." + UUID().uuidString)! }
@@ -13,6 +14,103 @@ import Observation
             baseURL: "https://image.example.test/v1", modelID: "image-fixture")
         try settings.saveProvider(provider, apiKey: "fixture-key")
         return (settings, provider)
+    }
+
+    func testChatToolSelectsGeminiOnceAndReturnsOnlyRequestPreviews() async throws {
+        let tools = DesktopToolRegistry.agentDeclarations(toolsEnabled: true, subagentsEnabled: false)
+        let declaration = try XCTUnwrap(tools.first { $0.name == "generate_image" })
+        XCTAssertTrue(declaration.parametersJSON.contains("reference_images"))
+        XCTAssertFalse(DesktopToolRegistry.agentDeclarations(toolsEnabled: true, subagentsEnabled: false,
+            disabledCorePlugins: [.imageGeneration]).contains { $0.name == "generate_image" })
+        let (settings, previous) = try settings()
+        settings.setAuxiliaryModel(previous.selectedModelID, for: .imageGeneration)
+        let google = DesktopProviderConfiguration(name: "Gemini", kind: .gemini,
+            baseURL: "https://fixture.example/v1beta", modelID: "gemini-nano-banana-3")
+        try settings.saveProvider(google, apiKey: "test-key")
+        let response = try json(["candidates":[["content":["parts":[["inlineData":["mimeType":"image/png","data":png]]]]]]])
+        let transport = ImageFixtureTransport(body: response)
+        let history = IOSImageGenerationHistoryStore(userDefaults: defaults())
+        defer { history.clear() }
+        let generator = DesktopImageGeneration(settings: settings, files: DesktopWorkspaceFiles(), enabled: true,
+            history: history, transport: transport)
+        let input = #"{"prompt":"lamp","model":"nano banana 3","resolution":"2K","aspect_ratio":"16:9","reference_images":["https://example.test/source"]}"#
+        let textOnly = #"{"prompt":"lamp","model":"nano banana 3","resolution":"2K","aspect_ratio":"16:9"}"#
+        let result = try await generator.generateForChat(textOnly, messages: [], repository: .init(historyStore: history))
+        guard case .filledParts(let parts) = result else { return XCTFail("Missing generated image") }
+        let uri = try XCTUnwrap((parts.first as? UIMessagePart.Image)?.url)
+        XCTAssertTrue(uri.hasPrefix("amber-image-generation://"))
+        XCTAssertEqual(transport.requests.first?.url?.host, "fixture.example")
+        XCTAssertEqual(settings.auxiliaryModelIDs[DesktopAuxiliaryModelTask.imageGeneration.rawValue], previous.selectedModelID)
+        let call = try DesktopProviderBridge.shared.toolInvocation(callId: "image", name: "generate_image", arguments: textOnly)
+        let tool = try XCTUnwrap(call.parts.first as? UIMessagePart.Tool)
+        let completed = PromptTranscript.shared.doCopyTool(tool: tool, input: textOnly, output: parts)
+        let message = UIMessage(id: call.id, role: call.role, parts: [completed], annotations: [], createdAt: call.createdAt,
+                                finishedAt: nil, modelId: nil, usage: nil, translation: nil)
+        for vision in [true, false] {
+            let model = Model(modelId: "fixture", displayName: "Fixture", id: KotlinUuid.companion.random(),
+                type: .chat, customHeaders: [], customBodies: [], inputModalities: vision ? [.text, .image] : [.text],
+                outputModalities: [.text], abilities: [], tools: [], contextWindowTokens: nil, providerOverwrite: nil)
+            let provider = try DesktopProviderBridge.shared.configurationWithAuth(kind: "responses", id: UUID().uuidString,
+                name: "Fixture", baseUrl: "https://fixture.example/v1", apiKey: "", authMode: previous.authMode.rawValue)
+            let sent = try await DesktopKMPProvider.prepareInput([message], model: model, provider: provider)
+            let projected = try XCTUnwrap(sent.first?.parts.first as? UIMessagePart.Tool)
+            XCTAssertEqual(projected.output.compactMap { $0 as? UIMessagePart.Image }.count, vision ? 1 : 0)
+            XCTAssertEqual(projected.output.contains { ($0 as? UIMessagePart.Image)?.url.hasPrefix("data:image/jpeg") == true }, vision)
+        }
+        XCTAssertEqual((completed.output.first as? UIMessagePart.Image)?.url, uri)
+        try settings.saveProvider(google, apiKey: "")
+        do { _ = try await generator.generateForChat(input, messages: []); XCTFail("Missing Key must not fall back") }
+        catch { XCTAssertTrue(error.localizedDescription.contains(previous.modelID)) }
+        XCTAssertEqual(transport.requests.count, 1)
+    }
+
+    func testQwenLegacyEndpointShowsWorkspaceHint() async throws {
+        let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        let provider = DesktopProviderConfiguration(name: "Bailian", kind: .openAI,
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", modelID: "qwen-image-3.5")
+        try settings.saveProvider(provider, apiKey: "fixture")
+        settings.setAuxiliaryModel(provider.selectedModelID, for: .imageGeneration)
+        let transport = ImageFixtureTransport(body: Data(), statusCode: 404)
+        let generator = DesktopImageGeneration(settings: settings, files: DesktopWorkspaceFiles(), enabled: true,
+            history: IOSImageGenerationHistoryStore(userDefaults: defaults()), transport: transport)
+        do { _ = try await generator.generate(ownerID: UUID(), prompt: "Lamp"); XCTFail() }
+        catch IOSImageGenerationError.bailianWorkspaceRequired {}
+        let message = try XCTUnwrap(generator.errorMessage)
+        XCTAssertTrue(message.contains("Base URL") && message.contains("maas.aliyuncs.com/compatible-mode/v1"))
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testQwenImageUsesExplicitDraftReferenceOnly() async throws {
+        let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        let provider = DesktopProviderConfiguration(name: "Bailian", kind: .openAI,
+            baseURL: "https://ws.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", modelID: "qwen-image-3.5")
+        try settings.saveProvider(provider, apiKey: "fixture")
+        settings.setAuxiliaryModel(provider.selectedModelID, for: .imageGeneration)
+        let root = directory(), staging = directory()
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: staging) }
+        let files = DesktopWorkspaceFiles(directory: root)
+        let transport = ImageFixtureTransport(body: try json(["data": [["b64_json": png]]]))
+        let generator = DesktopImageGeneration(settings: settings, files: files, enabled: true,
+            history: IOSImageGenerationHistoryStore(userDefaults: defaults()), stagingDirectory: staging, transport: transport)
+        let owner = DesktopConversation()
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: ImageTestTextProvider(), initialConversations: [owner], files: files, imageGeneration: generator)
+        XCTAssertTrue(generator.supportsReferenceImage)
+        XCTAssertTrue(provider.selectedModel?.supportsImageInput == true)
+        let first = try await workspace.generateImages(ownerID: owner.id, prompt: "Lamp")
+        let document = try XCTUnwrap(first.first?.document)
+        try workspace.addGeneratedImageAttachments([document], to: owner.id)
+        let source = try XCTUnwrap(workspace.pendingAttachments.first?.image?.dataURL)
+        _ = try await workspace.generateImages(ownerID: owner.id, prompt: "Blue lamp", aspectRatio: .landscape, sourceImageURL: source)
+        _ = try await workspace.generateImages(ownerID: owner.id, prompt: "Another lamp")
+        XCTAssertEqual(transport.requests.count, 3)
+        for (index, request) in transport.requests.enumerated() {
+            XCTAssertEqual(request.url?.absoluteString, provider.baseURL + "/images/generations")
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String:Any])
+            XCTAssertEqual(body["model"] as? String, "qwen-image-3.5")
+            XCTAssertEqual(body["size"] as? String, index == 1 ? "1536x1024" : "1024x1024")
+            XCTAssertEqual(body["image"] as? String, index == 1 ? source : nil)
+        }
     }
 
     func testActualRepositoryRequestSavesAnImageToTheCapturedOwnerAndCleansStaging() async throws {

@@ -341,6 +341,7 @@ final class DesktopSettings {
         automaticSpeech = record?.automaticSpeech ?? false
         speakerPrivacy = record?.speakerPrivacy ?? true
         auxiliaryModelIDs = record?.auxiliaryModelIDs ?? [:]
+        macDecision.bailianWorkspaceHost = { [weak self] in self?.decisionWorkspaceHost() }
         repairSelection()
         removeUnavailableAuxiliaryModels()
         isInitializing = false
@@ -702,10 +703,11 @@ final class DesktopSettings {
 }
 
 @MainActor extension DesktopWorkspace {
-    private static let configDomains = ["settings", "models", "providers", "search", "memory", "voice_tts",
+    private static let configDomains = ["settings", "models", "providers", "jev", "search", "memory", "voice_tts",
         "sync", "proactive", "notifications", "execution", "permissions", "extensions", "persona_bots", "cloud"]
 
-    func manageAppConfig(domain: String, action: String, arguments: [String: Any]) async throws -> [String: Any] {
+    func manageAppConfig(domain: String, action: String, arguments: [String: Any],
+                         approval: (runID: UUID, callID: String)? = nil) async throws -> [String: Any] {
         if action == "list_domains" { return ["ok": true, "domains": Self.configDomains] }
         let failure: (String) -> [String: Any] = { ["ok": false, "status": $0] }
         guard Self.configDomains.contains(domain), ["get", "set", "upsert", "delete"].contains(action)
@@ -737,6 +739,25 @@ final class DesktopSettings {
             catch { return failure("failed") }
         }
         guard action != "delete" else { return failure("unsupported") }
+        if domain == "jev" {
+            guard patch.keys.allSatisfy({ ["apiStyle", "endpoint"].contains($0) }) else { return failure("unsupported") }
+            let decision = settings.macDecision
+            guard let name = (patch["apiStyle"] ?? decision.provider.rawValue) as? String,
+                  let style = IOSJevAPIStyle(rawValue: name) else { return failure("invalid_value") }
+            if let raw = patch["endpoint"] {
+                guard let address = raw as? String else { return failure("invalid_value") }
+                if let approval {
+                    try agentTasks.consumeEndpointApproval(runID: approval.runID, callID: approval.callID,
+                                                           target: decision.endpointTarget(address, for: style))
+                }
+                do { try decision.setEndpoint(address, for: style) }
+                catch { return failure("invalid_value") }
+            }
+            if style != decision.provider { decision.provider = style }
+            // The effective address differs from a bare domain or reset string.
+            return ["ok": true, "status": "ok", "domain": domain, "before": current.values,
+                    "after": appConfigFields(domain, id: id).values, "effective": "immediate"]
+        }
         if domain == "permissions", patch.keys.contains(where: Self.systemPermissionFields.contains) {
             return failure("requires_user_action")
         }
@@ -807,6 +828,10 @@ final class DesktopSettings {
         let s = settings
         var f = DesktopConfigFields()
         switch domain {
+        case "jev":
+            f.values = s.macDecision.endpointValues
+            f.values["apiStyle"] = s.macDecision.provider.rawValue
+            f.values["writable"] = ["apiStyle", "endpoint"]
         case "settings":
             f.bind("macUIMode", s.macDecision, \.mode)
             f.bind("macUIProvider", s.macDecision, \.provider)

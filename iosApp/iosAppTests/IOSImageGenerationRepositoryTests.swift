@@ -15,6 +15,174 @@ final class IOSImageGenerationRepositoryTests: XCTestCase {
         generatedPaths = []
     }
 
+    func testMultiReferenceRoutingAndReceipts() async throws {
+        let repo = IOSImageGenerationRepository(historyStore: isolatedHistory())
+        let input = #"{"prompt":"compose","reference_images":[{"url":"https://example.org/a.jpg","role":"主角"},{"source":"data:image/jpeg;base64,QUJD","description":"背景"}],"aspect_ratio":"16:9","resolution":"4K"}"#
+        let request = try repo.toolRequest(from: input, modelId: "qwen-image-3.5")
+        let transport = MockImageTransport(responses: [.json(#"{"data":[{"b64_json":"QUJD"}]}"#)])
+        let record = try await repo.generate(request: request, apiKey: "test", baseURL: "https://example.org/v1", transport: transport)
+        generatedPaths += record.files.map(\.path)
+        let body = try jsonObject(XCTUnwrap(transport.requests.first?.httpBody))
+        XCTAssertEqual(body["image"] as? [String], request.references.map(\.source))
+        XCTAssertEqual(body["size"] as? String, "2048x1152")
+        XCTAssertTrue((body["prompt"] as? String)?.contains("[参考图2: 背景]") == true)
+        let receipt = try jsonObject(Data(repo.toolResultJSON(record: record).utf8))
+        XCTAssertEqual(receipt["actual_resolution"] as? String, "2K")
+        XCTAssertEqual(receipt["actual_size"] as? String, "2048x1152")
+        XCTAssertEqual(receipt["actual_aspect_ratio"] as? String, "16:9")
+        XCTAssertEqual(receipt["actual_model"] as? String, request.model)
+        let codex = IOSImageGenerationRepository.codexResponsesRequestBody(for: request, routingModel: "route")
+        let content = (codex["input"] as? [[String:Any]])?.first?["content"] as? [[String:Any]]
+        XCTAssertEqual(content?.compactMap { $0["image_url"] as? String }, request.references.map(\.source))
+        var extra = request
+        extra.model = "qwen-image-3.0-pro"
+        extra.referenceImages += request.referenceImages
+        do { _ = try await repo.generate(request: extra, apiKey: "test", baseURL: "https://example.org/v1", transport: transport); XCTFail() }
+        catch IOSImageGenerationError.invalidOptions {}
+        XCTAssertEqual(transport.requests.count, 1)
+    }
+
+    func testNanoBananaNativeConfigAndLabeledReferences() async throws {
+        let repo = IOSImageGenerationRepository(historyStore: isolatedHistory())
+        let input = #"{"prompt":"compose","reference_images":[{"source":"data:image/jpeg;base64,QUJD","label":"主角"},"https://example.org/a.png"],"aspect_ratio":"4:3","resolution":"2K"}"#
+        let request = try repo.toolRequest(from: input, modelId: "gemini-nano-banana-3")
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let transport = MockImageTransport(responses: [
+            .init(status: 200, headers: [:], body: try XCTUnwrap(Data(base64Encoded: png))),
+            .json(#"{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"QUJD"}}]}}]}"#)
+        ])
+        let record = try await repo.generate(request: request, apiKey: "test", baseURL: "https://generativelanguage.googleapis.com/v1beta", transport: transport)
+        generatedPaths += record.files.map(\.path)
+        XCTAssertNil(transport.requests.first?.value(forHTTPHeaderField: "x-goog-api-key"))
+        let body = try jsonObject(XCTUnwrap(transport.requests.last?.httpBody))
+        let config = try XCTUnwrap(body["generationConfig"] as? [String:Any])
+        XCTAssertEqual(config["imageConfig"] as? [String:String], ["aspectRatio":"4:3", "imageSize":"2K"])
+        let parts = try XCTUnwrap((body["contents"] as? [[String:Any]])?.first?["parts"] as? [[String:Any]])
+        XCTAssertEqual(parts.count, 4)
+        XCTAssertEqual(parts[1]["text"] as? String, "[Reference 1: 主角]")
+        XCTAssertEqual(parts.compactMap { ($0["inlineData"] as? [String:String])?["data"] }, ["QUJD",png])
+        var many = request
+        many.referenceImages = Array(repeating: request.referenceImages[0], count: 15)
+        do { _ = try await repo.generate(request: many, apiKey: "test", baseURL: "https://generativelanguage.googleapis.com/v1beta", transport: transport); XCTFail() }
+        catch IOSImageGenerationError.invalidOptions {}
+        XCTAssertEqual(transport.requests.count, 2)
+    }
+
+    func testNewModelIDsAndExactSelection() throws {
+        for id in ["google/gemini-nano-banana-2.1", "gemini-nano-banana-3", "gemini-3-pro-image-preview"] {
+            XCTAssertTrue(providerModelIDLooksLikeImage(id))
+        }
+        let model = ImageModelChoice(id: "google/gemini-nano-banana-3", name: "Nano Banana 3", baseURL: "https://example.org", key: "fixture")
+        XCTAssertEqual(try ImageModelChoice.select("Nano Banana 3", from: [model]).id, model.id)
+        XCTAssertThrowsError(try ImageModelChoice.select("other/gemini-nano-banana-3", from: [model]))
+        XCTAssertThrowsError(try ImageModelChoice.select("missing", from: [model])) { error in
+            XCTAssertTrue(error.localizedDescription.contains(model.id))
+            XCTAssertFalse(error.localizedDescription.contains(model.key))
+        }
+        XCTAssertThrowsError(try ImageModelChoice.select(model.id, from: [model,model]))
+    }
+
+    func testQwenLegacyHostsExplainWorkspaceBeforeSending() async throws {
+        let repository = IOSImageGenerationRepository(historyStore: isolatedHistory())
+        let transport = MockImageTransport(responses: [])
+        for host in ["dashscope.aliyuncs.com", "DASHSCOPE-INTL.aliyuncs.com"] {
+            let request = IOSImageGenerationRequest(prompt: "lamp", model: "dashscope/qwen-image-3.5",
+                aspectRatio: .square, count: 1, style: "", source: "test")
+            do {
+                _ = try await repository.generate(request: request, apiKey: "fixture",
+                    baseURL: "https://\(host)/compatible-mode/v1", transport: transport)
+                XCTFail("Expected workspace guidance")
+            } catch IOSImageGenerationError.bailianWorkspaceRequired {}
+        }
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testQwenReferenceFieldAndTextOnlyCompatibility() async throws {
+        let repository = IOSImageGenerationRepository(historyStore: isolatedHistory())
+        let https = "https://example.test/source.png?sig=abc"
+        let data = "data:image/png;base64,QUJD"
+        let bailian = "https://ws.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+        let proxy = "https://proxy.example.test/v1"
+        for (model, base, source, expected) in [
+            ("qwen-image-3.5", bailian, nil, nil),
+            ("qwen-image-3.0-pro", bailian, "", nil),
+            ("qwen-image-2.1-pro", bailian, "  ", nil),
+            ("qwen-image-2.1-turbo", proxy, https, https),
+            ("moonshot/qwen-image-3.5", proxy, https, https),
+            ("dashscope/qwen-image-3.0", proxy, data, data),
+            ("alias", bailian, data, data),
+            ("gpt-image-2", proxy, data, nil),
+            ("alias", "https://aliyuncs.com.example.test/v1", https, nil)
+        ] as [(String, String, String?, String?)] {
+            let transport = MockImageTransport(responses: [.json(#"{"data":[{"b64_json":"QUJD"}]}"#)])
+            let request = IOSImageGenerationRequest(prompt: "edit", model: model, aspectRatio: .portrait,
+                count: 1, style: "", source: "test", sourceImageURL: source)
+            let record = try await repository.generate(request: request, apiKey: "fixture", baseURL: base, transport: transport)
+            generatedPaths += record.files.map(\.path)
+            let sent = try XCTUnwrap(transport.requests.first)
+            let body = try jsonObject(try XCTUnwrap(sent.httpBody))
+            let edit = model == "gpt-image-2" || (model == "alias" && base != bailian)
+            XCTAssertEqual(sent.url?.absoluteString, base + (edit ? "/images/edits" : "/images/generations"))
+            if edit { XCTAssertEqual((body["images"] as? [[String:String]])?.first?["image_url"], source) }
+            XCTAssertEqual(body["model"] as? String, model)
+            XCTAssertEqual(body["size"] as? String, "1024x1536")
+            XCTAssertEqual(body["image"] as? String, expected)
+            if expected == nil { XCTAssertNil(body["image"]) }
+        }
+    }
+
+    func testPrivateHTTPSReferencesFailBeforeProviderOrCodexLogin() async throws {
+        let repo = IOSImageGenerationRepository(historyStore: isolatedHistory())
+        let transport = MockImageTransport(responses: [])
+        for host in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.1.2", "169.254.1.1", "printer.local",
+                     "[::1]", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]"] {
+            let input = #"{"prompt":"edit","reference_images":["https://example.org/a","https://\#(host)/b"]}"#
+            for route in ["gpt-image-2", "qwen-image-3.5", "codex"] {
+                let request = try repo.toolRequest(from: input, modelId: route == "codex" ? "gpt-image-2" : route)
+                do {
+                    if route == "codex" {
+                        _ = try await repo.generateViaCodex(request: request, providerId: UUID().uuidString, transport: transport)
+                    } else {
+                        _ = try await repo.generate(request: request, apiKey: "fixture", baseURL: "https://proxy.test/v1", transport: transport)
+                    }
+                    XCTFail("Expected rejection for \(route) \(host)")
+                } catch IOSImageGenerationError.invalidImageData {}
+            }
+        }
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testQwenLocalReferenceAndInvalidSourcesStopBeforeUpload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("source.png")
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        try XCTUnwrap(Data(base64Encoded: png)).write(to: file)
+        let repo = IOSImageGenerationRepository(historyStore: isolatedHistory(), outputDirectory: root)
+        let transport = MockImageTransport(responses: [.json(#"{"data":[{"b64_json":"QUJD"}]}"#)])
+        let base = "https://proxy.example.test/v1"
+        func edit(_ source: String) async throws {
+            let input = try JSONSerialization.data(withJSONObject: ["prompt":"edit", "source_image_url":source])
+            let request = try repo.toolRequest(from: String(decoding: input, as: UTF8.self), modelId: "qwen-image-3.5", baseURL: base)
+            _ = try await repo.generate(request: request, apiKey: "fixture", baseURL: base, transport: transport)
+        }
+        try await edit(file.absoluteString)
+        let body = try jsonObject(try XCTUnwrap(transport.requests.first?.httpBody))
+        XCTAssertEqual(body["image"] as? String, "data:image/png;base64," + png)
+        XCTAssertEqual(body["size"] as? String, "1024x1024")
+        let link = root.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let large = root.appendingPathComponent("large.png")
+        try Data(count: 10 * 1024 * 1024 + 1).write(to: large)
+        for source in ["http://example.test/a.png", "data:text/plain;base64,QUJD", "data:image/jpeg;base64,!",
+                       link.absoluteString, large.absoluteString, "file:///etc/hosts"] {
+            do { try await edit(source); XCTFail("Expected rejection") }
+            catch IOSImageGenerationError.invalidImageData {}
+        }
+        XCTAssertEqual(transport.requests.count, 1)
+    }
+
     func testGenerateSavesBase64ImagesAndHistory() async throws {
         let history = isolatedHistory()
         let repository = IOSImageGenerationRepository(historyStore: history)

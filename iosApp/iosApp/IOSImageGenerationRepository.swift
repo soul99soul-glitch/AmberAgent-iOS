@@ -1,10 +1,13 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import Observation
+import UniformTypeIdentifiers
 
 @MainActor
 protocol IOSImageGenerationHTTPTransport {
     func send(_ request: URLRequest) async throws -> (HTTPURLResponse, Data)
+    func reference(_ request: URLRequest) async throws -> (HTTPURLResponse, Data)
     func streamEvents(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<IOSImageGenerationSSEEvent, Error>)
 }
 
@@ -68,6 +71,8 @@ private struct IOSImageGenerationSSEParser {
 }
 
 extension IOSImageGenerationHTTPTransport {
+    func reference(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) { try await send(request) }
+
     func streamEvents(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<IOSImageGenerationSSEEvent, Error>) {
         let (response, data) = try await send(request)
         let text = String(data: data, encoding: .utf8) ?? ""
@@ -96,6 +101,15 @@ extension IOSImageGenerationHTTPTransport {
 
 struct IOSURLSessionImageGenerationHTTPTransport: IOSImageGenerationHTTPTransport {
     var session: URLSession = .shared
+
+    func reference(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
+        #if os(iOS)
+        let transport = IOSURLSessionSearchHTTPTransport(session: URLSession(configuration: .ephemeral))
+        #else
+        let transport = IOSURLSessionSearchHTTPTransport(readingPage: true)
+        #endif
+        return try await transport.sendPublic(request, maximumResponseBytes: 10 * 1024 * 1024)
+    }
 
     func send(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
         let (data, response) = try await session.data(for: request)
@@ -254,7 +268,14 @@ final class IOSImageGenerationRepository {
         let endpoint: URL
         var urlRequest: URLRequest
         let payload: [RawImageItem]
-        if isGoogleNativeImageBaseURL(baseURL) {
+        let references = request.references
+        var actualSize = request.aspectRatio.apiSize
+        var actualAspect = request.aspectRatio.apiAspect.title
+        var actualResolution = "1K"
+        if request.googleNative || isGoogleNativeImageBaseURL(baseURL) {
+            actualAspect = request.explicitAspect ? request.aspectRatio.title : "auto"
+            actualResolution = request.resolution ?? "auto"
+            actualSize = "auto"
             let isImagen = model.lowercased().hasPrefix("imagen")
             endpoint = try googleImageEndpoint(from: baseURL, model: model, isImagen: isImagen)
             urlRequest = URLRequest(url: endpoint)
@@ -264,6 +285,7 @@ final class IOSImageGenerationRepository {
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
             urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
             if isImagen {
+                guard references.isEmpty else { throw IOSImageGenerationError.invalidOptions("当前 Imagen 接口不支持参考图。") }
                 urlRequest.httpBody = try JSONSerialization.data(
                     withJSONObject: [
                         "instances": [["prompt": request.effectivePrompt]],
@@ -276,18 +298,37 @@ final class IOSImageGenerationRepository {
                 )
             } else {
                 var parts: [[String: Any]] = [["text": request.effectivePrompt]]
-                if let inlineData = Self.inlineDataPart(fromDataURL: request.sourceImageURL) {
-                    parts.append(["inlineData": inlineData])
+                let images = try await normalizedReferences(references, limit: 14)
+                for (index, image) in images.enumerated() {
+                    if let label = image.label, !label.isEmpty {
+                        parts.append(["text": "[Reference \(index + 1): \(label)]"])
+                    }
+                    let inline: [String:String]
+                    if let data = Self.inlineDataPart(fromDataURL: image.source) {
+                        inline = data
+                    } else {
+                        let url = try IOSPublicURLPolicy.allowedPublicHTTPURL(from: image.source)
+                        var fetch = URLRequest(url: url, timeoutInterval: 30)
+                        fetch.httpShouldHandleCookies = false
+                        let (response, bytes) = try await transport.reference(fetch)
+                        guard (200..<300).contains(response.statusCode), bytes.count <= 10 * 1024 * 1024,
+                              let mime = Self.imageMime(bytes) else { throw IOSImageGenerationError.invalidImageData }
+                        inline = ["mimeType": mime, "data": bytes.base64EncodedString()]
+                    }
+                    parts.append(["inlineData": inline])
                 }
+                var config: [String: Any] = ["responseModalities": ["TEXT", "IMAGE"]]
+                var imageConfig = [String:String]()
+                if request.explicitAspect { imageConfig["aspectRatio"] = request.aspectRatio.title }
+                imageConfig["imageSize"] = request.resolution
+                if !imageConfig.isEmpty { config["imageConfig"] = imageConfig }
                 urlRequest.httpBody = try JSONSerialization.data(
                     withJSONObject: [
                         "contents": [[
                             "role": "user",
                             "parts": parts
                         ]],
-                        "generationConfig": [
-                            "responseModalities": ["TEXT", "IMAGE"]
-                        ]
+                        "generationConfig": config
                     ],
                     options: [.sortedKeys]
                 )
@@ -303,22 +344,40 @@ final class IOSImageGenerationRepository {
                 ? try googlePredictImageItems(from: data)
                 : try googleGenerateContentImageItems(from: data)
         } else {
-            endpoint = try imageEndpoint(from: baseURL)
+            let qwen = IOSImageGenerationRequest.supportsImageField(model: model, baseURL: baseURL)
+            let edits = !qwen && !references.isEmpty
+            let generationURL = try imageEndpoint(from: baseURL)
+            endpoint = edits ? generationURL.deletingLastPathComponent().appendingPathComponent("edits") : generationURL
+            if IOSImageGenerationRequest.isQwenImage(model), let host = endpoint.host?.lowercased(),
+               host == "dashscope.aliyuncs.com" || host == "dashscope-intl.aliyuncs.com" {
+                throw IOSImageGenerationError.bailianWorkspaceRequired
+            }
             urlRequest = URLRequest(url: endpoint)
             urlRequest.httpMethod = "POST"
             urlRequest.timeoutInterval = 120
             urlRequest.setValue("Bearer \(resolvedApiKey)", forHTTPHeaderField: "Authorization")
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
             urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
-            urlRequest.httpBody = try JSONSerialization.data(
-                withJSONObject: [
-                    "model": model,
-                    "prompt": request.effectivePrompt,
-                    "n": max(1, min(request.count, 4)),
-                    "size": request.aspectRatio.apiSize
-                ],
-                options: [.sortedKeys]
-            )
+            let limit = qwen ? (model.lowercased().contains("qwen-image-3.0") ? 3 : 10) : 16
+            let images = try await normalizedReferences(references, limit: limit).map(\.source)
+            if qwen && (request.resolution != nil || (request.source == "chat" && request.explicitAspect)
+                        || ![.landscape, .portrait, .square].contains(request.aspectRatio)) {
+                actualSize = request.aspectRatio.qwenSize(resolution: request.resolution)
+                actualAspect = request.aspectRatio.title
+                actualResolution = request.resolution == "4K" ? "2K" : request.resolution ?? "1K"
+            }
+            var body: [String: Any] = [
+                "model": model, "prompt": request.labeledPrompt,
+                "n": max(1, min(request.count, 4)), "size": actualSize
+            ]
+            if edits {
+                body["images"] = images.map { ["image_url": $0] }
+            } else if images.count == 1 {
+                body["image"] = images[0]
+            } else if !images.isEmpty {
+                body["image"] = images
+            }
+            urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
             try Task.checkCancellation()
             let (response, data) = try await transport.send(urlRequest)
@@ -346,6 +405,13 @@ final class IOSImageGenerationRepository {
             try Task.checkCancellation()
             let data = try await imageData(from: item, transport: transport)
             try Task.checkCancellation()
+            if index == 0, actualSize == "auto",
+               let source = CGImageSourceCreateWithData(data as CFData, nil),
+               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let width = properties[kCGImagePropertyPixelWidth] as? Int,
+               let height = properties[kCGImagePropertyPixelHeight] as? Int {
+                actualSize = "\(width)x\(height)"
+            }
             let ext = fileExtension(for: item.mimeType)
             let fileURL = directory.appendingPathComponent("\(recordId)_\(index).\(ext)", isDirectory: false)
             try data.write(to: fileURL, options: [.atomic])
@@ -362,7 +428,8 @@ final class IOSImageGenerationRepository {
             style: request.style,
             source: request.source,
             files: files,
-            createdAt: Self.nowMillis()
+            createdAt: Self.nowMillis(),
+            actualSize: actualSize, actualResolution: actualResolution, actualAspectRatio: actualAspect
         )
         try Task.checkCancellation()
         historyStore.insert(record)
@@ -370,15 +437,18 @@ final class IOSImageGenerationRepository {
         return record
     }
 
-    func toolRequest(from input: String, modelId: String) throws -> IOSImageGenerationRequest {
+    func toolRequest(from input: String, modelId: String, baseURL: String? = nil) throws -> IOSImageGenerationRequest {
         let object = jsonObject(input)
         let prompt = (object["prompt"] as? String) ?? input
         let aspect = IOSImageAspectRatio(toolValue: object["aspect_ratio"] as? String)
         let count = max(1, min((object["count"] as? Int) ?? intValue(object["count"]) ?? 1, 4))
         let style = (object["style"] as? String) ?? ""
-        let sourceImageURL = try normalizedSourceImageURL(
-            (object["source_image_url"] as? String) ?? (object["image_url"] as? String)
-        )
+        let source = ((object["source_image_url"] as? String) ?? (object["image_url"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolution = (object["resolution"] as? String)?.uppercased()
+        if object["resolution"] != nil && !["1K", "2K", "4K"].contains(resolution ?? "") {
+            throw IOSImageGenerationError.invalidOptions("分辨率可选 1K、2K 或 4K。")
+        }
         return IOSImageGenerationRequest(
             prompt: prompt,
             model: modelId,
@@ -386,7 +456,9 @@ final class IOSImageGenerationRepository {
             count: count,
             style: style,
             source: "chat",
-            sourceImageURL: sourceImageURL
+            sourceImageURL: source?.isEmpty == false ? source : nil,
+            referenceImages: try IOSImageReference.parse(object["reference_images"]),
+            resolution: resolution, explicitAspect: object["aspect_ratio"] != nil
         )
     }
 
@@ -395,6 +467,10 @@ final class IOSImageGenerationRepository {
             "status": "ok",
             "source": "generate_image",
             "model": record.model,
+            "actual_model": record.model,
+            "actual_size": record.actualSize ?? record.aspectRatio.apiSize,
+            "actual_aspect_ratio": record.actualAspectRatio ?? record.aspectRatio.apiAspect.title,
+            "actual_resolution": record.actualResolution ?? "auto",
             "prompt": record.prompt,
             "aspect_ratio": record.aspectRatio.title,
             "count": record.files.count,
@@ -456,6 +532,9 @@ final class IOSImageGenerationRepository {
         let trimmedPrompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { throw IOSImageGenerationError.missingPrompt }
 
+        var request = request
+        request.referenceImages = try await normalizedReferences(request.references, limit: 16)
+        request.sourceImageURL = nil
         let client = IOSCodexOAuthClient(providerId: providerId)
         let targetCount = max(1, min(request.count, 4))
         let diagnosticId = UUID().uuidString
@@ -529,7 +608,8 @@ final class IOSImageGenerationRepository {
             style: request.style,
             source: request.source,
             files: files,
-            createdAt: Self.nowMillis()
+            createdAt: Self.nowMillis(), actualSize: request.aspectRatio.apiSize,
+            actualResolution: "1K", actualAspectRatio: request.aspectRatio.apiAspect.title
         )
         try Task.checkCancellation()
         historyStore.insert(record)
@@ -889,18 +969,14 @@ final class IOSImageGenerationRepository {
             "type": "input_text",
             "text": codexPromptText(for: request),
         ]]
-        if let sourceImageURL = request.sourceImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !sourceImageURL.isEmpty {
-            content.append([
-                "type": "input_image",
-                "image_url": sourceImageURL,
-            ])
+        for image in request.references {
+            content.append(["type": "input_image", "image_url": image.source])
         }
         return content
     }
 
     private static func codexPromptText(for request: IOSImageGenerationRequest) -> String {
-        let prompt = request.effectivePrompt
+        let prompt = request.labeledPrompt
         var rewritten = prompt
         let replacements: [(String, String)] = [
             ("The Legend of Zelda", "an original open-world fantasy adventure"),
@@ -1311,8 +1387,7 @@ final class IOSImageGenerationRepository {
     }
 
     private func imageDirectory() throws -> URL {
-        let directory = outputDirectory ?? fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("image-generation", isDirectory: true)
+        let directory = outputDirectory ?? ChatGeneratedImageURL.generatedImageDirectory
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
@@ -1436,8 +1511,11 @@ final class IOSImageGenerationRepository {
                 return "IOSImageGenerationError.missingAPIKey"
             case .missingModel:
                 return "IOSImageGenerationError.missingModel"
+            case .invalidOptions: return "IOSImageGenerationError.invalidOptions"
             case .invalidBaseURL:
                 return "IOSImageGenerationError.invalidBaseURL"
+            case .bailianWorkspaceRequired:
+                return "IOSImageGenerationError.bailianWorkspaceRequired"
             case .invalidResponse:
                 return "IOSImageGenerationError.invalidResponse"
             case .invalidImageData:
@@ -1494,46 +1572,72 @@ final class IOSImageGenerationRepository {
         return hints.first { lower.contains($0) }
     }
 
-    private func normalizedSourceImageURL(_ raw: String?) throws -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
+    private nonisolated static func referenceImage(_ raw: String, directory: URL?) async throws -> String {
+        let limit = 10 * 1024 * 1024
+        let invalid = IOSImageGenerationError.invalidImageData
+        if raw.hasPrefix("data:") {
+            guard let comma = raw.firstIndex(of: ","),
+                  raw[..<comma].range(of: #"^data:image/[a-zA-Z0-9.+-]+;base64$"#, options: .regularExpression) != nil
+            else { throw invalid }
+            let payload = raw[raw.index(after: comma)...]
+            guard payload.utf8.count <= ((limit + 2) / 3) * 4,
+                  let bytes = Data(base64Encoded: String(payload)), !bytes.isEmpty, bytes.count <= limit
+            else { throw invalid }
+            return raw
         }
-        if trimmed.hasPrefix("data:") {
-            return trimmed
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased() else { throw invalid }
+        if scheme == "https" {
+            do { return try IOSPublicURLPolicy.allowedPublicHTTPURL(from: raw).absoluteString }
+            catch { throw invalid }
         }
-        if let url = URL(string: trimmed),
-           let scheme = url.scheme?.lowercased() {
-            if scheme == "http" || scheme == "https" {
-                return trimmed
-            }
-            if scheme == ChatGeneratedImageURL.scheme,
-               let resolved = Self.resolvedImageURL(from: trimmed) {
-                return try imageDataURL(from: resolved)
-            }
-            if scheme == "file" {
-                return try imageDataURL(from: Self.resolvedImageURL(from: trimmed) ?? url)
-            }
+        #if os(iOS)
+        if IOSConversationBlobResolver.isBlobURL(raw) {
+            guard let file = IOSConversationBlobResolver.resolvedFileURL(from: raw),
+                  let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= limit,
+                  IOSConversationBlobResolver.mimeType(for: raw)?.hasPrefix("image/") == true,
+                  let dataURL = IOSConversationBlobResolver.hydrateBlobURLToDataURL(raw) else { throw invalid }
+            return dataURL
         }
-        return try imageDataURL(from: Self.resolvedImageURL(from: trimmed) ?? URL(fileURLWithPath: trimmed))
+        #elseif os(macOS)
+        if scheme == "amber-blob" {
+            guard let file = DesktopConversationBlobResolver.resolvedFileURL(from: raw),
+                  let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= limit,
+                  let bytes = try? Data(contentsOf: file), bytes.count <= limit,
+                  SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == file.deletingPathExtension().lastPathComponent,
+                  let mime = imageMime(bytes) else { throw invalid }
+            return "data:\(mime);base64,\(bytes.base64EncodedString())"
+        }
+        #endif
+        guard scheme == ChatGeneratedImageURL.scheme || (url.isFileURL && url.host?.isEmpty != false),
+              url.query == nil, url.fragment == nil,
+              let file = resolvedImageURL(from: raw), file.isFileURL else { throw invalid }
+        let root = directory ?? ChatGeneratedImageURL.generatedImageDirectory
+        guard file.resolvingSymlinksInPath().deletingLastPathComponent().path == root.resolvingSymlinksInPath().path,
+              let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= limit,
+              let bytes = try? Data(contentsOf: file, options: .mappedIfSafe), bytes.count <= limit,
+              let mime = imageMime(bytes) else { throw invalid }
+        return "data:\(mime);base64,\(bytes.base64EncodedString())"
     }
 
-    private func imageDataURL(from url: URL) throws -> String {
-        let data = try Data(contentsOf: url)
-        return "data:\(mimeType(for: url));base64,\(data.base64EncodedString())"
+    private func normalizedReferences(_ references: [IOSImageReference], limit: Int) async throws -> [IOSImageReference] {
+        guard references.count <= limit else {
+            throw IOSImageGenerationError.invalidOptions("当前模型最多支持 \(limit) 张参考图，请减少后重试。")
+        }
+        var result = [IOSImageReference]()
+        for ref in references {
+            try Task.checkCancellation()
+            let url = try await Self.referenceImage(ref.source, directory: outputDirectory)
+            result.append(.init(source: url, label: ref.label))
+        }
+        return result
     }
 
-    private func mimeType(for url: URL) -> String {
-        switch url.pathExtension.lowercased() {
-        case "jpg", "jpeg":
-            return "image/jpeg"
-        case "webp":
-            return "image/webp"
-        case "gif":
-            return "image/gif"
-        default:
-            return "image/png"
-        }
+    private nonisolated static func imageMime(_ bytes: Data) -> String? {
+        guard let image = CGImageSourceCreateWithData(bytes as CFData, nil), CGImageSourceGetCount(image) > 0,
+              let type = CGImageSourceGetType(image), let mime = UTType(type as String)?.preferredMIMEType,
+              mime.hasPrefix("image/") else { return nil }
+        return mime
     }
 
     private func fileExtension(for mimeType: String) -> String {

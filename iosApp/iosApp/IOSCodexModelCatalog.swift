@@ -14,6 +14,7 @@ enum IOSCodexModelCatalog {
     static func isImageModelID(_ id: String) -> Bool {
         let id = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return id.hasPrefix("gpt-image-") || id.hasPrefix("chatgpt-image-")
+            || IOSImageGenerationRequest.isQwenImage(id) || IOSImageGenerationRequest.isGeminiImage(id)
             || id == IOSCodexOAuthConstants.imageModelId
     }
 

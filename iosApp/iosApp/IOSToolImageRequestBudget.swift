@@ -263,6 +263,8 @@ enum IOSToolImageRequestBudget {
             let entry = MessageScanEntry()
             for (partIndex, part) in message.parts.enumerated() {
                 guard let tool = part as? UIMessagePart.Tool else { continue }
+                // Generated files have their own request-only preview window at provider dispatch.
+                if tool.toolName == "generate_image" { continue }
                 let output = tool.output
                 if IOSPhoneControlToolCatalog.isPhoneTool(name: tool.toolName) {
                     for index in output.indices where IOSToolImageRequestBudget.isPhoneTree(output[index]) {

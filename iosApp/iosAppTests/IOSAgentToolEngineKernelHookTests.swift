@@ -70,6 +70,22 @@ final class IOSAgentToolEngineKernelHookTests: XCTestCase {
         var count: Int { values.count }
     }
 
+    func testBackgroundTextRequestRemovesGeneratedImagesButKeepsReceipt() async throws {
+        let provider = UploadRecordingProvider([])
+        let call = makeToolMessage(toolCallId: "generated", toolName: "generate_image")
+        let tool = try XCTUnwrap(call.parts.first as? UIMessagePart.Tool)
+        let output = [UIMessagePart.Image(url: "amber-image-generation://image-generation/a.png", metadata: nil),
+                      UIMessagePart.Text(text: #"{"ok":true}"#, metadata: nil)] as [UIMessagePart]
+        let original = PromptTranscript.shared.doCopyTool(tool: tool, input: "{}", output: output)
+        _ = try await IOSAgentProviderStep.generateTextCancellably(
+            provider: provider, providerSetting: F.makeProviderSetting(),
+            messages: [F.assistantMessage(parts: [original])], params: F.makeParams(toolNames: []))
+        let sent = try XCTUnwrap(provider.uploads.first?.first?.parts.first as? UIMessagePart.Tool)
+        XCTAssertFalse(sent.output.contains { $0 is UIMessagePart.Image })
+        XCTAssertTrue((sent.output.first as? UIMessagePart.Text)?.text.contains(#""ok":true"#) == true)
+        XCTAssertTrue(original.output.first is UIMessagePart.Image)
+    }
+
     private func makeToolMessage(toolCallId: String, toolName: String) -> UIMessage {
         F.assistantMessage(parts: [UIMessagePart.Tool(
             toolCallId: toolCallId,

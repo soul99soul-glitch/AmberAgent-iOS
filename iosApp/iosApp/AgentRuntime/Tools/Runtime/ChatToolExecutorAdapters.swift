@@ -290,13 +290,15 @@ extension ChatToolRuntime {
         }
 
         if availableToolNames.contains("generate_image") {
-            let enrichMessages = messages
             executors["generate_image"] = IOSClosureToolExecutor(executionPolicy: executionPolicy) { [weak self] _, arguments, _ in
                 guard let self else { return .failed("Chat runtime is unavailable.") }
+                // Keep original user attachments even when the upload projection was text-only.
+                // Current assistant results may include an image produced earlier in this run.
+                let results = mediaSnapshot?.messages.filter { $0.role == .assistant } ?? []
                 return .filledParts(
                     await self.dispatchImageToolCall(
                         self.toolCall(name: "generate_image", input: arguments),
-                        messages: enrichMessages
+                        messages: messages + results
                     )
                 )
             }

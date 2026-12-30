@@ -636,26 +636,17 @@ extension ChatViewModel {
         let modelId = targetModel?.modelId.trimmingCharacters(in: .whitespacesAndNewlines) ?? currentModelId
         let modelAbilities = targetModel?.taskAbilities ?? currentModelAbilities
         let searchEnabled = modelAbilities.contains(.tool) && sharedSettings.snapshot.enableWebSearch
-        // 图片生成现在挂载在「指定的生图模型」上(辅助任务 → 生图模型 / imageGenerationModelId),
-        // 不再依赖独立的图片生成配置页。模型能解析到且其 provider 有有效 apiKey/baseURL 才挂工具。
+        // A usable one-off image model can be requested even without a working default.
         let imageGenerationConfigured: Bool = {
             let snap = sharedSettings.snapshot
+            if !ImageModelChoice.available(in: snap).isEmpty { return true }
             guard let model = snap.findModelById(uuid: snap.imageGenerationModelId),
                   let provider = ChatProviderConfiguration.provider(for: model, providers: snap.providers),
                   provider.enabled else {
                 return false
             }
-            // Codex image generation uses the OAuth bearer (no apiKey); gate on
-            // sign-in instead. Other providers require a real apiKey + baseURL.
-            if IOSCodexProviderResolver.isChatGptSiwcProvider(provider) {
-                return false
-            }
-            if IOSCodexProviderResolver.isCodexProvider(provider) {
-                return IOSCodexProviderResolver.isSignedIn(provider)
-            }
-            let key = ChatProviderConfiguration.apiKey(of: provider).trimmingCharacters(in: .whitespacesAndNewlines)
-            let base = ChatProviderConfiguration.baseURL(of: provider).trimmingCharacters(in: .whitespacesAndNewlines)
-            return !key.isEmpty && !base.isEmpty
+            // API-key choices were checked above. Only a signed-in Codex default can remain.
+            return (provider as? ProviderSetting.OpenAI)?.authMode == .codexOauth && IOSCodexProviderResolver.isSignedIn(provider)
         }()
         var builtInTools: [BuiltInTools] = []
         if searchEnabled { builtInTools.append(BuiltInTools.Search.shared) }

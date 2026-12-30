@@ -535,6 +535,20 @@ object ModelRegistry {
         contextWindow(128_000)
     }
 
+    fun isQwenImage(modelId: String): Boolean =
+        modelId.trim().substringAfterLast('/').startsWith("qwen-image", ignoreCase = true)
+
+    fun isGeminiImage(modelId: String): Boolean {
+        val leaf = modelId.trim().substringAfterLast('/').lowercase()
+        return "nano-banana" in leaf || (leaf.startsWith("gemini-") && "-image" in leaf)
+    }
+
+    private val QWEN_IMAGE = defineModel {
+        tokens("qwen", "image")
+        visionInput()
+        output(Modality.IMAGE)
+    }
+
     private val QWEN_3_CODER_1M = defineModel {
         tokens("qwen", "3", "coder", "plus|flash")
         toolAbility()
@@ -1062,7 +1076,7 @@ object ModelRegistry {
     )
 
     fun sessionDefaultGroupForModel(modelId: String): ModelSessionDefaultGroup? =
-        SESSION_DEFAULT_GROUPS.firstOrNull { it.selector.match(modelId) }
+        if (isQwenImage(modelId) || isGeminiImage(modelId)) null else SESSION_DEFAULT_GROUPS.firstOrNull { it.selector.match(modelId) }
 
     private val ALL_MODELS = listOf(
         GPT4O,
@@ -1235,6 +1249,9 @@ object ModelRegistry {
     }
 
     private fun resolveModels(modelId: String): List<ModelDefinition> {
+        // Image versions also match the more general Qwen chat token sequences.
+        if (isQwenImage(modelId)) return listOf(QWEN_IMAGE)
+        if (isGeminiImage(modelId)) return listOf(GEMINI_NANO_BANANA)
         // Token sequences skip intervening words, so "kimi", "3" would also match kimi-coding-3.
         if (modelId.isKimi32Flash()) return listOf(KIMI_K3_2_FLASH)
         if (modelId.isKimi3Alias()) return listOf(KIMI_K3)

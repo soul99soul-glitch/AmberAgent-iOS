@@ -32,6 +32,14 @@ import kotlin.uuid.Uuid
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 class IosSettingsMutationsProviderTest {
     @Test
+    fun openAIProviderStartsWithQwenImageAsAnImageModel() {
+        val provider = IosSettingsMutations.buildOpenAIProvider(
+            "Bailian", "", "https://example.test/v1", "Image", "dashscope/qwen-image-3.5"
+        )
+        assertEquals(ModelType.IMAGE, provider.models.single().type)
+    }
+
+    @Test
     fun providerDeletionClearsAuxiliaryAndAssistantModelReferences() {
         val removedChat = Model(modelId = "removed-chat", type = ModelType.CHAT)
         val removedImage = Model(modelId = "removed-image", type = ModelType.IMAGE)

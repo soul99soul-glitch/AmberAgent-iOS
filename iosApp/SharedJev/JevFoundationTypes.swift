@@ -227,7 +227,7 @@ struct IOSJevProvider: Equatable, Sendable {
         let path = parts.percentEncodedPath
         let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
         if prefix.isEmpty || endpoint.path.hasPrefix(prefix + "/") { parts.path = endpoint.path }
-        if style == .bailianSystemone, host == "dashscope.aliyuncs.com",
+        if style == .bailianSystemone, ["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"].contains(host),
            parts.path == endpoint.path || prefix == endpoint.path { return nil }
         return parts.url
     }

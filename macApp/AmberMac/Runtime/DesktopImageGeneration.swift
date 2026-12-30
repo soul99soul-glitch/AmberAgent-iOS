@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if canImport(Shared) && !AMBER_MAC_PREVIEW
+@preconcurrency import Shared
+#endif
 
 @MainActor @Observable final class DesktopImageGeneration {
     private(set) var isRunning = false
@@ -43,6 +46,61 @@ import Observation
         settings.configuredAuxiliaryModel(for: .imageGeneration)?.selectedModel?.displayName
     }
 
+    var supportsReferenceImage: Bool {
+        guard let config = settings.configuredAuxiliaryModel(for: .imageGeneration) else { return false }
+        if config.authMode == .codexOAuth { return true }
+        guard config.authMode == .apiKey else { return false }
+        return config.kind == .openAI || config.kind == .responses ||
+            (config.kind == .gemini && IOSImageGenerationRequest.isGeminiImage(config.modelID))
+    }
+
+    #if canImport(Shared) && !AMBER_MAC_PREVIEW
+    func generateForChat(_ input: String, messages: [UIMessage],
+                         repository repo: IOSImageGenerationRepository = .shared) async throws -> IOSAgentToolOutcome {
+        guard enabled, !isRunning else { return .failed("图片生成不可用或正在运行。") }
+        let requested = try ChatImageGenerationReference.requestedModel(input)
+        let selected = settings.configuredAuxiliaryModel(for: .imageGeneration)
+        let route: ImageModelChoice
+        var codexID: String?
+        if let requested {
+            var choices = [ImageModelChoice]()
+            for provider in settings.providers where provider.authMode == .apiKey && provider.kind != .claude {
+                let models = provider.models.filter { model in
+                    let id = model.modelID.lowercased()
+                    return model.enabled && (model.id == selected?.selectedModelID ||
+                        IOSImageGenerationRequest.isQwenImage(id) || IOSImageGenerationRequest.isGeminiImage(id) ||
+                        id.hasPrefix("gpt-image") || id.hasPrefix("chatgpt-image"))
+                }
+                guard !models.isEmpty, let key = try? settings.apiKey(for: provider.id),
+                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                choices += models.map { ImageModelChoice(id: $0.modelID, name: $0.displayName,
+                    baseURL: provider.baseURL, key: key, google: provider.kind == .gemini) }
+            }
+            route = try ImageModelChoice.select(requested, from: choices)
+        } else {
+            guard let selected, selected.kind != .claude,
+                  selected.authMode == .apiKey || selected.authMode == .codexOAuth else {
+                return .failed("请先在辅助模型中选择可用的图片生成模型。")
+            }
+            if selected.authMode == .codexOAuth { codexID = selected.id.uuidString.lowercased() }
+            route = ImageModelChoice(id: selected.modelID, name: selected.modelID, baseURL: selected.baseURL,
+                key: codexID == nil ? try settings.apiKey(for: selected.id) : "", google: selected.kind == .gemini)
+        }
+        let enriched = try ChatImageGenerationReference.enrichToolInput(input, messages: messages).get()
+        var request = try repo.toolRequest(from: enriched, modelId: route.id, baseURL: route.baseURL)
+        request.googleNative = route.google
+        isRunning = true
+        defer { isRunning = false }
+        let record: IOSImageGenerationRecord
+        if let codexID {
+            record = try await repo.generateViaCodex(request: request, providerId: codexID, transport: transport)
+        } else {
+            record = try await repo.generate(request: request, apiKey: route.key, baseURL: route.baseURL, transport: transport)
+        }
+        return .filledParts(ChatImageGenerationReference.result(record, repository: repo))
+    }
+    #endif
+
     func pendingSaveCount(for ownerID: UUID) -> Int {
         history.records.filter { Self.owner(of: $0) == ownerID }.reduce(0) { $0 + $1.files.count }
     }
@@ -51,7 +109,7 @@ import Observation
 
     @discardableResult
     func generate(ownerID: UUID, prompt: String, aspectRatio: IOSImageAspectRatio = .square,
-                  count: Int = 1, style: String = "") async throws -> [DesktopGeneratedImageArtifact] {
+                  count: Int = 1, style: String = "", sourceImageURL: String? = nil) async throws -> [DesktopGeneratedImageArtifact] {
         try Task.checkCancellation()
         guard !isRunning else { throw DesktopRuntimeError.message("图片正在生成，请等待完成或先取消。") }
         guard !hasPendingSave(for: ownerID) else {
@@ -64,15 +122,18 @@ import Observation
               let model = configuration.selectedModel else {
             throw validationFailure("请先在设置的辅助任务中选择生图模型。")
         }
-        guard configuration.kind == .openAI || configuration.kind == .responses else {
-            throw validationFailure("生图支持 OpenAI 兼容服务或 Codex 登录，请选择相应服务商的生图模型。")
+        guard configuration.kind == .openAI || configuration.kind == .responses || configuration.kind == .gemini else {
+            throw validationFailure("生图支持 Gemini、OpenAI 兼容服务或 Codex 登录，请选择相应服务商的生图模型。")
         }
         guard configuration.authMode == .apiKey || configuration.authMode == .codexOAuth else {
             throw validationFailure("当前登录方式不支持图片生成。")
         }
+        if sourceImageURL != nil && !supportsReferenceImage {
+            throw validationFailure("当前模型不支持参考图，请重新选择生图模型。")
+        }
         let apiKey = configuration.authMode == .apiKey ? try settings.apiKey(for: configuration.id) : ""
         let request = IOSImageGenerationRequest(prompt: prompt, model: model.modelID, aspectRatio: aspectRatio,
-            count: count, style: style, source: "macos:" + ownerID.uuidString)
+            count: count, style: style, source: "macos:" + ownerID.uuidString, sourceImageURL: sourceImageURL, googleNative: configuration.kind == .gemini)
         artifacts = []
         let repository = IOSImageGenerationRepository(historyStore: history, outputDirectory: stagingDirectory)
         return try await perform(ownerID: ownerID, status: "正在生成图片…") { [self] in
@@ -173,7 +234,7 @@ import Observation
         return .message(message)
     }
 
-    private static func message(for error: Error) -> String {
+    static func message(for error: Error) -> String {
         if let imageError = error as? IOSImageGenerationError {
             switch imageError {
             case .httpStatus(let status, _): return "图片生成失败：HTTP \(status)。"

@@ -320,3 +320,83 @@ struct OutboundMedia: Sendable {
         init(_ message: String) { errorDescription = message }
     }
 }
+
+// Resolve generated files only after the engine has persisted its lightweight request snapshot.
+extension OutboundMedia {
+    static func generatedImages(_ messages: [UIMessage], model: Model) async throws -> [UIMessage] {
+        let modalities = model.inputModalities.isEmpty
+            ? ModelRegistry.shared.MODEL_INPUT_MODALITIES.getData(modelId: model.modelId) as? [Modality] ?? []
+            : model.inputModalities
+        return try await generatedImages(messages, vision: modalities.contains(.image))
+    }
+
+    @concurrent static func generatedImages(_ messages: [UIMessage], vision: Bool) async throws -> [UIMessage] {
+        var projected = messages
+        var users = 0
+        var remaining = 4
+        for index in messages.indices.reversed() {
+            let message = messages[index]
+            if message.role == .user { users += 1 }
+            guard message.role == .assistant else { continue }
+            var parts = message.parts
+            var changed = false
+            for position in parts.indices.reversed() {
+                guard let tool = parts[position] as? UIMessagePart.Tool, tool.toolName == "generate_image" else { continue }
+                let images = tool.output.compactMap { $0 as? UIMessagePart.Image }
+                guard !images.isEmpty else { continue }
+                try Task.checkCancellation()
+                var previews = [UIMessagePart]()
+                if vision && users < 2 {
+                    for image in images.prefix(remaining) {
+                        remaining -= 1
+                        guard let data = generatedPreview(image.url) else { continue }
+                        previews.append(UIMessagePart.Image(url: data, metadata: nil))
+                    }
+                }
+                var output = tool.output.filter { !($0 is UIMessagePart.Image) }
+                let note = vision ? "仅能查看随回执发送的预览图。" : "当前主模型不支持看图，仅提供元信息与图片引用。"
+                if let i = output.firstIndex(where: { $0 is UIMessagePart.Text }),
+                   let text = output[i] as? UIMessagePart.Text,
+                   var receipt = try? JSONSerialization.jsonObject(with: Data(text.text.utf8)) as? [String: Any] {
+                    receipt["preview_count"] = previews.count
+                    if previews.count < images.count { receipt["preview_note"] = note }
+                    let data = try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys, .withoutEscapingSlashes])
+                    output[i] = UIMessagePart.Text(text: String(decoding: data, as: UTF8.self), metadata: text.metadata)
+                } else if previews.isEmpty {
+                    output.append(UIMessagePart.Text(text: note, metadata: nil))
+                }
+                parts[position] = PromptTranscript.shared.doCopyTool(tool: tool, input: tool.input, output: output + previews)
+                changed = true
+            }
+            if changed {
+                projected[index] = UIMessage(id: message.id, role: message.role, parts: parts, annotations: message.annotations,
+                    createdAt: message.createdAt, finishedAt: message.finishedAt, modelId: message.modelId,
+                    usage: message.usage, translation: message.translation)
+            }
+        }
+        return projected
+    }
+
+    private static func generatedPreview(_ raw: String) -> String? {
+        guard raw.hasPrefix(ChatGeneratedImageURL.scheme + "://image-generation/"),
+              let file = ChatGeneratedImageURL.resolvedImageURL(from: raw),
+              file.resolvingSymlinksInPath().deletingLastPathComponent().path ==
+                ChatGeneratedImageURL.generatedImageDirectory.resolvingSymlinksInPath().path,
+              let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink == false, let size = info.fileSize, size <= 32 * 1024 * 1024,
+              let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+        for side in [1024, 640] {
+            guard let sample = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: side
+            ] as CFDictionary) else { return nil }
+            let bytes = NSMutableData()
+            guard let writer = CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(writer, sample, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
+            if CGImageDestinationFinalize(writer), bytes.length <= 512 * 1024 {
+                return "data:image/jpeg;base64," + bytes.base64EncodedString()
+            }
+        }
+        return nil
+    }
+}

@@ -438,7 +438,7 @@ object IosSettingsMutations {
             modelId = modelId,
             displayName = modelName,
             id = kotlin.uuid.Uuid.random(),
-            type = ModelType.CHAT,
+            type = if (ModelRegistry.isGeminiImage(modelId)) ModelType.IMAGE else ModelType.CHAT,
         )
         return ProviderSetting.Google(
             id = kotlin.uuid.Uuid.random(),
@@ -983,7 +983,7 @@ object IosSettingsMutations {
             modelId = modelId,
             displayName = modelName,
             id = kotlin.uuid.Uuid.random(),
-            type = ModelType.CHAT,
+            type = if (ModelRegistry.isQwenImage(modelId) || ModelRegistry.isGeminiImage(modelId)) ModelType.IMAGE else ModelType.CHAT,
         )
         return ProviderSetting.OpenAI(
             id = kotlin.uuid.Uuid.random(),

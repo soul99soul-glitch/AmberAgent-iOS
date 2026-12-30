@@ -154,13 +154,13 @@ fun createWorkspaceArtifactDeleteToolDeclaration(): Tool = workspaceTool(
 fun createImageGenToolDeclaration(): Tool = Tool(
     name = "generate_image",
     description = """
-        Generate raster images using AmberAgent iOS image generation. Use for photos, paintings,
+        Generate or edit raster images. Use for photos, paintings,
         illustrations, posters, concept art, wallpapers, product mockups, and other visual results
         where pixels, lighting, texture, composition, or style matter. Prefer detailed English
         prompts. When the user attached an image and wants a style transfer, remake, edit, or
-        based-on-this-image result, set use_attached_image=true so the host pads that attached
-        reference into Codex image2; do not rely on a text-only redraw of the attachment. You may
-        also pass source_image_url for a known earlier chat image URL. Use SVG or markdown diagrams
+        based-on-this-image result, set use_attached_image=true to send that reference to the
+        selected image model. For multiple references use reference_images with a label for each role.
+        Use latest_generated to revise the previous result. Never paste base64. Use SVG or markdown diagrams
         for precise editable charts and diagrams unless the user explicitly asks for an artistic
         rendering.
     """.trimIndent().replace("\n", " "),
@@ -2399,21 +2399,42 @@ private fun workspaceArtifactReadParameters(): InputSchema = objSchema {
 
 private fun imageGenParameters(): InputSchema = objSchema(required = listOf("prompt")) {
         strProp("prompt", "Detailed image prompt. Include subject, style, composition, lighting, and mood.")
-        strProp("aspect_ratio", "Image aspect ratio.", enum = listOf("1:1", "16:9", "9:16"))
+        strProp("aspect_ratio", "Image aspect ratio.", enum = listOf("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "square", "landscape", "portrait"))
+        strProp("resolution", "Optional output tier. Omit for provider default.", enum = listOf("1K", "2K", "4K"))
+        strProp("model", "Optional configured image model ID for this call only. Omit for the default.")
+        put("reference_images", buildJsonObject {
+            put("type", "array")
+            put("description", "Ordered references. Use attached/latest, all_attached, attached:1 (one-based), persona if enabled, latest_generated, an earlier image URI or HTTPS URL. Never paste base64.")
+            put("items", buildJsonObject {
+                put("anyOf", buildJsonArray {
+                    add(buildJsonObject { put("type", "string") })
+                    add(buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject {
+                            strProp("source", "Reference shortcut or URL")
+                            strProp("label", "Role, e.g. main character, outfit or background")
+                            strProp("url", "Alias for source")
+                            strProp("role", "Alias for label")
+                            strProp("description", "Alias for label")
+                        })
+                    })
+                })
+            })
+        })
         intProp("count", "Number of variants to generate, 1-4. Default 1.", min = 1, max = 4)
         strProp("style", "Optional style hint, for example photo, watercolor, poster, or product mockup.")
         put("use_attached_image", buildJsonObject {
             put("type", "boolean")
             put(
                 "description",
-                "Set true when the latest user-attached chat image should be used as the Codex image2 reference/pad image for style transfer, remakes, or edits. The host injects that attachment; do not paste base64 into this tool call."
+                "Set true to use the latest user-attached chat image for style transfer, remakes, or edits. The host injects that attachment. Do not paste base64 into this tool call."
             )
         })
         put("source_image_url", buildJsonObject {
             put("type", "string")
             put(
                 "description",
-                "Optional explicit reference image URL (amber-image-generation://, file://, https://, or data:). Prefer use_attached_image=true for the latest user attachment. Values attached/latest mean the same as use_attached_image=true."
+                "Legacy single reference shortcut or URL. Prefer use_attached_image=true for the latest attachment. Never paste base64."
             )
         })
     }

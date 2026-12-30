@@ -23,6 +23,10 @@ class ImageGenToolDeclarationTest {
         val params = tool.parameters()
         assertIs<InputSchema.Obj>(params)
         assertEquals(listOf("prompt"), params.required)
+        assertTrue(params.properties.getValue("reference_images").toString().contains("label"))
+        assertTrue(params.properties.getValue("aspect_ratio").toString().contains("21:9"))
+        assertTrue(params.properties.getValue("resolution").toString().contains("4K"))
+        assertTrue("model" in params.properties)
 
         val useAttached = assertNotNull(params.properties["use_attached_image"]).jsonObject
         assertEquals("boolean", useAttached["type"]?.jsonPrimitive?.contentOrNull)

@@ -25,6 +25,12 @@ class OpenAIModelDiscoveryTest {
                       {"id":"gpt-image-2.5-sunburst"},
                       {"id":"gpt-image-2.5-flare"},
                       {"id":"chatgpt-image-2.5"},
+                      {"id":"qwen-image-3.5"},
+                      {"id":"gemini-nano-banana-3"},
+                      {"id":"google/gemini-nano-banana-2.1"},
+                      {"id":"gemini-3.1-flash-image-preview"},
+                      {"id":"dashscope/qwen-image-3.0-pro"},
+                      {"id":"moonshot/QWEN-IMAGE-2.0"},
                       {"id":"legacy-model"}
                     ]}
                 """.trimIndent(),
@@ -49,6 +55,12 @@ class OpenAIModelDiscoveryTest {
                     "gpt-image-2.5-sunburst",
                     "gpt-image-2.5-flare",
                     "chatgpt-image-2.5",
+                    "qwen-image-3.5",
+                    "gemini-nano-banana-3",
+                    "google/gemini-nano-banana-2.1",
+                    "gemini-3.1-flash-image-preview",
+                    "dashscope/qwen-image-3.0-pro",
+                    "moonshot/QWEN-IMAGE-2.0",
                 ),
                 models.filter { it.type == ModelType.IMAGE }.map { it.modelId }.toSet(),
             )

@@ -115,6 +115,15 @@ struct DesktopImageGenerationView: View {
                     Button("生成图片") { generate() }
                         .buttonStyle(.desktopProminent)
                         .keyboardShortcut(.return, modifiers: .command)
+                        .contextMenu {
+                            if generator.supportsReferenceImage, workspace.selectedID == ownerID {
+                                ForEach(workspace.pendingAttachments) { item in
+                                    if let image = item.image {
+                                        Button("用「\(item.name)」改图") { generate(sourceImageURL: image.dataURL) }
+                                    }
+                                }
+                            }
+                        }
                         .disabled(generator.isRunning || !generator.isAvailable || !ownerExists || workspace.isManagingBackup
                             || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -125,10 +134,11 @@ struct DesktopImageGenerationView: View {
         .onDisappear { if ownsResult { operation?.cancel(); generator.cancel() }; workspace.reloadFiles() }
     }
 
-    private func generate() {
+    private func generate(sourceImageURL: String? = nil) {
         addedImages = []
         run {
-            try await workspace.generateImages(ownerID: ownerID, prompt: prompt, aspectRatio: aspectRatio, count: count, style: style)
+            try await workspace.generateImages(ownerID: ownerID, prompt: prompt, aspectRatio: aspectRatio,
+                count: count, style: style, sourceImageURL: sourceImageURL)
         }
     }
 

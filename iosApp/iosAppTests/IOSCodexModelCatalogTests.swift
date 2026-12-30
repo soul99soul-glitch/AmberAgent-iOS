@@ -5,6 +5,27 @@ import SwiftUI
 
 @MainActor
 final class IOSCodexModelCatalogTests: XCTestCase {
+    func testQwenImageCatalogAndProviderAddition() throws {
+        let ids = ["qwen-image-3.5", "moonshot/QWEN-IMAGE-3.0-pro", "dashscope/qwen-image-2.0"]
+        XCTAssertTrue(ids.allSatisfy(providerModelIDLooksLikeImage))
+        XCTAssertFalse(providerModelIDLooksLikeImage("qwen-image-router/qwen3.5-plus"))
+        let choices = IOSCodexModelCatalog.models(discovered: ids.map { ($0, $0) }).filter { ids.contains($0.modelId) }
+        XCTAssertEqual(choices.count, ids.count)
+        XCTAssertTrue(choices.allSatisfy { $0.type == .image })
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let settings = IOSSharedSettingsStore(userDefaults: defaults)
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildBlankOpenAIProvider(
+            name: "Bailian", apiKey: "", baseUrl: "https://example.test/v1"))
+        let id = provider.id.description()
+        XCTAssertTrue(settings.addCandidates(choices, providerId: id, magpie: false))
+        let reloaded = IOSSharedSettingsStore(userDefaults: defaults)
+        let models = try XCTUnwrap(reloaded.snapshot.providers.first { $0.id == provider.id }?.models)
+        XCTAssertEqual(models.filter { $0.type == .image }.map(\.modelId), ids)
+        let gateway = try MagpieGatewayModels.parse(Data(#"{"data":[{"id":"gateway/qwen-image-3.5"}]}"#.utf8))
+        XCTAssertTrue(reloaded.addCandidates(gateway, providerId: id, magpie: true))
+        XCTAssertEqual(reloaded.snapshot.providers.first { $0.id == provider.id }?.models.last?.type, .image)
+    }
+
     func testLiveCatalogExcludesHiddenModelsAndStaleRouter() throws {
         let data = Data(#"{"models":[{"slug":"gpt-6-astra","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"},{"slug":"gpt-5.6-sol","visibility":"list"}]}"#.utf8)
         let ids = IOSCodexOAuthClient.parseModels(data).map(\.modelId)

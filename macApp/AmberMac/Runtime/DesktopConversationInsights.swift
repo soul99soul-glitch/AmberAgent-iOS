@@ -377,7 +377,13 @@ final class DesktopConversationInsights {
                     return sanitized
                 }
                 self.deliveryStore?.recordDeliveryActivity("memory_source", count: selected.count)
-                let run = try provider.start(configuration: configuration, apiKey: apiKey, messages: input, responseID: UUID())
+                // Background summaries need the receipt, never a generated image preview.
+                var request = configuration
+                if let index = request.models.firstIndex(where: { $0.id == configuration.selectedModel?.id }) {
+                    request.models[index].supportsVision = false
+                    request.models[index].inputModalities?.removeAll { $0 == .image }
+                }
+                let run = try provider.start(configuration: request, apiKey: apiKey, messages: input, responseID: UUID())
                 runs[owner] = run
                 var text = ""
                 var complete = false

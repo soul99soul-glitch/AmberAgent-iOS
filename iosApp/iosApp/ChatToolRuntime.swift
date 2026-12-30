@@ -991,19 +991,8 @@ final class ChatToolRuntime {
         return nil
     }
 
-    /// Resolve the designated image-generation model (Settings.imageGenerationModelId) to
-    /// its modelId + provider apiKey/baseURL. Returns nil when no usable image model is set,
-    /// which gates the generate_image tool off (image generation disabled).
-    func resolvedImageGenerationConfig() -> (modelId: String, apiKey: String, baseURL: String)? {
-        let snap = sharedSettings.snapshot
-        guard let model = snap.findModelById(uuid: snap.imageGenerationModelId),
-              let provider = ChatProviderConfiguration.provider(for: model, providers: snap.providers) else {
-            return nil
-        }
-        let apiKey = ChatProviderConfiguration.apiKey(of: provider).trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseURL = ChatProviderConfiguration.baseURL(of: provider).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !apiKey.isEmpty, !baseURL.isEmpty else { return nil }
-        return (model.modelId, apiKey, baseURL)
+    func resolvedImageGenerationConfig() -> ImageModelChoice? {
+        ImageModelChoice.defaultChoice(in: sharedSettings.snapshot)
     }
 
     /// Keep the chosen image model separate from the account's chat router.
@@ -1011,7 +1000,7 @@ final class ChatToolRuntime {
         let snap = sharedSettings.snapshot
         guard let model = snap.findModelById(uuid: snap.imageGenerationModelId),
               let provider = ChatProviderConfiguration.provider(for: model, providers: snap.providers) as? ProviderSetting.OpenAI,
-              provider.authMode == OpenAIAuthMode.codexOauth else {
+              provider.enabled, provider.authMode == OpenAIAuthMode.codexOauth else {
             return .notSelected
         }
         let providerId = provider.id.description()

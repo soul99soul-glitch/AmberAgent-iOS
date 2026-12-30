@@ -33,7 +33,8 @@ enum MagpieGatewayModels {
                 ?? row["input_modalities"] as? [String] ?? []
             let modalities = inputs.map { $0.lowercased() }
             var input: [Modality] = [.text]
-            if modalities.contains("image") { input.append(.image) }
+            let image = IOSImageGenerationRequest.isQwenImage(id) || IOSImageGenerationRequest.isGeminiImage(id)
+            if image || modalities.contains("image") { input.append(.image) }
             if modalities.contains("video") { input.append(.video) }
             if modalities.contains("audio") { input.append(.audio) }
             var levels = [String]()
@@ -49,7 +50,7 @@ enum MagpieGatewayModels {
             let label = text(row["magpie_label"])
             let model = Model(
                 modelId: id, displayName: text(row["display_name"]) ?? label ?? id, id: KotlinUuid.companion.random(),
-                type: .chat, customHeaders: [], customBodies: [], inputModalities: input, outputModalities: [.text],
+                type: image ? .image : .chat, customHeaders: [], customBodies: [], inputModalities: input, outputModalities: image ? [.image] : [.text],
                 abilities: abilities, tools: [], contextWindowTokens: tokens("context_length") ?? tokens("context_window"),
                 maxOutputTokens: tokens("max_output_tokens"), metadataLabel: label,
                 supportedReasoningLevels: levels.isEmpty ? nil : levels, providerOverwrite: nil, abilitiesExplicit: false
@@ -65,11 +66,15 @@ extension IOSSharedSettingsStore {
     // snapshot's copied provider before persisting it, never the live object.
     @discardableResult
     func syncMagpieModels(providerId: String, models: [Model], replace: Bool = false) -> Bool {
-        let pairs = models.map { KotlinPair(first: $0.modelId as NSString, second: $0.displayName as NSString) }
+        let pairs = models.filter { $0.type == .chat }.map { KotlinPair(first: $0.modelId as NSString, second: $0.displayName as NSString) }
         let mutations = IosSettingsMutations.shared
-        let proposed = replace
+        var proposed = replace
             ? mutations.updateProviderChatModels(settings: snapshot, providerId: providerId, modelIds: pairs)
             : mutations.mergeProviderChatModels(settings: snapshot, providerId: providerId, modelIds: pairs)
+        for image in models where image.type == .image {
+            proposed = mutations.upsertProviderImageModel(settings: proposed, providerId: providerId,
+                modelId: image.modelId, displayName: image.displayName)
+        }
         guard let target = proposed.providers.first(where: { $0.id.description() == providerId }) as? ProviderSetting.OpenAI,
               let previous = snapshot.providers.first(where: { $0.id.description() == providerId }),
               target !== previous else { return false }

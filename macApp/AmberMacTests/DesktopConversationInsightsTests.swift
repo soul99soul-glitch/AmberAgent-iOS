@@ -5,9 +5,11 @@ import XCTest
     private final class CurrentBranch { var valid = true }
     private final class Provider: DesktopTextProvider {
         var requests: [[DesktopMessage]] = []
+        var requestedModel: DesktopModelConfiguration?
         var runs: [DesktopGeneration] = []
         func start(configuration: DesktopProviderConfiguration, apiKey: String,
             messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+            requestedModel = configuration.selectedModel
             requests.append(messages)
             let run = DesktopGeneration()
             runs.append(run)
@@ -35,9 +37,15 @@ import XCTest
         let controller = DesktopConversationInsights()
         let provider = Provider()
         let original = conversation()
+        var configuration = self.configuration
+        configuration.models[0].inputModalities = [.text, .image]
+        configuration.models[0].supportsVision = true
         controller.generate(.compact, conversation: original, configuration: configuration,
             apiKey: "test", provider: provider, isCurrent: { $0 == original.messages.map(\.id) })
         let run = try await waitForRun(provider)
+        XCTAssertEqual(provider.requestedModel?.inputModalities, [.text])
+        XCTAssertEqual(provider.requestedModel?.supportsVision, false)
+        XCTAssertEqual(configuration.selectedModel?.inputModalities, [.text, .image])
         XCTAssertEqual(provider.requests[0].dropFirst().map(\.id), original.messages.prefix(4).map(\.id))
         run.yield(.snapshot(text: "目标与已确认事实。", reasoning: ""))
         run.yield(.complete)

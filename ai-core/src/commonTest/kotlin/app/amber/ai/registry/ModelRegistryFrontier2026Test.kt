@@ -13,6 +13,17 @@ class ModelRegistryFrontier2026Test {
     private val omni = listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO)
 
     @Test
+    fun qwenImageVersionsAreNotChatModels() {
+        for (id in listOf("qwen-image", "qwen-image-3.5", "moonshot/Qwen-Image-3.0-pro", "dashscope/qwen-image-2.0-plus")) {
+            assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id), id)
+            assertEquals(listOf(Modality.IMAGE), ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(id), id)
+            assertTrue(ModelRegistry.chatAbilities(id, emptyList()).isEmpty(), id)
+            assertEquals(null, ModelRegistry.sessionDefaultGroupForModel(id), id)
+        }
+        assertFalse(ModelRegistry.isQwenImage("qwen-image-proxy/qwen3.5-plus"))
+    }
+
+    @Test
     fun frontierOpenAIAnthropicGoogleXaiSpecsMatch2026OfficialDefaults() {
         for (id in listOf("gpt-5.4", "gpt-5.5", "gpt-5.6")) {
             assertEquals(1_050_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id), id)

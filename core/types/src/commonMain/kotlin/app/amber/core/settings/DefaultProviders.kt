@@ -45,7 +45,7 @@ val SeedGeminiImageModel = Model(
     modelId = "gemini-3.1-flash-image-preview",
     displayName = "Gemini 3.1 Flash Image (Nano Banana 2)",
     type = ModelType.IMAGE,
-    inputModalities = listOf(Modality.TEXT),
+    inputModalities = listOf(Modality.TEXT, Modality.IMAGE),
     outputModalities = listOf(Modality.IMAGE),
 )
 
@@ -151,7 +151,13 @@ val DEFAULT_PROVIDERS = listOf(
         // Seed Nano Banana 2 (gemini-3.1-flash-image-preview) for the same
         // reason. Image generation only works via the API-Key route, not the
         // separate Gemini OAuth provider — see GoogleGeminiOAuth comments.
-        models = listOf(SeedGeminiImageModel),
+        models = listOf(
+            SeedGeminiImageModel,
+            SeedGeminiImageModel.copy(id = Uuid.parse("c7e8a911-3b4d-4f2a-8c1e-0d7f2a3b4c60"),
+                modelId = "gemini-nano-banana-2.1", displayName = "Nano Banana 2.1"),
+            SeedGeminiImageModel.copy(id = Uuid.parse("c7e8a911-3b4d-4f2a-8c1e-0d7f2a3b4c61"),
+                modelId = "gemini-nano-banana-3", displayName = "Nano Banana 3"),
+        ),
     ),
     ProviderSetting.OpenAI(
         id = DeepSeekProviderId,

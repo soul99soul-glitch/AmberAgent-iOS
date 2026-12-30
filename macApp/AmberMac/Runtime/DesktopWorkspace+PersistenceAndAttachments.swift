@@ -442,7 +442,7 @@ extension DesktopWorkspace {
     }
 
     func generateImages(ownerID: UUID, prompt: String, aspectRatio: IOSImageAspectRatio = .square,
-                        count: Int = 1, style: String = "") async throws -> [DesktopGeneratedImageArtifact] {
+                        count: Int = 1, style: String = "", sourceImageURL: String? = nil) async throws -> [DesktopGeneratedImageArtifact] {
         guard plugins.isCoreEnabled(.imageGeneration) else {
             throw DesktopRuntimeError.message("图片生成核心插件已停用，请先在设置 → 插件中启用。")
         }
@@ -451,7 +451,7 @@ extension DesktopWorkspace {
             throw DesktopRuntimeError.message("原会话已删除，无法开始生成图片。")
         }
         return try await imageGeneration.generate(ownerID: ownerID, prompt: prompt,
-            aspectRatio: aspectRatio, count: count, style: style)
+            aspectRatio: aspectRatio, count: count, style: style, sourceImageURL: sourceImageURL)
     }
 
     func retryGeneratedImageSaving(ownerID: UUID) async throws -> [DesktopGeneratedImageArtifact] {

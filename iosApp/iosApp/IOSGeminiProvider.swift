@@ -439,7 +439,7 @@ enum IOSGeminiPayloadBuilder {
         // The generic Gemini mapper normalizes properties to a smaller vocabulary.
         // Plugin declarations already carry the validated JSON Schema.
         var declarations = array
-        for (index, tool) in tools.enumerated() where tool.name.hasPrefix("plugin__") {
+        for (index, tool) in tools.enumerated() where tool.name.hasPrefix("plugin__") || tool.name == "generate_image" {
             guard declarations.indices.contains(index), declarations[index]["name"] as? String == tool.name,
                   let text = tool.parametersJsonSchema(),
                   let schema = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
@@ -1299,16 +1299,17 @@ final class IOSGeminiClient {
         displayName: String,
         abilities: [ModelAbility] = []
     ) -> Model {
-        Model(
+        let image = IOSImageGenerationRequest.isGeminiImage(modelId)
+        return Model(
             modelId: modelId,
             displayName: displayName,
             id: KotlinUuid.companion.random(),
-            type: ModelType.chat,
+            type: image ? .image : .chat,
             customHeaders: [],
             customBodies: [],
-            inputModalities: [],
-            outputModalities: [],
-            abilities: abilities,
+            inputModalities: image ? [.text, .image] : [],
+            outputModalities: image ? [.image] : [],
+            abilities: image ? [] : abilities,
             tools: Set<BuiltInTools>(),
             contextWindowTokens: nil,
             providerOverwrite: nil
