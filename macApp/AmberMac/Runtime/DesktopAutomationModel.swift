@@ -7,7 +7,7 @@ extension DesktopWorkspace {
         let route = automationRoute(macUI: nil, chat: chat)
         let status: [String: Any] = [
             "model_id": settings.auxiliaryModelIDs["automation"]?.uuidString ?? "",
-            "follows_chat": route == nil || settings.configuredAuxiliaryModel(for: .automation) == nil,
+            "follows_chat": route?.followsChat ?? true,
             "reasoning": route?.params.reasoningLevel.name.lowercased() ?? "chat"
         ]
         return try DesktopMacUITools.json(["mac_ui": settings.macDecision.status, "automation": status])
@@ -47,7 +47,7 @@ extension DesktopWorkspace {
         transport.magpie = config.usesMagpie ? try DesktopMagpieRoutes(config, key: key) : nil
         transport.promptCaching = DesktopEnginePromptCaching.appliesCaching(configuration: config)
         transport.macUI = macUI
-        return AutomationModelRoute(provider: provider, params: params, transport: transport)
+        return AutomationModelRoute(provider: provider, params: params, transport: transport, followsChat: auxiliary == nil)
     }
 }
 #endif

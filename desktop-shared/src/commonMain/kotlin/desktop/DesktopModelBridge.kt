@@ -32,6 +32,7 @@ internal data class DesktopModelOptions(
     val temperature: Float? = null,
     val maxOutputTokens: Int? = null,
     val reasoning: ReasoningLevel = ReasoningLevel.OFF,
+    val supportedReasoningLevels: List<String>? = null,
     val customHeaders: Map<String, String> = emptyMap(),
     val customBody: String? = null,
     val supportsVision: Boolean? = null,
@@ -58,7 +59,13 @@ internal fun desktopModelParams(json: String): TextGenerationParams {
     require(options.maxOutputTokens == null || options.maxOutputTokens > 0) { "Output token limit must be positive" }
     require(options.temperature == null || (options.temperature.isFinite() && options.temperature in 0f..2f)) { "Temperature must be between zero and two" }
     val wireID = options.modelID.trim()
-    val abilities = ModelRegistry.MODEL_ABILITIES.getData(wireID).toMutableSet()
+    // A continuation can raise effort while reusing the chat model. Its capabilities
+    // must not depend on the first request's effort. Honor explicit catalog opt-out.
+    val abilities = if (options.supportedReasoningLevels?.isEmpty() == true) {
+        ModelRegistry.MODEL_ABILITIES.getData(wireID)
+    } else {
+        ModelRegistry.chatAbilities(wireID, emptyList())
+    }.toMutableSet()
     // Tools are attached only when the user enables agent tools; the registry must not silently drop them
     // for model IDs it does not recognise (gateway aliases, new releases).
     abilities += ModelAbility.TOOL

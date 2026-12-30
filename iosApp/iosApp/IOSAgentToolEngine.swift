@@ -588,19 +588,27 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 var selected: (IOSAgentProviderStep, IOSAgentProviderStep.PreparedStepRequest, [UIMessage])?
                 if let automationModel, !projectedParams.tools.isEmpty,
                    AutomationModelRoute.continuesAutomation(working),
-                   let automation = await automationModel(.init(messages: timed, params: projectedParams)),
-                   AutomationModelRoute.accepts(timed, model: automation.params.model) {
-                    let step = IOSAgentProviderStep(provider: automation.transport)
-                    requestProvider = automation.provider
-                    if let prepared = try await automation.prepareStep(step, tools: projectedParams.tools) {
-                        let projected = project(prepared)
-                        #if os(iOS)
-                        if await automation.fits(.init(messages: projected, params: prepared.params)) {
-                            selected = (step, prepared, projected)
+                   let automation = await automationModel(.init(messages: timed, params: projectedParams)) {
+                    if automation.followsChat {
+                        // Preserve the live chat transport, headers, sampling and tool projection.
+                        if automation.params.model.id == projectedParams.model.id {
+                            let params = projectedParams.replacingReasoningLevel(automation.params.reasoningLevel)
+                            let prepared = try await providerStep.prepareStepRequest(providerSetting: providerSetting, params: params)
+                            selected = (providerStep, prepared, project(prepared))
                         }
-                        #else
-                        selected = (step, prepared, projected)
-                        #endif
+                    } else if AutomationModelRoute.accepts(timed, model: automation.params.model) {
+                        let step = IOSAgentProviderStep(provider: automation.transport)
+                        requestProvider = automation.provider
+                        if let prepared = try await automation.prepareStep(step, tools: projectedParams.tools) {
+                            let projected = project(prepared)
+                            #if os(iOS)
+                            if await automation.fits(.init(messages: projected, params: prepared.params)) {
+                                selected = (step, prepared, projected)
+                            }
+                            #else
+                            selected = (step, prepared, projected)
+                            #endif
+                        }
                     }
                 }
                 let step: IOSAgentProviderStep

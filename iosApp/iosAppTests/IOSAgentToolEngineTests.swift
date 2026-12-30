@@ -6,6 +6,25 @@ import XCTest
 /// Multi-turn execution, approval, request snapshots, and tool exposure.
 final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
     @MainActor
+    func testFollowChatAutomationOverridesOnlyContinuationEffort() async {
+        let chat = ParamsRecordingProvider([
+            toolCallMessage(toolCallId: "1", toolName: "phone_observe", input: "{}"), assistantText("done")
+        ])
+        let params = IOSPhoneAutomationRequestPolicyTests.params(
+            modelID: "gpt-5.4", reasoning: .medium, abilities: [.tool, .reasoning],
+            tools: IOSPhoneControlToolCatalog.declarations)
+        let route = AutomationModelRoute(provider: makeProviderSetting(), params: params.replacingReasoningLevel(.high),
+            transport: ParamsRecordingProvider([]),
+            settings: IOSSharedSettingsStore(userDefaults: UserDefaults(suiteName: UUID().uuidString)!).snapshot,
+            followsChat: true)
+        let engine = IOSAgentToolEngine(provider: chat, executors: ["phone_observe": RecordingExecutor(.filled("ok"))],
+            ledgerRunId: "phone", automationModel: { _ in route }, phoneAutomaticReasoning: true,
+            phoneSessionIsActive: { _ in true })
+        _ = await engine.run(providerSetting: makeProviderSetting(), messages: [userMessage("ask")], params: params)
+        XCTAssertEqual(chat.recordedParams.map(\.reasoningLevel), [.low, .high])
+    }
+
+    @MainActor
     func testAutomationContinuationUsesSeparateProviderAndReturnsToChat() async throws {
         for (first, finish) in [("phone_observe", "phone_return_to_amber"), ("wm_click", "wm_run_goal")] {
             let chat = ParamsRecordingProvider([

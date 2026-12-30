@@ -859,7 +859,7 @@ class ClaudeKmpProvider internal constructor(
             RegexOption.IGNORE_CASE,
         )
         private val fixedSamplingModelPattern = Regex(
-            """claude-(?:(?:fable|mythos)-5(?:[.-]1)?|mythos-preview|opus-4[.-][78]|(?:opus|sonnet)-5(?:[.-]5)?|haiku-5[.-]5)(?:-\d{8})?(?=$|:|[.-](?!\d))""",
+            """claude-(?:(?:fable|mythos)-5(?:[.-][12])?|mythos-preview|opus-4[.-][78]|(?:opus|sonnet)-5(?:[.-][56])?|haiku-5[.-]5)(?:-\d{8})?(?=$|:|[.-](?!\d))""",
             RegexOption.IGNORE_CASE,
         )
         private val anthropicExecutionErrorStatuses = setOf(

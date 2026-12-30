@@ -148,6 +148,15 @@ class DesktopProviderBridgeTest {
     private val id = "12345678-1234-1234-1234-123456789abc"
 
     @Test
+    fun unknownChatKeepsBothCapabilitiesWhenEffortIsOff() {
+        val chat = DesktopProviderBridge.paramsFromJSON("""{"id":"$id","modelID":"unlisted-chat-q4","reasoning":"off"}""")
+        assertEquals(setOf(ModelAbility.TOOL, ModelAbility.REASONING), chat.model.abilities.toSet())
+        assertEquals(ReasoningLevel.OFF, chat.reasoningLevel)
+        val disabled = DesktopProviderBridge.paramsFromJSON("""{"id":"$id","modelID":"unlisted-chat-q4","supportedReasoningLevels":[]}""")
+        assertTrue(ModelAbility.REASONING !in disabled.model.abilities)
+    }
+
+    @Test
     fun modelOptionsReachStableIdentityCapabilitiesAndWireParameters() {
         val params = DesktopProviderBridge.paramsFromJSON("""{"id":"$id","modelID":"claude-test","name":"Private model","contextWindowTokens":12345,"temperature":0.4,"maxOutputTokens":2048,"reasoning":"high"}""")
         assertEquals(Uuid.parse(id), params.model.id)

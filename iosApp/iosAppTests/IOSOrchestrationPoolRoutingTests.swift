@@ -21,7 +21,7 @@ final class IOSOrchestrationPoolRoutingTests: IOSOrchestrationToolTestCase {
         )
         let modelB = makePoolModel(
             id: KotlinUuid.companion.random(),
-            modelId: "claude-3-5-sonnet",
+            modelId: "claude-sonnet-4-6",
             displayName: "Pool Claude"
         )
         let providerA = ProviderSetting.OpenAI(
@@ -552,7 +552,7 @@ final class IOSOrchestrationPoolRoutingTests: IOSOrchestrationToolTestCase {
             id: KotlinUuid.companion.random(), modelId: "gpt-5.6-sol", displayName: "Pool OpenAI"
         )
         let modelB = makePoolModel(
-            id: KotlinUuid.companion.random(), modelId: "claude-3-5-sonnet", displayName: "Pool Claude"
+            id: KotlinUuid.companion.random(), modelId: "claude-sonnet-4-6", displayName: "Pool Claude"
         )
         let providerA = ProviderSetting.OpenAI(
             id: KotlinUuid.companion.random(), enabled: true, name: "Pool OpenAI",

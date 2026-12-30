@@ -3,6 +3,7 @@ package app.amber.ai.registry
 import app.amber.ai.provider.Modality
 import app.amber.ai.provider.ModelAbility
 import app.amber.ai.provider.isKimi3Alias
+import app.amber.ai.provider.isKimi32Flash
 
 fun interface ModelData<T> {
     fun getData(modelId: String): T
@@ -76,6 +77,13 @@ object ModelRegistry {
         tokens("gpt", "5", "3")
         visionInput()
         toolAbility()
+        contextWindow(400_000)
+    }
+
+    private val GPT_5_3_CODEX = defineModel {
+        tokens("gpt", "5", "3", "codex")
+        visionInput()
+        toolReasoningAbility()
         contextWindow(400_000)
     }
 
@@ -321,7 +329,7 @@ object ModelRegistry {
     private val CLAUDE_SONNET_3_5 = defineModel {
         tokens("claude", "3", "5", "sonnet")
         visionInput()
-        toolReasoningAbility()
+        toolAbility()
         contextWindow(200_000)
     }
 
@@ -772,6 +780,13 @@ object ModelRegistry {
         contextWindow(262_144)
     }
 
+    private val KIMI_K3_2_FLASH = defineModel {
+        exact("k3.2-flash")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_048_576)
+    }
+
     private val KIMI_K3 = defineModel {
         tokens("kimi", "k", "3")
         notTokens("kimi", "k", "2", "3")
@@ -796,6 +811,14 @@ object ModelRegistry {
         visionInput()
         toolReasoningAbility()
         contextWindow(262_144)
+    }
+
+    private val STEP_5 = defineModel {
+        tokens("step", "5")
+        notTokens("step", "3", "5")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_000_000)
     }
 
     private val STEP_3 = defineModel {
@@ -840,6 +863,13 @@ object ModelRegistry {
         tokens("glm", "4", "7")
         toolReasoningAbility()
         contextWindow(200_000)
+    }
+
+    private val GLM_5_4 = defineModel {
+        tokens("glm", "5", "4")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_048_576)
     }
 
     private val GLM_5 = defineModel {
@@ -897,6 +927,13 @@ object ModelRegistry {
         tokens("minimax", "m", "2", "7")
         toolReasoningAbility()
         contextWindow(204_800)
+    }
+
+    private val MINIMAX_M4 = defineModel {
+        tokens("minimax", "m", "4")
+        input(Modality.TEXT, Modality.IMAGE, Modality.VIDEO)
+        toolReasoningAbility()
+        contextWindow(1_000_000)
     }
 
     private val MINIMAX_M3 = defineModel {
@@ -964,6 +1001,7 @@ object ModelRegistry {
             GPT_5,
             GPT_5_1,
             GPT_5_2,
+            GPT_5_3_CODEX,
             GPT_5_4,
             GPT_5_4_MINI,
             GPT_5_4_NANO,
@@ -1036,6 +1074,7 @@ object ModelRegistry {
         GPT_5_1,
         GPT_5_2,
         GPT_5_3,
+        GPT_5_3_CODEX,
         GPT_5_4,
         GPT_5_4_MINI,
         GPT_5_4_NANO,
@@ -1126,9 +1165,11 @@ object ModelRegistry {
         KIMI_K2_5,
         KIMI_K2_6,
         KIMI_K2_7,
+        KIMI_K3_2_FLASH,
         KIMI_K3,
         KIMI_K3_ALIAS,
         KIMI_FOR_CODING,
+        STEP_5,
         STEP_3,
         INTERN_S1,
         GLM_4_5,
@@ -1136,6 +1177,7 @@ object ModelRegistry {
         GLM_4_6,
         GLM_4_6_V,
         GLM_4_7,
+        GLM_5_4,
         GLM_5,
         GLM_5_V,
         GLM_5_1,
@@ -1145,6 +1187,7 @@ object ModelRegistry {
         MINIMAX_M2,
         MINIMAX_M2_5,
         MINIMAX_M2_7,
+        MINIMAX_M4,
         MINIMAX_M3,
         XIAOMI_MIMO_V2,
         XIAOMI_MIMO_V2_PRO,
@@ -1167,16 +1210,18 @@ object ModelRegistry {
         abilitiesOf(resolveModels(modelId))
     }
 
-    /** Keep unknown chat defaults out of the persisted catalog. A matched empty rule is authoritative. */
+    private val chatDefaults = listOf(ModelAbility.TOOL, ModelAbility.REASONING)
+
+    /** Enrich non-explicit catalog entries at runtime. Explicit user edits bypass inference. */
     fun chatAbilities(modelId: String, stored: List<ModelAbility>): List<ModelAbility> {
-        if (modelId.isBlank() || ModelAbility.TOOL in stored) return stored
+        if (modelId.isBlank()) return stored
+        if (stored.containsAll(chatDefaults)) return chatDefaults
         val matches = resolveModels(modelId)
-        if (matches.isEmpty()) return listOf(ModelAbility.TOOL) + stored
-        return stored.ifEmpty { abilitiesOf(matches) }
+        return if (matches.isEmpty()) chatDefaults else abilitiesOf(matches, stored)
     }
 
-    private fun abilitiesOf(matches: List<ModelDefinition>): List<ModelAbility> {
-        val abilities = matches.flatMap { it.abilities }.toSet()
+    private fun abilitiesOf(matches: List<ModelDefinition>, stored: List<ModelAbility> = emptyList()): List<ModelAbility> {
+        val abilities = matches.flatMap { it.abilities } + stored
         return buildList {
             if (ModelAbility.TOOL in abilities) add(ModelAbility.TOOL)
             if (ModelAbility.REASONING in abilities) add(ModelAbility.REASONING)
@@ -1191,6 +1236,7 @@ object ModelRegistry {
 
     private fun resolveModels(modelId: String): List<ModelDefinition> {
         // Token sequences skip intervening words, so "kimi", "3" would also match kimi-coding-3.
+        if (modelId.isKimi32Flash()) return listOf(KIMI_K3_2_FLASH)
         if (modelId.isKimi3Alias()) return listOf(KIMI_K3)
         // Translation variants such as qwen-mt-plus also match the general Qwen Plus rule.
         if (QWEN_MT.match(modelId)) return listOf(QWEN_MT)

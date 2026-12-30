@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
+@preconcurrency import Shared
 @testable import AmberMac
 
 @MainActor
@@ -536,6 +537,101 @@ final class DesktopThinkingLevelTests: XCTestCase {
         XCTAssertEqual(outputConfig["effort"] as? String, "medium")
     }
 
+    func testMergedFrontierRequestBodies() async throws {
+        let server = try LoopbackRequestCaptureServer()
+        defer { server.stop() }
+        let suite = "amber.frontier.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let provider = DesktopKMPProvider()
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+                                         provider: provider, initialConversations: [])
+        func body(_ id: String, _ level: DesktopReasoningLevel, _ kind: DesktopProviderKind = .openAI) async throws -> [String: Any] {
+            let model = DesktopModelConfiguration(modelID: id, reasoning: level)
+            let config = DesktopProviderConfiguration(name: "Local", kind: kind, baseURL: server.baseURL + "/v1",
+                                                       models: [model], selectedModelID: model.id)
+            let request = try workspace.validatedRequest(config)
+            let count = server.recordedBodies.count
+            let run = try provider.start(configuration: request.0, apiKey: "fixture",
+                                         messages: [.init(role: .user, text: "hello")], responseID: UUID())
+            let events = try await collectUntilComplete(run)
+            guard case .complete = events.last else { throw DesktopRuntimeError.message("Loopback failed: \(id) \(events)") }
+            XCTAssertEqual(server.recordedBodies.count, count + 1, id)
+            let payload = try XCTUnwrap(server.recordedBodies.last)
+            if kind != .gemini { XCTAssertEqual(payload["model"] as? String, id) }
+            return payload
+        }
+
+        for (id, level, effort) in [
+            ("k3.2-flash", DesktopReasoningLevel.off, "high"), ("k3.2-flash", .low, "low"),
+            ("k3.2-flash", .max, "max"), ("MiniMax-M4", .max, "max"), ("step-5", .high, "high")
+        ] {
+            let payload = try await body(id, level)
+            XCTAssertEqual(payload["reasoning_effort"] as? String, effort, id)
+            XCTAssertNil(payload["thinking"], id)
+        }
+        let qwen = try await body("qwen4-max", .xhigh)
+        XCTAssertEqual(qwen["reasoning_effort"] as? String, "xhigh")
+        XCTAssertEqual(qwen["enable_thinking"] as? Bool, true)
+        XCTAssertNil(qwen["thinking_budget"])
+        let glm = try await body("glm-5.4", .max)
+        XCTAssertEqual(glm["reasoning_effort"] as? String, "max")
+        XCTAssertEqual((glm["thinking"] as? [String: Any])?["type"] as? String, "enabled")
+        let mimo = try await body("mimo-v2.6", .auto)
+        XCTAssertEqual((mimo["thinking"] as? [String: Any])?["type"] as? String, "enabled")
+        let gemini = try await body("gemini-4-neon", .xhigh, .gemini)
+        let generation = try XCTUnwrap(gemini["generationConfig"] as? [String: Any])
+        XCTAssertEqual((generation["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "xhigh")
+        for id in ["claude-opus-5-6", "claude-haiku-5-5"] {
+            let payload = try await body(id, .high, .claude)
+            XCTAssertEqual((payload["thinking"] as? [String: Any])?["type"] as? String, "adaptive", id)
+            XCTAssertEqual((payload["output_config"] as? [String: Any])?["effort"] as? String, "high", id)
+        }
+        let off = try await body("claude-haiku-5-5", .off, .claude)
+        XCTAssertEqual((off["thinking"] as? [String: Any])?["type"] as? String, "disabled")
+        XCTAssertNil(off["output_config"])
+    }
+
+    func testFollowingChatChangesOnlyEffortOnUnknownModelContinuation() async throws {
+        let server = try LoopbackRequestCaptureServer()
+        defer { server.stop() }
+        let suite = "amber.follow.wire.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let chat = DesktopProviderConfiguration(name: "Local", kind: .openAI, baseURL: server.baseURL + "/v1",
+                                                modelID: "unlisted-chat-q4")
+        try settings.saveProvider(chat, apiKey: "fixture")
+        settings.selectModel(chat.models[0].id)
+        settings.setAuxiliaryLevel(.high, for: .automation)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+                                         provider: DesktopKMPProvider(), initialConversations: [])
+        let route = try XCTUnwrap(workspace.automationRoute(macUI: nil))
+        XCTAssertTrue(route.followsChat)
+        let bridge = DesktopProviderBridge.shared
+        var model = try XCTUnwrap(chat.selectedModel)
+        model.customBody = #"{"local_chat_marker":true}"#
+        let tools = try bridge.declarations(json: DesktopAgentProvider.schemaJSON([DesktopMacUITools.runDeclaration(active: false)]))
+        let params = try bridge.paramsFromJSON(json: DesktopJSON.encode(model)).replacingTools(tools)
+        XCTAssertTrue(params.model.abilities.contains(.tool))
+        XCTAssertTrue(params.model.abilities.contains(.reasoning))
+        let message = try bridge.toolInvocation(callId: "snap", name: DesktopMacUITools.snapshot, arguments: "{}")
+        let batch = IOSAgentToolBatchExecutor(executors: [:], ledger: nil, ledgerRunId: nil)
+        let messages = batch.applyToolOutputs([(try XCTUnwrap(message.getTools().first),
+            [UIMessagePart.Text(text: "observed", metadata: nil)])], to: [message])
+        let engine = IOSAgentToolEngine(provider: DesktopEngineTransport(), executors: [:], automationModel: { _ in route })
+        let result = await engine.run(providerSetting: route.provider, messages: messages, params: params)
+        XCTAssertNil(result.providerFailureMessage)
+        XCTAssertEqual(server.recordedBodies.count, 1)
+        let sent = try XCTUnwrap(server.recordedBodies.last)
+        XCTAssertEqual(sent["model"] as? String, model.modelID)
+        XCTAssertEqual(sent["local_chat_marker"] as? Bool, true)
+        XCTAssertEqual(sent["reasoning_effort"] as? String, "high")
+        XCTAssertEqual((sent["tools"] as? [Any])?.count, 1)
+        XCTAssertEqual(settings.selectedModelReasoning, .off)
+    }
+
     private func collectUntilComplete(_ run: DesktopGeneration) async throws -> [DesktopProviderEvent] {
         var collected: [DesktopProviderEvent] = []
         for _ in 0..<200 {
@@ -665,7 +761,9 @@ private final class LoopbackRequestCaptureServer: @unchecked Sendable {
         }
 
         let ssePayload: String
-        if isClaude {
+        if requestLine.contains(":streamGenerateContent") {
+            ssePayload = #"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"# + "\n\n"
+        } else if isClaude {
             ssePayload = [
                 #"event: message_start"#,
                 #"data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":4,"output_tokens":0}}}"#,

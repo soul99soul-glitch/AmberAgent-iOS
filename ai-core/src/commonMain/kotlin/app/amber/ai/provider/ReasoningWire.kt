@@ -32,12 +32,25 @@ fun planOpenAICompatibleThinking(
         host == "api.mistral.ai" -> OpenAICompatibleThinkingFields()
         host == "openrouter.ai" -> openRouterFields(level)
         host == "api.siliconflow.cn" -> OpenAICompatibleThinkingFields(enableThinking = level.isEnabled)
-        id.isKimiK3() || (isKimiHost(host, brand) && id.isKimiK3()) -> kimiK3Fields(level)
+        id.isKimi32Flash() -> kimiK3Fields(if (level == ReasoningLevel.AUTO) ReasoningLevel.HIGH else level)
+        id.isMiniMaxM4() -> fullEffortFields(level, ReasoningLevel.MAX)
+        id.isStep5() -> fullEffortFields(level, ReasoningLevel.HIGH)
+        id.isKimiK3() -> kimiK3Fields(level)
         id.isKimiK27Code() -> OpenAICompatibleThinkingFields()
+        id.isGlm54() -> glm53Fields(if (level == ReasoningLevel.AUTO) ReasoningLevel.MAX else level)
         id.isGlm53() -> glm53Fields(level)
         id.isGlm52() -> glm52Fields(level)
         id.isGlm5Effort() -> glm5Fields(level)
         id.isDeepSeekV4() -> deepSeekV4Fields(level)
+        id.isQwen4Max() -> OpenAICompatibleThinkingFields(
+            enableThinking = level.isEnabled,
+            reasoningEffort = when (level) {
+                ReasoningLevel.OFF -> null
+                ReasoningLevel.LOW -> "low"
+                ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "xhigh"
+                else -> "high"
+            },
+        )
         id.isQwen38Max() -> qwen38Fields(level)
         id.isMiniMaxM3() -> miniMaxM3Fields(level)
         id.isMiniMaxM2() -> OpenAICompatibleThinkingFields(thinkingType = "adaptive")
@@ -83,6 +96,15 @@ fun JsonObjectBuilder.putOpenAICompatibleThinking(fields: OpenAICompatibleThinki
 fun geminiThinkingConfig(modelId: String, level: ReasoningLevel): GeminiThinkingConfig {
     val family = modelId.geminiFamily()
     return when (family) {
+        ReasoningFamily.GEMINI_4, ReasoningFamily.GEMINI_4_XHIGH -> GeminiThinkingConfig(
+            includeThoughts = true,
+            thinkingLevel = when (level) {
+                ReasoningLevel.AUTO -> family.defaultLevel().effort
+                ReasoningLevel.OFF -> "low"
+                ReasoningLevel.MAX, ReasoningLevel.XHIGH -> if (family == ReasoningFamily.GEMINI_4_XHIGH) "xhigh" else "high"
+                else -> level.effort
+            },
+        )
         ReasoningFamily.GEMINI_LOW_MEDIUM_HIGH -> GeminiThinkingConfig(
             includeThoughts = true,
             thinkingLevel = when (level) {
@@ -144,7 +166,7 @@ fun geminiThinkingConfig(modelId: String, level: ReasoningLevel): GeminiThinking
 
 fun openAIResponsesReasoningEffort(level: ReasoningLevel, modelId: String = ""): String? = when (level) {
     ReasoningLevel.AUTO -> null
-    ReasoningLevel.OFF -> if (modelId.isOpenAiGpt6()) "low" else "none"
+    ReasoningLevel.OFF -> if (modelId.isOpenAiGpt6() && !modelId.normalizedModelId().isTerra61()) "low" else "none"
     ReasoningLevel.LOW -> "low"
     ReasoningLevel.MEDIUM -> "medium"
     ReasoningLevel.HIGH -> "high"
@@ -165,6 +187,14 @@ fun claudeThinkingTypeForOff(modelId: String): String? {
         else -> "disabled"
     }
 }
+
+private fun fullEffortFields(level: ReasoningLevel, default: ReasoningLevel) = OpenAICompatibleThinkingFields(
+    reasoningEffort = when (level) {
+        ReasoningLevel.AUTO -> default.effort
+        ReasoningLevel.OFF -> "low"
+        else -> level.effort
+    },
+)
 
 private fun kimiK3Fields(level: ReasoningLevel) = OpenAICompatibleThinkingFields(
     reasoningEffort = when (level) {

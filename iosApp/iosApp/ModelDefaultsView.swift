@@ -298,7 +298,8 @@ struct ModelDefaultsView: View {
                 title: title,
                 subtitle: subtitle,
                 value: selected.map(auxModelName) ?? "跟随聊天模型",
-                slot: slot, levels: slot == nil ? [] : selected.map { Self.levels(for: $0, in: sharedSettings.snapshot) } ?? []
+                slot: slot,
+                levels: slot?.options(in: sharedSettings.snapshot, defaults: sharedSettings.defaults) ?? []
             ) {
                 ForEach(options) { option in
                     Button(option.menuTitle) { set(option.id) }

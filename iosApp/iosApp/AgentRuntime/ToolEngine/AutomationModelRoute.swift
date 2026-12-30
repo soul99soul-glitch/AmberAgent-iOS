@@ -24,6 +24,7 @@ public struct AutomationModelRoute: @unchecked Sendable {
         )) != nil
     }
     #endif
+    var followsChat = false
 
     func prepareStep(_ step: IOSAgentProviderStep, tools: [Tool]) async throws -> IOSAgentProviderStep.PreparedStepRequest? {
         do {
