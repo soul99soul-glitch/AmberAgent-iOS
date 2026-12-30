@@ -114,6 +114,7 @@ targets:
       - path: ../iosApp/iosApp/PersonalInbox/TaskCaptureCandidate.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
       - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
+      - path: ../iosApp/iosApp/Voice/DashScopeRealtimeVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
       - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
@@ -143,7 +144,7 @@ targets:
           - '$(inherited)'
           - '$(SRCROOT)/../desktop-shared/build/bin/macosArm64/$(SHARED_FRAMEWORK_CONFIGURATION)'
         ARCHS: arm64
-    preBuildScripts:
+    preBuildScripts: &buildDesktopShared
       - name: Build desktop Shared framework
         basedOnDependencyAnalysis: false
         script: |
@@ -204,6 +205,7 @@ targets:
         SKIP_INSTALL: YES
         ARCHS: arm64
   AmberMacPreview:
+    preBuildScripts: *buildDesktopShared
     type: application
     platform: macOS
     dependencies:
@@ -213,7 +215,19 @@ targets:
         product: GatewayKit
       - package: WebRTC
         product: WebRTC
+      - framework: ../desktop-shared/build/bin/macosArm64/$(SHARED_FRAMEWORK_CONFIGURATION)/Shared.framework
+        embed: true
+        codeSign: true
     sources:
+      - path: ../iosApp/iosApp/Search/IOSSearchHTTPProtocol.swift
+      - path: ../iosApp/iosApp/IOSSearchExecutor.swift
+      - path: ../iosApp/iosApp/IOSFreeSearchAggregator.swift
+      - path: ../iosApp/iosApp/IOSToolOutputLimits.swift
+      - path: ../iosApp/iosApp/IOSSharedExtensions.swift
+      - path: ../iosApp/iosApp/Chat/Media/OutboundMedia.swift
+      - path: ../iosApp/iosApp/Chat/Media/PageReading.swift
+      - path: ../iosApp/iosApp/Chat/Media/VideoReading.swift
+      - path: ../iosApp/iosApp/AgentRuntime/ToolEngine/IOSAgentToolContracts.swift
       - path: ../docs/skills/amber-manual
         type: folder
         buildPhase: resources
@@ -228,7 +242,6 @@ targets:
           - Runtime/DesktopLiveWorkspace.swift
           - Runtime/DesktopKMPModelCatalog.swift
           - Runtime/DesktopGeminiPrimitives.swift
-          - Runtime/DesktopSearchTransport.swift
           - Runtime/DesktopAgentProvider.swift
           - Runtime/DesktopEngineLedger.swift
       - path: ../iosApp/SharedJev
@@ -275,6 +288,7 @@ targets:
       - path: ../iosApp/iosApp/PersonalInbox/TaskCaptureCandidate.swift
       - path: ../iosApp/iosApp/Voice/VoiceASRService.swift
       - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
+      - path: ../iosApp/iosApp/Voice/DashScopeRealtimeVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
       - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
@@ -286,6 +300,9 @@ targets:
       - path: ../iosApp/iosApp/Chat/Tools/CurrentLocationTool.swift
     settings:
       base:
+        FRAMEWORK_SEARCH_PATHS:
+          - '$(inherited)'
+          - '$(SRCROOT)/../desktop-shared/build/bin/macosArm64/$(SHARED_FRAMEWORK_CONFIGURATION)'
         PRODUCT_NAME: AmberPreview
         PRODUCT_MODULE_NAME: AmberMacPreview
         PRODUCT_BUNDLE_IDENTIFIER: app.amber.macos.preview

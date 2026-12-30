@@ -1415,6 +1415,7 @@ enum CodexRealtimePromptBuilder {
         persona: CodexRealtimePersonaContext,
         memoryContext: String? = nil,
         directSendToChat: Bool = false,
+        nativeDelegation: Bool = false,
         isReconnectContinuation: Bool = false,
         reconnectPendingState: VoiceReconnectPendingStateSummary? = nil,
         maxSoulChars: Int = defaultMaxSoulChars
@@ -1492,8 +1493,9 @@ enum CodexRealtimePromptBuilder {
 
         // 4. Spoken style & main-brain delegation rules.
         sections.append(VoiceCallPromptPolicy.baseStyle)
+        let delegate = nativeDelegation ? "发起 client 委派" : "调用 delegate_to_main_brain"
         let delivery = directSendToChat
-            ? "有现成资料时直接调用 `send_to_chat`，收到 visible=true 后才能说已发送。需先查询或操作时调用 delegate_to_main_brain，若主脑已展示完整结果，不要再发一遍。"
+            ? "有现成资料时直接调用 `send_to_chat`，收到 visible=true 后才能说已发送。需先查询或操作时\(delegate)，若主脑已展示完整结果，不要再发一遍。"
             : "需要在对话里展示资料或链接时，必须发起 client 委派交由 Amber 主脑写入主对话流（主脑可通过 `send_to_chat` 发送）；严禁没有发起主脑委派并收到回传确认就口头声称“已经放到对话里了”。"
         sections.append("""
         【主脑委派规则】

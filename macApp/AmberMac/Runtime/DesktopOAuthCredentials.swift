@@ -47,4 +47,6 @@ enum IOSCredentialSideTable {
     }
 
     static let geminiLiveCredentials = "voice.geminiLive.credentials"
+    static let dashScopeRealtimeCredentials = "voice.dashscopeRealtime.credentials"
+    static let geminiLiveCustomVoice = "voice.geminiLive.customVoice"
 }

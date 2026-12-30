@@ -3,17 +3,6 @@ import CoreGraphics
 import CryptoKit
 @preconcurrency import Shared
 
-extension DesktopTextProvider {
-    /// External replies never acquire a DesktopRunContext, tool registry or outbound callbacks.
-    func startInlineReply(to sender: DesktopExternalAgent, configuration: DesktopProviderConfiguration,
-                          apiKey: String, messages: [DesktopMessage]) throws -> DesktopGeneration {
-        guard sender.reply_mode == "inline_only", sender.requestsAnswer, !sender.atLimit else {
-            throw DesktopDialogueError.invalidRequest
-        }
-        return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: UUID())
-    }
-}
-
 private extension DesktopRunContext {
     var isRoundtripTurn: Bool { roundtripId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
     var canAskUser: Bool { !isSpecialistBot && !isDeviceToolTask && !isRoundtripTurn }

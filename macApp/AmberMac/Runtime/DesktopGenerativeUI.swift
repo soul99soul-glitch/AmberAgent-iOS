@@ -537,8 +537,8 @@ enum DesktopGenUIWave2Runtime {
             role: .user,
             text: text,
             state: .complete,
-            createdAt: Date(),
-            parts: [.text(text, genUiEventJSON: eventJSON)]
+            parts: [.text(text, genUiEventJSON: eventJSON)],
+            createdAt: Date()
         )
         #endif
     }

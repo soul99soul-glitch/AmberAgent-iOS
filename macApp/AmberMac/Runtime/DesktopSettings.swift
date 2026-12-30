@@ -851,7 +851,7 @@ final class DesktopSettings {
             f.bind("autoReadout", s, \.automaticSpeech)
             f.bind("speakerPrivacy", s, \.speakerPrivacy)
             f.bind("speechRate", s, \.speechRate, valid: { (0.2...0.6).contains($0) })
-            f.bind("callEngineMode", s, \.voiceSettings.callEngineMode, valid: { $0 == .codexRealtime || $0 == .cascaded })
+            f.bind("callEngineMode", s, \.voiceSettings.callEngineMode)
             f.bind("showLiveTranscriptInCall", s, \.voiceSettings.showLiveTranscriptInCall)
             f.bind("callInterruptMode", s, \.voiceSettings.callInterruptMode)
             f.bind("codexRealtimeVoice", s, \.voiceSettings.codexRealtimeVoice)

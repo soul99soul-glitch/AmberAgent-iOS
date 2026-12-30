@@ -17,7 +17,8 @@ final class DesktopMemoryCredentials: DesktopCredentialStore {
     static func uiFixture() -> DesktopWorkspace {
         let defaults = UserDefaults(suiteName: "app.amber.macos.ui-fixture")!
         defaults.removePersistentDomain(forName: "app.amber.macos.ui-fixture")
-        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(),
+                                       voiceSecrets: DesktopMemoryVoiceSecretStore())
         if let initial = settings.selectedProvider {
             var config = initial
             config.name = "桌面验收 · 长模型名称不会挤压工具栏"
@@ -177,7 +178,8 @@ final class DesktopMemoryCredentials: DesktopCredentialStore {
     static func uiContextFixture() -> DesktopWorkspace {
         let defaults = UserDefaults(suiteName: "app.amber.macos.ui-context-fixture")!
         defaults.removePersistentDomain(forName: "app.amber.macos.ui-context-fixture")
-        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(),
+                                       voiceSecrets: DesktopMemoryVoiceSecretStore())
         if let initial = settings.selectedProvider {
             var config = initial
             var model = DesktopModelConfiguration(modelID: "amber-context-fixture")

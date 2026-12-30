@@ -422,6 +422,7 @@ extension DesktopVideoWatchService {
                 return text
             }
         }
+        #if !AMBER_MAC_PREVIEW
         if let config = settings.configuration(for: .vision), config.selectedModel?.supportsImageInput == true,
            let key = try? settings.apiKey(for: config.id),
            config.authMode != .apiKey || !key.isEmpty || config.baseURL.hasPrefix("http://") {
@@ -436,6 +437,7 @@ extension DesktopVideoWatchService {
                 return await run.finalText() ?? ""
             }
         }
+        #endif
         return service
     }
 }

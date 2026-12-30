@@ -10,7 +10,7 @@ typealias DesktopOpenAICompatibleProviderSummary = IOSOpenAICompatibleProviderSu
 typealias DesktopVoiceSettings = IOSVoiceSettings
 typealias DesktopGeminiLiveConfiguration = IOSGeminiLiveConfiguration
 
-private struct DesktopGeminiLiveCredentials: Codable {
+private struct DesktopRealtimeCredentials: Codable {
     let apiKey: String
     let baseUrl: String
 }
@@ -290,6 +290,86 @@ extension DesktopSettings {
         return nil
     }
 
+    var geminiLiveCustomVoice: String {
+        _ = voiceCredentialRevision
+        return voiceSecrets.load(key: IOSCredentialSideTable.geminiLiveCustomVoice) ?? ""
+    }
+
+    func saveGeminiLiveCustomVoice(_ input: String) throws {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slot = IOSCredentialSideTable.geminiLiveCustomVoice
+        guard !DesktopHistoryRedaction.isPlaceholderCredential(value) || value.isEmpty,
+              value.isEmpty ? voiceSecrets.delete(key: slot) : voiceSecrets.store(key: slot, value: value) else {
+            throw DesktopRuntimeError.message("复刻音色保存失败")
+        }
+        voiceCredentialRevision &+= 1
+    }
+
+    /// Returns the address to display after the Keychain write succeeds.
+    func saveRealtimeKey(_ key: String, baseUrl: String, dashScope: Bool) throws -> String {
+        let input = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if dashScope {
+            try saveDashScopeRealtime(apiKey: input, baseUrl: baseUrl)
+            return input.isEmpty ? DashScopeRealtimeWire.defaultBase : baseUrl
+        }
+        if input.isEmpty {
+            try clearGeminiLiveConfiguration()
+            return GeminiLiveWireProtocol.defaultApiKeyBaseUrl
+        }
+        try saveGeminiLiveConfiguration(apiKey: input, baseUrl: baseUrl)
+        return baseUrl
+    }
+
+    func saveDashScopeRealtime(apiKey: String, baseUrl: String = DashScopeRealtimeWire.defaultBase) throws {
+        let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slot = IOSCredentialSideTable.dashScopeRealtimeCredentials
+        if input.isEmpty {
+            guard voiceSecrets.delete(key: slot) else { throw DesktopRuntimeError.message("百炼密钥清除失败") }
+        } else {
+            guard !DesktopHistoryRedaction.isPlaceholderCredential(input),
+                  let url = DashScopeRealtimeWire.socketURL(base: baseUrl, model: DashScopeVoiceOptions.defaultModel),
+                  var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                throw DesktopRuntimeError.message("请检查百炼地址和 API Key")
+            }
+            parts.path = ""
+            parts.query = nil
+            guard let base = parts.string else { throw DesktopRuntimeError.message("请检查百炼地址") }
+            let data = try JSONEncoder().encode(DesktopRealtimeCredentials(apiKey: input, baseUrl: base))
+            guard voiceSecrets.store(key: slot, value: String(decoding: data, as: UTF8.self)) else {
+                throw DesktopRuntimeError.message("百炼密钥保存失败")
+            }
+        }
+        voiceCredentialRevision &+= 1
+    }
+
+    func resolvedDashScopeRealtime() -> DesktopGeminiLiveConfiguration? {
+        _ = voiceCredentialRevision
+        func usableKey(_ raw: String?) -> String? {
+            guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !key.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(key) else { return nil }
+            return key
+        }
+        let slot = IOSCredentialSideTable.dashScopeRealtimeCredentials
+        if let raw = voiceSecrets.load(key: slot),
+           let saved = try? JSONDecoder().decode(DesktopRealtimeCredentials.self, from: Data(raw.utf8)),
+           let key = usableKey(saved.apiKey) {
+            return .init(providerId: slot, providerName: "百炼", apiKey: key, baseUrl: saved.baseUrl)
+        }
+        for provider in providers where provider.kind == .openAI && provider.authMode == .apiKey
+            && DashScopeRealtimeWire.officialBase(provider.baseURL) {
+            if let key = usableKey(try? apiKey(for: provider.id)) {
+                return .init(providerId: provider.id.uuidString, providerName: provider.name, apiKey: key, baseUrl: provider.baseURL)
+            }
+        }
+        for profile in voiceSettings.profiles where profile.provider == .cosyvoice {
+            let base = resolvedTtsBaseUrl(for: profile)
+            if DashScopeRealtimeWire.officialBase(base), let key = usableKey(resolvedTtsApiKey(for: profile)) {
+                return .init(providerId: profile.id, providerName: "CosyVoice", apiKey: key, baseUrl: base)
+            }
+        }
+        return nil
+    }
+
     func saveGeminiLiveConfiguration(apiKey: String, baseUrl: String = GeminiLiveWireProtocol.defaultApiKeyBaseUrl) throws {
         let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBase = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -302,7 +382,7 @@ extension DesktopSettings {
         guard !key.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(key) else {
             throw GeminiLiveError.missingConfiguration
         }
-        let data = try JSONEncoder().encode(DesktopGeminiLiveCredentials(apiKey: key, baseUrl: endpoint))
+        let data = try JSONEncoder().encode(DesktopRealtimeCredentials(apiKey: key, baseUrl: endpoint))
         guard voiceSecrets.store(
             key: IOSCredentialSideTable.geminiLiveCredentials,
             value: String(decoding: data, as: UTF8.self)
@@ -324,7 +404,7 @@ extension DesktopSettings {
     func resolvedGeminiLiveConfiguration() -> DesktopGeminiLiveConfiguration? {
         let _ = voiceCredentialRevision
         if let raw = voiceSecrets.load(key: IOSCredentialSideTable.geminiLiveCredentials),
-           let credentials = try? JSONDecoder().decode(DesktopGeminiLiveCredentials.self, from: Data(raw.utf8)) {
+           let credentials = try? JSONDecoder().decode(DesktopRealtimeCredentials.self, from: Data(raw.utf8)) {
             let trimmedKey = credentials.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedKey.isEmpty, !DesktopHistoryRedaction.isPlaceholderCredential(trimmedKey) {
                 let rawBase = credentials.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)

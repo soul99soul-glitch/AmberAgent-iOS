@@ -211,11 +211,16 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
     case cascaded = "cascaded"
     case codexRealtime = "codex_realtime"
     case geminiLive = "gemini_live"
+    case dashscopeRealtime = "dashscope_realtime"
 
     var id: String { rawValue }
 
     var isRealtime: Bool {
-        self == .codexRealtime || self == .geminiLive
+        self != .cascaded
+    }
+
+    var usesRealtimePCM: Bool {
+        self == .geminiLive || self == .dashscopeRealtime
     }
 
     var title: String {
@@ -223,6 +228,7 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
         case .cascaded: "全能模式（任意模型 + 流式 TTS）"
         case .codexRealtime: "ChatGPT 极速语音"
         case .geminiLive: "Gemini Live 实时语音"
+        case .dashscopeRealtime: "阿里云百炼实时语音"
         }
     }
 
@@ -231,6 +237,7 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
         case .cascaded: "全能"
         case .codexRealtime: "极速"
         case .geminiLive: "Gemini"
+        case .dashscopeRealtime: "百炼"
         }
     }
 
@@ -245,13 +252,16 @@ enum IOSVoiceCallEngineMode: String, Codable, CaseIterable, Identifiable, Sendab
         case .codexRealtime:
             "WebRTC 直连 ChatGPT 语音通道（gpt-live-1.2-codex），超低延迟全双工真人语音，遇工具自动委派给 Amber 主脑"
         case .geminiLive:
-            "WebSocket 直连 Gemini Live（gemini-3.8-live），双向原生低延迟实时语音，遇复杂工具异步委派给 Amber 主脑"
+            "Gemini Live 实时对话，复杂任务交给 Amber 主脑"
+        case .dashscopeRealtime:
+            "百炼实时语音，复杂任务交给 Amber 主脑"
         }
     }
 }
 
-/// Official Gemini Live native voices (`gemini-3.8-live`).
+/// Official Gemini Live native voices.
 enum GeminiLiveVoice: String, Codable, CaseIterable, Identifiable, Sendable {
+    case fola = "Fola"
     case kore = "Kore"
     case puck = "Puck"
     case charon = "Charon"
@@ -261,12 +271,13 @@ enum GeminiLiveVoice: String, Codable, CaseIterable, Identifiable, Sendable {
     case zephyr = "Zephyr"
     case orus = "Orus"
 
-    static let defaultVoice: GeminiLiveVoice = .kore
+    static let defaultVoice: GeminiLiveVoice = .fola
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
+        case .fola: "Fola（默认）"
         case .kore: "Kore（沉稳清晰）"
         case .puck: "Puck（轻快活泼）"
         case .charon: "Charon（低沉稳重）"
@@ -281,25 +292,109 @@ enum GeminiLiveVoice: String, Codable, CaseIterable, Identifiable, Sendable {
 
 /// Selectable Gemini Live model IDs.
 enum GeminiLiveModel: String, Codable, CaseIterable, Identifiable, Sendable {
-    case standard = "gemini-3.8-live"
-    case extendedThinking = "gemini-3.8-live-extended-thinking"
+    case standard = "gemini-live-1"
+    case extendedThinking = "gemini-live-1-extended-thinking"
+    case duplex = "gemini-live-duplex-1"
 
     static let defaultModel: GeminiLiveModel = .standard
-
     var id: String { rawValue }
+    var wireID: String { self == .duplex ? rawValue : Self.standard.rawValue }
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        switch value {
+        case "gemini-3.8-live": self = .standard
+        case "gemini-3.8-live-extended-thinking": self = .extendedThinking
+        default: self = Self(rawValue: value) ?? .standard
+        }
+    }
 
     var displayName: String {
         switch self {
-        case .standard: "Gemini 3.8 Live（标准低延迟）"
-        case .extendedThinking: "Gemini 3.8 Live Extended Thinking（深度思考）"
+        case .standard: "Gemini Live 1 · 标准低延迟"
+        case .extendedThinking: "Gemini Live 1 · 深度思考"
+        case .duplex: "Gemini Live Duplex 1 · 实验"
         }
     }
 
     var shortLabel: String {
         switch self {
-        case .standard: "3.8 Live"
-        case .extendedThinking: "3.8 Live 思考"
+        case .standard: "Live 1"
+        case .extendedThinking: "Live 1 思考"
+        case .duplex: "Duplex 1"
         }
+    }
+
+    static func isReplica(_ name: String) -> Bool {
+        let value = name.lowercased()
+        return value.hasPrefix("voice_") || value.hasPrefix("voicekey_")
+    }
+
+    func voiceName(_ preset: GeminiLiveVoice, custom: String) -> String {
+        let name = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return preset.rawValue }
+        if self == .duplex && Self.isReplica(name) {
+            return GeminiLiveVoice.defaultVoice.rawValue
+        }
+        return name
+    }
+}
+
+enum DashScopeVAD: String, Codable, CaseIterable, Sendable {
+    case semantic = "semantic_vad"
+    case server = "server_vad"
+}
+
+struct DashScopeVoiceOptions: Codable, Equatable, Sendable {
+    static let defaultModel = "qwen-audio-3.1-realtime-flash"
+    static let liveModel = "qwen-audio-4.0-realtime-preview"
+    static let liveService = "qwen-audio-3.1-live"
+    static let models = [defaultModel, "qwen3.8-omni-flash-realtime", liveModel]
+    enum Region: String, Codable, CaseIterable {
+        case beijing = "cn-beijing", singapore = "ap-southeast-1"
+    }
+
+    var model = defaultModel {
+        didSet { voice = effectiveVoice }
+    }
+    var voice = ""
+    var vad: DashScopeVAD = .semantic
+    var workspaceID: String?
+    var region: Region?
+
+    var modelID: String {
+        let id = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? Self.defaultModel : id
+    }
+    var isOmni38: Bool { modelID.lowercased().hasPrefix("qwen3.8-omni") }
+    var isLive: Bool { [Self.liveModel, "qwen-audio-4-live", Self.liveService].contains(modelID.lowercased()) }
+    private static let liveVoices = ["yunshu", "zhixia", "xiaoman", "wanfeng", "qingyou", "poxiao", "maiya", "wulong", "xuesong"]
+    private static let omniVoices = ["Tina", "Cindy", "Raymond", "Serena", "longanlingxin"]
+    private static let audioVoices = ["longanqian_v3.1"]
+    var voices: [String] { isLive ? Self.liveVoices : (isOmni38 ? Self.omniVoices : Self.audioVoices) }
+    var defaultVoice: String { voices[0] }
+    var effectiveVoice: String {
+        let name = voice.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return defaultVoice }
+        let preset = Self.liveVoices.contains(name) || Self.omniVoices.contains(name) || Self.audioVoices.contains(name)
+        return preset && !voices.contains(name) ? defaultVoice : name
+    }
+    var detection: String {
+        if isLive { return "duplex" }
+        if vad == .server { return "server_vad" }
+        return modelID.lowercased().hasPrefix("qwen-audio-3.1-") ? "smart_turn_v2" : "semantic_vad"
+    }
+}
+
+extension DashScopeVoiceOptions {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        model = try values.decodeIfPresent(String.self, forKey: .model) ?? Self.defaultModel
+        voice = try values.decodeIfPresent(String.self, forKey: .voice) ?? ""
+        vad = (try? values.decodeIfPresent(DashScopeVAD.self, forKey: .vad)) ?? .semantic
+        workspaceID = try values.decodeIfPresent(String.self, forKey: .workspaceID)
+        region = try? values.decodeIfPresent(Region.self, forKey: .region)
+        if !voice.isEmpty { voice = effectiveVoice }
     }
 }
 
@@ -423,8 +518,9 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var profiles: [TtsEngineProfile] = []
     var callEngineMode: IOSVoiceCallEngineMode = .cascaded
     var codexRealtimeVoice: CodexRealtimeVoice = .cove
-    var geminiLiveVoice: GeminiLiveVoice = .kore
+    var geminiLiveVoice: GeminiLiveVoice = .fola
     var geminiLiveModel: GeminiLiveModel = .standard
+    var dashScopeVoice = DashScopeVoiceOptions()
     var callInterruptMode: IOSVoiceCallInterruptMode = .auto
     var asrMode: IOSVoiceASRMode = .onDevicePreferred
     var cloudAsrBaseUrl: String = ""
@@ -441,7 +537,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         case callEngineMode
         case codexRealtimeVoice
         case geminiLiveVoice
-        case geminiLiveModel
+        case geminiLiveModel, dashScopeVoice
         case callInterruptMode
         case asrMode
         case cloudAsrBaseUrl
@@ -458,7 +554,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         profiles: [TtsEngineProfile] = [],
         callEngineMode: IOSVoiceCallEngineMode = .cascaded,
         codexRealtimeVoice: CodexRealtimeVoice = .cove,
-        geminiLiveVoice: GeminiLiveVoice = .kore,
+        geminiLiveVoice: GeminiLiveVoice = .fola,
         geminiLiveModel: GeminiLiveModel = .standard,
         callInterruptMode: IOSVoiceCallInterruptMode = .auto,
         asrMode: IOSVoiceASRMode = .onDevicePreferred,
@@ -491,11 +587,12 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         activeTtsProfileId = try container.decodeIfPresent(String.self, forKey: .activeTtsProfileId) ?? TtsEngineProfile.systemProfileId
         systemSpeechSpeed = try container.decodeIfPresent(Double.self, forKey: .systemSpeechSpeed) ?? 1.0
         profiles = try container.decodeIfPresent([TtsEngineProfile].self, forKey: .profiles) ?? []
-        callEngineMode = try container.decodeIfPresent(IOSVoiceCallEngineMode.self, forKey: .callEngineMode) ?? .cascaded
+        callEngineMode = (try? container.decodeIfPresent(IOSVoiceCallEngineMode.self, forKey: .callEngineMode)) ?? .cascaded
         codexRealtimeVoice = try container.decodeIfPresent(String.self, forKey: .codexRealtimeVoice)
             .flatMap(CodexRealtimeVoice.init(rawValue:)) ?? .defaultVoice
-        geminiLiveVoice = try container.decodeIfPresent(GeminiLiveVoice.self, forKey: .geminiLiveVoice) ?? .kore
-        geminiLiveModel = try container.decodeIfPresent(GeminiLiveModel.self, forKey: .geminiLiveModel) ?? .standard
+        geminiLiveVoice = (try? container.decodeIfPresent(GeminiLiveVoice.self, forKey: .geminiLiveVoice)) ?? .fola
+        dashScopeVoice = (try? container.decodeIfPresent(DashScopeVoiceOptions.self, forKey: .dashScopeVoice)) ?? .init()
+        geminiLiveModel = (try? container.decodeIfPresent(GeminiLiveModel.self, forKey: .geminiLiveModel)) ?? .standard
         callInterruptMode = try container.decodeIfPresent(IOSVoiceCallInterruptMode.self, forKey: .callInterruptMode) ?? .auto
         asrMode = try container.decodeIfPresent(IOSVoiceASRMode.self, forKey: .asrMode) ?? .onDevicePreferred
         cloudAsrBaseUrl = try container.decodeIfPresent(String.self, forKey: .cloudAsrBaseUrl) ?? ""
@@ -736,6 +833,27 @@ extension IOSSharedSettingsStore {
             return "ChatGPT"
         }
         return nil
+    }
+
+    // A custom voice may be a replication key. Keep it out of exported settings and app_config.
+    var geminiLiveCustomVoice: String {
+        loadVoiceCredential(key: IOSCredentialSideTable.geminiLiveCustomVoice) ?? ""
+    }
+
+    func saveGeminiLiveCustomVoice(_ value: String) throws {
+        let slot = IOSCredentialSideTable.geminiLiveCustomVoice
+        let saved = value.isEmpty ? (geminiLiveCustomVoice.isEmpty || deleteVoiceCredential(key: slot))
+            : storeVoiceCredential(key: slot, value: value)
+        guard saved else { throw GeminiLiveError.setupFailed("音色保存失败") }
+        notifyVoiceSettingsChanged()
+    }
+
+    func clearGeminiLiveConfiguration() throws {
+        let slot = IOSCredentialSideTable.geminiLiveCredentials
+        if loadVoiceCredential(key: slot) != nil, !deleteVoiceCredential(key: slot) {
+            throw GeminiLiveError.credentialSaveFailed
+        }
+        notifyVoiceSettingsChanged()
     }
 
     func saveGeminiLiveConfiguration(apiKey: String, baseUrl: String) throws {

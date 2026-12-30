@@ -4,6 +4,17 @@ import UniformTypeIdentifiers
 
 // MARK: - Mac Local Dialogue Bridge (/v2/dialogue/* -> DesktopWorkspace + DesktopAgentTasks)
 
+extension DesktopTextProvider {
+    /// External replies never acquire a DesktopRunContext, tool registry or outbound callbacks.
+    func startInlineReply(to sender: DesktopExternalAgent, configuration: DesktopProviderConfiguration,
+                          apiKey: String, messages: [DesktopMessage]) throws -> DesktopGeneration {
+        guard sender.reply_mode == "inline_only", sender.requestsAnswer, !sender.atLimit else {
+            throw DesktopDialogueError.invalidRequest
+        }
+        return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: UUID())
+    }
+}
+
 extension DesktopWorkspace {
     /// Connects a `DesktopMacDialogueCoordinator` to this workspace's local agent runtime.
     func attachMacDialogue(_ coordinator: DesktopMacDialogueCoordinator) {

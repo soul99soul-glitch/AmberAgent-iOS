@@ -15,6 +15,9 @@ struct TTSSettingsView: View {
     @State private var profileDeletionFailed = false
     @State private var showCodexVoiceLoginSheet = false
     @State private var signedInCodexAccount: IOSCodexVoiceAccountSummary?
+    @State private var customVoiceError: String?
+    @State private var dashModelDraft: String?
+    @FocusState private var editingDashModel: Bool
     @State private var isEditingInlineGeminiASRKey = false
 
     private var selectedLanguage: IOSAppLanguage {
@@ -153,6 +156,7 @@ struct TTSSettingsView: View {
         let geminiConfig = sharedSettings.resolvedGeminiLiveConfiguration()
         let isRealtimeSelected = voiceSettings.callEngineMode.isRealtime
         let isGeminiSelected = voiceSettings.callEngineMode == .geminiLive
+        let isDashScope = voiceSettings.callEngineMode == .dashscopeRealtime
 
         return VStack(spacing: 0) {
             AmberSectionLabel(text: "语音通话")
@@ -165,7 +169,10 @@ struct TTSSettingsView: View {
                 ) {
                     var updated = voiceSettings
                     if !updated.callEngineMode.isRealtime {
-                        updated.callEngineMode = (codexAccount == nil && geminiConfig != nil) ? .geminiLive : .codexRealtime
+                        if codexAccount != nil { updated.callEngineMode = .codexRealtime }
+                        else if geminiConfig != nil { updated.callEngineMode = .geminiLive }
+                        else if sharedSettings.resolvedDashScopeRealtime() != nil { updated.callEngineMode = .dashscopeRealtime }
+                        else { updated.callEngineMode = .codexRealtime }
                         sharedSettings.voiceSettings = updated
                     }
                 }
@@ -187,14 +194,14 @@ struct TTSSettingsView: View {
 
                     TTSMenuRow(
                         title: "实时引擎",
-                        value: isGeminiSelected ? "Gemini Live" : "Codex Realtime"
+                        value: isDashScope ? "阿里云百炼" : (isGeminiSelected ? "Gemini Live" : "Codex Realtime")
                     ) {
                         Button {
                             var updated = voiceSettings
                             updated.callEngineMode = .codexRealtime
                             sharedSettings.voiceSettings = updated
                         } label: {
-                            if !isGeminiSelected {
+                            if voiceSettings.callEngineMode == .codexRealtime {
                                 Label("Codex Realtime（ChatGPT）", systemImage: "checkmark")
                             } else {
                                 Text("Codex Realtime（ChatGPT）")
@@ -207,16 +214,26 @@ struct TTSSettingsView: View {
                             sharedSettings.voiceSettings = updated
                         } label: {
                             if isGeminiSelected {
-                                Label("Gemini Live（gemini-3.8-live）", systemImage: "checkmark")
+                                Label("Gemini Live", systemImage: "checkmark")
                             } else {
-                                Text("Gemini Live（gemini-3.8-live）")
+                                Text("Gemini Live")
                             }
+                        }
+                        Button {
+                            var updated = voiceSettings
+                            updated.callEngineMode = .dashscopeRealtime
+                            sharedSettings.voiceSettings = updated
+                        } label: {
+                            if isDashScope { Label("阿里云百炼实时语音", systemImage: "checkmark") }
+                            else { Text("阿里云百炼实时语音") }
                         }
                     }
 
                     TTSSettingsDivider()
 
-                    if isGeminiSelected {
+                    if isDashScope {
+                        dashScopeFields
+                    } else if isGeminiSelected {
                         TTSMenuRow(
                             title: "音色",
                             value: voiceSettings.geminiLiveVoice.shortLabel
@@ -225,6 +242,13 @@ struct TTSSettingsView: View {
                                 Button {
                                     var updated = voiceSettings
                                     updated.geminiLiveVoice = voice
+                                    do {
+                                        try sharedSettings.saveGeminiLiveCustomVoice("")
+                                        customVoiceError = nil
+                                    } catch {
+                                        customVoiceError = error.localizedDescription
+                                        return
+                                    }
                                     sharedSettings.voiceSettings = updated
                                 } label: {
                                     if voiceSettings.geminiLiveVoice == voice {
@@ -259,6 +283,21 @@ struct TTSSettingsView: View {
 
                         TTSSettingsDivider()
 
+                        if voiceSettings.geminiLiveModel == .duplex {
+                            Text("英文优先 · 重叠全双工实验").font(.caption).foregroundStyle(AmberTheme.muted)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16)
+                        }
+                        TextField(voiceSettings.geminiLiveModel == .duplex ? "预设音色名（不支持复刻）" : "自定义音色名或复刻 ID",
+                                  text: Binding(get: { sharedSettings.geminiLiveCustomVoice }, set: { value in
+                            do {
+                                try sharedSettings.saveGeminiLiveCustomVoice(value)
+                                customVoiceError = nil
+                            } catch { customVoiceError = error.localizedDescription }
+                        }))
+                        .privacySensitive().textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .font(.subheadline).frame(minHeight: 46).padding(.horizontal, 16)
+                        if let customVoiceError { Text(customVoiceError).font(.caption).foregroundStyle(AmberTheme.accentRed) }
+                        TTSSettingsDivider()
                         GeminiLiveConnectionFields(sharedSettings: sharedSettings, configuration: geminiConfig)
                     } else {
                         TTSMenuRow(
@@ -293,6 +332,101 @@ struct TTSSettingsView: View {
             }
 
         }
+    }
+
+    private func voiceInput(_ title: String, _ path: WritableKeyPath<IOSVoiceSettings, String>) -> some View {
+        TextField(title, text: Binding(
+            get: { voiceSettings[keyPath: path] },
+            set: { value in
+                var updated = voiceSettings
+                updated[keyPath: path] = value
+                sharedSettings.voiceSettings = updated
+            }
+        ))
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+        .font(.subheadline).frame(minHeight: 46).padding(.horizontal, 16)
+    }
+
+    private func commitDashModel() {
+        guard let draft = dashModelDraft else { return }
+        dashModelDraft = nil
+        var updated = voiceSettings
+        let id = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.dashScopeVoice.model = id.isEmpty ? DashScopeVoiceOptions.defaultModel : id
+        sharedSettings.voiceSettings = updated
+    }
+
+    @ViewBuilder private var dashScopeFields: some View {
+        let options = voiceSettings.dashScopeVoice
+        TTSMenuRow(title: "模型", value: options.isLive ? "Qwen-Audio-4-Live" : options.modelID) {
+            ForEach(DashScopeVoiceOptions.models, id: \.self) { model in
+                Button(model == DashScopeVoiceOptions.liveModel ? "Qwen-Audio-4-Live · 原生全双工" : model) {
+                    var updated = voiceSettings
+                    dashModelDraft = nil
+                    editingDashModel = false
+                    updated.dashScopeVoice.model = model
+                    sharedSettings.voiceSettings = updated
+                }
+            }
+        }
+        TextField("模型 ID", text: Binding(
+            get: { dashModelDraft ?? options.modelID },
+            set: { dashModelDraft = $0 }
+        ))
+        .focused($editingDashModel)
+        .onSubmit { commitDashModel() }
+        .onChange(of: editingDashModel) { _, editing in
+            if !editing { commitDashModel() }
+        }
+        .onDisappear { commitDashModel() }
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+        .font(.subheadline).frame(minHeight: 46).padding(.horizontal, 16)
+        TTSSettingsDivider()
+        TTSMenuRow(title: "音色", value: options.effectiveVoice) {
+            ForEach(options.voices, id: \.self) { voice in
+                Button(voice) {
+                    var updated = voiceSettings
+                    updated.dashScopeVoice.voice = voice
+                    sharedSettings.voiceSettings = updated
+                }
+            }
+        }
+        voiceInput("音色名或复刻 ID", \.dashScopeVoice.voice)
+        TTSSettingsDivider()
+        if options.isLive || options.isOmni38 {
+            TextField("工作空间 ID（已填专属地址可留空）", text: Binding(
+                get: { voiceSettings.dashScopeVoice.workspaceID ?? "" },
+                set: { value in
+                    var updated = voiceSettings
+                    updated.dashScopeVoice.workspaceID = value
+                    sharedSettings.voiceSettings = updated
+                }))
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .font(.subheadline).frame(minHeight: 46).padding(.horizontal, 16)
+            TTSMenuRow(title: "地域", value: options.region == .singapore ? "新加坡" : "北京") {
+                ForEach(DashScopeVoiceOptions.Region.allCases, id: \.rawValue) { region in
+                    Button(region == .singapore ? "新加坡" : "北京") {
+                        var updated = voiceSettings
+                        updated.dashScopeVoice.region = region
+                        sharedSettings.voiceSettings = updated
+                    }
+                }
+            }
+            TTSSettingsDivider()
+        }
+        if !options.isLive {
+            TTSMenuRow(title: "说话检测", value: options.vad == .semantic ? "语义优先" : "声音检测") {
+                ForEach(DashScopeVAD.allCases, id: \.rawValue) { mode in
+                    Button(mode == .semantic ? "语义优先" : "声音检测") {
+                        var updated = voiceSettings
+                        updated.dashScopeVoice.vad = mode
+                        sharedSettings.voiceSettings = updated
+                    }
+                }
+            }
+            TTSSettingsDivider()
+        }
+        DashScopeConnectionFields(sharedSettings: sharedSettings)
     }
 
     @ViewBuilder
@@ -690,6 +824,51 @@ struct TTSSettingsView: View {
 
 // MARK: - Gemini Live Connection
 
+private struct DashScopeConnectionFields: View {
+    let sharedSettings: IOSSharedSettingsStore
+    @State private var key = ""
+    @State private var address = DashScopeRealtimeWire.defaultBase
+    @State private var error: String?
+    @State private var reuse: String?
+
+    private func reload() {
+        let config = sharedSettings.resolvedDashScopeRealtime()
+        let dedicated = config?.providerId == IOSCredentialSideTable.dashScopeRealtimeCredentials
+        key = dedicated ? config?.apiKey ?? "" : ""
+        address = dedicated ? config?.baseUrl ?? DashScopeRealtimeWire.defaultBase : DashScopeRealtimeWire.defaultBase
+        reuse = dedicated ? nil : config?.providerName
+    }
+
+    private func save(_ input: String, base: String) {
+        do {
+            try sharedSettings.saveDashScopeRealtime(apiKey: input, baseUrl: base)
+            error = nil
+            if input.isEmpty { reload() } else { reuse = nil }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("API Key")
+            TextField(reuse.map { "已复用「\($0)」密钥" } ?? "填写百炼 API Key", text: Binding(
+                get: { key }, set: { key = $0; save($0, base: address) }
+            ))
+            .privacySensitive()
+            .accessibilityIdentifier("voice.dashscopeRealtime.apiKey")
+            DisclosureGroup("高级地址") {
+                TextField("接口地址", text: Binding(get: { address }, set: {
+                    address = $0
+                    if !key.isEmpty { save(key, base: address) }
+                })).keyboardType(.URL)
+                if key.isEmpty { Text("自定义地址需填写专用密钥").font(.caption) }
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(AmberTheme.accentRed) }
+        }
+        .font(.subheadline).textInputAutocapitalization(.never).autocorrectionDisabled()
+        .padding(.horizontal, 16).padding(.vertical, 12).onAppear { reload() }
+    }
+}
+
 private struct GeminiLiveConnectionFields: View {
     let sharedSettings: IOSSharedSettingsStore
     var onEditingChanged: ((Bool) -> Void)? = nil
@@ -727,7 +906,8 @@ private struct GeminiLiveConnectionFields: View {
                         apiKey = value
                         keyWasEdited = true
                         onEditingChanged?(true)
-                        scheduleDebouncedSave()
+                        debounceSaveTask?.cancel()
+                        saveIfEdited()
                     }
                 ))
                 .keyboardType(.asciiCapable)
@@ -831,7 +1011,15 @@ private struct GeminiLiveConnectionFields: View {
         let savedEndpoint = saved?.baseUrl ?? IOSGeminiConstants.apiKeyDefaultBaseUrl
         let endpoint = baseUrl.nilIfBlank ?? IOSGeminiConstants.apiKeyDefaultBaseUrl
         let input = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard endpoint != savedEndpoint || (keyWasEdited && !input.isEmpty && input != saved?.apiKey) else {
+        if keyWasEdited && input.isEmpty {
+            do {
+                try sharedSettings.clearGeminiLiveConfiguration()
+                keyWasEdited = false
+                saveError = nil
+            } catch { saveError = error.localizedDescription }
+            return
+        }
+        guard endpoint != savedEndpoint || (keyWasEdited && input != saved?.apiKey) else {
             if !keyWasEdited {
                 apiKey = saved?.apiKey ?? ""
             }
@@ -1145,6 +1333,7 @@ private extension GeminiLiveVoice {
 
     var pickerLabel: String {
         switch self {
+        case .fola: "Fola · 默认"
         case .kore: "Kore · 沉稳清晰"
         case .puck: "Puck · 轻快活泼"
         case .charon: "Charon · 低沉稳重"

@@ -1062,6 +1062,271 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         XCTAssertFalse(afterMessages.contains { $0.text.contains(VoiceCallPromptPolicy.spokenStylePrompt) })
     }
 
+    func testDesktopLiveRoutingAndWorkspacePreflight() async throws {
+        let settings = makeSettings()
+        let owner = DesktopConversation()
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: false, message: "permission", needsSettings: true),
+            audioPipeline: StubAudioPipeline())
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: StubTextProvider(), initialConversations: [owner], voiceCall: session)
+        settings.voiceSettings.callEngineMode = .dashscopeRealtime
+        settings.voiceSettings.dashScopeVoice.model = DashScopeVoiceOptions.liveModel
+        try settings.saveDashScopeRealtime(apiKey: "test")
+        await session.startCall(workspace: workspace)
+        XCTAssertTrue(session.errorMessage?.contains("工作空间 ID") == true)
+        XCTAssertFalse(session.requiresSettingsRedirect)
+        let config = try XCTUnwrap(settings.resolvedDashScopeRealtime())
+        func route() throws -> GeminiLiveVoiceTransport {
+            let transport = try session.makeRealtimeTransport(workspace: workspace, preferences: settings.voiceSettings, soul: nil)
+            return try XCTUnwrap(transport as? GeminiLiveVoiceTransport)
+        }
+        settings.voiceSettings.dashScopeVoice.workspaceID = "ws-test"
+        settings.voiceSettings.dashScopeVoice.region = .singapore
+        let live = try route()
+        XCTAssertTrue(live.usesOverlappingSpeech)
+        XCTAssertEqual(live.socketURL(config)?.host, "ws-test.ap-southeast-1.maas.aliyuncs.com")
+        XCTAssertEqual(live.socketURL(config)?.path, "/api-ws/v1/live")
+        XCTAssertEqual(settings.voiceSettings.dashScopeVoice.effectiveVoice, "yunshu")
+        for model in DashScopeVoiceOptions.models where model != DashScopeVoiceOptions.liveModel {
+            settings.voiceSettings.dashScopeVoice.model = model
+            XCTAssertEqual(settings.voiceSettings.dashScopeVoice.voice, settings.voiceSettings.dashScopeVoice.defaultVoice)
+            let realtime = try route()
+            XCTAssertFalse(realtime.usesOverlappingSpeech)
+            XCTAssertEqual(realtime.socketURL(config)?.path, "/api-ws/v1/realtime")
+        }
+        settings.voiceSettings.dashScopeVoice.voice = "replica-123"
+        settings.voiceSettings.dashScopeVoice.model = DashScopeVoiceOptions.liveModel
+        XCTAssertEqual(settings.voiceSettings.dashScopeVoice.effectiveVoice, "replica-123")
+        settings.voiceSettings.callEngineMode = .geminiLive
+        XCTAssertThrowsError(try route())
+        try settings.saveGeminiLiveConfiguration(apiKey: "fixture")
+        XCTAssertEqual(try route().transportName, "gemini-live-websocket")
+        settings.voiceSettings.geminiLiveModel = .duplex
+        XCTAssertEqual(try route().transportName, "gemini-live-duplex")
+    }
+
+    @MainActor private final class DuplexSocket: GeminiLiveWebSocketTransporting {
+        var onMessage: ((Data) -> Void)?
+        var onClosed: ((String, Bool) -> Void)?
+        var connected = false
+        var upgradeStatus: Int?
+        var handshake = "interaction.connected"
+        func connect(url: URL, headers: [String: String]) async throws { connected = true }
+        func send(jsonObject: [String: Any]) async throws {
+            if jsonObject["event_type"] as? String == "interaction.connect" {
+                if let upgradeStatus {
+                    onClosed?("HTTP \(upgradeStatus)", false)
+                } else {
+                    emit(["event_type": handshake])
+                }
+            }
+        }
+        func emit(_ event: [String: Any]) { onMessage?(try! JSONSerialization.data(withJSONObject: event)) }
+        func close() { connected = false }
+    }
+
+    @MainActor private final class DuplexAudio: GeminiLiveAudioEngine {
+        var onMicPCM16kChunk: ((Data, Float) -> Void)?
+        var onOutputLevelChanged: ((Float) -> Void)?
+        var onRouteChanged: ((VoiceAudioRoute) -> Void)?
+        var onAudioInterruptionChanged: ((Bool) -> Void)?
+        var onRecoveryFailed: (() -> Void)?
+        var starts = 0
+        var flushes = 0
+        func start() throws { starts += 1 }
+        func stop() {}
+        var onPlaybackProgress: ((Int, Int) -> Void)?
+        var queued = 0
+        var played = 0
+        func enqueuePCM24k(_ pcmData: Data) {
+            queued += pcmData.count / 2
+            onPlaybackProgress?(played, queued)
+        }
+        func drain() {
+            played += queued
+            queued = 0
+            onPlaybackProgress?(played, queued)
+        }
+        func flushPlayback() { flushes += 1 }
+        func setInputMuted(_ muted: Bool) {}
+        func setRemoteVolume(_ value: Double) {}
+        func toggleSpeakerRoute() {}
+        func currentAudioRoute() -> VoiceAudioRoute { .speaker }
+    }
+
+    func testDesktopDuplexCaptionsChatAndReconnect() async throws {
+        let settings = makeSettings(), owner = DesktopConversation()
+        settings.voiceSettings.callEngineMode = .geminiLive
+        settings.voiceSettings.geminiLiveModel = .duplex
+        let audio = DuplexAudio()
+        var sockets: [DuplexSocket] = []
+        let transport = GeminiLiveVoiceTransport(configurationProvider: {
+            .init(providerId: "test", providerName: "test", apiKey: "private-key", baseUrl: "https://relay.test")
+        }, delegationExecutor: StubDelegationExecutor(), model: .duplex, createInteraction: { _ in "id" },
+           instructions: "Amber", webSocketFactory: {
+               let socket = DuplexSocket()
+               sockets.append(socket)
+               return socket
+           }, audioEngine: audio)
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), transportFactory: { transport })
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: StubTextProvider(), initialConversations: [owner], voiceCall: session)
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        let socket = try XCTUnwrap(sockets.first)
+        XCTAssertEqual(audio.starts, 1)
+        XCTAssertFalse(session.sendCallText("文字"))
+        XCTAssertTrue(session.fallbackNotice?.contains("仅支持语音") == true)
+        XCTAssertTrue(workspace.conversations[0].messages.isEmpty)
+        for id in ["a", "b"] {
+            socket.emit(["event_type": "output.transcript.start", "source": "user", "transcript_id": id])
+            socket.emit(["event_type": "output.transcript.delta", "text": id, "transcript_id": id])
+        }
+        socket.emit(["event_type": "output.transcript.delta", "text": "1", "transcript_id": "a"])
+        socket.emit(["event_type": "output.transcript.stop", "transcript_id": "a"])
+        XCTAssertEqual(session.liveUserTranscript, "b")
+        socket.emit(["event_type": "output.transcript.stop", "transcript_id": "b"])
+        XCTAssertEqual(workspace.conversations[0].messages.map(\.text), ["a1", "b"])
+        XCTAssertEqual(audio.flushes, 0)
+        let receipt = CrossDeviceReply(key: "duplex", conversationId: owner.id.uuidString, source: "手机", body: "完成")
+        XCTAssertFalse(session.receiveDeviceReply(receipt))
+        session.pollProactiveVoice()
+        socket.emit(["event_type": "function_call", "call_id": "send", "name": "send_to_chat",
+                     "arguments": ["content": "备忘"]])
+        for _ in 0..<30 where workspace.conversations[0].messages.count < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(workspace.conversations[0].messages.last?.text, "备忘")
+        XCTAssertFalse(workspace.conversations[0].messages.last?.isVoiceCallTranscript == true)
+        workspace.appendRealtimeVoiceTranscriptMessage(role: .user, text: "--- 月色.md ---\n正文\n---", in: owner.id)
+        socket.emit(["event_type": "output.transcript.start", "source": "user", "transcript_id": "reading"])
+        socket.emit(["event_type": "output.transcript.stop", "transcript_id": "reading", "text": "念一下我刚发的小说"])
+        XCTAssertTrue(session.fallbackNotice?.contains("文件伴读") == true)
+        XCTAssertEqual(session.reading.state, .idle)
+        socket.emit(["event_type": "media.standby"])
+        XCTAssertNotNil(session.activeStatusLine)
+        socket.onClosed?("network", true)
+        XCTAssertEqual(session.phase, .reconnecting)
+        XCTAssertNil(session.activeStatusLine)
+        for _ in 0..<50 where audio.starts < 2 { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(audio.starts, 2)
+        XCTAssertEqual(session.phase, .listening)
+        sockets.last?.onClosed?("denied private-key", false)
+        XCTAssertFalse(session.isActive)
+        XCTAssertFalse(session.errorMessage?.contains("private-key") == true)
+    }
+
+    func testDuplexDisconnectDuringFarewellDrainsQueuedAndUnscheduledSamples() async throws {
+        let owner = DesktopConversation(), settings = makeSettings()
+        settings.voiceSettings.callEngineMode = .geminiLive
+        let audio = DuplexAudio(), socket = DuplexSocket()
+        let transport = GeminiLiveVoiceTransport(configurationProvider: {
+            .init(providerId: "test", providerName: "test", apiKey: "fixture", baseUrl: "https://relay.test")
+        }, delegationExecutor: StubDelegationExecutor(), model: .duplex, createInteraction: { _ in "id" },
+           instructions: "Amber", webSocketFactory: { socket }, audioEngine: audio)
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), transportFactory: { transport })
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: StubTextProvider(), initialConversations: [owner], voiceCall: session)
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        _ = session.endFromTool(conversationID: owner.id, expectedEpoch: nil, immediate: false)
+        socket.emit(["event_type": "output.audio.append", "data": Data(repeating: 1, count: 16_000).base64EncodedString()])
+        socket.onClosed?("closed", false)
+        XCTAssertEqual(audio.queued, 6_000)
+        audio.drain()
+        XCTAssertEqual(audio.queued, 2_000)
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertTrue(session.isActive)
+        audio.drain()
+        XCTAssertEqual(audio.played, 8_000)
+        for _ in 0..<35 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
+        XCTAssertNil(session.errorMessage)
+    }
+
+    func testPCMDelegationAndReconnectKeepTheirOwnState() async throws {
+        let owner = DesktopConversation(), settings = makeSettings()
+        settings.voiceSettings.callEngineMode = .dashscopeRealtime
+        let transport = StubCascadedTransport()
+        transport.handlesFullDuplexAudio = true
+        let session = DesktopVoiceCallSession(
+            permissionChecker: StubPermissionChecker(granted: true, message: nil, needsSettings: false),
+            audioPipeline: StubAudioPipeline(), transportFactory: { transport })
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
+            provider: StubTextProvider(), initialConversations: [owner], voiceCall: session)
+        await session.startCall(workspace: workspace)
+        defer { session.endCall() }
+        let callbacks = try XCTUnwrap(transport.callbacks)
+        callbacks.onUserTurnCompleted?("u", "查日程")
+        callbacks.onDelegationStarted?("old")
+        callbacks.onUnexpectedDisconnect?("network", true)
+        callbacks.onStatusChanged("过期进度", true)
+        callbacks.onAssistantTranscriptDelta?("过期字幕", false)
+        callbacks.onAssistantTranscriptCompleted?("过期字幕", false)
+        callbacks.onRealtimePhaseChanged?(.acting)
+        callbacks.onDelegationFinished?("old", false)
+        XCTAssertEqual(session.phase, .reconnecting)
+        XCTAssertNil(session.activeStatusLine)
+        XCTAssertFalse(workspace.conversations[0].messages.contains { $0.text == "过期字幕" })
+        for _ in 0..<30 where session.phase == .reconnecting { try await Task.sleep(for: .milliseconds(40)) }
+        XCTAssertEqual(session.phase, .listening)
+        _ = session.endFromTool(conversationID: owner.id, expectedEpoch: nil, immediate: false)
+        callbacks.onAssistantTurnCompleted()
+        callbacks.onDelegationStarted?("new")
+        callbacks.onAssistantTurnCompleted()
+        try await Task.sleep(for: .milliseconds(1100))
+        XCTAssertTrue(session.isActive)
+        callbacks.onDelegationFinished?("new", true)
+        callbacks.onConnectionClosed?("finished")
+        XCTAssertTrue(session.isActive)
+        XCTAssertNil(session.errorMessage)
+    }
+
+    func testDuplexRetriesExpiredReuseButNotAuthenticationOrFirstHandshake() async throws {
+        for status in [0, 404, 401, 403] {
+            var count = 0
+            var socket = DuplexSocket()
+            let live = GeminiLiveVoiceTransport(configurationProvider: {
+                .init(providerId: "test", providerName: "test", apiKey: "fixture", baseUrl: "https://relay.test")
+            }, delegationExecutor: StubDelegationExecutor(), model: .duplex, createInteraction: { _ in
+                count += 1
+                return "id-\(count)"
+            }, instructions: "Amber", webSocketFactory: { socket }, audioEngine: DuplexAudio())
+            defer { live.stop() }
+            try await live.start()
+            live.stopForReconnect()
+            socket = DuplexSocket()
+            socket.handshake = "interaction.completed"
+            if status != 0 { socket.upgradeStatus = status }
+            do {
+                try await live.start()
+                XCTFail("Expected handshake failure")
+            } catch let error as GeminiLiveError {
+                XCTAssertEqual(error.isRecoverable, status == 0 || status == 404)
+            }
+            XCTAssertEqual(count, 1)
+            if status == 0 || status == 404 {
+                socket = DuplexSocket()
+                try await live.start()
+                XCTAssertEqual(count, 2)
+                live.stop()
+                socket = DuplexSocket()
+                socket.upgradeStatus = 404
+                do {
+                    try await live.start()
+                    XCTFail("Expected initial 404")
+                } catch let error as GeminiLiveError {
+                    XCTAssertFalse(error.isRecoverable)
+                }
+            }
+        }
+    }
+
     func testRealtimeToolHangupWaitsPastDelegationAndAcknowledgement() async throws {
         let conversation = DesktopConversation()
         let transport = StubCascadedTransport()

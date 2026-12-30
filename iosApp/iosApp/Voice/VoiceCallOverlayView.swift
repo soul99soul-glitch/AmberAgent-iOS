@@ -382,7 +382,7 @@ struct VoiceCallTalkBarView: View {
     }
 
     private var failedTalkBarActionTitle: String {
-        if session.requiresGeminiConfiguration, onConfigureGemini != nil { return "配置 Gemini" }
+        if session.requiresGeminiConfiguration, onConfigureGemini != nil { return session.callEngineMode == .dashscopeRealtime ? "配置百炼" : "配置 Gemini" }
         return session.requiresSettingsRedirect ? "去设置" : "重试"
     }
 
