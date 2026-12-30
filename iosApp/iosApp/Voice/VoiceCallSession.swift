@@ -489,15 +489,6 @@ enum VoiceCallReconnectPolicy {
     }
 }
 
-/// Snapshot of resolved prompt/context inputs used when constructing a realtime transport
-/// (for both initial connection and automatic reconnects).
-struct RealtimeVoiceTransportBuildContext: Equatable, Sendable {
-    let instructions: String
-    let initialItems: [CodexRealtimeInitialItem]
-    let voice: CodexRealtimeVoice
-    let isReconnect: Bool
-}
-
 // MARK: - VoiceCallSession Orchestrator
 
 private final class VoiceCallTeardownHandle: @unchecked Sendable {
@@ -913,11 +904,15 @@ final class VoiceCallSession {
               let vm = boundViewModel, let callConversation, vm.currentRun.state === callConversation,
               !vm.rejectMessageMutationIfNeeded(), vm.conversationStore?.isImportingConversationDocuments != true,
               !text.isEmpty || file != nil else { return false }
+        if audioOnlyDuplex {
+            showTransientFallbackNotice("Duplex 仅支持语音，请直接说话")
+            return false
+        }
         let prompt = ChatViewModel.promptText(userText: text, selectedFilePreview: file)
         let sent = vm.appendUserMessage(text: prompt, images: [], consumesComposer: false)
         if let file, file == vm.pendingSelectedFilePreview { vm.clearPendingSelectedFilePreview() }
         noteUserInteraction()
-        if phase == .speaking { interruptAndListen(startASRNatively: false) }
+        if phase == .speaking && !usesOverlappingSpeech { interruptAndListen(startASRNatively: false) }
         pauseReading()
         if let file {
             let source = VoiceReading.Source(name: file.fileName, preview: file.preview, path: file.originalFilePath)
@@ -1330,6 +1325,14 @@ final class VoiceCallSession {
     @ObservationIgnored private var speechLanguageCode = "zh-CN"
     @ObservationIgnored private var isSpeakingASRActive = false
     @ObservationIgnored private var didStartCascadedAudioPipeline = false
+    private struct CaptionState {
+        var text: String
+        var messageID: String?
+        var delegated: Bool
+        var interaction: VoicePendingInteraction?
+    }
+    @ObservationIgnored private var captionID: String?
+    @ObservationIgnored private var otherCaptions: [String: CaptionState] = [:]
     @ObservationIgnored private var pendingUserTranscript = ""
     @ObservationIgnored private var pendingTurnStartedDelegation = false
     @ObservationIgnored private var provisionalUserMessageId: String?
@@ -1448,6 +1451,8 @@ final class VoiceCallSession {
         elapsedSeconds = 0
         turnCount = 0
         isMuted = false
+        captionID = nil
+        otherCaptions.removeAll()
         pendingUserTranscript = ""
         provisionalUserMessageId = nil
         activeCallId = UUID().uuidString.lowercased()
@@ -1476,10 +1481,22 @@ final class VoiceCallSession {
         let generation = callGeneration
         phase = .connecting
 
+        if voicePrefs.callEngineMode == .dashscopeRealtime {
+            guard let config = sharedSettings.resolvedDashScopeRealtime() else {
+                requiresGeminiConfiguration = true
+                failInline(message: "请在语音服务中填写百炼 API Key", requiresSettings: false)
+                return
+            }
+            guard DashScopeRealtimeWire.socketURL(base: config.baseUrl, options: voicePrefs.dashScopeVoice) != nil else {
+                requiresGeminiConfiguration = true
+                failInline(message: "请填写有效的百炼工作空间 ID 或专属地址", requiresSettings: false)
+                return
+            }
+        }
         if voicePrefs.callEngineMode == .geminiLive {
             let configurationError: GeminiLiveError?
             if let config = sharedSettings.resolvedGeminiLiveConfiguration() {
-                configurationError = GeminiLiveWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) == nil
+                configurationError = GeminiLiveWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: "") == nil
                     ? .invalidEndpoint : nil
             } else {
                 configurationError = .missingConfiguration
@@ -1499,7 +1516,7 @@ final class VoiceCallSession {
             // The realtime transport owns its microphone. Keep the saved mode for standard calls.
             interruptMode = .auto
             let targetSuffix = isCloudMainDialogueActive ? "云端" : executionTarget.shortTitle
-            self.executionTargetLabel = "极速 · \(targetSuffix)"
+            self.executionTargetLabel = "\(callEngineMode.shortBadge) · \(targetSuffix)"
         }
 
         var effectiveASRMode = asrMode
@@ -2244,8 +2261,16 @@ final class VoiceCallSession {
             && !isMuted && !isAudioSessionInterrupted && !gracefulHangup.isPending
     }
 
-    var ringLiveTransport: GeminiLiveVoiceTransport? {
-        guard let live = transport as? GeminiLiveVoiceTransport, live.acceptsRingAudio else { return nil }
+    private var audioOnlyDuplex: Bool {
+        (transport as? GeminiLiveVoiceTransport)?.isDuplex == true
+    }
+
+    private var usesOverlappingSpeech: Bool {
+        (transport as? GeminiLiveVoiceTransport)?.usesOverlappingSpeech == true
+    }
+
+    var ringLiveTransport: (any RealtimeRingAudio)? {
+        guard let live = transport as? any RealtimeRingAudio, live.acceptsRingAudio else { return nil }
         return live
     }
 
@@ -2261,9 +2286,9 @@ final class VoiceCallSession {
             ttsPlayer.stop()
             liveAgentCaption = ""
             updatePipelineSpeakingGate()
-        } else if phase == .speaking || phase == .thinking || phase == .acting {
+        } else if !usesOverlappingSpeech, phase == .speaking || phase == .thinking || phase == .acting {
             interruptAndListen(startASRNatively: false)
-        } else if let live = transport as? GeminiLiveVoiceTransport {
+        } else if !usesOverlappingSpeech, let live = transport as? GeminiLiveVoiceTransport {
             // A server turn can finish before the speaker drains its queued PCM.
             live.interruptPlayback()
         }
@@ -2290,7 +2315,7 @@ final class VoiceCallSession {
             handleCommittedUserTranscript(text)
             return
         }
-        if let live = transport as? GeminiLiveVoiceTransport, !live.acceptsRingAudio {
+        if let live = transport as? any RealtimeRingAudio, !live.acceptsRingAudio {
             cancelRingInput()
             showTransientFallbackNotice("语音连接暂不可用")
             return
@@ -2356,8 +2381,28 @@ final class VoiceCallSession {
         }
     }
 
-    private func handleRealtimeUserTranscriptDelta(_ delta: String, id _: String?) {
+    private func selectCaption(_ id: String?) {
+        guard usesOverlappingSpeech, let id, id != captionID else { return }
+        if let current = captionID, !pendingUserTranscript.isEmpty {
+            otherCaptions[current] = CaptionState(text: pendingUserTranscript, messageID: provisionalUserMessageId,
+                                                  delegated: pendingTurnStartedDelegation,
+                                                  interaction: interactionAtSpeechStart)
+            resetUserUtterance()
+        }
+        captionID = id
+        let state = otherCaptions.removeValue(forKey: id)
+        if let state {
+            interactionAtSpeechStart = state.interaction
+            didBeginUserUtterance = true
+        }
+        pendingUserTranscript = state?.text ?? ""
+        provisionalUserMessageId = state?.messageID
+        pendingTurnStartedDelegation = state?.delegated ?? false
+    }
+
+    private func handleRealtimeUserTranscriptDelta(_ delta: String, id: String?) {
         guard isActive, !delta.isEmpty else { return }
+        selectCaption(id)
         let hasNonWhitespace = !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard !pendingUserTranscript.isEmpty || hasNonWhitespace else { return }
         pauseReading()
@@ -2382,8 +2427,15 @@ final class VoiceCallSession {
         liveUserTranscript = pendingUserTranscript
     }
 
-    private func handleRealtimeUserTurnCompleted(_ transcript: String, id _: String?) {
+    private func handleRealtimeUserTurnCompleted(_ transcript: String, id: String?) {
         guard isActive else { return }
+        selectCaption(id)
+        defer {
+            if usesOverlappingSpeech, let next = otherCaptions.keys.first {
+                selectCaption(next)
+                liveUserTranscript = pendingUserTranscript
+            }
+        }
         gracefulHangup.realtimeTurnBegan()
         clearFallbackNotice()
         let buffered = pendingUserTranscript
@@ -2496,17 +2548,17 @@ final class VoiceCallSession {
     private func handleRealtimePhaseChanged(_ nextPhase: VoiceCallPhase) {
         guard isActive, phase != .reconnecting else { return }
         if nextPhase == .listening && awaitingPlaybackDrain && pendingAudio { return }
-        if callEngineMode == .geminiLive, nextPhase == .speaking, phase != .speaking {
+        if callEngineMode.usesRealtimePCM, nextPhase == .speaking, phase != .speaking {
             gracefulHangup.realtimeTurnBegan()
         }
         if phase == .speaking && nextPhase != .speaking {
             awaitingSpeechUntil = nil
             pacing.interacted(at: .now, user: false)
-            if callEngineMode != .geminiLive { gracefulHangup.realtimeTurnFinished() }
+            if !callEngineMode.usesRealtimePCM { gracefulHangup.realtimeTurnFinished() }
         }
         phase = nextPhase
         if nextPhase == .listening {
-            liveUserTranscript = ""
+            if !usesOverlappingSpeech { liveUserTranscript = "" }
             liveAgentCaption = ""
         }
     }
@@ -2516,7 +2568,7 @@ final class VoiceCallSession {
         guard isActive else { return }
         if gracefulHangup.isPending {
             // A closed Gemini socket can still have buffered local audio.
-            if callEngineMode == .geminiLive { gracefulHangup.realtimeTurnFinished() }
+            if callEngineMode.usesRealtimePCM { gracefulHangup.realtimeTurnFinished() }
             else { endCall() }
             return
         }
@@ -2565,6 +2617,13 @@ final class VoiceCallSession {
         lastRealtimeMicActivity = nil
         realtimeMicWasActive = false
         persistProvisionalUserTranscript()
+        for caption in otherCaptions.values {
+            pendingUserTranscript = caption.text
+            provisionalUserMessageId = caption.messageID
+            persistProvisionalUserTranscript()
+        }
+        captionID = nil
+        otherCaptions.removeAll()
         pendingUserTranscript = ""
         provisionalUserMessageId = nil
         liveUserTranscript = ""
@@ -2769,16 +2828,24 @@ final class VoiceCallSession {
         } else {
             reconnectPendingState = nil
         }
+        let prefs = sharedSettings.voiceSettings
+        let nativeDelegation = prefs.callEngineMode == .dashscopeRealtime && prefs.dashScopeVoice.isLive
         var instructions = CodexRealtimePromptBuilder.buildInstructions(
             persona: persona,
             memoryContext: memoryContext,
-            directSendToChat: sharedSettings.voiceSettings.callEngineMode == .geminiLive && !lastIsCloudMainDialogueActive,
+            directSendToChat: prefs.callEngineMode.usesRealtimePCM && !lastIsCloudMainDialogueActive,
+            nativeDelegation: nativeDelegation,
             isReconnectContinuation: isReconnect,
             reconnectPendingState: reconnectPendingState
         )
         instructions += "\n" + pacing.anchor() + "\n" + currentCompanionPromptStatusLine() + "\n" + VoiceCompanionRequest.guidance
-        if sharedSettings.voiceSettings.callEngineMode == .geminiLive {
-            instructions += "\n本通道可直接调用 set_voice_companion_mode 或 get_voice_companion_status；主脑委派使用 delegate_to_main_brain。"
+        if sharedSettings.voiceSettings.callEngineMode.usesRealtimePCM {
+            instructions += "\n本通道可直接调用 set_voice_companion_mode 或 get_voice_companion_status。"
+            if nativeDelegation {
+                instructions += "主脑任务使用原生 client 委派，给出包含目标及上下文的摘要。"
+            } else {
+                instructions += "主脑委派使用 delegate_to_main_brain。"
+            }
         } else {
             instructions += #"""
 
@@ -2852,6 +2919,14 @@ final class VoiceCallSession {
                     self.handleHostRoutingNotice(notice)
                 }
             )
+            if voicePrefs.callEngineMode == .dashscopeRealtime {
+                return DashScopeRealtimeVoiceTransport(
+                    configurationProvider: { [weak sharedSettings] in sharedSettings?.resolvedDashScopeRealtime() },
+                    delegationExecutor: delegationExecutor, options: voicePrefs.dashScopeVoice,
+                    instructions: context.instructions, initialItems: context.initialItems,
+                    audioEngine: AVAudioEngineGeminiLiveAudioEngine()
+                )
+            }
             if voicePrefs.callEngineMode == .geminiLive {
                 return GeminiLiveVoiceTransport(
                     configurationProvider: { [weak sharedSettings] in
@@ -2860,8 +2935,10 @@ final class VoiceCallSession {
                     delegationExecutor: delegationExecutor,
                     voice: voicePrefs.geminiLiveVoice,
                     model: voicePrefs.geminiLiveModel,
+                    customVoice: sharedSettings.geminiLiveCustomVoice,
                     instructions: context.instructions,
-                    initialItems: context.initialItems
+                    initialItems: context.initialItems,
+                    audioEngine: AVAudioEngineGeminiLiveAudioEngine()
                 )
             }
             let credentialProvider = IOSCodexRealtimeCredentialProvider(settingsStore: sharedSettings)
@@ -2898,7 +2975,7 @@ final class VoiceCallSession {
             onAssistantTurnCompleted: { [weak self] in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
                 // Gemini transcript completion can precede the last audio packet.
-                if self.callEngineMode == .geminiLive { self.gracefulHangup.realtimeTurnFinished() }
+                if self.callEngineMode.usesRealtimePCM { self.gracefulHangup.realtimeTurnFinished() }
                 self.handleAssistantTurnCompleted()
             },
             onAssistantTurnFailed: { [weak self] message in
@@ -2930,7 +3007,7 @@ final class VoiceCallSession {
                 self.levelMeter.inputLevel = inputLevel
                 self.levelMeter.outputLevel = outputLevel
                 if self.isRealtimeFullDuplex {
-                    if self.callEngineMode != .geminiLive {
+                    if !self.callEngineMode.usesRealtimePCM {
                         self.gracefulHangup.updateRealtimeOutput(level: outputLevel)
                     }
                     self.noteRealtimeSpeechOnset(inputLevel: inputLevel, outputLevel: outputLevel)
@@ -2938,7 +3015,7 @@ final class VoiceCallSession {
             },
             onPlaybackProgress: { [weak self] played, pending in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
-                if self.callEngineMode == .geminiLive {
+                if self.callEngineMode.usesRealtimePCM {
                     // Count queued samples even when captions are hidden or the last buffer is quiet.
                     self.gracefulHangup.updateRealtimePlayback(active: pending > 0)
                 }
@@ -3264,7 +3341,11 @@ final class VoiceCallSession {
         let generation = transportGeneration
         Task { @MainActor [weak self] in
             guard let self, self.transportGeneration == generation else { return }
-            try? await transport.injectRealtimeContext(text, channel: channel)
+            do { try await transport.injectRealtimeContext(text, channel: channel) }
+            catch {
+                guard self.transportGeneration == generation, !Task.isCancelled else { return }
+                self.showTransientFallbackNotice("语音通话未收到这条文字")
+            }
         }
     }
 
@@ -3429,7 +3510,7 @@ final class VoiceCallSession {
                 realtimeAssistantBuffer.append(delta)
                 if phase != .speaking && phase != .reconnecting {
                     phase = .speaking
-                    liveUserTranscript = ""
+                    if !usesOverlappingSpeech { liveUserTranscript = "" }
                 }
             }
             let cleaned = SpeechTextNormalizer.normalizeForSpeech(delta)
@@ -3497,14 +3578,14 @@ final class VoiceCallSession {
                 // Its completion may arrive after the next reply has already started.
                 if !realtimeAssistantBuffer.isEmpty { return }
             } else {
-                if !ringIsHearing { pendingUserTranscript = "" }
+                if !ringIsHearing && !usesOverlappingSpeech { pendingUserTranscript = "" }
                 realtimeAssistantBuffer = ""
             }
-            if callEngineMode != .geminiLive { gracefulHangup.realtimeTurnFinished() }
+            if !callEngineMode.usesRealtimePCM { gracefulHangup.realtimeTurnFinished() }
             // Commit the old transcript but leave the new capture in charge of the phase.
             if ringIsHearing { return }
             // Gemini can finish the transcript and turn while local PCM is still playing.
-            if callEngineMode == .geminiLive, pendingAudio, phase == .speaking, !isDelegationInFlight {
+            if callEngineMode.usesRealtimePCM, pendingAudio, phase == .speaking, !isDelegationInFlight {
                 awaitingPlaybackDrain = true
                 if !finalText.isEmpty { liveAgentCaption = finalText }
                 return
@@ -4007,7 +4088,7 @@ final class VoiceCallSession {
     @ObservationIgnored private var deviceReplies = VoiceDeviceReplies()
 
     func receiveDeviceReply(_ reply: CrossDeviceReply) -> Bool {
-        guard isActive, deviceReplies.accept(reply, activeConversation: resolvedActiveConversationId) else { return false }
+        guard isActive, !audioOnlyDuplex, deviceReplies.accept(reply, activeConversation: resolvedActiveConversationId) else { return false }
         pollProactiveVoice()
         return true
     }
@@ -4021,7 +4102,7 @@ final class VoiceCallSession {
             handleAssistantTextDelta(text)
             handleAssistantTurnCompleted()
         }) { return }
-        if let result = work.results.first {
+        if !audioOnlyDuplex, let result = work.results.first {
             deliverProactiveVoiceEvent(result, kind: .result)
             return
         }
@@ -4029,6 +4110,11 @@ final class VoiceCallSession {
             now: now, busy: localPulseTask != nil,
             hasWork: work.isActive || isAwaitingCallImageReply || transport?.hasActiveDelegation == true
         ) else { return }
+        // Duplex is continuous: silence is part of the conversation, not a discrete prompt.
+        if audioOnlyDuplex {
+            if case .goodbye = pulse { requestAutomaticHangup() }
+            return
+        }
         let prompt: String
         switch pulse {
         case .goodbye:
@@ -4214,6 +4300,8 @@ final class VoiceCallSession {
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
         clearFallbackNotice()
+        captionID = nil
+        otherCaptions.removeAll()
         pendingUserTranscript = ""
         provisionalUserMessageId = nil
         let finishedCallId = activeCallId ?? UUID().uuidString.lowercased()

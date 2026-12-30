@@ -309,7 +309,7 @@ final class IOSVoiceCallSessionTests: XCTestCase {
     }
 
     func testRealtimeToolHangupWaitsForNewFarewellAfterCompletedTurn() async throws {
-        for mode in [IOSVoiceCallEngineMode.geminiLive, .codexRealtime] {
+        for mode in [IOSVoiceCallEngineMode.geminiLive, .dashscopeRealtime, .codexRealtime] {
             let settings = makeIsolatedSettingsStore()
             let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
             let dir = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -333,12 +333,12 @@ final class IOSVoiceCallSessionTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(1_150))
             XCTAssertTrue(session.isActive, "Previous completion must not end \(mode)")
             events.onAssistantTextDelta("晚安")
-            if mode == .geminiLive { events.onPlaybackProgress?(10, 100) }
+            if mode.usesRealtimePCM { events.onPlaybackProgress?(10, 100) }
             else { events.onAudioLevelsChanged?(0, 0.3) }
             events.onAssistantTurnCompleted()
             try await Task.sleep(for: .milliseconds(1_150))
             XCTAssertTrue(session.isActive, "Wait for the last audio in \(mode)")
-            if mode == .geminiLive { events.onPlaybackProgress?(110, 0) }
+            if mode.usesRealtimePCM { events.onPlaybackProgress?(110, 0) }
             else { events.onAudioLevelsChanged?(0, 0) }
             for _ in 0..<35 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
             XCTAssertFalse(session.isActive)

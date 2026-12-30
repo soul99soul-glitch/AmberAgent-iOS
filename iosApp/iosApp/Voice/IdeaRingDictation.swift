@@ -50,7 +50,7 @@ final class IdeaRingDictation {
     }
 
     @ObservationIgnored weak var call: VoiceCallSession?
-    @ObservationIgnored private var live: GeminiLiveVoiceTransport?
+    @ObservationIgnored private var live: (any RealtimeRingAudio)?
     @ObservationIgnored private var generation: UInt64 = 0
     private(set) var connected = false
     private(set) var reconnecting = false
@@ -410,3 +410,14 @@ final class IdeaRingDictation {
         }
     }
 }
+
+@MainActor
+protocol RealtimeRingAudio: AnyObject {
+    var acceptsRingAudio: Bool { get }
+    func beginRingAudio()
+    func appendRingAudio(_ pcm: Data) -> Bool
+    func finishRingAudio() -> Bool
+    func cancelRingAudio()
+}
+
+extension GeminiLiveVoiceTransport: RealtimeRingAudio {}
