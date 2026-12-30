@@ -274,7 +274,33 @@ enum ProviderDetailAlert: Identifiable {
 struct ProviderModelDraft: Identifiable {
     let id = UUID()
     var modelUuid: String?
-    var modelId: String
+    var modelId: String {
+        didSet {
+            if oldValue != modelId { manualAbilities = nil }
+        }
+    }
+    private var originalModel: Model?
+    private(set) var manualAbilities: [ModelAbility]?
+
+    var selectedAbilities: [ModelAbility] {
+        if let manualAbilities { return manualAbilities }
+        let id = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let originalModel, originalModel.modelId == id, originalModel.type == .chat {
+            return originalModel.taskAbilities
+        }
+        return ModelRegistry.shared.chatAbilities(modelId: id, stored: [])
+    }
+
+    mutating func toggleAbility(_ ability: ModelAbility) {
+        var selected = selectedAbilities
+        if selected.contains(ability) {
+            selected.removeAll { $0 == ability }
+        } else {
+            selected.append(ability)
+        }
+        manualAbilities = selected
+    }
+
     var displayName: String
     var contextWindowText: String
     var type: ModelType
@@ -292,6 +318,7 @@ struct ProviderModelDraft: Identifiable {
     }
 
     init(model: Model) {
+        self.originalModel = model
         self.modelUuid = model.id.description()
         self.modelId = model.modelId
         self.displayName = model.displayName

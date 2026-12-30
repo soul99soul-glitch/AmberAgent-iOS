@@ -11,7 +11,7 @@ import kotlinx.serialization.json.jsonPrimitive
 class ReasoningWireTest {
     @Test
     fun kimiK3SendsReasoningEffortAndOmitsThinking() {
-        for (id in listOf("kimi-k3", "k3", "k3.1", "k3.1-pro")) {
+        for (id in listOf("kimi-3.2-flash", "moonshot/kimi-3.2-flash", "kimi-k3", "k3", "k3.1", "k3.1-pro")) {
             val fields = plan(
                 host = "api.moonshot.cn",
                 brand = OpenAIBrand.KIMI,

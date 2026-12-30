@@ -145,7 +145,7 @@ enum IOSPhoneGoalVerification {
         return collapseLabelChildMatches(matches, in: observation)
     }
 
-    private static let concreteLabeledControlTypes: Set<String> = [
+    static let concreteLabeledControlTypes: Set<String> = [
         "XCUIElementTypeButton", "XCUIElementTypeLink", "XCUIElementTypeSwitch",
         "XCUIElementTypeToggle", "XCUIElementTypeTab", "XCUIElementTypeTabBarItem",
         "XCUIElementTypeMenuItem",
@@ -221,6 +221,15 @@ enum IOSPhoneGoalVerification {
             && frame.width > 0 && frame.height > 0
             && frame.x < bounds.x + bounds.width && frame.y < bounds.y + bounds.height
             && frame.x + frame.width > bounds.x && frame.y + frame.height > bounds.y
+    }
+
+    /// Taps are resolved at the centre. A clipped leading edge can also
+    /// belong to a recycled row that has already scrolled past the viewport.
+    static func hasDecisionFrame(_ node: PhoneObservationNode, within bounds: PhoneElementRect) -> Bool {
+        let frame = node.rect
+        return hasVisibleFrame(node, within: bounds) && frame.y >= bounds.y
+            && frame.x + frame.width / 2 >= bounds.x && frame.x + frame.width / 2 < bounds.x + bounds.width
+            && frame.y + frame.height / 2 < bounds.y + bounds.height
     }
 
     private static func rectContains(_ parent: PhoneElementRect, _ child: PhoneElementRect) -> Bool {

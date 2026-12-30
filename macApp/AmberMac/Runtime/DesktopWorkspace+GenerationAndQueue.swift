@@ -229,13 +229,14 @@ extension DesktopWorkspace {
             }
             announceInsertion(message, in: id, localSend: composerSend)
             conversations[index].messages.append(message)
+            if conversations[index].messages.count == 1 {
+                conversations[index].title = String((text.isEmpty ? currentAttachments.first?.name ?? "附件对话" : text).prefix(60))
+                // persistMetadata synchronously records the nonempty history before observers see the send.
+                persistMetadata(conversations[index])
+            }
             lastLocalSendID = message.id
             if let continuation {
                 intelligentUIHost.recordReceipt(continuation, userMessageID: message.id)
-            }
-            if conversations[index].messages.count == 1 {
-                conversations[index].title = String((text.isEmpty ? currentAttachments.first?.name ?? "附件对话" : text).prefix(60))
-                persistMetadata(conversations[index])
             }
             if composerSend { clearComposerAfterSend(in: id) }
             startGeneration(

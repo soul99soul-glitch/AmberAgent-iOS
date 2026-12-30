@@ -98,6 +98,7 @@ final class DesktopMacUIInput: @unchecked Sendable {
         do {
             return try await withTaskCancellationHandler(operation: operation, onCancel: { self.cancel(.cancelled) })
         } catch {
+            if !partial, !yielded, error is MacUILocationFailure { throw error }
             let reason = yielded ? MacUIError.user_yielded :
                 (error as? MacUIError ?? (Task.isCancelled ? .cancelled : .target_changed))
             throw DispatchFailure(reason: reason, partial: partial)
@@ -119,7 +120,9 @@ final class DesktopMacUIInput: @unchecked Sendable {
             if let source {
                 guard source === loop else { return }
             } else if id != token { return }
-            guard phase == .executing || (continuous && loop != nil) else { return }
+            // Live taps are authenticated by their source above. Between leases the
+            // continuous monitor still owns takeover, including launch verification.
+            guard phase == .executing || continuous else { return }
             if tag != 0 && pid == Int64(getpid()) && (tag == token || continuous) { return }
             if escape { interrupt(.user_yielded); return }
             moves.removeAll { time - $0.0 > 0.150 }

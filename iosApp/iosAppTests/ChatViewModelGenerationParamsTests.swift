@@ -9,6 +9,56 @@ import XCTest
 /// that the assistant system prompt is injected into the upload context.
 @MainActor
 final class ChatViewModelGenerationParamsTests: XCTestCase {
+    func testChatAbilityEditorAndRequestRoundTrip() throws {
+        let defaults = isolatedDefaults()
+        let settings = IOSSharedSettingsStore(userDefaults: defaults)
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Fixture", apiKey: "fixture", baseUrl: "https://example.invalid/v1",
+            modelName: "Custom", modelId: "unlisted-chat"))
+        let model = try XCTUnwrap(provider.models.first)
+        settings.setCurrentChatModelId(model.id.description())
+        settings.setCurrentAssistantChatModelId(model.id.description())
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: isolatedDefaults()),
+                               sharedSettings: settings, autoGenerateResponses: false)
+        XCTAssertFalse(vm.textGenerationParamsForTesting().tools.isEmpty)
+        XCTAssertTrue(model.abilities.isEmpty)
+        var draft = ProviderModelDraft()
+        draft.modelId = "kimi-3.2-flash"
+        XCTAssertEqual(draft.selectedAbilities, [.tool, .reasoning])
+        draft.modelId = "qwen-mt"
+        XCTAssertTrue(draft.selectedAbilities.isEmpty)
+        draft.modelId = model.modelId
+        draft.toggleAbility(.tool)
+        draft.toggleAbility(.reasoning)
+        func save() throws {
+            _ = try XCTUnwrap(settings.upsertProviderChatModel(providerId: provider.id.description(),
+                modelUuid: model.id.description(), modelId: draft.modelId, displayName: "Custom",
+                contextWindowTokens: nil, modelType: .chat, manualAbilities: draft.manualAbilities, headers: []))
+        }
+        try save()
+        let params = vm.textGenerationParamsForTesting()
+        XCTAssertEqual(params.model.abilities, [.reasoning])
+        XCTAssertTrue(params.tools.isEmpty)
+        XCTAssertTrue(params.model.tools.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(vm.toolExposureBridgeForTesting()).fullToolDeclarations().isEmpty)
+        draft.modelId = "kimi-3.2-flash"
+        draft.toggleAbility(.tool)
+        draft.toggleAbility(.reasoning)
+        try save()
+        let restored = IOSSharedSettingsStore(userDefaults: defaults)
+        let saved = try XCTUnwrap(restored.snapshot.getCurrentChatModel())
+        XCTAssertEqual(saved.id, model.id)
+        XCTAssertTrue(saved.abilitiesExplicit)
+        XCTAssertTrue(ProviderModelDraft(model: saved).selectedAbilities.isEmpty)
+        XCTAssertTrue(TaskModelSlot.options(saved, provider).isEmpty)
+        let disabled = vm.textGenerationParamsForTesting()
+        XCTAssertTrue(disabled.tools.isEmpty)
+        XCTAssertEqual(disabled.reasoningLevel, .off)
+        draft.toggleAbility(.tool)
+        try save()
+        XCTAssertFalse(vm.textGenerationParamsForTesting().tools.isEmpty)
+    }
+
     func testOpenCodeSessionFollowsConversationAcrossTurnsAndBackgroundRestore() async throws {
         let sharedSettings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
         let provider = sharedSettings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(

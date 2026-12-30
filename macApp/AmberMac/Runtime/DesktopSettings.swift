@@ -395,10 +395,10 @@ final class DesktopSettings {
 
     var modelSelections: [DesktopModelSelection] { modelSelections(including: nil) }
 
-    func modelSelections(including currentID: UUID?) -> [DesktopModelSelection] {
+    func modelSelections(including currentID: UUID?, requiringTools: Bool = false) -> [DesktopModelSelection] {
         providers.flatMap { provider in
             let enabled = provider.models.filter {
-                $0.enabled && (!$0.hidden || $0.id == currentID)
+                $0.enabled && (!$0.hidden || $0.id == currentID) && (!requiringTools || $0.supportsToolCall != false)
                     && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             let ordered = enabled.filter(\.isCustomRoutingGroup)
@@ -425,7 +425,9 @@ final class DesktopSettings {
     }
 
     func configuration(for task: DesktopAuxiliaryModelTask) -> DesktopProviderConfiguration? {
-        guard var provider = configuredAuxiliaryModel(for: task) ?? selectedProvider else { return nil }
+        let auxiliary = configuredAuxiliaryModel(for: task)
+        if task == .automation, auxiliary == nil { return selectedProvider }
+        guard var provider = auxiliary ?? selectedProvider else { return nil }
         let levels = thinkingLevels(for: task)
         if !levels.isEmpty, let id = provider.selectedModel?.id,
            let index = provider.models.firstIndex(where: { $0.id == id }) {
@@ -441,15 +443,15 @@ final class DesktopSettings {
 
     func thinkingLevels(for task: DesktopAuxiliaryModelTask, auxiliary: DesktopProviderConfiguration?,
                         fallback: DesktopProviderConfiguration?) -> [DesktopReasoningLevel] {
-        guard task == .voice || task == .compaction || task == .vision else { return [] }
-        let provider = auxiliary ?? (task == .vision ? nil : fallback)
+        guard task == .voice || task == .compaction || task == .vision || task == .automation else { return [] }
+        let provider = auxiliary ?? (task == .vision || task == .automation ? nil : fallback)
         let levels = DesktopThinkingPolicy.supportedLevels(for: provider?.selectedModel, provider: provider)
         return levels.contains(where: \.isEnabled) ? levels : []
     }
 
     // nil follows the chat model. Keep that choice distinct from the model's own automatic effort.
     func auxiliaryLevel(for task: DesktopAuxiliaryModelTask) -> DesktopReasoningLevel? {
-        let raw = auxiliaryThinking[task.rawValue] ?? (task == .voice ? "chat" : "off")
+        let raw = auxiliaryThinking[task.rawValue] ?? (task == .voice || task == .automation ? "chat" : "off")
         guard let level = DesktopReasoningLevel(rawValue: raw) else { return nil }
         return DesktopThinkingPolicy.coercedLevel(level, supported: thinkingLevels(for: task))
     }
@@ -866,7 +868,8 @@ final class DesktopSettings {
                 }
             }
             for task in DesktopAuxiliaryModelTask.allCases {
-                f.bind(task.rawValue, s.auxiliaryModelIDs[task.rawValue], valid: { $0.map(ids.contains) ?? true }) {
+                let allowed = task == .automation ? Set(s.modelSelections(including: nil, requiringTools: true).map(\.id)) : ids
+                f.bind(task.rawValue, s.auxiliaryModelIDs[task.rawValue], valid: { $0.map(allowed.contains) ?? true }) {
                     s.setAuxiliaryModel($0, for: task)
                 }
                 let auxiliary = selection(task.rawValue, current: s.configuredAuxiliaryModel(for: task))

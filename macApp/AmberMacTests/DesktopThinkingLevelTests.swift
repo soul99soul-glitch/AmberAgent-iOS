@@ -151,10 +151,11 @@ final class DesktopThinkingLevelTests: XCTestCase {
             DesktopThinkingPolicy.supportedLevels(modelID: "gpt-6.2-sol", kind: .responses),
             [.low, .medium, .high, .xhigh, .max]
         )
-        XCTAssertEqual(
-            DesktopThinkingPolicy.supportedLevels(modelID: "k3.1-pro", kind: .openAI, providerName: "Kimi"),
-            [.low, .high, .max]
-        )
+        for id in ["k3.1-pro", "kimi-3.2-flash", "moonshot/kimi-3.2-flash"] {
+            XCTAssertEqual(DesktopThinkingPolicy.supportedLevels(modelID: id, kind: .openAI, providerName: "Kimi"),
+                           [.low, .high, .max], id)
+        }
+        XCTAssertEqual(DesktopThinkingPolicy.supportedLevels(modelID: "kimi-30", kind: .openAI), [.off, .auto])
         XCTAssertEqual(
             DesktopThinkingPolicy.supportedLevels(modelID: "grok-4.7", kind: .openAI, baseURL: "https://api.x.ai/v1"),
             [.low, .medium, .high, .xhigh]

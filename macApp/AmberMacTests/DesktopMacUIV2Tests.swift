@@ -306,3 +306,518 @@ import SwiftUI
         }
     }
 }
+
+extension DesktopMacUIV2Tests {
+    private func demo(_ id: String = "1", pid: pid_t = 91, launch: TimeInterval = 1, width: CGFloat = 300) -> MacUIWindow {
+        MacUIWindow(id: id, pid: pid, launched: Date(timeIntervalSince1970: launch), bundle: "demo", app: "Demo",
+                    frame: CGRect(x: 0, y: 0, width: width, height: 200))
+    }
+
+    private func observation(_ run: UUID, _ labels: [String], window: MacUIWindow? = nil, trimmed: Bool = false,
+                             front: pid_t = 91, rootPID: pid_t = 91) throws -> MacUIFrame {
+        let target = window ?? demo()
+        let root = MacAX.application(rootPID)
+        var tree = MacUITree<MacAX>()
+        tree.trimmed = trimmed
+        for (index, label) in labels.enumerated() {
+            let node = MacUINode(role: "AXButton", label: label, bounds: CGRect(x: 10 + index * 40, y: 10, width: 35, height: 30),
+                                 actions: ["AXPress"])
+            tree.rows.append(.init(ref: "e\(index + 1)", parent: nil, node: node, element: root))
+        }
+        return MacUIFrame(run: run, scope: try .init(#"{"window_id":"1","image":false}"#), windows: [target],
+                          window: target, display: nil, layout: [:], region: target.frame, tree: tree, root: root,
+                          focus: nil, frontPID: front)
+    }
+
+    func testR16ThroughR28ExhaustsOnSecondAndStopsThirdAcrossRewordingAndObservation() async throws {
+        for trimmed in [false, true] {
+            let service = DesktopMacUIService(run: UUID(), supportsImages: false, authorized: { true })
+            var attempts = 0
+            for index in 16...28 {
+                if service.guardStopped { break }
+                let labels = trimmed ? ["Go now"] : ["Go", "Go"]
+                service.beginCall(Tools.snapshot)
+                try service.publish(observation(service.run, labels, trimmed: trimmed), after: nil)
+                _ = try service.receipt("observed")
+                let previous = service.frame?.id
+                let flow = try DesktopMacUIFlow("""
+                    {"goal":"try \(index)","bundle_id":"demo","steps":[{"action":"click","target":{"label":"Go"}}],
+                     "completion":{"kind":"visible","label":"Done"}}
+                    """, active: false)
+                service.beginCall(Tools.run)
+                service.call.bind(flow)
+                service.call.expected = demo()
+                let current = try observation(service.run, labels, trimmed: trimmed)
+                try service.publish(current, after: nil)
+                attempts += 1
+                do {
+                    _ = try await service.runSteps(flow, initialWindow: demo(), scope: current.scope,
+                        active: false, generation: nil, start: .now) { _, _ in XCTFail("unexpected write") }
+                    XCTFail("expected handback")
+                } catch {
+                    let outcome = await DesktopAgentExecutor.macHandback(service, error: error, previous: previous)
+                    guard case .replanRequired = outcome else { return XCTFail("batch must be cut") }
+                    let fields = try Tools.object(service.lastReceipt)
+                    XCTAssertEqual(fields["code"] as? String, "target_changed")
+                    XCTAssertEqual(fields["stage"] as? String, "locate")
+                    XCTAssertEqual(fields["reason"] as? String, trimmed ? "tree_incomplete" : "ambiguous")
+                    XCTAssertEqual(fields["dispatched_steps"] as? Int, 0)
+                    XCTAssertEqual(fields["failed_step_index"] as? Int, 0)
+                    XCTAssertNotNil(fields["message"])
+                    XCTAssertEqual(fields["strategy_exhausted"] as? Bool, index == 16 ? nil : true)
+                    XCTAssertEqual(service.guardStopped, index == 18)
+                    XCTAssertNil(fields["nearby_controls"])
+                    let live = try XCTUnwrap(service.liveOutput())
+                    let hints = try Tools.object(live.envelope)["nearby_controls"] as? [[String:String]]
+                    XCTAssertEqual(hints?.first?["label"], labels.first)
+                }
+            }
+            XCTAssertEqual(attempts, 3)
+            XCTAssertTrue(service.shouldStopAfterReplan)
+            service.hasPending = { true }
+            XCTAssertFalse(service.shouldStopAfterReplan)
+            service.didDrainSteer()
+            XCTAssertFalse(service.guardStopped)
+            XCTAssertTrue(service.failures.isEmpty)
+            XCTAssertEqual(service.metrics.totalSteps, 0)
+            XCTAssertFalse(DesktopMacUIService(run: UUID(), supportsImages: false, authorized: { true }).guardStopped)
+        }
+    }
+
+    func testDeclaredStepsRebindAfterResizeAndPreserveDispatchOnLaterFailure() async throws {
+        for missing in [false, true] {
+            let service = DesktopMacUIService(run: UUID(), supportsImages: false, authorized: { true })
+            service.canPerform = { _ in true }
+            let flow = try DesktopMacUIFlow("""
+                {"goal":"demo","bundle_id":"demo","steps":[{"action":"invoke_menu","menu_path":["File","Preview"]},
+                {"action":"hotkey","key":"f1"},{"action":"click","target":{"label":"Go"}}],
+                "completion":{"kind":"visible","label":"Done"}}
+                """, active: false)
+            let initial = try observation(service.run, ["Go"])
+            try service.publish(initial, after: nil)
+            service.beginCall(Tools.run)
+            service.call.bind(flow)
+            service.call.expected = demo()
+            var actions = [String]()
+            do {
+                let result = try await service.runSteps(flow, initialWindow: demo(), scope: initial.scope,
+                    active: false, generation: nil, start: .now) { plan, generation in
+                    XCTAssertNil(generation)
+                    XCTAssertEqual(plan.request.snapshotID, service.frame?.id)
+                    actions.append(plan.request.action.rawValue)
+                    if actions.count > 1 { XCTAssertEqual(plan.window.frame.width, 400) }
+                    if actions.count == 3 { XCTAssertEqual(plan.request.target, .ref("e2")) }
+                    service.recordDispatch(actions.count == 1 ? "menu" : "cg", elapsed: 1)
+                    let labels = actions.count == 3 ? ["Done"] : ["Preview", missing ? "Other" : "Go"]
+                    try service.publish(observation(service.run, labels, window: demo(width: 400)), after: service.frame)
+                    service.call.awaitingVerification = false
+                }
+                XCTAssertFalse(missing)
+                XCTAssertEqual(try Tools.object(result)["verification"] as? String, "verified")
+            } catch {
+                guard missing else { throw error }
+                _ = await DesktopAgentExecutor.macHandback(service, error: error, previous: nil)
+                let fields = try Tools.object(service.lastReceipt)
+                XCTAssertEqual(fields["effect"] as? String, "dispatched")
+                XCTAssertEqual(fields["reason"] as? String, "missing")
+                XCTAssertEqual(fields["failed_step_index"] as? Int, 2)
+                XCTAssertEqual(fields["dispatched_steps"] as? Int, 2)
+            }
+            XCTAssertEqual(actions, missing ? ["invoke_menu", "hotkey"] : ["invoke_menu", "hotkey", "click"])
+            XCTAssertEqual(service.metrics.runCalls, 1)
+            XCTAssertEqual(service.metrics.localDeterministicSteps, actions.count)
+            XCTAssertEqual(service.metrics.decisionRequests, 0)
+            XCTAssertEqual(service.metrics.llmTurns, 0)
+        }
+    }
+
+    func testLaunchBindsOnlyFirstStableWindowOfReturnedProcess() throws {
+        var launch = MacUILaunch(pid: 91, bundle: "demo", launched: demo().launched, initialFront: 92)
+        let root = MacAX.application(91)
+        XCTAssertNil(try launch.candidate([], front: 92, launcherExited: false))
+        XCTAssertNil(try launch.candidate([], front: 91, launcherExited: false))
+        XCTAssertEqual(try launch.candidate([demo(), demo("2")], front: 91, launcherExited: false), demo())
+        XCTAssertNil(try launch.ready(root: root, elapsed: 650))
+        XCTAssertThrowsError(try launch.candidate([demo("2")], front: 91, launcherExited: false))
+        XCTAssertEqual(try launch.candidate([demo(), demo("2")], front: 91, launcherExited: false), demo())
+        XCTAssertThrowsError(try launch.candidate([demo("2"), demo()], front: 91, launcherExited: false))
+        XCTAssertThrowsError(try launch.candidate([demo(launch: 2)], front: 91, launcherExited: false))
+        XCTAssertThrowsError(try launch.candidate([demo()], front: 92, launcherExited: false))
+        XCTAssertEqual(try launch.ready(root: root, elapsed: 770), demo())
+        XCTAssertThrowsError(try launch.ready(root: root, elapsed: 3500))
+
+        var stub = MacUILaunch(pid: 90, bundle: "demo", launched: nil, initialFront: 92)
+        XCTAssertThrowsError(try stub.candidate([demo()], front: 91, launcherExited: false))
+        XCTAssertNil(try stub.candidate([demo()], front: 92, launcherExited: true))
+        let twoProcesses = [demo(), demo("2", pid: 93)]
+        XCTAssertThrowsError(try stub.candidate(twoProcesses, front: 91, launcherExited: true))
+        XCTAssertEqual(try stub.candidate([demo(), demo("2")], front: 91, launcherExited: true), demo())
+        XCTAssertThrowsError(try stub.candidate(twoProcesses, front: 91, launcherExited: true))
+        XCTAssertNil(try stub.ready(root: nil, elapsed: 1600))
+        XCTAssertNil(try stub.ready(root: root, elapsed: 2350))
+        XCTAssertNil(try stub.ready(root: root, elapsed: 2469))
+        XCTAssertEqual(try stub.ready(root: root, elapsed: 2470), demo())
+        XCTAssertThrowsError(try stub.candidate([demo(pid: 92)], front: 92, launcherExited: true))
+    }
+
+    func testResizeIgnoresSystemOverlayButNotSheetsOrNormalWindows() {
+        let resized = demo(width: 400)
+        var menuBar = demo("3", pid: 92)
+        menuBar.layer = 24
+        var sheet = demo("4")
+        sheet.layer = 8
+        XCTAssertTrue(resized.unobscuredAfterResize(in: [menuBar, resized]))
+        XCTAssertFalse(resized.unobscuredAfterResize(in: [menuBar, sheet, resized]))
+        XCTAssertFalse(resized.unobscuredAfterResize(in: [demo("5", pid: 93), resized]))
+    }
+
+    func testLaunchTakeoverBeforeFirstFramePreventsRedispatch() async throws {
+        for escape in [true, false] {
+            let service = DesktopMacUIService(run: UUID(), supportsImages: false, authorized: { true })
+            service.beginCall(Tools.act)
+            let input = service.input
+            input.keepMonitor(true)
+            defer { input.keepMonitor(false) }
+            let lease = try input.arm()
+            try input.begin(lease)
+            try input.commit(lease) {}
+            service.recordDispatch("workspace", elapsed: 1)
+            input.finish(lease)
+            input.observe(0, tag: 0, pid: 0, escape: escape, dx: escape ? 0 : 49, dy: 0, time: 1)
+            let launch = MacUILaunch(pid: 90, bundle: "demo", launched: nil, initialFront: 92)
+            do {
+                _ = try await service.waitForLaunch(launch)
+                XCTFail("takeover must stop launch")
+            } catch { XCTAssertEqual(error as? MacUIError, .user_yielded) }
+            XCTAssertNil(service.frame)
+            XCTAssertThrowsError(try input.arm())
+            XCTAssertEqual(service.call.dispatched, 1)
+        }
+    }
+
+    func testUnverifiedDispatchCannotPublishOrReplay() async throws {
+        let run = UUID()
+        let original = try observation(run, ["Original"])
+        for unsafe in try [observation(run, ["private"], window: demo("2")),
+                           observation(run, ["private"], window: demo(launch: 2)),
+                           observation(run, ["private"], front: 92),
+                           observation(run, ["private"], window: demo(width: 400), rootPID: 92)] {
+            let service = DesktopMacUIService(run: run, supportsImages: true, authorized: { true })
+            try service.publish(original, after: nil)
+            service.beginCall(Tools.act)
+            service.recordDispatch("cg", elapsed: 5)
+            XCTAssertThrowsError(try service.publish(unsafe, after: original))
+            let outcome = await DesktopAgentExecutor.macHandback(service, error: MacUIError.target_changed, previous: original.id)
+            guard case .replanRequired = outcome else { return XCTFail("need a new observation") }
+            let result = try Tools.object(service.lastReceipt)
+            XCTAssertEqual(result["stage"] as? String, "post_verify")
+            XCTAssertEqual(result["effect"] as? String, "dispatched")
+            XCTAssertEqual(result["dispatched_steps"] as? Int, 1)
+            XCTAssertEqual(service.metrics.totalSteps, 1)
+            XCTAssertEqual(service.metrics.localDeterministicSteps, 0)
+            XCTAssertNil(result["snapshot_id"])
+            XCTAssertNil(service.frame)
+            XCTAssertNil(try service.liveOutput())
+            XCTAssertFalse(service.guardStopped)
+            XCTAssertTrue((result["message"] as? String)?.contains("mac_ui_snapshot") == true)
+            XCTAssertThrowsError(try service.prepare(Tools.json(["action":"hotkey", "key":"f", "snapshot_id":original.id]))) {
+                XCTAssertEqual($0 as? MacUIError, .stale_snapshot)
+            }
+        }
+    }
+
+    func testSheetContentAndSecureInputFailClosed() async throws {
+        let run = UUID()
+        XCTAssertThrowsError(try Tools.Request(#"{"action":"hotkey","key":"p","snapshot_id":"f","expect_sheet":true}"#))
+        let sheet = DesktopMacUIService(run: run, supportsImages: true, authorized: { true })
+        try sheet.publish(observation(run, ["private"]), after: nil)
+        sheet.beginCall(Tools.act)
+        sheet.call.menuRequested = true
+        sheet.recordDispatch("menu", elapsed: 1)
+        _ = await DesktopAgentExecutor.macHandback(sheet, error: MacUILocationFailure.child_sheet_opened, previous: nil)
+        let fields = try Tools.object(sheet.lastReceipt)
+        XCTAssertEqual(fields["reason"] as? String, "child_sheet_opened")
+        XCTAssertEqual(fields["stage"] as? String, "post_verify")
+        XCTAssertEqual(fields["effect"] as? String, "dispatched")
+        XCTAssertNil(fields["snapshot_id"])
+        XCTAssertNil(try sheet.liveOutput())
+        XCTAssertFalse(sheet.guardStopped)
+        XCTAssertEqual(fields["dispatched_steps"] as? Int, 1)
+        XCTAssertTrue((fields["message"] as? String)?.contains("禁止重放") == true)
+        for attempt in 2...3 {
+            sheet.beginCall(Tools.act)
+            sheet.recordDispatch("menu", elapsed: 1)
+            _ = await DesktopAgentExecutor.macHandback(sheet, error: MacUILocationFailure.child_sheet_opened, previous: nil)
+            XCTAssertEqual(sheet.guardStopped, attempt == 3)
+        }
+        let original = sheet.lastReceipt
+        _ = await DesktopAgentExecutor.executeMac(sheet, name: Tools.act, raw: "{}")
+        XCTAssertEqual(sheet.lastReceipt, original)
+        XCTAssertEqual(sheet.metrics.actCalls, 3)
+        sheet.didDrainSteer()
+        XCTAssertFalse(sheet.guardStopped)
+        XCTAssertTrue(sheet.failures.isEmpty)
+        sheet.beginCall(Tools.snapshot)
+        sheet.call.expected = demo()
+        let observed = await DesktopAgentExecutor.macHandback(sheet, error: MacUILocationFailure.child_sheet_opened, previous: nil)
+        guard case .replanRequired = observed else { return XCTFail("sheet must cut the batch") }
+        XCTAssertEqual(sheet.noProgress, 1)
+        XCTAssertFalse(sheet.guardStopped)
+        XCTAssertEqual(try Tools.object(sheet.lastReceipt)["effect"] as? String, "none")
+        XCTAssertTrue(MacUIWindow.protectedBundle("com.apple.appkit.xpc.openAndSavePanelService"))
+        for error in [MacUIError.secure_input, .consent_revoked, .cancelled, .ax_denied, .screen_denied, .post_denied] {
+            let service = DesktopMacUIService(run: run, supportsImages: true, authorized: { true })
+            service.beginCall(Tools.run)
+            service.recordDispatch("ax", elapsed: 3)
+            try service.publish(observation(run, ["private"]), after: nil)
+            _ = await DesktopAgentExecutor.macHandback(service, error: error, previous: nil)
+            XCTAssertNil(service.frame)
+            XCTAssertNil(try service.liveOutput())
+            let permanent = error == .consent_revoked || error == .cancelled
+            XCTAssertEqual(service.guardStopped, permanent)
+            service.didDrainSteer()
+            XCTAssertEqual(service.guardStopped, permanent)
+        }
+    }
+}
+
+extension DesktopMacUIV2Tests {
+    func testHostStopCannotBeForgedByReceiptAndCutsRemainingBatch() async throws {
+        final class Executor: IOSToolExecutor, DesktopToolGuardSource, Sendable {
+            let stopAfterReplan: Bool
+            let calls = JevCallCounter()
+            init(_ stop: Bool) { stopAfterReplan = stop }
+            func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+                _ = calls.next()
+                return .replanRequired([UIMessagePart.Text(text: #"{"guardStopped":true,"status":"handback"}"#, metadata: nil)])
+            }
+        }
+        @Sendable func checkBatch(_ stop: Bool) async throws {
+            let host = Executor(stop)
+            let batch = IOSAgentToolBatchExecutor(executors: [Tools.run: host, Tools.act: host], ledger: nil, ledgerRunId: nil)
+            let tools = try [Tools.run, Tools.act].map { name in
+                let message = try DesktopProviderBridge.shared.toolInvocation(callId: name, name: name, arguments: "{}")
+                return try XCTUnwrap(message.parts.first as? UIMessagePart.Tool)
+            }
+            var loop = IOSToolLoopGuard()
+            let result = await batch.executeBatch(tools, isUserInitiated: true, loopGuard: &loop, onToolExecutionStarted: nil)
+            XCTAssertEqual(result.guardStopped, stop)
+            XCTAssertEqual(result.outputs.count, 2)
+            XCTAssertEqual(host.calls.current, 1)
+            XCTAssertTrue((result.outputs.first?.1.first as? UIMessagePart.Text)?.text.contains("handback") == true)
+        }
+        try await checkBatch(false)
+        try await checkBatch(true)
+    }
+
+    func testDecisionThresholdAndBoundedEvidenceReview() async throws {
+        let decision = DesktopMacUIDecision(defaults: UserDefaults(suiteName: UUID().uuidString)!, credentials: DesktopMemoryCredentials())
+        decision.controls = true
+        decision.mode = .active
+        try decision.saveKey("localTestKey")
+        let run = UUID()
+        let initial = try observation(run, ["A"])
+        let goal = DesktopMacUIGoal(slots: [])
+        let changed = try observation(run, ["B", "A"])
+        XCTAssertTrue(changed.lines(prioritizing: ["e2"]).hasPrefix("e2 "))
+        let choices = try goal.candidates(initial)
+        XCTAssertTrue(choices["a1"]?.description.contains("AXButton \"A\"") == true)
+        for (score, evidence, next, block, expected) in [
+            (0.59, false, "a1", "none", 0), (0.59, true, "a1", "none", 1),
+            (0.60, false, "a1", "none", 1), (0.60, true, "a9", "none", 0),
+            (0.90, true, "a1", "login", 0), (0.90, true, "a1", "", 0)
+        ] {
+            let counter = JevCallCounter()
+            let transport = JevStubTransport { _ in
+                let confidence = counter.next() == 1 ? score : 0.60
+                var answers: [String:Any] = [
+                    "next":["type":"choice", "choice":next, "confidence":confidence],
+                    "progress":["type":"choice", "choice":"advancing", "confidence":0.9]]
+                if !block.isEmpty { answers["blocker"] = ["type":"choice", "choice":block, "confidence":0.9] }
+                let data = try JSONSerialization.data(withJSONObject: ["model":"jev-latest","answers":answers])
+                return (data, jevResponse(200))
+            }
+            func choose(_ frame: MacUIFrame) async throws -> SharedGUIDecisionLoopCore.Decision {
+                try await decision.choose(goal: "go", lines: frame.lines,
+                    candidates: goal.candidates(frame).mapValues { $0.description }, semantic: false, image: nil, transport: transport)
+            }
+            var call = MacUICall()
+            var answer = try await choose(initial)
+            if call.beginReview(answer, frame: initial) {
+                XCTAssertFalse(call.beginReview(answer, frame: changed))
+                let refresh = evidence ? changed : try observation(run, ["A"])
+                if refresh.hasNewEvidence(comparedTo: initial) { answer = try await choose(refresh) }
+            }
+            XCTAssertEqual(answer.action == .select("a1") ? 1 : 0, expected)
+            XCTAssertEqual(transport.calls, score == 0.59 && evidence ? 2 : 1)
+        }
+        XCTAssertFalse(try observation(run, ["B"], window: demo("2")).hasNewEvidence(comparedTo: initial))
+        XCTAssertFalse(try observation(run, ["B"], trimmed: true).hasNewEvidence(comparedTo: initial))
+    }
+
+    func testLedgerOnlyArchivesCountersAndBoundedCategories() throws {
+        let service = DesktopMacUIService(run: UUID(), supportsImages: false, authorized: { true })
+        service.beginMainRequest()
+        service.finishMainRequest()
+        service.finishMainRequest()
+        service.beginMainRequest()
+        service.finishMainRequest()
+        service.beginCall(Tools.run)
+        service.call.stage = .locate
+        service.call.reason = "ambiguous"
+        service.call.route = IOSJevAPIStyle.systemone.rawValue
+        service.call.confidence = "below_060"
+        service.call.candidates = 3
+        var fields = try Tools.object(service.receipt("handback", error: .target_changed))
+        fields["title"] = "private"
+        fields["via"] = "private"
+        fields["mask_coverage"] = "private"
+        fields["message"] = "private"
+        fields["same_frame"] = "private"
+        fields["text"] = "private"
+        fields["key"] = "private"
+        fields["image"] = "private"
+        func archived(_ fields: Tools.Object) throws -> Tools.Object {
+            let payload = IosToolOutputJsonBridge.shared.encode(parts: [UIMessagePart.Text(text: try Tools.json(fields), metadata: nil)])
+            let safe = try XCTUnwrap(DesktopEngineLedger.receipt(Tools.run, payload))
+            XCTAssertFalse(safe.contains("private"))
+            let result = try IosToolOutputJsonBridge.shared.decode(json: safe)
+            return try Tools.object(XCTUnwrap((result.first as? UIMessagePart.Text)?.text))
+        }
+        let result = try archived(fields)
+        XCTAssertEqual(result["stage"] as? String, "locate")
+        XCTAssertEqual(result["reason"] as? String, "ambiguous")
+        XCTAssertEqual(result["candidate_count"] as? Int, 3)
+        XCTAssertEqual(result["confidence_band"] as? String, "below_060")
+        XCTAssertEqual((result["metrics"] as? Tools.Object)?["llmTurns"] as? Int, 2)
+        XCTAssertEqual(service.metrics.runCalls, 1)
+        let old = try archived(["status":"handback", "code":"target_changed", "effect":"none"])
+        XCTAssertEqual(old["code"] as? String, "target_changed")
+        XCTAssertNil(old["stage"])
+    }
+
+    func testForensic38EventDifferences() throws {
+        // Ordered transaction differences from the 00:45:54–00:49:48 trace. No inferred AX content.
+        let rows: [(String, Bool, Int, [Int])] = [
+            ("T",false,0,[0,0,0,0]), ("act",true,1,[51,111,0,126]), ("L",true,0,[19,0,478,0]),
+            ("snapshot",true,0,[52,0,0,0]), ("act",true,1,[9,12,0,123]), ("snapshot",true,0,[29,0,0,0]),
+            ("L",true,1,[33,24,237,128]), ("snapshot",true,0,[24,0,0,0]), ("act",false,1,[7,174,0,134]),
+            ("snapshot",true,0,[65,0,0,0]), ("T",true,0,[28,0,0,0]), ("T",true,0,[26,0,0,0]),
+            ("T",true,0,[18,0,0,0]), ("T",true,0,[16,0,0,0]), ("T",false,1,[31,11,0,370]),
+            ("snapshot",true,0,[36,0,0,0]), ("T",true,0,[34,0,0,0]), ("T",true,0,[32,0,0,0]),
+            ("T",true,0,[21,0,0,0]), ("T",true,0,[28,0,0,0]), ("T",true,0,[36,0,0,0]),
+            ("T",true,0,[29,0,0,0]), ("T",false,1,[34,5,0,254]), ("snapshot",true,0,[27,0,0,0]),
+            ("T",true,0,[18,0,0,0]), ("T",true,0,[29,0,0,0]), ("T",true,0,[21,0,0,0]),
+            ("T",true,0,[27,0,0,0]), ("T",true,0,[34,0,0,0]), ("T",true,0,[23,0,0,0]),
+            ("T",true,0,[25,0,0,0]), ("T",true,0,[29,0,0,0]), ("T",true,0,[28,0,0,0]),
+            ("T",true,0,[27,0,0,0]), ("T",true,0,[31,0,0,0]), ("T",true,0,[16,0,0,0]),
+            ("T",true,0,[24,0,0,0]), ("T",false,0,[1,0,0,0])
+        ]
+        let runs = rows.filter { ["T", "L"].contains($0.0) }
+        XCTAssertEqual(rows.count, 38)
+        XCTAssertEqual([runs.count, rows.filter { $0.0 == "act" }.count, rows.filter { $0.0 == "snapshot" }.count], [29,3,6])
+        XCTAssertEqual(rows.map { $0.2 }.reduce(0,+), 6)
+        XCTAssertEqual(runs.filter { $0.2 == 0 }.count, 26)
+        XCTAssertEqual(runs.filter { $0.0 == "T" }.count, 27)
+        XCTAssertEqual(runs.filter { $0.0 == "L" }.count, 2)
+        XCTAssertEqual(runs.filter { $0.0 == "T" && $0.1 && $0.2 == 0 }.count, 23)
+        let buckets = (0..<4).map { i in rows.map { $0.3[i] }.reduce(0,+) }
+        XCTAssertEqual(buckets, [1018,337,715,1135])
+        XCTAssertEqual(buckets.reduce(0,+), 3205)
+    }
+}
+
+extension DesktopMacUIV2Tests {
+    func testPartialTreeAllowsPositiveMatchOnly() async throws {
+        let flow = try DesktopMacUIFlow(#"{"goal":"test","bundle_id":"demo","steps":[{"action":"click","target":{"label":"发送"}}],"completion":{"kind":"absent","label":"Other"}}"#, active: false)
+        for frame in try [sample(trimmed: true), sample(truncated: true)] {
+            XCTAssertEqual(try Tools.Request(flow.steps[0].resolve(frame)).target, .ref("e1"))
+            let absent = try await flow.completion.met(frame)
+            XCTAssertFalse(absent)
+        }
+        XCTAssertThrowsError(try MacUILocationFailure.check(count: 1, incomplete: false, enabled: false)) {
+            XCTAssertEqual($0 as? MacUILocationFailure, .disabled)
+        }
+    }
+
+    func testFourUnproductivePathsStopButSecondFailureAllowsAlternative() async throws {
+        let service = DesktopMacUIService(run: UUID(), supportsImages: false, authorized: { true })
+        let current = try observation(service.run, ["Go"])
+        try service.publish(current, after: nil)
+        func plan(_ key: String, _ modifiers: [String] = []) throws -> Tools.Plan {
+            let raw = try Tools.json(["action":"hotkey","snapshot_id":current.id,"key":key,"modifiers":modifiers])
+            guard case .window(let action) = try service.prepare(raw) else { throw MacUIError.invalid_args }
+            return action
+        }
+        for _ in 0..<2 {
+            service.beginCall(Tools.act)
+            try service.checkStrategy(plan("f", ["cmd"]), frame: current)
+            await service.recordFailure(MacUIError.completion_unmet, code: .completion_unmet, previous: nil, partial: false)
+        }
+        XCTAssertTrue(service.call.strategyExhausted)
+        XCTAssertFalse(service.guardStopped)
+        service.beginCall(Tools.act)
+        XCTAssertNoThrow(try service.checkStrategy(plan("f2"), frame: current))
+        XCTAssertNoThrow(try service.checkStrategy(plan("f", ["cmd", "shift"]), frame: current))
+        XCTAssertEqual(try plan("f", ["cmd", "shift"]).semanticKey, try plan("f", ["shift", "cmd"]).semanticKey)
+        await service.recordFailure(MacUIError.wait_timeout, code: .wait_timeout, previous: nil, partial: false)
+        XCTAssertFalse(service.guardStopped)
+        service.beginCall(Tools.act)
+        await service.recordFailure(MacUIError.decision_unavailable, code: .decision_unavailable, previous: nil, partial: false)
+        XCTAssertTrue(service.shouldStopAfterReplan)
+        XCTAssertThrowsError(try service.checkStrategy(plan("f", ["cmd"]), frame: current))
+    }
+
+    func testAXRoundingAndSemanticReferenceAndFocus() throws {
+        let old = MacUINode(role: "AXButton", label: "Go", bounds: demo().frame)
+        var now = old
+        now.focused = true
+        now.selected = true
+        now.bounds = demo().frame.offsetBy(dx: 0.5, dy: 2)
+        XCTAssertTrue(now.stillMatches(old, at: CGPoint(x: 50, y: 50)))
+        XCTAssertFalse(now.stillMatches(old, at: .zero))
+        now.bounds = demo().frame.offsetBy(dx: 2.01, dy: 0)
+        XCTAssertFalse(now.stillMatches(old, at: nil))
+        now.bounds = old.bounds
+        now.label = "Other"
+        XCTAssertFalse(now.stillMatches(old, at: nil))
+        now = old
+        now.secure = true
+        XCTAssertFalse(now.stillMatches(old, at: nil))
+        let cmd = try Tools.Request(#"{"action":"hotkey","key":"2","modifiers":["cmd"],"snapshot_id":"f"}"#)
+        XCTAssertFalse(cmd.needsStableFocus(editable: false))
+        let paste = try Tools.Request(#"{"action":"hotkey","key":"v","modifiers":["cmd"],"snapshot_id":"f"}"#)
+        XCTAssertTrue(paste.needsStableFocus(editable: true))
+        let submit = try Tools.Request(#"{"action":"hotkey","key":"return","snapshot_id":"f"}"#)
+        XCTAssertTrue(submit.needsStableFocus(editable: true))
+        XCTAssertFalse(submit.needsStableFocus(editable: false))
+        let typing = try Tools.Request(#"{"action":"type","text":"draft","snapshot_id":"f"}"#)
+        XCTAssertTrue(typing.needsStableFocus(editable: true))
+    }
+
+    func testRestoreAndImageReviewAreStrictlyScoped() throws {
+        let local = DesktopMacUIService(run: UUID(), supportsImages: false, authorized: { true })
+        local.canPerform = { _ in true }
+        XCTAssertTrue(local.canRestore(demo(), windows: [demo()], front: getpid()))
+        let windows = [demo(), demo("2")]
+        XCTAssertTrue(local.canRestore(demo(), windows: windows, front: getpid()))
+        XCTAssertFalse(local.canRestore(demo("2"), windows: windows, front: getpid()))
+        local.call.windowID = "2"
+        XCTAssertTrue(local.canRestore(demo("2"), windows: windows, front: getpid()))
+        XCTAssertFalse(local.canRestore(demo("2"), windows: [demo()], front: getpid()))
+        local.call.windowID = nil
+        XCTAssertFalse(local.canRestore(demo(), windows: [demo()], front: 92))
+        let remote = DesktopMacUIService(run: UUID(), supportsImages: false, verifyPeer: { true }, authorized: { true })
+        remote.canPerform = { _ in true }
+        XCTAssertFalse(remote.canRestore(demo(), windows: [demo()], front: getpid()))
+        var call = MacUICall()
+        XCTAssertFalse(try call.beginImageReview(frame: sample(), allowed: false))
+        XCTAssertFalse(try call.beginImageReview(frame: sample(blocked: true), allowed: true))
+        XCTAssertFalse(try call.beginImageReview(frame: sample(truncated: true), allowed: true))
+        XCTAssertTrue(try call.beginImageReview(frame: sample(), allowed: true))
+        XCTAssertFalse(try call.beginImageReview(frame: sample(), allowed: true))
+        var sent = MacUICall()
+        sent.imageSent = true
+        XCTAssertFalse(try sent.beginImageReview(frame: sample(), allowed: true))
+    }
+}

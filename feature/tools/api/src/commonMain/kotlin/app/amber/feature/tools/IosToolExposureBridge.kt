@@ -96,7 +96,7 @@ class IosToolExposureBridge private constructor(
         )
 
         fun withSearchTool(tools: List<Tool>, registry: ToolRegistry): List<Tool> =
-            if (tools.any { it.name == TOOL_SEARCH_TOOL_NAME }) tools
+            if (tools.isEmpty() || tools.any { it.name == TOOL_SEARCH_TOOL_NAME }) tools
             else tools + createToolSearchTool(registry)
     }
 

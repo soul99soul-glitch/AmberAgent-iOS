@@ -56,7 +56,7 @@ class IOSAgentToolEngineTestCase: XCTestCase {
         )
     }
 
-    func makeParams(tools: [String]) -> TextGenerationParams {
+    func makeParams(tools: [String], window: KotlinInt? = nil, inputs: [Modality] = []) -> TextGenerationParams {
         // The engine decides whether to continue based on the tool calls the
         // model returns in each chunk, NOT on params.tools (the schema is only
         // sent to the model, which is scripted in tests). So an empty tool list
@@ -69,11 +69,11 @@ class IOSAgentToolEngineTestCase: XCTestCase {
             type: ModelType.chat,
             customHeaders: [],
             customBodies: [],
-            inputModalities: [],
+            inputModalities: inputs,
             outputModalities: [],
             abilities: [],
             tools: Set<BuiltInTools>(),
-            contextWindowTokens: nil,
+            contextWindowTokens: window,
             providerOverwrite: nil
         )
         return TextGenerationParams(

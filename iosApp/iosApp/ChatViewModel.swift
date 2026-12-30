@@ -1198,10 +1198,7 @@ final class ChatViewModel {
     }
 
     var currentModelAbilities: [ModelAbility] {
-        if let abilities = currentModel?.abilities, !abilities.isEmpty {
-            return abilities
-        }
-        return ModelRegistry.shared.MODEL_ABILITIES.getData(modelId: currentModelId) as? [ModelAbility] ?? []
+        currentModel?.taskAbilities ?? ModelRegistry.shared.chatAbilities(modelId: currentModelId, stored: [])
     }
 
     var liveActivityPreferenceEnabled: Bool {

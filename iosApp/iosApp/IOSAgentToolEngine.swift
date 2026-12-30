@@ -134,6 +134,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
     }
 
     private let providerStep: IOSAgentProviderStep
+    private let automationModel: (@MainActor @Sendable (AutomationModelRoute.Input) -> AutomationModelRoute?)?
     /// Executor table. Frozen by default (SubAgent/Novel paths). M2: when the
     /// run carries `toolExposureBridge` + `executorRebuilder` (chat background
     /// only), the table is rebuilt from the CURRENT round's effective params
@@ -186,11 +187,13 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         configuration: Configuration = .init(),
         ledger: IOSAgentRunLedgering? = nil,
         ledgerRunId: String? = nil,
+        automationModel: (@MainActor @Sendable (AutomationModelRoute.Input) -> AutomationModelRoute?)? = nil,
         phoneAutomaticReasoning: Bool = false,
         phoneSessionIsActive: (@MainActor @Sendable (String) -> Bool)? = nil,
         executorRebuilder: (@MainActor (TextGenerationParams) -> [String: any IOSToolExecutor])? = nil
     ) {
         self.providerStep = IOSAgentProviderStep(provider: provider)
+        self.automationModel = automationModel
         self.executors = executors
         self.configuration = configuration
         self.ledger = ledger
@@ -538,6 +541,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
             #if os(iOS)
             var voicePlan: VoicePhonePlan?
             #endif
+            var requestProvider = providerSetting
             request: do {
                 #if os(iOS)
                 // Feed the existing ledger, approval, cancellation and timeline callbacks exactly once.
@@ -567,30 +571,50 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 let projectedParams = effectiveParams
                 let plannedMessages = working
                 #endif
-                var requestMessages = try await prepareRequestMessages?(plannedMessages) ?? plannedMessages
-                requestMessages = requestMessagesWithCurrentTime(requestMessages)
-                let requestParams = await phoneRequestParams(projectedParams, providerSetting: providerSetting, messages: working)
-                let preparedRequest = try await providerStep.prepareStepRequest(
-                    providerSetting: providerSetting,
-                    params: requestParams
-                )
-                let transcriptCapabilities = PromptTranscriptCapabilities.companion.resolve(
-                    setting: preparedRequest.providerSetting,
-                    model: preparedRequest.params.model
-                )
-                if transcriptCapabilities.systemUpdates {
-                    let prepared = PromptTranscript.shared.prepare(
-                        canonicalMessages: working,
-                        preparedMessages: requestMessages,
-                        tools: preparedRequest.params.tools
+                let upload = try await prepareRequestMessages?(plannedMessages) ?? plannedMessages
+                let timed = requestMessagesWithCurrentTime(upload)
+                func project(_ request: IOSAgentProviderStep.PreparedStepRequest) -> [UIMessage] {
+                    let capabilities = PromptTranscriptCapabilities.companion.resolve(
+                        setting: request.providerSetting, model: request.params.model
                     )
-                    requestMessages = prepared.messages
-                    transcriptRequest = prepared
+                    transcriptRequest = capabilities.systemUpdates ? PromptTranscript.shared.prepare(
+                        canonicalMessages: working, preparedMessages: timed, tools: request.params.tools
+                    ) : nil
+                    return Self.ensuringToolCallReasoningForThinkingRequest(
+                        in: transcriptRequest?.messages ?? timed, reasoningLevel: request.params.reasoningLevel
+                    )
                 }
-                requestMessages = Self.ensuringToolCallReasoningForThinkingRequest(
-                    in: requestMessages,
-                    reasoningLevel: preparedRequest.params.reasoningLevel
-                )
+
+                var selected: (IOSAgentProviderStep, IOSAgentProviderStep.PreparedStepRequest, [UIMessage])?
+                if let automationModel, !projectedParams.tools.isEmpty,
+                   AutomationModelRoute.continuesAutomation(working),
+                   let automation = await automationModel(.init(messages: timed, params: projectedParams)),
+                   AutomationModelRoute.accepts(timed, model: automation.params.model) {
+                    let step = IOSAgentProviderStep(provider: automation.transport)
+                    requestProvider = automation.provider
+                    if let prepared = try await automation.prepareStep(step, tools: projectedParams.tools) {
+                        let projected = project(prepared)
+                        #if os(iOS)
+                        if await automation.fits(.init(messages: projected, params: prepared.params)) {
+                            selected = (step, prepared, projected)
+                        }
+                        #else
+                        selected = (step, prepared, projected)
+                        #endif
+                    }
+                }
+                let step: IOSAgentProviderStep
+                let preparedRequest: IOSAgentProviderStep.PreparedStepRequest
+                let requestMessages: [UIMessage]
+                if let selected {
+                    (step, preparedRequest, requestMessages) = selected
+                } else {
+                    requestProvider = providerSetting
+                    step = providerStep
+                    let params = await phoneRequestParams(projectedParams, providerSetting: providerSetting, messages: working)
+                    preparedRequest = try await step.prepareStepRequest(providerSetting: providerSetting, params: params)
+                    requestMessages = project(preparedRequest)
+                }
                 if let ledger, let ledgerRunId {
                     let snapshot = IOSRunRequestSnapshot.make(
                         roundIndex: steps + 1,
@@ -609,8 +633,8 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                         )
                     }
                 }
-                let stream: @Sendable () async throws -> MessageChunk = { [providerStep, requestMessages] in
-                    try await providerStep.streamStep(
+                let stream: @Sendable () async throws -> MessageChunk = { [step, requestMessages] in
+                    try await step.streamStep(
                         request: preparedRequest, messages: requestMessages, citationTracker: citationTracker,
                         onAssistantStage: onAssistantStage, onAssistantText: onAssistantText,
                         onAssistantReasoning: onAssistantReasoning, onAssistantMessageSnapshot: onAssistantMessageSnapshot
@@ -655,12 +679,12 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     return IOSAgentToolEngineResult(messages: working, stepsExecuted: steps,
                                                     pendingApproval: nil, hitStepLimit: false, wasCancelled: true)
                 }
-                return providerFailureResult(failure.underlying, providerSetting: providerSetting, working: working, steps: steps, onMessagesUpdated: onMessagesUpdated)
+                return providerFailureResult(failure.underlying, providerSetting: requestProvider, working: working, steps: steps, onMessagesUpdated: onMessagesUpdated)
             } catch is CancellationError {
                 return IOSAgentToolEngineResult(messages: working, stepsExecuted: steps,
                                                 pendingApproval: nil, hitStepLimit: false, wasCancelled: true)
             } catch {
-                return providerFailureResult(error, providerSetting: providerSetting, working: working, steps: steps, onMessagesUpdated: onMessagesUpdated)
+                return providerFailureResult(error, providerSetting: requestProvider, working: working, steps: steps, onMessagesUpdated: onMessagesUpdated)
             }
 
             let rawAssistantMessage = assistantMessage(from: chunk)

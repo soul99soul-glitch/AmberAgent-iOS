@@ -590,8 +590,13 @@ final class IOSJevDecisionCoordinatorTests: XCTestCase {
     /// 永久性 4xx 不计入冷却计数：跨 run 重复失败不得触发全局 cooling_down
     /// 殃及其他用例——第 4 次 decide 仍应真实出站并以 http_400 失败。
     func testPermanentHttpFailuresDoNotTripCooldown() async {
-        let box = SettingsBox(makeSettings())
-        let transport = JevStubTransport { _ in (Data(), self.httpResponse(status: 400)) }
+        var settings = makeSettings()
+        settings.setAPIStyle(.geminiDecisions)
+        let box = SettingsBox(settings)
+        let transport = JevStubTransport { _ in
+            let data = Data(#"{"error":{"message":"API key not valid","status":"INVALID_ARGUMENT"}}"#.utf8)
+            return (data, self.httpResponse(status: 400))
+        }
         let coordinator = makeCoordinator(settings: box, transport: transport)
         for index in 0..<4 {
             let (scopes, state, questions, context) = makeDecideCall(
@@ -603,6 +608,8 @@ final class IOSJevDecisionCoordinatorTests: XCTestCase {
             }
         }
         XCTAssertEqual(transport.calls, 4, "4xx 不内部重试、不触发冷却：每次都真实出站")
+        XCTAssertFalse(coordinator.status.pausedForAuth)
+        XCTAssertNil(coordinator.status.cooldownRemaining)
     }
 
     func testAuthFailurePausesUntilReset() async {
@@ -771,6 +778,90 @@ final class IOSJevDecisionCoordinatorTests: XCTestCase {
         guard case .skipped(let reason)? = outcomes["route"] else { return XCTFail("stale deferred request must skip") }
         XCTAssertEqual(reason, "config_changed")
         XCTAssertEqual(transport.calls, 0)
+    }
+
+    @MainActor
+    func testGeminiConnectionTestShowsOnlySafeHTTPDetailAndAcceptsModelPrefix() async throws {
+        var settings = makeSettings()
+        settings.setAPIStyle(.geminiDecisions)
+        let box = SettingsBox(settings)
+        let calls = JevCallCounter()
+        let transport = JevStubTransport { request in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual(body["model"] as? String, "gemini-decision-2")
+            let questions = try XCTUnwrap(body["questions"] as? [String: [String: Any]])
+            XCTAssertEqual(questions["q0"]?["type"] as? String, "noul")
+            XCTAssertNil(questions["q0"]?["criteria"])
+            if calls.next() == 1 {
+                let error = #"{"error":{"status":"INVALID_ARGUMENT","message":"API key not valid. Bearer sk-example-secret user@example.org"}}"#
+                return (Data(error.utf8), jevResponse(400))
+            }
+            let success = #"{"model":"models/gemini-decision-2","answers":{"q0":{"type":"noul","noul":1.0}}}"#
+            return (Data(success.utf8), jevResponse(200))
+        }
+        let coordinator = makeCoordinator(settings: box, transport: transport)
+        let failure = await coordinator.runConnectionTest(apiKey: "sk-example-secret")
+        XCTAssertFalse(failure.succeeded)
+        XCTAssertEqual(failure.errorReason, "http_400")
+        XCTAssertLessThanOrEqual(try XCTUnwrap(failure.detail).count, 160)
+        XCTAssertFalse(coordinator.status.pausedForAuth)
+        XCTAssertNil(coordinator.status.cooldownRemaining)
+        let message = IOSJevSettingsView.connectionFailureText(
+            reason: try XCTUnwrap(failure.errorReason), apiStyle: .geminiDecisions, detail: failure.detail
+        )
+        XCTAssertTrue(message.contains("API key not valid"))
+        XCTAssertFalse(message.contains("sk-example-secret"))
+        XCTAssertFalse(message.contains("user@example.org"))
+        XCTAssertFalse(message.contains("请检查模型 ID"))
+        XCTAssertEqual(transport.calls, 1)
+        let success = await coordinator.runConnectionTest(apiKey: "key", modelVersion: settings.recommendedModelForAPI)
+        XCTAssertTrue(success.succeeded)
+        XCTAssertEqual(success.modelVersion, "gemini-decision-2")
+    }
+
+    func testGeminiCoordinatorMapsDottedBatchIDsBackToLocalQuestions() async throws {
+        var settings = makeSettings()
+        settings.setAPIStyle(.geminiDecisions)
+        settings.setProviderModel("gemini-decision-1")
+        let transport = JevStubTransport { request in
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual(json["model"] as? String, "gemini-decision-1")
+            let map = try XCTUnwrap(json["questions"] as? [String: Any])
+            let key = try XCTUnwrap(map.keys.first)
+            XCTAssertNotNil(key.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression))
+            return (jevScorePayload([key: 0.8]), jevResponse(200))
+        }
+        let coordinator = makeCoordinator(settings: SettingsBox(settings), transport: transport)
+        let (scopes, state, questions, context) = makeDecideCall()
+        let result = await coordinator.decide(useCase: .toolDiscovery, requiredScopes: scopes,
+                                              state: state, questions: questions, context: context, cacheKey: nil)
+        guard case .applied(let decision) = result else { return XCTFail("expected applied, got \(result)") }
+        XCTAssertEqual(decision.answers.map(\.id), ["t1"])
+    }
+
+    func testGeminiBlankPartCannotHideBehindBatchHeadingOrInvalidateOtherParts() async throws {
+        var settings = makeSettings()
+        settings.setAPIStyle(.geminiDecisions)
+        let (scopes, state, questions, context) = makeDecideCall()
+        let valid = IOSJevBatchPart(id: "valid", useCase: .toolDiscovery, requiredScopes: scopes,
+                                    state: state, questions: questions)
+        var blank = valid
+        blank.id = "blank"
+        blank.state = " \n"
+        var missing = valid
+        missing.id = "missing"
+        missing.questions[0].instructions = ""
+        let transport = JevStubTransport { request in
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual(json["input"] as? String, "## toolDiscovery.valid\nstate text")
+            return (jevScorePayload(["q0": 0.9]), jevResponse(200))
+        }
+        let coordinator = makeCoordinator(settings: SettingsBox(settings), transport: transport)
+        let result = await coordinator.decideBatch(parts: [blank, valid, missing], context: context)
+        guard case .applied? = result["valid"],
+              case .failed("invalid_request")? = result["blank"],
+              case .failed("invalid_request")? = result["missing"] else { return XCTFail("unexpected batch result") }
+        XCTAssertEqual(transport.calls, 1)
     }
 
     func testConnectionTestDoesNotAcceptStaleConfiguration() async {

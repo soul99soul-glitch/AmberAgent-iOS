@@ -77,7 +77,7 @@ final class IOSJevPhoneControlService {
         guard let bounds = IOSPhoneGoalVerification.validScreenBounds(observation) else { return false }
         var labels = Set<String>()
         for (index, node) in observation.nodes.enumerated() {
-            guard IOSPhoneGoalVerification.hasVisibleFrame(node, within: bounds) else { continue }
+            guard IOSPhoneGoalVerification.hasDecisionFrame(node, within: bounds) else { continue }
             // A large parent with accessible children is usually a layout container.
             let leaf = index + 1 == observation.nodes.count || observation.nodes[index + 1].depth <= node.depth
             if leaf, ["XCUIElementTypeOther", "XCUIElementTypeImage", "XCUIElementTypeWebView"].contains(node.type),
@@ -474,7 +474,7 @@ final class IOSJevPhoneControlService {
         if let bounds = IOSPhoneGoalVerification.validScreenBounds(observation) {
             for index in Set(candidates.compactMap(\.nodeIndex)).sorted() where observation.nodes.indices.contains(index) {
                 let node = observation.nodes[index]
-                if IOSPhoneGoalVerification.hasVisibleFrame(node, within: bounds) {
+                if IOSPhoneGoalVerification.hasDecisionFrame(node, within: bounds) {
                     marks.append(.init(index: index, rect: node.rect))
                 }
             }
@@ -527,7 +527,7 @@ final class IOSJevPhoneControlService {
         let expectation: IOSPhoneGoalExpectation?
         let verification: IOSPhoneGoalVerificationResult?
         var recentSteps: [String]
-        /// On-screen nodes left out of every observation to fit the byte budget.
+        /// Pruned and over-budget nodes are counted so their absence is not evidence.
         var trimmedNodes: Int
         var observations: [ObservationState]
         var currentScreenshot: ScreenshotState?
@@ -601,7 +601,7 @@ final class IOSJevPhoneControlService {
     /// Keep the goal, available choices and postcondition evidence whole, then fill the
     /// byte budget by priority: nodes of offered candidates and their containers, recent
     /// steps, then visible named controls, visible named text, other visible nodes and
-    /// off-screen nodes (reading order within each tier; the latest observation first).
+    /// no off-screen rows (reading order within each tier; the latest observation first).
     /// Left-out nodes are counted (omittedNodes, trimmedNodes) so absence is never invented
     /// remotely. Returns nil only when the mandatory part alone exceeds `budget`.
     private static func state(goal: String, candidates: [Candidate], recentSteps: [String],
@@ -612,9 +612,19 @@ final class IOSJevPhoneControlService {
                               beforeScreenshot: ScreenshotState? = nil) -> String? {
         let source = before.map { [$0, after] } ?? [after]
         let afterIndex = source.count - 1
-        // Nodes covered by a pushed page are not on screen; they never reach Jev.
-        let onScreen: [[Int]] = source.map { observation in
-            observation.nodes.indices.filter { !observation.nodes[$0].covered }
+        let candidateNodes = Set(candidates.compactMap(\.nodeIndex).filter { after.nodes.indices.contains($0) })
+        let onScreen: [[Int]] = source.indices.map { position in
+            let observation = source[position]
+            let bounds = IOSPhoneGoalVerification.validScreenBounds(observation)
+            var seen = Set<String>()
+            return observation.nodes.indices.filter { index in
+                let node = observation.nodes[index]
+                guard !node.covered, node.rect.y >= (bounds?.y ?? 0) else { return false }
+                if let bounds, !IOSPhoneGoalVerification.hasDecisionFrame(node, within: bounds) { return false }
+                guard let label = node.label, !label.isEmpty else { return true }
+                let key = "\(node.type)|\(label)|\(node.identifier ?? "")|\(node.value ?? "")|\(node.rect)"
+                return seen.insert(key).inserted || (position == afterIndex && candidateNodes.contains(index))
+            }
         }
         let required: [[Int]] = source.indices.map { position in
             guard let expectation else { return [] }
@@ -628,10 +638,8 @@ final class IOSJevPhoneControlService {
                 }
             }
         }
-        let candidateNodes = Set(candidates.compactMap(\.nodeIndex).filter { after.nodes.indices.contains($0) })
         let parents = parentIndices(after.nodes)
         let candidateContainers = Set(candidateNodes.compactMap { parents[$0] }).subtracting(candidateNodes)
-        let bounds = source.map { IOSPhoneGoalVerification.validScreenBounds($0) }
 
         func tier(_ position: Int, _ index: Int) -> Int {
             if position == afterIndex {
@@ -639,8 +647,6 @@ final class IOSJevPhoneControlService {
                 if candidateContainers.contains(index) { return 1 }
             }
             let node = source[position].nodes[index]
-            let visible = bounds[position].map { IOSPhoneGoalVerification.hasVisibleFrame(node, within: $0) } ?? true
-            guard visible else { return 5 }
             let named = [node.label, node.identifier, node.value].contains {
                 !($0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             }
@@ -668,7 +674,7 @@ final class IOSJevPhoneControlService {
 
         let observations = source.indices.map { position in
             ObservationState(source[position], phase: position == afterIndex ? "after" : "before",
-                             onScreen: onScreen[position].count,
+                             onScreen: source[position].nodes.count(where: { !$0.covered }),
                              required: required[position].map { row(source[position].nodes[$0], index: $0) })
         }
         var state = State(goal: goal, candidates: candidates.map(\.id), expectation: expectation,

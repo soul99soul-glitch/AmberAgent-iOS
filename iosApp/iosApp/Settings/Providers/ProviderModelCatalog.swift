@@ -39,7 +39,8 @@ extension IOSSharedSettingsStore {
                 settings: proposed, providerId: providerId, modelUuid: nil,
                 modelId: model.modelId, displayName: model.displayName, contextWindowTokens: model.contextWindowTokens,
                 modelType: model.type, inputModalities: model.inputModalities,
-                headerPairs: model.customHeaders.map { KotlinPair(first: $0.name as NSString, second: $0.value as NSString) }
+                headerPairs: model.customHeaders.map { KotlinPair(first: $0.name as NSString, second: $0.value as NSString) },
+                manualAbilities: nil
             )
         }
         return restoreSnapshot(proposed)

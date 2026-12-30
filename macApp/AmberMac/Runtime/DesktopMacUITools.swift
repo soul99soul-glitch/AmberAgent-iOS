@@ -23,8 +23,8 @@ enum DesktopMacUITools {
     private static let conditionSchema = #"{"type":"object","required":["kind","label"],"properties":{"kind":{"type":"string","enum":["visible","enabled","selected","absent","value_equals"],"description":"visible、enabled、selected、absent、value_equals（需 value）"},"label":{"type":"string","description":"精确控件名称"},"role":{"type":"string"},"value":{"type":"string"}}}"#
 
     static func runDeclaration(active: Bool) -> DesktopToolDeclaration {
-        let guide = active ? "直接传目标，可先给确定步骤，未达成时决策模型从当前帧续跑。goal_reached 用 description 描述完成证据。" :
-            "必须提供确定步骤 steps 和可核验的完成条件。"
+        let guide = active ? "未知步骤可交决策模型。goal_reached 用 description 描述待核实证据。" :
+            "必填 steps。"
         var step = try! object(actionSchema)
         var fields = step["properties"] as! Object
         for key in ["snapshot_id", "window_id", "bundle_id", "app_name", "to"] { fields.removeValue(forKey: key) }
@@ -50,7 +50,7 @@ enum DesktopMacUITools {
         properties["completion"] = completion
         let schema = try! json(["type":"object","properties":properties,
                                 "required":["goal","bundle_id","completion"] + (active ? [] : ["steps"])])
-        return DesktopToolDeclaration(name: run, description: "本机 Mac CUA 多步操作，同一应用窗口。\(guide) target 用精确 label，可附 role。交回时按已执行结果重规划，禁止重放。", parametersJSON: schema, needsApproval: true)
+        return DesktopToolDeclaration(name: run, description: "本机 Mac CUA 复用可用帧，同窗已知菜单、快捷键、唯一控件合成一次 steps。target 用精确 label 和可选 role，completion 优先本地可判。已派发从下一步续做。\(guide)", parametersJSON: schema, needsApproval: true)
     }
 
     static func json(_ object: [String: Any]) throws -> String {

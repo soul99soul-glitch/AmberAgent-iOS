@@ -29,6 +29,13 @@ import kotlin.test.assertTrue
  * so Swift only ever sees String/Boolean/List<Tool>/List<String> shapes.
  */
 class IosToolExposureBridgeTest {
+    @Test
+    fun disabledCatalogDoesNotAdvertiseSearch() {
+        val bridge = IosToolExposureBridge(emptyList())
+        assertTrue(bridge.visibleTools().isEmpty())
+        assertTrue(bridge.fullToolDeclarations().isEmpty())
+    }
+
 
     @Test
     fun siteMemoryProposalSupportsHighRiskApprovalWhileReadRemainsReadOnly() {

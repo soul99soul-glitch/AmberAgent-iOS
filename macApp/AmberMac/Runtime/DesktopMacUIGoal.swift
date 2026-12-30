@@ -91,13 +91,17 @@ struct DesktopMacUIGoal {
         let description: String
         let request: String
         var slot: String?
+        var ref: String?
     }
     var slots: [MacUITextSlot]
 
     func candidates(_ frame: MacUIFrame, watchdog: DeterministicLoopWatchdog? = nil) throws -> [String:Candidate] {
         var choices = [String:Candidate]()
         let screen = frame.fingerprint
-        for row in frame.tree.rows where row.node.enabled && !row.node.secure && row.node.bounds != nil {
+        for row in frame.tree.rows where row.node.enabled && !row.node.secure && !row.node.hidden && row.node.actionsKnown {
+            guard let bounds = row.node.bounds else { continue }
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            guard frame.region.contains(center), !frame.tree.masks.contains(where: { $0.contains(center) }) else { continue }
             func add(_ action: String, _ fields: [String:Any] = [:], slot: MacUITextSlot? = nil) throws {
                 guard choices.count < 60 else { return }
                 if action == "click", watchdog?.isIneffective(screenFingerprint: screen,
@@ -106,9 +110,13 @@ struct DesktopMacUIGoal {
                 args["action"] = action
                 args["snapshot_id"] = frame.id
                 args["target"] = ["ref":row.ref]
-                let description = action + " " + row.ref + (slot.map { " slot " + $0.purpose } ?? "") +
-                    (fields["dy"].map { " dy=\($0)" } ?? "")
-                choices["a\(choices.count + 1)"] = try Candidate(description: description, request: DesktopMacUITools.json(args), slot: slot?.id)
+                let label = String(DesktopHistoryRedaction.redact(row.node.label).prefix(48))
+                var description = "\(action) \(row.ref) \(row.node.role)"
+                if !label.isEmpty { description += " " + String(reflecting: label) }
+                if let slot { description += " slot " + slot.purpose }
+                if let dy = fields["dy"] { description += " dy=\(dy)" }
+                choices["a\(choices.count + 1)"] = try Candidate(description: description,
+                    request: DesktopMacUITools.json(args), slot: slot?.id, ref: row.ref)
             }
             if row.node.editable && MacUITextSlot.safe(row.node.label) {
                 for slot in slots { try add("type", ["text":slot.text], slot: slot) }
@@ -122,18 +130,20 @@ struct DesktopMacUIGoal {
         return choices
     }
 
-    @MainActor mutating func next(service: DesktopMacUIService, frame: MacUIFrame, flow: DesktopMacUIFlow, progress: DesktopMacUIFlow.Progress) async throws
+    @MainActor mutating func next(service: DesktopMacUIService, frame: MacUIFrame, flow: DesktopMacUIFlow, progress: DesktopMacUIFlow.Progress,
+                                 requireImage: Bool = false) async throws
         -> (answer: SharedGUIDecisionLoopCore.Decision, request: String?) {
         guard let decision = service.decision, service.verifyPeer == nil, decision.reason == nil else { throw MacUIError.decision_unavailable }
         try service.checkStep()
         let generation = decision.generation
         var choices = try candidates(frame, watchdog: progress.watchdog)
         var image: Data?
-        var lines = frame.lines
-        if decision.screenshots, decision.provider.supportsImages, frame.needsMarks, frame.maskCoverage == "complete",
+        var lines = frame.lines(prioritizing: Set(choices.values.compactMap(\.ref)))
+        if decision.screenshots, decision.provider.supportsImages, requireImage || frame.needsMarks, frame.maskCoverage == "complete",
            CGPreflightScreenCaptureAccess() {
+            guard service.isCurrent(frame) else { throw MacUIError.target_changed }
             let capture: (CGImage, CGFloat)?
-            if let existing = frame.image { capture = (existing, frame.scale) } else { capture = try? await service.capture(frame) }
+            if !requireImage, let existing = frame.image { capture = (existing, frame.scale) } else { capture = try? await service.capture(frame) }
             if let (masked, scale) = capture {
                 let result = try await MacAX.perform { frame.marks(masked) }
                 image = result.0
@@ -152,6 +162,7 @@ struct DesktopMacUIGoal {
                 }
             }
         }
+        if requireImage && image == nil { throw GUIHandbackReason.handback }
         if service.canPerform(.l3), frame.tree.rows.contains(where: { $0.node.focused && $0.node.editable }), choices.count < 60 {
             let raw = try DesktopMacUITools.json(["action":"hotkey","snapshot_id":frame.id,"key":"return"])
             choices["a\(choices.count + 1)"] = Candidate(description: "return on focused input, only if goal explicitly requests submit", request: raw)
@@ -161,16 +172,25 @@ struct DesktopMacUIGoal {
         guard generation == decision.generation, service.frame?.id == frame.id, image == nil || CGPreflightScreenCaptureAccess() else { throw MacUIError.target_changed }
         let start = ContinuousClock.now
         defer { service.metrics.decideMs += start.elapsedMs }
+        guard service.isCurrent(frame) else { throw MacUIError.target_changed }
         service.metrics.decisionRequests += 1
+        service.call.route = decision.provider.rawValue
+        service.call.candidates = choices.count
+        service.call.imageSent = image != nil
+        service.call.confidence = nil
         let semantic = flow.completion.kind == .goal_reached
         let goal = flow.goal + "\nCompletion: " + flow.completion.kind.rawValue + " " + flow.completion.label
         let answer: SharedGUIDecisionLoopCore.Decision
         do {
             answer = try await decision.choose(goal: goal, lines: lines, candidates: choices.mapValues { $0.description },
-                                               semantic: semantic, image: image, recentSteps: progress.recentSteps, localAutonomy: service.canPerform(.l3))
+                                               semantic: semantic, image: image, recentSteps: progress.recentSteps, localAutonomy: service.canPerform(.l3),
+                                               confidence: { score in
+                service.call.confidence = score < 0.60 ? "below_060" : score < 0.85 ? "060_to_085" : "085_plus"
+            })
         } catch { throw MacUIError.decision_unavailable }
         try service.checkStep()
         if decision.mode == .shadow { return (answer, nil) }
+        guard service.isCurrent(frame) else { throw MacUIError.target_changed }
         guard decision.active, service.frame?.id == frame.id else { throw MacUIError.decision_unavailable }
         if case .select(let id) = answer.action {
             guard let choice = choices[id] else { throw GUIHandbackReason.invalidAnswer }
@@ -178,5 +198,13 @@ struct DesktopMacUIGoal {
             return (answer, choice.request)
         }
         return (answer, nil)
+    }
+}
+
+extension MacUIFrame {
+    func hasNewEvidence(comparedTo previous: MacUIFrame) -> Bool {
+        guard let window, window == previous.window, root != nil, root == previous.root, !tree.truncated,
+              !tree.trimmed, !tree.blockImage, !tree.rows.isEmpty else { return false }
+        return previous.tree.truncated || previous.tree.trimmed || fingerprint != previous.fingerprint
     }
 }

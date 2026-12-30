@@ -5,6 +5,129 @@ import XCTest
 /// P2 review B3 and the tool-mode overflow message. These need `DesktopAgentProvider`, which the SwiftPM runtime
 /// host cannot compile (it links the KMP Shared framework), so they live in the Xcode test target.
 @MainActor final class DesktopAgentProviderPathTests: XCTestCase {
+    func testAutomationModelSettingsRouteAndStatus() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "amber.automation.\(UUID())"))
+        let credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        let chat = DesktopProviderConfiguration(name: "Chat", kind: .openAI, baseURL: "https://example.org/v1", modelID: "chat")
+        var target = DesktopProviderConfiguration(name: "GUI", kind: .openAI, baseURL: "https://example.invalid/v1", modelID: "gpt-5.4")
+        target.models[0].supportedReasoningLevels = [.low, .high]
+        target.models[0].inputModalities = [.text]
+        try settings.saveProvider(chat, apiKey: "chat-secret")
+        try settings.saveProvider(target, apiKey: "gui-secret")
+        settings.selectModel(chat.models[0].id)
+        XCTAssertNil(workspace.automationRoute(macUI: nil))
+        let id = target.models[0].id
+        let saved = try await workspace.manageAppConfig(domain: "models", action: "set", arguments: [
+            "values": ["automation":id.uuidString, "automationThinking":"high"]])
+        XCTAssertEqual(saved["ok"] as? Bool, true, "\(saved)")
+        let loaded = DesktopSettings(defaults: defaults, credentials: credentials)
+        XCTAssertEqual(loaded.configuredAuxiliaryModel(for: .automation)?.id, target.id)
+        XCTAssertEqual(loaded.auxiliaryLevel(for: .automation), .high)
+        let read = try await workspace.manageAppConfig(domain: "models", action: "get", arguments: [:])
+        let values = try XCTUnwrap(read["values"] as? [String:Any])
+        XCTAssertEqual(values["automation"] as? String, id.uuidString)
+        XCTAssertEqual(values["automationThinking"] as? String, "high")
+        let route = try XCTUnwrap(workspace.automationRoute(macUI: nil))
+        XCTAssertEqual(route.provider.name, "GUI")
+        XCTAssertEqual(route.params.model.modelId, "gpt-5.4")
+        XCTAssertEqual(route.params.reasoningLevel, .high)
+        settings.setAuxiliaryLevel(.low, for: .automation)
+        XCTAssertEqual(workspace.automationRoute(macUI: nil)?.params.reasoningLevel, .low)
+        let status = try workspace.automationRuntimeStatus()
+        XCTAssertFalse(status.contains("gui-secret"))
+        let info = try XCTUnwrap(DesktopMacUITools.object(status)["automation"] as? [String:Any])
+        XCTAssertEqual(info["model_id"] as? String, id.uuidString)
+        XCTAssertEqual(info["reasoning"] as? String, "low")
+        XCTAssertEqual(info["follows_chat"] as? Bool, false)
+        let message = try DesktopProviderBridge.shared.toolInvocation(callId: "snapshot", name: "mac_ui_snapshot", arguments: "{}")
+        let tool = try XCTUnwrap(message.getTools().first)
+        let batch = IOSAgentToolBatchExecutor(executors: [:], ledger: nil, ledgerRunId: nil)
+        let screenshot = UIMessagePart.Image(url: "fixture", metadata: nil)
+        let images = batch.applyToolOutputs([(tool, [screenshot])], to: [message])
+        XCTAssertNil(workspace.automationRoute(macUI: nil, messages: images))
+        try credentials.delete(id: target.id)
+        XCTAssertNil(workspace.automationRoute(macUI: nil, messages: images))
+        XCTAssertNil(workspace.automationRoute(macUI: nil, messages: [message]))
+        let unavailable = try DesktopMacUITools.object(workspace.automationRuntimeStatus())["automation"] as? [String:Any]
+        XCTAssertEqual(unavailable?["follows_chat"] as? Bool, true)
+        XCTAssertEqual(unavailable?["reasoning"] as? String, "chat")
+        XCTAssertEqual(settings.selectedProvider?.id, chat.id)
+        let clear = try await workspace.manageAppConfig(domain: "models", action: "set", arguments: ["values":["automation":NSNull()]])
+        XCTAssertEqual(clear["ok"] as? Bool, true)
+        XCTAssertNil(workspace.automationRoute(macUI: nil))
+        XCTAssertEqual(settings.configuration(for: .automation), settings.selectedProvider)
+        XCTAssertEqual(settings.selectedProvider?.id, chat.id)
+    }
+
+    func testOnlyAutomationPreparationFailureCanFallBackToChat() async throws {
+        struct Automation: IOSAgentTextProvider, IOSAgentStreamingProvider {
+            enum Failure { case prepare, cancel, stream }
+            let failure: Failure
+            func prepareRequest(providerSetting: ProviderSetting, params: TextGenerationParams) async throws -> (ProviderSetting, TextGenerationParams) {
+                switch failure {
+                case .prepare: throw DesktopRuntimeError.message("Magpie unavailable")
+                case .cancel: throw CancellationError()
+                case .stream: return (providerSetting, params)
+                }
+            }
+            func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
+                XCTFail("Unexpected blocking request")
+                throw CancellationError()
+            }
+            func streamText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams,
+                onChunk: @escaping @Sendable (MessageChunk) -> Void, onComplete: @escaping @Sendable () -> Void,
+                onError: @escaping @Sendable (KotlinThrowable) -> Void) -> Kotlinx_coroutines_coreJob? {
+                onError(KotlinThrowable(message: "stream failed"))
+                return nil
+            }
+        }
+        struct Chat: IOSAgentTextProvider {
+            let expected: Bool
+            func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
+                XCTAssertTrue(expected, "Cancellation and failed generations must never replay on chat")
+                let answer = try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "chat")]))
+                return MessageChunk(id: "chat", model: "chat", choices: [
+                    UIMessageChoice(index: 0, delta: nil, message: answer.first, finishReason: "stop")
+                ], usage: nil)
+            }
+        }
+        let bridge = DesktopProviderBridge.shared
+        let provider = try bridge.configurationWithAuth(kind: "openai", id: UUID().uuidString, name: "Test",
+            baseUrl: "https://example.invalid/v1", apiKey: "test", authMode: "apiKey")
+        let message = try bridge.toolInvocation(callId: "snap", name: "mac_ui_snapshot", arguments: "{}")
+        let tool = try XCTUnwrap(message.getTools().first)
+        let batch = IOSAgentToolBatchExecutor(executors: [:], ledger: nil, ledgerRunId: nil)
+        let messages = batch.applyToolOutputs([(tool, [UIMessagePart.Text(text: "observed", metadata: nil)])], to: [message])
+        let tools = try bridge.declarations(json: DesktopAgentProvider.schemaJSON([DesktopMacUITools.runDeclaration(active: false)]))
+        let params = bridge.params(modelID: "chat").replacingTools(tools)
+        for failure in [Automation.Failure.prepare, .cancel, .stream] {
+            let route = AutomationModelRoute(provider: provider, params: params, transport: Automation(failure: failure))
+            let engine = IOSAgentToolEngine(provider: Chat(expected: failure == .prepare), executors: [:], automationModel: { _ in route })
+            let result = await engine.run(providerSetting: provider, messages: messages, params: params)
+            XCTAssertEqual(result.wasCancelled, failure == .cancel)
+            XCTAssertEqual(result.providerFailureMessage != nil, failure == .stream)
+            if failure == .prepare { XCTAssertEqual(result.messages.last?.toText(), "chat") }
+        }
+    }
+
+    func testMacUIContinuationStopsAfterVerifiedGoal() throws {
+        func continues(_ name: String, _ status: String) throws -> Bool {
+            let message = try DesktopProviderBridge.shared.toolInvocation(callId: "x", name: name, arguments: "{}")
+            let tool = try XCTUnwrap(message.getTools().first)
+            let batch = IOSAgentToolBatchExecutor(executors: [:], ledger: nil, ledgerRunId: nil)
+            let text = UIMessagePart.Text(text: try DesktopMacUITools.json(["status":status]), metadata: nil)
+            return AutomationModelRoute.continuesAutomation(batch.applyToolOutputs([(tool, [text])], to: [message]))
+        }
+        XCTAssertTrue(try continues("mac_ui_snapshot", "observed"))
+        XCTAssertTrue(try continues("mac_ui_act", "dispatched"))
+        XCTAssertTrue(try continues("mac_ui_run", "low_confidence"))
+        XCTAssertFalse(try continues("mac_ui_run", "completed"))
+        XCTAssertFalse(try continues("read_page", "observed"))
+    }
+
     func testSIWCStreamErrorSurvivesToolEngineAndDesktopBanner() async throws {
         struct LimitStream: IOSAgentTextProvider, IOSAgentStreamingProvider {
             func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {

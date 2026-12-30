@@ -820,7 +820,7 @@ struct DesktopSettingsView: View {
         return LabeledContent(task.title) {
             Picker(task.title, selection: Binding(get: { selected }, set: { settings.setAuxiliaryModel($0, for: task) })) {
                 Text(placeholder).tag(nil as UUID?)
-                ForEach(settings.modelSelections(including: selected)) { model in
+                ForEach(settings.modelSelections(including: selected, requiringTools: task == .automation)) { model in
                     Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
                 }
             }.labelsHidden().lineLimit(1)

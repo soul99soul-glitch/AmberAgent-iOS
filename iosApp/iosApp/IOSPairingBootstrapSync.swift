@@ -616,7 +616,7 @@ enum IOSPairingBootstrapImporter {
             settings = mutations.upsertProviderChatModel(
                 settings: settings, providerId: providerId, modelUuid: nil,
                 modelId: modelId, displayName: modelId, contextWindowTokens: nil,
-                modelType: .chat, inputModalities: [.text], headerPairs: []
+                modelType: .chat, inputModalities: [.text], headerPairs: [], manualAbilities: nil
             )
             selectedModel = chatModel(in: settings.providers.first { $0.id.description() == providerId })
         }

@@ -2,6 +2,7 @@ package app.amber.ai.registry
 
 import app.amber.ai.provider.Modality
 import app.amber.ai.provider.ModelAbility
+import app.amber.ai.provider.isKimi3Alias
 
 fun interface ModelData<T> {
     fun getData(modelId: String): T
@@ -773,6 +774,7 @@ object ModelRegistry {
 
     private val KIMI_K3 = defineModel {
         tokens("kimi", "k", "3")
+        notTokens("kimi", "k", "2", "3")
         visionInput()
         toolReasoningAbility()
         contextWindow(1_048_576)
@@ -1151,7 +1153,6 @@ object ModelRegistry {
         XIAOMI_MIMO_V2_5,
         XIAOMI_MIMO_V2_5_PRO,
         XIAOMI_MIMO_V2_6,
-        QWEN_MT
     )
 
     val MODEL_INPUT_MODALITIES = ModelData { modelId ->
@@ -1163,10 +1164,20 @@ object ModelRegistry {
     }
 
     val MODEL_ABILITIES = ModelData { modelId ->
-        val abilities = resolveModels(modelId)
-            .flatMap { it.abilities }
-            .toSet()
-        buildList {
+        abilitiesOf(resolveModels(modelId))
+    }
+
+    /** Keep unknown chat defaults out of the persisted catalog. A matched empty rule is authoritative. */
+    fun chatAbilities(modelId: String, stored: List<ModelAbility>): List<ModelAbility> {
+        if (modelId.isBlank() || ModelAbility.TOOL in stored) return stored
+        val matches = resolveModels(modelId)
+        if (matches.isEmpty()) return listOf(ModelAbility.TOOL) + stored
+        return stored.ifEmpty { abilitiesOf(matches) }
+    }
+
+    private fun abilitiesOf(matches: List<ModelDefinition>): List<ModelAbility> {
+        val abilities = matches.flatMap { it.abilities }.toSet()
+        return buildList {
             if (ModelAbility.TOOL in abilities) add(ModelAbility.TOOL)
             if (ModelAbility.REASONING in abilities) add(ModelAbility.REASONING)
         }
@@ -1179,6 +1190,10 @@ object ModelRegistry {
     }
 
     private fun resolveModels(modelId: String): List<ModelDefinition> {
+        // Token sequences skip intervening words, so "kimi", "3" would also match kimi-coding-3.
+        if (modelId.isKimi3Alias()) return listOf(KIMI_K3)
+        // Translation variants such as qwen-mt-plus also match the general Qwen Plus rule.
+        if (QWEN_MT.match(modelId)) return listOf(QWEN_MT)
         var bestScore: Int? = null
         val matches = mutableListOf<ModelDefinition>()
         for (model in ALL_MODELS) {

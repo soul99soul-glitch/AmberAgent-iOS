@@ -775,7 +775,7 @@ extension ChatViewModel {
         provider: ProviderSetting?,
         allowVideoTool: Bool = false
     ) -> String? {
-        let canRead = allowVideoTool && model.resolvingTaskAbilities.abilities.contains(.tool)
+        let canRead = allowVideoTool && model.supportsToolCalls
         #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
         if canRead { return nil }
         if media.contains(where: { $0.fileSizeBytes > maxLocalInlineMediaBytes }) {
@@ -798,7 +798,7 @@ extension ChatViewModel {
         let reason: String?
         if let model = attachmentModel(in: snapshot) {
             let provider = ChatProviderConfiguration.provider(for: model, providers: snapshot.providers)
-            let canRead = !currentRun.state.isOrchestratedChild && model.resolvingTaskAbilities.abilities.contains(.tool)
+            let canRead = !currentRun.state.isOrchestratedChild && model.supportsToolCalls
             #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
             if canRead { return true }
             if videos.contains(where: { ($0.fileSizeBytesValue()?.int64Value ?? 0) > Self.maxLocalInlineMediaBytes })

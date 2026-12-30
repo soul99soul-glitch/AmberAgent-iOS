@@ -8,7 +8,10 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
     private let lock = NSLock()
     private var roundOffset = 0
 
-    @MainActor init(tasks: DesktopAgentTasks, runID: UUID) {
+    let macUI: DesktopMacUIService?
+
+    @MainActor init(tasks: DesktopAgentTasks, runID: UUID, macUI: DesktopMacUIService? = nil) {
+        self.macUI = macUI
         self.tasks = tasks; self.journal = tasks.journal; self.runID = runID
     }
 
@@ -17,7 +20,10 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
     func recordRequestSnapshot(runId: String, snapshot: IOSRunRequestSnapshot) async -> Bool {
         guard UUID(uuidString: runId) == runID else { return false }
         let offset = lock.withLock { roundOffset }
-        return await change { $0.requestDigests = ($0.requestDigests ?? []) + ["\(offset + snapshot.roundIndex):\(snapshot.requestDigest)"] }
+        let recorded = await change { $0.requestDigests = ($0.requestDigests ?? []) + ["\(offset + snapshot.roundIndex):\(snapshot.requestDigest)"] }
+        // All routes (including native Gemini) pass here immediately before streamStep.
+        if recorded { await macUI?.beginMainRequest() }
+        return recorded
     }
 
     func recordToolCallPrepared(runId: String, toolCallId: String, toolName: String, argsDigest: String,
@@ -97,9 +103,32 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
         guard let parts = try? IosToolOutputJsonBridge.shared.decode(json: payload),
               let text = (parts.first as? UIMessagePart.Text)?.text,
               let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return nil }
-        let keys: Set<String> = ["ok", "status", "code", "via", "effect", "verification", "cancelled",
-                                 "fresh_observation_available", "traversal_incomplete", "output_trimmed", "mask_coverage"]
-        var safe = object.filter { keys.contains($0.key) && ($0.value is NSNumber || $0.value is String) }
+        var safe = [String: Any]()
+        for key in ["ok", "cancelled", "strategy_exhausted", "fresh_observation_available", "traversal_incomplete", "output_trimmed",
+                    "duration_ms", "llm_ms", "steps_count", "dispatched_steps", "failed_step_index", "ax_count",
+                    "candidate_count", "same_process", "same_window", "same_frame", "frontmost", "masked",
+                    "image_sent", "image_attached"] {
+            safe[key] = object[key] as? NSNumber
+        }
+        let categories = ["via": ["", "workspace", "ax", "cg", "menu", "AXPress"],
+                          "verification": ["verified", "unverified"],
+                          "effect": ["none", "dispatched", "partial", "unknown"],
+                          "mask_coverage": ["complete", "partial", "blocked"],
+                          "confidence_band": ["below_060", "060_to_085", "085_plus"]]
+        for (key, allowed) in categories {
+            if let value = object[key] as? String, allowed.contains(value) { safe[key] = value }
+        }
+        if let status = object["status"] as? String,
+           ["observed", "completed", "dispatched", "verify_goal"].contains(status) || GUIHandbackReason(rawValue: status) != nil {
+            safe["status"] = status
+        }
+        if let code = object["code"] as? String { safe["code"] = MacUIError(rawValue: code)?.rawValue }
+        if let mode = object["mode"] as? String { safe["mode"] = MacUICall.Mode(rawValue: mode)?.rawValue }
+        if let stage = object["stage"] as? String { safe["stage"] = MacUICall.Stage(rawValue: stage)?.rawValue }
+        if let reason = object["reason"] as? String,
+           reason == "window_changed" || MacUILocationFailure(rawValue: reason) != nil ||
+           GUIHandbackReason(rawValue: reason) != nil || MacUIError(rawValue: reason) != nil { safe["reason"] = reason }
+        if let route = object["decision_route"] as? String, IOSJevAPIStyle(rawValue: route) != nil { safe["decision_route"] = route }
         if let id = object["snapshot_id"] as? String, UUID(uuidString: id) != nil { safe["snapshot_id"] = id }
         if let counters = object["metrics"] as? [String: Any],
            let bytes = try? JSONSerialization.data(withJSONObject: counters),

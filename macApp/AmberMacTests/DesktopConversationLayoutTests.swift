@@ -62,6 +62,14 @@ final class DesktopConversationLayoutTests: XCTestCase {
         try await checkSendFromHistory(follow: false)
     }
 
+    @MainActor private func findScroll(_ view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        for child in view.subviews {
+            if let scroll = findScroll(child) { return scroll }
+        }
+        return nil
+    }
+
     @MainActor private func checkSendFromHistory(follow: Bool) async throws {
         let workspace = DesktopWorkspace.uiFixture()
         workspace.settings.automaticallyFollowGeneration = follow
@@ -75,13 +83,6 @@ final class DesktopConversationLayoutTests: XCTestCase {
         window.contentView = host
         window.orderFront(nil)
         defer { window.orderOut(nil); window.contentView = nil; workspace.stop() }
-        func findScroll(_ view: NSView) -> NSScrollView? {
-            if let scroll = view as? NSScrollView { return scroll }
-            for child in view.subviews {
-                if let scroll = findScroll(child) { return scroll }
-            }
-            return nil
-        }
         try await Task.sleep(for: .milliseconds(350))
         let scroll = try XCTUnwrap(findScroll(host))
         let document = try XCTUnwrap(scroll.documentView)
@@ -105,9 +106,32 @@ final class DesktopConversationLayoutTests: XCTestCase {
         }
     }
 
+    @MainActor func testSendWhileFollowingKeepsThePendingHeightCorrection() async {
+        let box = DesktopTranscriptScrollBox()
+        box.geometry = .init(offset: 100, bottom: 100)
+        var writes = [CGFloat]()
+        box.follower.update(target: 120, actual: 100, following: true, reduceMotion: false,
+                            refreshRate: 60) { writes.append($0) }
+        box.jumpAfterSend(enabled: true) { XCTFail("贴底发送不应额外跳转") }
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        XCTAssertEqual(writes, [120])
+    }
+
+    @MainActor func testSendFromHistoryResumesFollowingOnlyAfterOneJump() async {
+        let box = DesktopTranscriptScrollBox()
+        box.pause()
+        var jumps = 0
+        box.jumpAfterSend(enabled: true) { jumps += 1 }
+        XCTAssertFalse(box.followsBottom)
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        XCTAssertEqual(jumps, 1)
+        XCTAssertTrue(box.followsBottom)
+    }
+
     @MainActor func testUserScrollCancelsDeferredSendJump() async {
         let box = DesktopTranscriptScrollBox()
         box.geometry = .init(offset: 100, bottom: 410)
+        box.pause()
         box.jumpAfterSend(enabled: true) { XCTFail("上滑后不能再执行待处理的滚底") }
         box.phaseChanged(.interacting, enabled: true)
         box.phaseChanged(.idle, enabled: true)
@@ -127,8 +151,145 @@ final class DesktopConversationLayoutTests: XCTestCase {
         XCTAssertEqual(measure(650, 430), .init(offset: 460, bottom: 460))
     }
 
+    private final class DelayedProvider: DesktopTextProvider {
+        let run = DesktopGeneration()
+
+        func start(configuration: DesktopProviderConfiguration, apiKey: String,
+                   messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration { run }
+    }
+
+    @MainActor private func sendWorkspace(_ conversation: DesktopConversation,
+                                          provider: DelayedProvider = DelayedProvider()) -> DesktopWorkspace {
+        let fixture = DesktopWorkspace.uiFixture()
+        let workspace = DesktopWorkspace(settings: fixture.settings, storage: DesktopMemoryConversationStorage([conversation]),
+            provider: provider, initialConversations: [conversation], agentTasks: fixture.agentTasks)
+        workspace.settings.automaticallyFollowGeneration = true
+        workspace.settings.replyDeliveryMode = .segmentedBlocks
+        return workspace
+    }
+
+    // Count separated bands of rendered text on the assistant and user sides. An
+    // accessibility frame alone doesn't tell us if the bubble is transparent.
+    @MainActor private func visibleGroups(in host: NSView, scroll: NSScrollView,
+                                          firstFrame: Bool = false) throws -> (left: Int, right: Int) {
+        host.layoutSubtreeIfNeeded()
+        let area = host.convert(scroll.bounds, from: scroll)
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: area))
+        host.cacheDisplay(in: area, to: rep)
+        if firstFrame {
+            let attachment = XCTAttachment(image: NSImage(cgImage: try XCTUnwrap(rep.cgImage), size: area.size))
+            attachment.name = "DesktopTranscriptFirstFrame"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        let pixels = try XCTUnwrap(rep.bitsPerPixel == 32 ? rep.bitmapData : nil)
+        let scale = max(1, rep.pixelsWide / max(1, Int(area.width)))
+        let rowBytes = rep.bytesPerRow
+        func groups(_ columns: Range<Int>) -> Int {
+            var count = 0
+            var lastInk = -rep.pixelsHigh
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 2 * scale) {
+                let row = pixels + y * rowBytes
+                var x = columns.lowerBound
+                while x < columns.upperBound {
+                    if row[x * 4 + 1] < 184 && row[x * 4 + 2] < 184 {
+                        if y - lastInk > 12 * scale { count += 1 }
+                        lastInk = y
+                        break
+                    }
+                    x += 3 * scale
+                }
+            }
+            return count
+        }
+        let third = rep.pixelsWide / 3
+        return (groups(0..<third), groups(2 * third..<rep.pixelsWide))
+    }
+
+    @MainActor func testLongTranscriptStaysVisibleWhileMultilineComposerClears() async throws {
+        let history = DesktopConversation(title: "多行发送", messages: (0..<36).map {
+            DesktopMessage(role: .user, text: "之前的消息 \($0)")
+        })
+        let workspace = sendWorkspace(history)
+        workspace.draft = "第一行\n第二行\n第三行\n第四行\n第五行"
+        var topInset: CGFloat = 0
+        let host = NSHostingView(rootView: VStack(spacing: 0) {
+            DesktopSelectedTranscript(workspace: workspace, focusRequest: nil, findRequest: 0)
+                .contentMargins(.top, 36, for: .scrollContent)
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentInsets.top } action: { _, value in
+                    topInset = value
+                }
+            DesktopComposer(workspace: workspace)
+        }.background(DesktopTheme.paper).environment(\.colorScheme, .light))
+        let window = NSWindow(contentRect: .init(x: -20000, y: 0, width: 780, height: 740),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil; workspace.stop() }
+        try await Task.sleep(for: .milliseconds(400))
+        let scroll = try XCTUnwrap(findScroll(host))
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertGreaterThan(topInset, 0)
+        XCTAssertGreaterThan(try visibleGroups(in: host, scroll: scroll).right, 1)
+        let before = scroll.documentVisibleRect
+        XCTAssertEqual(before.maxY, document.bounds.maxY, accuracy: 2)
+        _ = DesktopSendShortcut.returnKey.handleReturn(in: NSTextView(), modifiers: []) { workspace.send() }
+        // Rendering a full bitmap can itself block the main thread for longer than
+        // the animation. Sample the mounted selectable text views between snapshots.
+        host.layoutSubtreeIfNeeded()
+        let start = ContinuousClock.now
+        let height = scroll.documentVisibleRect.height
+        XCTAssertGreaterThan(height, before.height + 30)
+        var samples = 0
+        repeat {
+            if samples > 0 { try await Task.sleep(for: .milliseconds(16)) }
+            let rect = scroll.documentVisibleRect
+            XCTAssertEqual(workspace.selectedID, history.id)
+            XCTAssertGreaterThan(rect.minY, 0)
+            XCTAssertFalse(rect.intersection(document.bounds).isEmpty)
+            XCTAssertEqual(rect.height, height, accuracy: 1)
+            let rows = (scroll.accessibilityChildren() ?? []).compactMap { $0 as? NSView }.filter { view in
+                guard let text = view.accessibilityValue() as? String, text.hasPrefix("之前的消息") else { return false }
+                return !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty && view.alphaValue > 0
+            }
+            XCTAssertFalse(rows.isEmpty, "历史行闪空，采样 \(samples)")
+            samples += 1
+        } while ContinuousClock.now - start < .milliseconds(300)
+        XCTAssertGreaterThan(samples, 3)
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 2)
+        XCTAssertGreaterThan(try visibleGroups(in: host, scroll: scroll).right, 1)
+    }
+
+    @MainActor func testFirstSendShowsTranscriptImmediately() async throws {
+        let empty = DesktopConversation(title: "空会话", messages: [])
+        let workspace = sendWorkspace(empty)
+        workspace.draft = "第一条消息"
+        let host = NSHostingView(rootView: DesktopWorkspaceView(workspace: workspace, searchRequest: 0)
+            .frame(width: 900, height: 720).environment(\.colorScheme, .light))
+        let window = NSWindow(contentRect: .init(x: -20000, y: 0, width: 900, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil; workspace.stop() }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertFalse(workspace.selectedConversationHasMessages)
+        _ = withObservationTracking { workspace.lastLocalSendID } onChange: {
+            MainActor.assumeIsolated { XCTAssertTrue(workspace.selectedConversationHasMessages) }
+        }
+        _ = DesktopSendShortcut.returnKey.handleReturn(in: NSTextView(), modifiers: []) { workspace.send() }
+        XCTAssertEqual(workspace.selectedID, empty.id)
+        XCTAssertTrue(workspace.selectedConversationHasMessages)
+        host.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(findScroll(host))
+        let groups = try visibleGroups(in: host, scroll: scroll, firstFrame: true)
+        XCTAssertEqual(groups.right, 1)
+        XCTAssertEqual(groups.left, 2)
+    }
+
     @MainActor func testSendAndFinalBubbleAppearOnceInHostedTranscript() async throws {
-        let workspace = DesktopWorkspace.uiFixture()
+        let provider = DelayedProvider()
+        let history = DesktopConversation(title: "回车发送", messages: [DesktopMessage(role: .user, text: "之前的消息")])
+        let workspace = sendWorkspace(history, provider: provider)
         let owner = try XCTUnwrap(workspace.selectedID)
         let original = try XCTUnwrap(workspace.selectedConversation?.messages.first)
         XCTAssertNil(workspace.bubbleArrivals[.local(owner, original.id)])
@@ -136,14 +297,16 @@ final class DesktopConversationLayoutTests: XCTestCase {
         let host = NSHostingView(rootView: VStack(spacing: 0) {
             DesktopSelectedTranscript(workspace: workspace, focusRequest: nil, findRequest: 0)
             DesktopComposer(workspace: workspace)
-        }.background(DesktopTheme.paper))
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 780, height: 620),
+        }.background(DesktopTheme.paper).environment(\.colorScheme, .light))
+        let window = NSWindow(contentRect: .init(x: -20000, y: 0, width: 780, height: 620),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = host
         window.orderFront(nil)
-        defer { window.orderOut(nil) }
+        defer { window.orderOut(nil); window.contentView = nil; workspace.stop() }
         try await Task.sleep(for: .milliseconds(200))
-        workspace.send()
+        let scroll = try XCTUnwrap(findScroll(host))
+        XCTAssertEqual(try visibleGroups(in: host, scroll: scroll).right, 1)
+        _ = DesktopSendShortcut.returnKey.handleReturn(in: NSTextView(), modifiers: []) { workspace.send() }
         XCTAssertTrue(workspace.draft.isEmpty)
         let messages = try XCTUnwrap(workspace.selectedConversation?.messages)
         let user = try XCTUnwrap(messages.dropLast().last)
@@ -151,16 +314,34 @@ final class DesktopConversationLayoutTests: XCTestCase {
         let sent = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, user.id)])
         let answer = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, reply.id)])
         XCTAssertTrue(sent.localSend)
-        try await Task.sleep(for: .milliseconds(340))
+        // Withhold the first provider event until every sample has been taken.
+        let start = ContinuousClock.now
+        var samples = 0
+        repeat {
+            if samples > 0 { try await Task.sleep(for: .milliseconds(16)) }
+            let groups = try visibleGroups(in: host, scroll: scroll, firstFrame: samples == 0)
+            XCTAssertEqual(workspace.selectedID, owner)
+            XCTAssertEqual(groups.right, 2, "历史和本次发送的气泡应同时可见，采样 \(samples)")
+            XCTAssertEqual(groups.left, 2, "助手名和状态行应同时可见，采样 \(samples)")
+            samples += 1
+        } while samples < 5 || ContinuousClock.now - start < .milliseconds(400)
         XCTAssertFalse(sent.claim(.row))
         let first = "先写第一句。<amber-split/>"
-        workspace.apply([.snapshot(text: first + "下一句", reasoning: "")], for: owner)
-        try await Task.sleep(for: .milliseconds(340))
+        for tail in ["下一句", "下一句也写"] {
+            provider.run.yield(.snapshot(text: first + tail, reasoning: ""))
+            try await Task.sleep(for: .milliseconds(260))
+            let current = try XCTUnwrap(workspace.selectedConversation?.messages.last)
+            XCTAssertEqual(current.text, first + tail)
+            XCTAssertEqual(DesktopFinalBubbles.visible(current.text, streaming: current.state == .streaming), ["先写第一句。"])
+            XCTAssertEqual(try visibleGroups(in: host, scroll: scroll).left, 3, "助手名、第一段和状态行应同时可见")
+        }
         XCTAssertFalse(answer.claim(.text(0, 0)))
         XCTAssertTrue(answer.pending(.text(0, 1)))
-        workspace.apply([.snapshot(text: first + "下一句也写好了。", reasoning: ""), .complete], for: owner)
+        provider.run.yield(.snapshot(text: first + "下一句也写好了。", reasoning: ""))
+        provider.run.yield(.complete)
         try await Task.sleep(for: .milliseconds(450))
         XCTAssertFalse(answer.claim(.text(0, 1)))
+        XCTAssertEqual(try visibleGroups(in: host, scroll: scroll).left, 3, "第二段完成后应收起状态行")
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
         let image = try XCTUnwrap(rep.representation(using: .png, properties: [:]))

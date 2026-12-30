@@ -458,6 +458,9 @@ struct DesktopComposer: View {
             .padding(.top, 2)
             .animation(.easeOut(duration: 0.16), value: showsStopPrimaryAction)
         }
+        // A send inserts the new rows and clears the card together. Give the transcript
+        // its final viewport immediately, while keeping manual edits animated.
+        .transaction(value: workspace.lastLocalSendID) { $0.animation = nil }
         .animation(reduceMotion || !workspace.draft.isEmpty ? nil : .easeOut(duration: 0.18), value: workspace.draft.isEmpty)
         .animation(reduceMotion || hasHeaderContent ? nil : .easeOut(duration: 0.18), value: hasHeaderContent)
         .background(DesktopTheme.card, in: cardShape)

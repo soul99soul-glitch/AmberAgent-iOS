@@ -282,6 +282,41 @@ final class IOSJevPhoneControlServiceTests: XCTestCase {
         XCTAssertFalse(state.text.contains("data_base64"))
     }
 
+    func testBailianAndGeminiPhoneBatchApplyOneScreenshotDecision() async throws {
+        let screenshot = PhoneScreenshot(data: try jevPhonePNG(), observationID: "o1", width: 402, height: 874)
+        for style in [IOSJevAPIStyle.bailianSystemone, .geminiDecisions] {
+            var configured = imageSettings()
+            configured.setAPIStyle(style)
+            let transport = JevStubTransport { request in
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+                let questions = try XCTUnwrap(body["questions"] as? [String: [String: Any]])
+                XCTAssertEqual(questions.count, 3)
+                XCTAssertNil(body["assets"])
+                if style == .bailianSystemone {
+                    let image = try XCTUnwrap(body["image"] as? [String: String])
+                    XCTAssertTrue(image["url"]?.hasPrefix("data:image/jpeg;base64,") == true)
+                } else {
+                    let parts = try XCTUnwrap(body["input"] as? [[String: Any]])
+                    XCTAssertEqual(parts.filter { $0["type"] as? String == "image" }.count, 1)
+                }
+                var answers: [String: Any] = [:]
+                for (key, question) in questions {
+                    let options = try XCTUnwrap(question["criteria"] as? [String: String])
+                    let choice = try XCTUnwrap(["a1", "advancing", "none"].first { options[$0] != nil })
+                    answers[key] = ["type": "choice", "choice": choice, "confidence": 0.95]
+                }
+                return (try JSONSerialization.data(withJSONObject: ["answers": answers]), jevResponse(200))
+            }
+            let result = await service(SettingsBox(configured), transport: transport).chooseAction(
+                goal: "打开搜索", observation: observation(), candidates: [candidate], recentSteps: [],
+                runID: "image-batch", batch: true, screenshotProvider: { screenshot })
+            guard case .batch(let decision) = result else { return XCTFail("No batch decision: \(result)") }
+            XCTAssertEqual(decision.action, .select("a1"))
+            XCTAssertEqual(decision.progress, .advancing)
+            XCTAssertEqual(transport.calls, 1)
+        }
+    }
+
     func testAuthorizedGateway114ScreenshotSelectsExistingCandidateInOneRequest() async throws {
         var configured = imageSettings()
         configured.setAPIStyle(.vercelGateway)

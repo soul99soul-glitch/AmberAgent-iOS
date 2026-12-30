@@ -208,7 +208,7 @@ final class IOSJevSettingsTests: XCTestCase {
         XCTAssertEqual(IOSJevSettings().providerModel, "")
     }
 
-    /// 六家供应商的端点 / 默认模型 / 标识 / 截图与 Box 能力一次锁定。
+    /// 供应商的端点 / 默认模型 / 标识 / 截图与 Box 能力一次锁定。
     func testAllProvidersResolveEndpointModelAndCapabilities() {
         struct Expectation {
             let style: IOSJevAPIStyle
@@ -264,9 +264,19 @@ final class IOSJevSettingsTests: XCTestCase {
             Expectation(
                 style: .geminiDecisions,
                 endpoint: URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!,
-                model: "gemini-decision-1",
+                model: "gemini-decision-2",
                 serviceIdentifier: "google.gemini_decisions",
                 statusValue: "gemini_decisions",
+                supportsImages: true,
+                supportsBox: false,
+                screenshots: true
+            ),
+            Expectation(
+                style: .bailianSystemone,
+                endpoint: URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone")!,
+                model: "decision-model",
+                serviceIdentifier: "aliyun.bailian_decisions",
+                statusValue: "bailian_systemone",
                 supportsImages: true,
                 supportsBox: false,
                 screenshots: true
@@ -306,7 +316,7 @@ final class IOSJevSettingsTests: XCTestCase {
         settings.setScopes(IOSJevUseCase.phoneActions.defaultDataScopes.union([.phoneScreenshots]), for: .phoneActions)
 
         settings.setAPIStyle(.geminiDecisions)
-        XCTAssertEqual(settings.providerModel, "gemini-decision-1")
+        XCTAssertEqual(settings.providerModel, "gemini-decision-2")
         XCTAssertEqual(settings.providerModelStyle, .geminiDecisions)
         XCTAssertEqual(settings.effectiveMode(for: .phoneActions), .active)
         XCTAssertTrue(settings.canSendPhoneScreenshots(for: .phoneActions))
@@ -323,17 +333,35 @@ final class IOSJevSettingsTests: XCTestCase {
 
         settings.setProviderModel("gpt-6-luna-decision")
         settings.setAPIStyle(.geminiDecisions)
-        XCTAssertEqual(settings.providerModel, "gemini-decision-1", "切回 Gemini 原生不得串用 OpenCode Go 自定义模型")
+        XCTAssertEqual(settings.providerModel, "gemini-decision-2", "切回 Gemini 原生不得串用 OpenCode Go 自定义模型")
         XCTAssertEqual(settings.providerModelStyle, .geminiDecisions)
     }
 
+    func testBailianLimitAndGeminiVersionSelectionAreProviderSpecific() throws {
+        var settings = IOSJevSettings()
+        settings.setAPIStyle(.geminiDecisions)
+        for model in ["gemini-decision-1", "gemini-decision-2"] {
+            settings.setProviderModel(model)
+            settings.setAPIStyle(.geminiDecisions)
+            let decoded = try JSONDecoder().decode(IOSJevSettings.self, from: JSONEncoder().encode(settings))
+            XCTAssertEqual(decoded.activeModelVersion, model)
+            XCTAssertEqual(decoded.recommendedModelForAPI, "gemini-decision-2")
+        }
+        settings.setAPIStyle(.bailianSystemone)
+        XCTAssertEqual(settings.policy.maxQuestions, 16)
+        settings.policy.deadlineMs = 900
+        settings.setAPIStyle(.systemone)
+        XCTAssertEqual(settings.policy.maxQuestions, 32)
+    }
+
     #if os(iOS)
-    func testKeychainSlotsAreIsolatedByServiceIdentifierAcrossAllSixProviders() {
+    func testKeychainSlotsAreIsolatedByServiceIdentifierAcrossAllProviders() {
         let defaults = isolatedDefaults()
         let store = IOSSharedSettingsStore(userDefaults: defaults)
         let allStyles = IOSJevAPIStyle.allCases
         let slotKeys = allStyles.map { IOSCredentialSideTable.jevApiKey(for: $0) }
-        XCTAssertEqual(Set(slotKeys).count, allStyles.count, "6 家供应商必须拥有 6 个互不重叠的 Keychain 槽位")
+        XCTAssertEqual(Set(slotKeys).count, allStyles.count, "各家供应商必须拥有互不重叠的 Keychain 槽位")
+        XCTAssertEqual(IOSCredentialSideTable.jevApiKey(for: .bailianSystemone), "settings.jev.aliyun.bailian_decisions.apiKey")
         XCTAssertEqual(IOSCredentialSideTable.jevApiKey(for: .geminiDecisions), "settings.jev.google.gemini_decisions.apiKey")
         XCTAssertEqual(IOSCredentialSideTable.jevApiKey(for: .opencodeGoSystemone), "settings.jev.opencode.go_decisions.apiKey")
 
@@ -697,6 +725,7 @@ final class IOSJevSettingsTests: XCTestCase {
     }
 
     #if os(iOS)
+    @MainActor
     func testConnectionFailureTextProvidesRegionAndGatewayHintForHttp451() {
         let text = IOSJevSettingsView.connectionFailureText(reason: "http_451", apiStyle: .systemone)
         XCTAssertEqual(

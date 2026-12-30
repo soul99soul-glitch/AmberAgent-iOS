@@ -5,6 +5,29 @@ import XCTest
 final class IOSPhoneAutomationRequestPolicyTests: XCTestCase {
     private typealias F = IOSChatForegroundFixtures
 
+    func testAutomationRouteRequiresLatestCompletedToolOutputAndCompatibleInput() {
+        func tool(_ name: String, _ result: String?) -> UIMessagePart.Tool {
+            UIMessagePart.Tool(toolCallId: name, toolName: name, input: "{}",
+                output: result.map { [UIMessagePart.Text(text: $0, metadata: nil)] } ?? [],
+                approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        }
+        let observation = tool("phone_observe", "{}")
+        let phone = F.assistantMessage(parts: [observation])
+        XCTAssertTrue(AutomationModelRoute.continuesAutomation([phone]))
+        XCTAssertFalse(AutomationModelRoute.continuesAutomation([phone, F.userMessage("phone_observe")]))
+        XCTAssertFalse(AutomationModelRoute.continuesAutomation([F.assistantMessage(parts: [tool("wm_click", nil)])]))
+        XCTAssertFalse(AutomationModelRoute.continuesAutomation([F.assistantMessage(parts: [observation, tool("read_page", "{}")])]))
+        let handback = tool("wm_run_goal", #"{"status":"handback"}"#)
+        XCTAssertTrue(AutomationModelRoute.continuesAutomation([F.assistantMessage(parts: [handback])]))
+        let verified = tool("phone_run_goal", #"{"status":"handback","reason_code":"goal_reached"}"#)
+        XCTAssertFalse(AutomationModelRoute.continuesAutomation([F.assistantMessage(parts: [verified])]))
+        let model = F.makeParams(toolNames: []).model
+        let image = UIMessagePart.Image(url: "fixture", metadata: nil)
+        let screenshot = PromptTranscript.shared.doCopyTool(tool: observation, input: "{}", output: [image])
+        XCTAssertTrue(AutomationModelRoute.accepts([phone], model: model))
+        XCTAssertFalse(AutomationModelRoute.accepts([F.assistantMessage(parts: [screenshot])], model: model))
+    }
+
     func testPlanningIsRequestOnlyAndReplacesOnlyItsOwnSection() {
         let ordinary = F.userMessage("Help with this exercise")
         let unrelated = PromptTranscript.shared.sectionMessage(name: "memory", text: "retained")

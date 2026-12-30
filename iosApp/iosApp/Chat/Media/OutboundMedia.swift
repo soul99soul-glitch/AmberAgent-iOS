@@ -46,7 +46,7 @@ struct OutboundMedia: Sendable {
         )
         nonisolated(unsafe) let source = messages
         #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
-        let allowWatch = model.resolvingTaskAbilities.abilities.contains(.tool)
+        let allowWatch = model.supportsToolCalls
         #else
         let allowWatch = false
         #endif

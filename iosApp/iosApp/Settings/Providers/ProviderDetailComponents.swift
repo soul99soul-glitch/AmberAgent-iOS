@@ -79,14 +79,18 @@ struct ProviderModelEditorSheet: View {
     @ViewBuilder
     private func inputModalityButton(_ title: String, _ modality: Modality) -> some View {
         let selected = draft.inputModalities.contains(modality)
-        Button {
+        checkbox(title, selected: selected) {
             if selected {
                 guard draft.inputModalities.count > 1 else { return }
                 draft.inputModalities.removeAll { $0 == modality }
             } else {
                 draft.inputModalities.append(modality)
             }
-        } label: {
+        }
+    }
+
+    private func checkbox(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: selected ? "checkmark.square.fill" : "square")
                 Text(title)
@@ -98,6 +102,7 @@ struct ProviderModelEditorSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     var body: some View {
@@ -177,6 +182,19 @@ struct ProviderModelEditorSheet: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
                             ProviderDetailDivider()
+                            if draft.type == .chat {
+                                let abilities = draft.selectedAbilities
+                                HStack(spacing: 12) {
+                                    checkbox("工具调用", selected: abilities.contains(.tool)) {
+                                        draft.toggleAbility(.tool)
+                                    }
+                                    checkbox("深度思考", selected: abilities.contains(.reasoning)) {
+                                        draft.toggleAbility(.reasoning)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                ProviderDetailDivider()
+                            }
                             ProviderEditableTextFieldRow(
                                 title: "上下文",
                                 text: $draft.contextWindowText,

@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 // MARK: - Jev /v1/systemone client
 //
@@ -121,7 +122,7 @@ enum IOSJevRequestError: Error, Equatable {
     case timeout
     case cancelled
     /// retryAfterSeconds：429 响应携带的 Retry-After（秒）。
-    case http(status: Int, retryAfterSeconds: Double? = nil)
+    case http(status: Int, retryAfterSeconds: Double? = nil, detail: String? = nil)
     case invalidResponse(String)
     /// 出站前的本地拒绝（题数超限/编码失败）：无网络流量，调用方不应计费。
     case invalidRequest(String)
@@ -275,6 +276,14 @@ final class IOSJevClient {
         return String(String.UnicodeScalarView(filtered))
     }
 
+    static func sanitizedModelIdentifier(_ raw: String, style: IOSJevAPIStyle) -> String {
+        let model = sanitizedModelIdentifier(raw)
+        if style == .geminiDecisions, model.hasPrefix("models/") {
+            return String(model.dropFirst("models/".count))
+        }
+        return model
+    }
+
     /// confidence 必须是有限 0~1 数值，否则视为缺失（不伪造）。
     private static func sanitizedConfidence(_ raw: Double?) -> Double? {
         guard let value = raw, value.isFinite, (0.0...1.0).contains(value) else { return nil }
@@ -348,11 +357,12 @@ final class IOSJevClient {
         }
     }
 
-    private struct RequestBody: Encodable {
+    private struct RequestBody<Question: Encodable>: Encodable {
         var model: String
         var state: String
-        var questions: [String: IOSJevQuestion]
+        var questions: [String: Question]
         var assets: [String: IOSJevImageAsset]?
+        var image: [String: String]?
     }
 
     // MARK: vercelGateway（Vercel AI Gateway decision-model，@ai-sdk/gateway 契约）
@@ -431,15 +441,57 @@ final class IOSJevClient {
 
     // MARK: geminiDecisions（Google 原生 Gemini Decisions API 契约）
 
-    private struct GeminiDecisionQuestion: Encodable {
+    // Gemini 题键仅允许 1...64 个 ASCII 字母、数字、下划线或连字符。
+    // 每个请求按原题序编号，预算、发送、还原共用，避免分组前缀与长工具名冲突。
+    private static func geminiKeys(_ questions: [IOSJevQuestion]) -> [String] {
+        questions.indices.map { "q\($0)" }
+    }
+
+    /// Gemini 与百炼的题目 ID 只放在字典键中，选项描述必须编码为字符串。
+    private struct DecisionQuestion: Encodable {
         var type: String
-        var instructions: String
+        var instructions: String?
         var criteria: IOSJevQuestion.JevCriteria?
 
-        init(_ question: IOSJevQuestion) {
+        init(_ question: IOSJevQuestion, style: IOSJevAPIStyle) throws {
             type = question.type
-            instructions = question.instructions ?? ""
-            criteria = question.criteria
+            instructions = question.instructions
+            let gemini = style == .geminiDecisions
+            if gemini, instructions?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                throw IOSJevRequestError.invalidRequest("missing instructions")
+            }
+            switch (type, question.criteria) {
+            case ("noul", nil):
+                criteria = nil
+            case ("choice", .options(let options)):
+                guard ((gemini ? 2 : 1)...255).contains(options.count) else {
+                    throw IOSJevRequestError.invalidRequest("invalid choice count")
+                }
+                var descriptions = [String: String]()
+                for (key, value) in options {
+                    if gemini, !Self.validOption(key) {
+                        throw IOSJevRequestError.invalidRequest("invalid choice key")
+                    }
+                    descriptions[key] = value ?? (gemini ? "" : key)
+                }
+                criteria = .options(descriptions)
+            case ("score", .levels(let levels)):
+                guard (2...255).contains(levels.count),
+                      levels.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                    throw IOSJevRequestError.invalidRequest("invalid score levels")
+                }
+                criteria = .levels(levels)
+            default:
+                throw IOSJevRequestError.invalidRequest("invalid question type or criteria")
+            }
+        }
+
+        private static func validOption(_ key: String) -> Bool {
+            (1...128).contains(key.unicodeScalars.count) && key.utf8.count <= 512
+                && !key.hasPrefix(" ") && !key.hasSuffix(" ")
+                && key.unicodeScalars.allSatisfy {
+                    !CharacterSet.controlCharacters.contains($0) && (!$0.properties.isWhitespace || $0 == " ")
+                }
         }
     }
 
@@ -484,7 +536,7 @@ final class IOSJevClient {
     private struct GeminiDecisionBody: Encodable {
         var model: String
         var input: GeminiDecisionInput
-        var questions: [String: GeminiDecisionQuestion]
+        var questions: [String: DecisionQuestion]
     }
 
     private struct GeminiDecisionResponse: Decodable {
@@ -530,7 +582,7 @@ final class IOSJevClient {
         init(_ input: RequestInput) throws {
             self.input = input
             body = try IOSJevClient.encodedRequestBody(
-                model: IOSJevClient.sanitizedModelIdentifier(input.model), state: input.state,
+                model: input.model, state: input.state,
                 questions: input.questions, style: input.style, assets: input.assets
             )
         }
@@ -547,12 +599,30 @@ final class IOSJevClient {
         guard Set(questions.map(\.id)).count == questions.count else {
             throw IOSJevRequestError.invalidRequest("duplicate question id")
         }
+        let model = sanitizedModelIdentifier(model, style: style)
         try validateImageInput(state: state, questions: questions, style: style, assets: assets)
-        let questionMap = Dictionary(uniqueKeysWithValues: questions.map { ($0.id, $0) })
+        let keys = style == .geminiDecisions ? geminiKeys(questions) : questions.map(\.id)
+        let questionMap = Dictionary(uniqueKeysWithValues: zip(keys, questions))
         let encoder = JSONEncoder()
         do {
             switch style.contract {
             case .systemone:
+                if style == .bailianSystemone {
+                    guard !questions.isEmpty, questions.count <= 16, assets.count <= 1 else {
+                        throw IOSJevRequestError.invalidRequest("Bailian requires 1...16 questions and at most one screenshot")
+                    }
+                    // https://help.aliyun.com/zh/model-studio/decision-model-api
+                    // 单图通过 image.url 共享，避免把内部引用当作图片位置。
+                    var body = RequestBody(model: model, state: state, questions: try questionMap.mapValues {
+                        try DecisionQuestion($0, style: style)
+                    })
+                    if let (reference, asset) = assets.first {
+                        let mime = asset.format == "png" ? "image/png" : "image/jpeg"
+                        body.image = ["url": "data:\(mime);base64,\(asset.data.base64EncodedString())"]
+                        body.state = state.replacingOccurrences(of: reference, with: "image")
+                    }
+                    return try encoder.encode(body)
+                }
                 return try encoder.encode(RequestBody(
                     model: model, state: state, questions: questionMap,
                     assets: assets.isEmpty ? nil : assets
@@ -563,13 +633,17 @@ final class IOSJevClient {
                     stateParts: stateParts, questions: questionMap.mapValues(GatewayQuestion.init)
                 ))
             case .geminiDecisions:
+                guard !model.isEmpty, (1...1000).contains(questions.count),
+                      !state.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw IOSJevRequestError.invalidRequest("invalid Gemini model, input or question count")
+                }
                 let decisionInput: GeminiDecisionInput = assets.isEmpty
                     ? .text(state)
                     : .contents(try geminiInputContents(state: state, assets: assets))
                 return try encoder.encode(GeminiDecisionBody(
                     model: model,
                     input: decisionInput,
-                    questions: questionMap.mapValues(GeminiDecisionQuestion.init)
+                    questions: try questionMap.mapValues { try DecisionQuestion($0, style: style) }
                 ))
             }
         } catch let error as IOSJevRequestError {
@@ -617,7 +691,7 @@ final class IOSJevClient {
             guard state.contains(reference) || referencedInQuestion else {
                 throw IOSJevRequestError.invalidRequest("unreferenced image asset")
             }
-            if style.contract == .vercelDecisionModel || style.contract == .geminiDecisions {
+            if style.contract == .vercelDecisionModel || style.contract == .geminiDecisions || style == .bailianSystemone {
                 guard !referencedInQuestion else {
                     throw IOSJevRequestError.invalidRequest("inline image references are only supported in state")
                 }
@@ -675,9 +749,10 @@ final class IOSJevClient {
         state: String,
         assets: [String: IOSJevImageAsset]
     ) throws -> [GeminiDecisionInputContent] {
-        try inlineStateSegments(state: state, assets: assets).map { segment in
+        try inlineStateSegments(state: state, assets: assets).compactMap { segment in
             switch segment {
-            case .text(let text): GeminiDecisionInputContent(text: text)
+            case .text(let text):
+                text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : GeminiDecisionInputContent(text: text)
             case .image(let asset): GeminiDecisionInputContent(image: asset)
             }
         }
@@ -706,7 +781,7 @@ final class IOSJevClient {
         let policy = basePolicy.resolved(for: input.style)
         let apiKey = Self.sanitizedAPIKey(input.apiKey)
         guard !apiKey.isEmpty else { throw IOSJevRequestError.missingKey }
-        let model = Self.sanitizedModelIdentifier(input.model)
+        let model = Self.sanitizedModelIdentifier(input.model, style: input.style)
         // 空模型 slug 一律出站前拒绝（vercel 未配模型时不发无意义请求）。
         guard !model.isEmpty else {
             throw IOSJevRequestError.invalidRequest("empty model")
@@ -816,9 +891,8 @@ final class IOSJevClient {
                 throw IOSJevRequestError.invalidResponse("missing answers map")
             }
             let usage = raw.usage.flatMap { rawUsage -> IOSJevUsage? in
-                guard let inputTokens = rawUsage.inputTokens,
-                      let outputTokens = rawUsage.outputTokens,
-                      inputTokens >= 0, outputTokens >= 0 else { return nil }
+                let outputTokens = rawUsage.outputTokens ?? 0
+                guard let inputTokens = rawUsage.inputTokens, inputTokens >= 0, outputTokens >= 0 else { return nil }
                 return IOSJevUsage(inputTokens: inputTokens, outputTokens: outputTokens)
             }
             return (answers, usage, raw.model)
@@ -870,12 +944,15 @@ final class IOSJevClient {
                 throw IOSJevRequestError.invalidResponse("missing answers map")
             }
             let usage = raw.usage.flatMap { rawUsage -> IOSJevUsage? in
-                guard let inputTokens = rawUsage.totalInputTokens,
-                      let outputTokens = rawUsage.totalOutputTokens,
-                      inputTokens >= 0, outputTokens >= 0 else { return nil }
+                let outputTokens = rawUsage.totalOutputTokens ?? 0
+                guard let inputTokens = rawUsage.totalInputTokens, inputTokens >= 0, outputTokens >= 0 else { return nil }
                 return IOSJevUsage(inputTokens: inputTokens, outputTokens: outputTokens)
             }
-            return (answers, usage, raw.model)
+            var restored: [String: RawAnswer] = [:]
+            for (key, question) in zip(Self.geminiKeys(input.questions), input.questions) {
+                restored[question.id] = answers[key]
+            }
+            return (restored, usage, raw.model.map { Self.sanitizedModelIdentifier($0, style: input.style) })
         }
     }
 
@@ -890,7 +967,7 @@ final class IOSJevClient {
         } catch let error as IOSJevRequestError {
             guard now() < deadline else { throw error }
             switch error {
-            case .http(let status, let retryAfter):
+            case .http(let status, let retryAfter, _):
                 guard status == 429 || status == 529 || (500...599).contains(status) else { throw error }
                 // 429：只在 Retry-After 完整落在剩余 deadline 内时等待后重试一次。
                 if status == 429, let retryAfter {
@@ -904,6 +981,46 @@ final class IOSJevClient {
             }
             return try await executeWithinDeadline(request: request, deadline: deadline)
         }
+    }
+
+    // 服务器可能在错误消息中回显凭据、题目、截图或用户输入。只提取已知诊断，
+    // 不把任意字符串（包括未识别的 status）带到 UI、指标或系统日志。
+    static func httpDetail(_ data: Data) -> String? {
+        guard data.count <= 64 * 1024,
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let error = body["error"] as? [String: Any]
+        let message = (error?["message"] as? String ?? body["message"] as? String ?? "").lowercased()
+        let status = error?["status"] as? String ?? error?["code"] as? String ?? body["code"] as? String
+        let known = ["INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND",
+                     "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "INTERNAL", "UNAVAILABLE", "DEADLINE_EXCEEDED",
+                     "safety", "image_safety", "prohibited_content", "blocklist", "content_blocked",
+                     "InvalidApiKey", "InvalidParameter", "ModelNotFound", "ValidationError", "AccessDenied"]
+        let reason: String?
+        if message.contains("api key not valid") || message.contains("invalid api key") {
+            reason = "API key not valid"
+        } else if message.contains("user location") || message.contains("region is not supported") {
+            reason = "User location is not supported"
+        } else if message.contains("model") && (message.contains("not found") || message.contains("does not exist")) {
+            reason = "Model not found"
+        } else if message.contains("model") && message.contains("not supported") {
+            reason = "Model not supported"
+        } else if message.contains("question key") || message.contains("question id") {
+            reason = "Invalid question key"
+        } else if message.contains("option key") || message.contains("option id") {
+            reason = "Invalid option key"
+        } else if message.contains("criteria") {
+            reason = "Invalid criteria"
+        } else if message.contains("instructions") {
+            reason = "Invalid instructions"
+        } else if message.contains("quota") {
+            reason = "Quota exceeded"
+        } else if message.contains("safety") {
+            reason = "Blocked by safety filters"
+        } else {
+            reason = nil
+        }
+        let summary = [status.flatMap { known.contains($0) ? $0 : nil }, reason].compactMap { $0 }.joined(separator: " · ")
+        return summary.isEmpty ? nil : String(summary.prefix(160))
     }
 
     private func executeWithinDeadline(
@@ -930,7 +1047,11 @@ final class IOSJevClient {
             group.cancelAll()
             guard (200...299).contains(http.statusCode) else {
                 let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
-                throw IOSJevRequestError.http(status: http.statusCode, retryAfterSeconds: retryAfter)
+                let detail = Self.httpDetail(data)
+                if let detail {
+                    Logger(subsystem: "app.amber", category: "Jev").error("HTTP \(http.statusCode) \(detail, privacy: .public)")
+                }
+                throw IOSJevRequestError.http(status: http.statusCode, retryAfterSeconds: retryAfter, detail: detail)
             }
             return (data, http)
         }

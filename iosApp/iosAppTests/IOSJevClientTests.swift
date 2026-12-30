@@ -285,9 +285,7 @@ final class IOSJevClientTests: XCTestCase {
             _ = try await client.decide(makeInput(transport: transport, questions: makeQuestions(["t1"])), policy: policy)
             XCTFail("expected http error")
         } catch let error as IOSJevRequestError {
-            guard case .http(let status, _) = error, status == 401 else {
-                return XCTFail("wrong error: \(error)")
-            }
+            XCTAssertEqual(error, .http(status: 401))
         } catch {
             XCTFail("unexpected error: \(error)")
         }
@@ -871,9 +869,9 @@ final class IOSJevClientTests: XCTestCase {
         let responsePayload: [String: Any] = [
             "model": "gemini-decision-1",
             "answers": [
-                "n1": ["type": "noul", "noul": 0.91, "confidence": 0.82],
-                "c1": ["type": "choice", "choice": "open", "confidence": 0.77],
-                "s1": ["type": "score", "score": 2.4, "confidence": 0.68],
+                "q0": ["type": "noul", "noul": 0.91, "confidence": 0.82],
+                "q1": ["type": "choice", "choice": "open", "confidence": 0.77],
+                "q2": ["type": "score", "score": 2.4, "confidence": 0.68],
             ],
             "usage": [
                 "total_input_tokens": 180,
@@ -886,7 +884,7 @@ final class IOSJevClientTests: XCTestCase {
         }
         let client = IOSJevClient(transport: transport)
         let questions: [IOSJevQuestion] = [
-            IOSJevQuestion(id: "n1", type: "noul", criteria: nil, instructions: nil),
+            .noul(id: "n1", instructions: "Is the page ready?"),
             .choice(id: "c1", options: ["open": "Open page", "close": nil], instructions: "Pick action"),
             .score(id: "s1", levels: ["0", "1", "2", "3"], instructions: "Rate relevance"),
         ]
@@ -909,16 +907,17 @@ final class IOSJevClientTests: XCTestCase {
         XCTAssertEqual(object["model"] as? String, "gemini-decision-1")
         XCTAssertEqual(object["input"] as? String, "Current text state", "无图片时 input 必须直接编为 String")
         let questionsMap = try XCTUnwrap(object["questions"] as? [String: [String: Any]])
-        let n1 = try XCTUnwrap(questionsMap["n1"])
+        let n1 = try XCTUnwrap(questionsMap["q0"])
         XCTAssertEqual(n1["type"] as? String, "noul")
-        XCTAssertEqual(n1["instructions"] as? String, "", "nil instructions 必须兜底为空串")
+        XCTAssertEqual(n1["instructions"] as? String, "Is the page ready?")
         XCTAssertNil(n1["id"], "Google Decisions API 题面不应包含多余的 id 字段")
         XCTAssertNil(n1["criteria"])
-        let c1 = try XCTUnwrap(questionsMap["c1"])
+        let c1 = try XCTUnwrap(questionsMap["q1"])
         XCTAssertEqual(c1["type"] as? String, "choice")
         XCTAssertEqual(c1["instructions"] as? String, "Pick action")
+        XCTAssertEqual(c1["criteria"] as? [String: String], ["open": "Open page", "close": ""])
         XCTAssertNil(c1["id"])
-        let s1 = try XCTUnwrap(questionsMap["s1"])
+        let s1 = try XCTUnwrap(questionsMap["q2"])
         XCTAssertEqual(s1["type"] as? String, "score")
         XCTAssertEqual(s1["criteria"] as? [String], ["0", "1", "2", "3"])
 
@@ -933,6 +932,93 @@ final class IOSJevClientTests: XCTestCase {
         XCTAssertEqual(decision.modelVersion, "gemini-decision-1")
     }
 
+    func testGeminiRoundTripsBatchIDsAndGUIOptionsWithoutCollisions() async throws {
+        let batch = try SharedGUIDecisionLoopCore(candidates: ["tap": nil], minimumConfidence: 0.7,
+                                                  style: .geminiDecisions)
+        var questions = batch.questions
+        questions[0].id = "single.next"
+        questions[1].id = "q0"
+        questions[2].id = String(repeating: "问", count: 65)
+        let transport = JevStubTransport { request in
+            let body = try XCTUnwrap(request.httpBody)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            XCTAssertEqual(json["model"] as? String, "gemini-decision-2")
+            let map = try XCTUnwrap(json["questions"] as? [String: [String: Any]])
+            XCTAssertEqual(Set(map.keys), ["q0", "q1", "q2"])
+            var answers: [String: Any] = [:]
+            for (key, question) in map {
+                XCTAssertNotNil(key.range(of: "^[a-zA-Z0-9_-]{1,64}$", options: .regularExpression))
+                let options = try XCTUnwrap(question["criteria"] as? [String: String])
+                if key == "q0" {
+                    XCTAssertEqual(options["tap"], "")
+                } else {
+                    XCTAssertTrue(options.values.allSatisfy { !$0.isEmpty })
+                }
+                let pick = try XCTUnwrap(["tap", "advancing", "none"].first { options[$0] != nil })
+                answers[key] = ["type": "choice", "choice": pick, "confidence": 0.9]
+            }
+            return (try JSONSerialization.data(withJSONObject: ["answers": answers, "model": "models/gemini-decision-2"]),
+                    self.geminiHTTPResponse())
+        }
+        let input = geminiInput(questions: questions, model: "models/gemini-decision-2")
+        let estimate = try IOSJevClient.encodedRequestBody(model: input.model, state: input.state,
+                                                           questions: questions, style: input.style)
+        let prepared = try IOSJevClient.PreparedRequest(input)
+        var exact = policy
+        exact.maxRequestBytes = prepared.body.count
+        XCTAssertEqual(estimate.count, exact.maxRequestBytes)
+        let result = try await IOSJevClient(transport: transport).decide(prepared, policy: exact, deadlineMs: exact.deadlineMs)
+        XCTAssertEqual(estimate.count, result.requestBytes)
+        XCTAssertEqual(transport.lastBody, prepared.body)
+        XCTAssertEqual(result.modelVersion, "gemini-decision-2")
+        XCTAssertEqual(result.answers.map(\.id), questions.map(\.id))
+        XCTAssertEqual(result.answers.compactMap(\.choice), ["tap", "advancing", "none"])
+    }
+
+    func testGeminiDotAndUnderscoreIDsRemainDistinctWithReorderedAnswers() async throws {
+        let input = geminiInput(questions: [
+            .noul(id: "a.b", instructions: "Is it open?"),
+            .noul(id: "a_b", instructions: "Is it closed?")
+        ])
+        let transport = JevStubTransport { request in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            let questions = try XCTUnwrap(body["questions"] as? [String: [String: String]])
+            XCTAssertEqual(questions.mapValues { $0["instructions"] }, ["q0": "Is it open?", "q1": "Is it closed?"])
+            let response = #"{"answers":{"q1":{"type":"noul","noul":0.1},"q0":{"type":"noul","noul":0.9}}}"#
+            return (Data(response.utf8), jevResponse(200))
+        }
+        let decision = try await IOSJevClient(transport: transport).decide(input, policy: policy)
+        XCTAssertEqual(decision.answers.map(\.id), ["a.b", "a_b"])
+        XCTAssertEqual(decision.answers.compactMap(\.noul), [0.9, 0.1])
+    }
+
+    func testGeminiRejectsInvalidQuestionsBeforeTransport() async {
+        let bad: [IOSJevQuestion] = [
+            .noul(id: "n", instructions: " \n"),
+            .init(id: "n", type: "noul", criteria: nil, instructions: nil),
+            .choice(id: "c", options: ["one": nil], instructions: "Pick"),
+            .choice(id: "c", options: Dictionary(uniqueKeysWithValues: (0...255).map { ("k\($0)", nil) }), instructions: "Pick"),
+            .score(id: "s", levels: ["only"], instructions: "Rate"),
+            .score(id: "s", levels: ["a", "  "], instructions: "Rate"),
+            .score(id: "s", levels: Array(repeating: "ok", count: 256), instructions: "Rate"),
+        ] + ["", " a", "a ", "a\nb", "a\u{00a0}b", String(repeating: "a", count: 129)].map {
+            .choice(id: "c", options: ["ok": nil, $0: nil], instructions: "Pick")
+        }
+        let transport = JevStubTransport { _ in (Data(), self.geminiHTTPResponse()) }
+        let client = IOSJevClient(transport: transport)
+        let blank = geminiInput(questions: makeQuestions(["t1"]), state: " \n ")
+        XCTAssertThrowsError(try IOSJevClient.PreparedRequest(blank))
+        for question in bad {
+            do {
+                _ = try await client.decide(geminiInput(questions: [question]), policy: policy)
+                XCTFail("invalid question reached the network")
+            } catch let error as IOSJevRequestError {
+                guard case .invalidRequest = error else { return XCTFail("wrong error: \(error)") }
+            } catch { XCTFail("\(error)") }
+        }
+        XCTAssertEqual(transport.calls, 0)
+    }
+
     func testGeminiDecisionsImageInputSplitsInlineContentPartsAndValidatesReferences() async throws {
         let firstRef = "img-first-ref"
         let secondRef = "img-second-ref"
@@ -943,8 +1029,8 @@ final class IOSJevClientTests: XCTestCase {
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
             XCTAssertNil(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images"))
             let payload: [String: Any] = [
-                "answers": ["t1": ["type": "score", "score": 0.8, "confidence": 0.9]],
-                "usage": ["total_input_tokens": 500, "total_output_tokens": 12],
+                "answers": ["q0": ["type": "score", "score": 0.8, "confidence": 0.9]],
+                "usage": ["total_input_tokens": 500],
             ]
             return (try JSONSerialization.data(withJSONObject: payload), self.geminiHTTPResponse())
         }
@@ -973,7 +1059,15 @@ final class IOSJevClientTests: XCTestCase {
         XCTAssertEqual(parts[3]["mime_type"] as? String, "image/png")
         XCTAssertEqual(parts[4]["text"] as? String, "\nDone.")
         XCTAssertEqual(decision.requestBytes, body.count)
+        XCTAssertEqual(decision.usage, IOSJevUsage(inputTokens: 500, outputTokens: 0))
         XCTAssertEqual(decision.modelVersion, "gemini-decision-1", "响应省略 model 时回落出站模型 ID")
+
+        var whitespace = input
+        whitespace.state = " \(firstRef)\n \(secondRef) "
+        let data = try IOSJevClient.PreparedRequest(whitespace).body
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let images = try XCTUnwrap(json["input"] as? [[String: Any]])
+        XCTAssertEqual(images.compactMap { $0["type"] as? String }, ["image", "image"])
 
         // 非法图片引用（问题内引用、重复引用、未引用、重叠引用）必须在发网前拒绝。
         let singleAsset = ["image-ref": IOSJevImageAsset(data: Data([1]), format: "jpg")]
@@ -1000,7 +1094,7 @@ final class IOSJevClientTests: XCTestCase {
     func testGeminiDecisionsPromptFeedbackBlockReasonThrowsInvalidResponse() async {
         let payload: [String: Any] = [
             "prompt_feedback": ["block_reason": "SAFETY"],
-            "answers": ["t1": ["type": "score", "score": 0.5]],
+            "answers": ["q0": ["type": "score", "score": 0.5]],
         ]
         let transport = JevStubTransport { _ in
             (try JSONSerialization.data(withJSONObject: payload), self.geminiHTTPResponse())
@@ -1031,6 +1125,87 @@ final class IOSJevClientTests: XCTestCase {
             XCTFail("unexpected error: \(error)")
         }
         XCTAssertEqual(transport.calls, 0)
+    }
+
+    func testNativeSystemOneKeepsInputOnlyUsage() async throws {
+        let json = #"{"answers":{"t1":{"type":"score","score":0.9}},"usage":{"input_tokens":22}}"#
+        let transport = JevStubTransport { _ in (Data(json.utf8), jevResponse(200)) }
+        let input = makeInput(transport: transport, questions: makeQuestions(["t1"]))
+        let result = try await IOSJevClient(transport: transport).decide(input, policy: policy)
+        XCTAssertEqual(result.usage, IOSJevUsage(inputTokens: 22, outputTokens: 0))
+    }
+
+    func testBailianSystemOneScreenshotAndInputOnlyUsage() async throws {
+        var settings = IOSJevSettings()
+        settings.setAPIStyle(.bailianSystemone)
+        let transport = JevStubTransport { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer dash-key")
+            XCTAssertNil(request.value(forHTTPHeaderField: "TypeSafe-Danger-Zone-Images"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "x-goog-api-key"))
+            let response = """
+            {"model":"decision-model","answers":{
+              "c":{"type":"choice","choice":"exit","confidence":0.98},
+              "n":{"type":"noul","noul":0.8},
+              "s":{"type":"score","score":0.4,"confidence":0.75}
+            },"usage":{"input_tokens":101}}
+            """
+            return (Data(response.utf8), jevResponse(200))
+        }
+        var input = IOSJevClient.RequestInput(
+            endpoint: settings.resolvedEndpoint, apiKey: "Bearer dash-key", model: settings.activeModelVersion,
+            state: "Look at ref-1", questions: [
+                .choice(id: "c", options: ["exit": nil, "open": "Open"], instructions: "Pick"),
+                .noul(id: "n", instructions: "Is it ready?"),
+                .score(id: "s", levels: ["low", "high"], instructions: "Rate")
+            ], style: settings.apiStyle, assets: ["ref-1": .init(data: Data([1, 2, 3]), format: "jpg")]
+        )
+        let decision = try await IOSJevClient(transport: transport).decide(input, policy: policy)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(transport.lastBody)) as? [String: Any])
+        XCTAssertEqual(Set(body.keys), ["model", "state", "questions", "image"])
+        XCTAssertEqual(body["model"] as? String, "decision-model")
+        XCTAssertEqual(body["state"] as? String, "Look at image")
+        XCTAssertEqual(body["image"] as? [String: String], ["url": "data:image/jpeg;base64,AQID"])
+        let map = try XCTUnwrap(body["questions"] as? [String: [String: Any]])
+        XCTAssertNil(map["c"]?["id"])
+        XCTAssertEqual(map["c"]?["criteria"] as? [String: String], ["exit": "exit", "open": "Open"])
+        XCTAssertNil(map["n"]?["criteria"])
+        XCTAssertEqual(decision.usage, IOSJevUsage(inputTokens: 101, outputTokens: 0))
+        XCTAssertEqual(decision.answers.compactMap(\.choice), ["exit"])
+        XCTAssertEqual(decision.answers.compactMap(\.noul), [0.8])
+        XCTAssertEqual(decision.answers.compactMap(\.score), [0.4])
+        XCTAssertEqual(decision.answers.compactMap(\.confidence), [0.98, 0.75])
+        input.assets["ref-1"] = .init(data: Data([0x89, 0x50, 0x4e, 0x47]), format: "png")
+        let png = try IOSJevClient.PreparedRequest(input)
+        let pngBody = try XCTUnwrap(JSONSerialization.jsonObject(with: png.body) as? [String: Any])
+        XCTAssertEqual(Set(pngBody.keys), ["model", "state", "questions", "image"])
+        XCTAssertEqual(pngBody["image"] as? [String: String], ["url": "data:image/png;base64,iVBORw=="])
+        input.state += " and ref-2"
+        input.assets["ref-2"] = .init(data: Data([4]), format: "png")
+        XCTAssertThrowsError(try IOSJevClient.PreparedRequest(input))
+        input.assets = [:]
+        input.state = "text only"
+        let text = try IOSJevClient.PreparedRequest(input)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: text.body) as? [String: Any])
+        XCTAssertEqual(Set(json.keys), ["model", "state", "questions"])
+        input.questions = [.box(id: "target", instructions: "Locate")]
+        XCTAssertThrowsError(try IOSJevClient.PreparedRequest(input))
+    }
+
+    func testHTTPDiagnosticsNeverEchoArbitraryProviderText() throws {
+        let cases: [(String, String?)] = [
+            (#"{"error":{"message":"API key not valid. Bearer sk-secret foo@bar.test","status":"INVALID_ARGUMENT"}}"#, "INVALID_ARGUMENT · API key not valid"),
+            (#"{"message":"Invalid criteria for Alice (15555551234)"}"#, "Invalid criteria"),
+            (#"{"error":{"message":"User location is not supported for the API use."}}"#, "User location is not supported"),
+            (#"{"message":"Model not found: project/user@example.com"}"#, "Model not found"),
+            (#"{"error":{"status":"UNAVAILABLE"}}"#, "UNAVAILABLE"),
+            (#"{"error":{"status":"secret","message":"Alice 13800000000 sk-key"}}"#, nil),
+            ("<html>proxy failure for foo@example.org</html>", nil)
+        ]
+        for (json, expected) in cases {
+            XCTAssertEqual(IOSJevClient.httpDetail(Data(json.utf8)), expected)
+        }
     }
 
     // MARK: opencodeGoSystemone（OpenCode Go Decision Models）

@@ -13,30 +13,39 @@ extension Model {
                      inputModalities: inputModalities, outputModalities: outputModalities,
                      abilities: abilities, tools: Set<BuiltInTools>(), contextWindowTokens: contextWindowTokens,
                      maxOutputTokens: maxOutputTokens, metadataLabel: metadataLabel,
-                     supportedReasoningLevels: supportedReasoningLevels, providerOverwrite: providerOverwrite)
+                     supportedReasoningLevels: supportedReasoningLevels, providerOverwrite: providerOverwrite,
+                     abilitiesExplicit: abilitiesExplicit)
     }
 
-    // Older saved models may rely on registry capabilities, just like the chat composer.
+    var taskAbilities: [ModelAbility] {
+        guard type == .chat else { return [] }
+        if abilitiesExplicit { return abilities }
+        return ModelRegistry.shared.chatAbilities(modelId: modelId, stored: abilities)
+    }
+
+    var supportsToolCalls: Bool { taskAbilities.contains(.tool) }
+
     var resolvingTaskAbilities: Model {
-        guard abilities.isEmpty,
-              let inferred = ModelRegistry.shared.MODEL_ABILITIES.getData(modelId: modelId) as? [ModelAbility],
-              !inferred.isEmpty else { return self }
+        let inferred = taskAbilities
+        guard inferred != abilities else { return self }
         return Model(modelId: modelId, displayName: displayName, id: id, type: type,
                      customHeaders: customHeaders, customBodies: customBodies,
                      inputModalities: inputModalities, outputModalities: outputModalities,
                      abilities: inferred, tools: tools, contextWindowTokens: contextWindowTokens,
                      maxOutputTokens: maxOutputTokens, metadataLabel: metadataLabel,
-                     supportedReasoningLevels: supportedReasoningLevels, providerOverwrite: providerOverwrite)
+                     supportedReasoningLevels: supportedReasoningLevels, providerOverwrite: providerOverwrite,
+                     abilitiesExplicit: abilitiesExplicit)
     }
 }
 
 enum TaskModelSlot: String, CaseIterable {
-    case voice, compression, vision
+    case voice, compression, vision, automation
 
+    static let automationModelKey = "app.amber.ios.automationModelID"
     static let voiceModelKey = "app.amber.ios.voiceChatModelID"
     static let follow = "follow"
     var key: String { "app.amber.ios.reasoning." + rawValue }
-    var initial: String { self == .voice ? Self.follow : ComposerReasoningOption.off.rawValue }
+    var initial: String { self == .voice || self == .automation ? Self.follow : ComposerReasoningOption.off.rawValue }
 
     static func options(_ model: Model, _ provider: ProviderSetting) -> [ComposerReasoningOption] {
         let resolved = model.resolvingTaskAbilities
@@ -47,7 +56,7 @@ enum TaskModelSlot: String, CaseIterable {
     // Keep the stored preference across model switches. Display and send only a supported level.
     func choice(_ saved: String, options: [ComposerReasoningOption]) -> String {
         if saved == Self.follow || options.contains(where: { $0.rawValue == saved }) { return saved }
-        if self == .voice { return Self.follow }
+        if self == .voice || self == .automation { return Self.follow }
         return Self.minimum(options).rawValue
     }
 
@@ -57,6 +66,10 @@ enum TaskModelSlot: String, CaseIterable {
 
     @MainActor
     func options(in settings: Settings, defaults: UserDefaults) -> [ComposerReasoningOption] {
+        if self == .automation {
+            guard let target = IOSAutomationModel.target(in: settings, defaults: defaults) else { return [] }
+            return Self.options(target.model, target.provider)
+        }
         if self == .voice {
             guard let target = VoiceChatTarget.current(in: settings, defaults: defaults) else { return [] }
             return Self.options(target.model, target.provider)

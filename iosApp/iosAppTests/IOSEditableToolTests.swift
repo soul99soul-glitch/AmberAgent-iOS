@@ -639,6 +639,86 @@ extension IOSEditableToolTests {
         }
     }
 
+    func testAutomationChatCapabilitySelection() async throws {
+        let rt = try runtime()
+        let settings = rt.sharedSettings
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildBlankOpenAIProvider(
+            name: "Automation", apiKey: "fixture", baseUrl: "https://example.invalid/v1"))
+        let ids = ["kimi-3.2-flash", "moonshot/kimi-3.2-flash", "unlisted-chat", "qwen-mt", "qwen-mt-plus"]
+        let configured = try XCTUnwrap(settings.mergeProviderChatModels(providerId: provider.id.description(),
+            models: ids.map { (modelId: $0, displayName: $0) }))
+        let view = ModelDefaultsView(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        func options() -> [String] {
+            view.modelOptions(type: .chat, keeping: nil, requiringTools: true).map(\.modelId)
+        }
+        XCTAssertEqual(configured.models.count, ids.count)
+        for model in configured.models {
+            let id = model.id.toHexDashString()
+            let allowed = !model.modelId.hasPrefix("qwen-mt")
+            XCTAssertEqual(options().contains(model.modelId), allowed)
+            let result = try await configure(rt, "models", ["slot":"automation", "model_id":id])
+            XCTAssertEqual(result["ok"] as? Bool, allowed, model.modelId)
+            guard allowed else { continue }
+            let route = try XCTUnwrap(settings.automationRoute())
+            XCTAssertEqual(route.params.model.id, model.id)
+            XCTAssertTrue(route.params.model.abilities.contains(.tool))
+            if model.modelId.contains("kimi") {
+                XCTAssertTrue(model.inputModalities.contains(.image))
+                XCTAssertEqual(TaskModelSlot.options(model, configured), [.low, .high, .max])
+            } else {
+                XCTAssertTrue(model.abilities.isEmpty)
+                var draft = ProviderModelDraft(model: model)
+                draft.toggleAbility(.tool)
+                _ = try XCTUnwrap(settings.upsertProviderChatModel(providerId: provider.id.description(),
+                    modelUuid: id, modelId: model.modelId, displayName: "Edited", contextWindowTokens: nil,
+                    modelType: .chat, manualAbilities: draft.manualAbilities, headers: []))
+                XCTAssertFalse(options().contains(model.modelId))
+                XCTAssertNil(settings.automationRoute())
+                let rejected = try await configure(rt, "models", ["slot":"automation", "model_id":id])
+                XCTAssertEqual(rejected["ok"] as? Bool, false)
+                let slots = IOSProviderConfigToolService.slotMap(snapshot: settings.snapshot, defaults: settings.defaults)
+                XCTAssertEqual(slots["automation"]?["resolved"] as? Bool, false)
+            }
+        }
+    }
+
+    func testAutomationModelEditableAndObservableWithoutChangingChat() async throws {
+        let rt = try runtime()
+        let settings = rt.sharedSettings
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Automation", apiKey: "fixture-secret", baseUrl: "https://example.invalid/v1",
+            modelName: "Automation", modelId: "gpt-5.4"))
+        let id = try XCTUnwrap(provider.models.first).id.toHexDashString()
+        let chat = settings.snapshot.chatModelId
+        XCTAssertNil(settings.automationRoute())
+        let selected = try await configure(rt, "models", ["slot":"automation", "model_id":id])
+        XCTAssertEqual(selected["ok"] as? Bool, true, "\(selected)")
+        for level in ["low", "high"] {
+            let result = try await configure(rt, "models", ["reasoning":["automation":level]])
+            XCTAssertEqual(result["ok"] as? Bool, true, "\(result)")
+            let route = try XCTUnwrap(settings.automationRoute())
+            XCTAssertEqual(route.provider.id, provider.id)
+            XCTAssertEqual(route.params.model.id.toHexDashString(), id)
+            XCTAssertEqual(route.params.reasoningLevel, level == "high" ? .high : .low)
+        }
+        let get = pending("app_config", ["action":"get", "domain":"models"])
+        let read = await rt.executeEditable(get, input: get.toolCall.input, confirmed: true)
+        let values = try XCTUnwrap(ChatToolCallParsing.jsonObject(read)?["values"] as? [String:Any])
+        XCTAssertEqual((values["slots"] as? [String:[String:Any]])?["automation"]?["model_id"] as? String, id)
+        XCTAssertEqual((values["reasoning"] as? [String:String])?["automation"], "high")
+        let status = rt.dispatchRuntimeStatusToolCall(pending("runtime_status", [:]).toolCall)
+        XCTAssertFalse(status.contains("fixture-secret"))
+        let info = try XCTUnwrap(ChatToolCallParsing.jsonObject(status)?["runtime"] as? [String:Any])
+        let automation = try XCTUnwrap(info["automation"] as? [String:Any])
+        XCTAssertEqual(automation["model_id"] as? String, id)
+        XCTAssertEqual(automation["reasoning"] as? String, "high")
+        let cleared = try await configure(rt, "models", ["slot":"automation", "model_id":""])
+        XCTAssertEqual(cleared["ok"] as? Bool, true)
+        XCTAssertNil(settings.automationRoute())
+        XCTAssertEqual(settings.snapshot.chatModelId, chat)
+        XCTAssertEqual(settings.automationStatus["follows_chat"] as? Bool, true)
+    }
+
     func testRejectsInvalidToolLimitUnavailableRuntimeAndReasoning() async throws {
         let rt = try runtime()
         let invalid = try await configure(rt, "settings", ["chatMaxToolResumeCount":12345])

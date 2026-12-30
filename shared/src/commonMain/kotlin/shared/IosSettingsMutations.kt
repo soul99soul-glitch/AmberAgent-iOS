@@ -572,7 +572,7 @@ object IosSettingsMutations {
                     if (model.type == ModelType.CHAT && displayName != null) {
                         model.copy(
                             displayName = displayName.ifBlank { model.modelId },
-                            abilities = if (model.modelId in catalogIds) abilities else model.abilities,
+                            abilities = if (!model.abilitiesExplicit && model.modelId in catalogIds) abilities else model.abilities,
                         )
                     } else {
                         model
@@ -693,6 +693,7 @@ object IosSettingsMutations {
         modelType: ModelType,
         inputModalities: List<Modality> = listOf(Modality.TEXT),
         headerPairs: List<Pair<String, String>>,
+        manualAbilities: List<ModelAbility>? = null,
     ): Settings {
         val parsedProvider = runCatching { kotlin.uuid.Uuid.parse(providerId) }.getOrNull() ?: return settings
         val parsedModel = modelUuid?.takeIf { it.isNotBlank() }?.let {
@@ -710,13 +711,12 @@ object IosSettingsMutations {
                         (parsedModel != null && model.id == parsedModel) ||
                             (parsedModel == null && model.modelId == modelId && model.type == modelType)
                     }
-                    val inferredAbilities = ModelRegistry.MODEL_ABILITIES.getData(modelId)
-                    val abilities = when {
-                        existing == null -> inferredAbilities
-                        existing.modelId != modelId -> inferredAbilities
-                        existing.abilities.isEmpty() -> inferredAbilities
-                        else -> existing.abilities
-                    }
+                    val sameModel = existing?.takeIf { it.modelId == modelId && it.type == modelType }
+                    val manual = if (modelType == ModelType.CHAT) {
+                        manualAbilities ?: sameModel?.takeIf { it.abilitiesExplicit }?.abilities
+                    } else null
+                    val abilities = manual ?: sameModel?.abilities?.takeIf { it.isNotEmpty() }
+                        ?: ModelRegistry.MODEL_ABILITIES.getData(modelId)
                     val updated = if (existing != null) {
                         existing.copy(
                             modelId = modelId,
@@ -724,6 +724,7 @@ object IosSettingsMutations {
                             type = modelType,
                             inputModalities = inputModalities,
                             abilities = abilities,
+                            abilitiesExplicit = manual != null,
                             contextWindowTokens = contextWindowTokens,
                             customHeaders = headers,
                         )
@@ -735,6 +736,7 @@ object IosSettingsMutations {
                             type = modelType,
                             inputModalities = inputModalities,
                             abilities = abilities,
+                            abilitiesExplicit = manual != null,
                             customHeaders = headers,
                             contextWindowTokens = contextWindowTokens,
                         )
@@ -820,7 +822,7 @@ object IosSettingsMutations {
             .filterIsInstance<ProviderSetting.OpenAI>()
             .filter { it.authMode == OpenAIAuthMode.CODEX_OAUTH }
             .flatMap { it.models }
-            .filter { it.modelId.lowercase() in modelIds && ModelAbility.REASONING !in it.abilities }
+            .filter { !it.abilitiesExplicit && it.modelId.lowercase() in modelIds && ModelAbility.REASONING !in it.abilities }
             .map { it.id }
             .toSet()
         if (legacyModelUuids.isEmpty()) return settings

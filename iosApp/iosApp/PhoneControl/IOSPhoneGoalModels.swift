@@ -209,6 +209,11 @@ struct IOSPhoneTextSlot: Codable, Equatable, Sendable {
     }
 }
 
+struct IOSPhoneSubgoal: Codable, Equatable, Sendable {
+    let description: String
+    var completion: IOSPhoneGoalExpectation? = nil
+}
+
 struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
     /// Action budget per invocation. A liveness heartbeat keeps long goal runs alive,
     /// so the loop's own 180-second budget is the effective bound.
@@ -223,12 +228,17 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
     let completion: IOSPhoneGoalExpectation
     let maxSteps: Int
     let usesLiveCandidates: Bool
+    var subgoals: [IOSPhoneSubgoal] = []
+    var forbiddenLabels: [String] = []
+    var forbiddenActions: [IOSPhoneGoalActionSpec.Action] = []
     var textSlots: [IOSPhoneTextSlot] = []
     enum Scope: String, Codable, Sendable { case sameApp = "same_app", samePage = "same_page" }
     var controlScope: Scope { pageAnchor == nil ? .sameApp : .samePage }
 
     enum CodingKeys: String, CodingKey {
-        case goal, actions, steps, completion
+        case goal, actions, steps, completion, subgoals
+        case forbiddenLabels = "forbidden_labels"
+        case forbiddenActions = "forbidden_actions"
         case bundleID = "bundle_id"
         case pageAnchor = "page_anchor"
         case maxSteps = "max_steps"
@@ -263,10 +273,14 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
 
     init(goal: String, bundleID: String, completion: IOSPhoneGoalExpectation,
          maxSteps: Int = IOSPhoneGoalRequest.defaultMaxSteps,
-         pageAnchor: IOSPhoneGoalTarget? = nil) {
+         pageAnchor: IOSPhoneGoalTarget? = nil, subgoals: [IOSPhoneSubgoal] = [],
+         forbiddenLabels: [String] = [], forbiddenActions: [IOSPhoneGoalActionSpec.Action] = []) {
         self.goal = goal
         self.bundleID = bundleID
         self.pageAnchor = pageAnchor
+        self.subgoals = subgoals
+        self.forbiddenLabels = forbiddenLabels
+        self.forbiddenActions = forbiddenActions
         self.actions = []
         self.steps = nil
         self.completion = completion
@@ -284,6 +298,16 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
         completion = try container.decode(IOSPhoneGoalExpectation.self, forKey: .completion)
         maxSteps = try container.decodeIfPresent(Int.self, forKey: .maxSteps)
             ?? steps.map(Self.defaultMaxSteps(for:)) ?? Self.defaultMaxSteps
+        if container.contains(.subgoals) {
+            subgoals = try container.decode([IOSPhoneSubgoal].self, forKey: .subgoals)
+            guard !subgoals.isEmpty else { throw IOSPhoneGoalValidationError.invalid("subgoals 不能为空。") }
+        }
+        if container.contains(.forbiddenLabels) {
+            forbiddenLabels = try container.decode([String].self, forKey: .forbiddenLabels)
+        }
+        if container.contains(.forbiddenActions) {
+            forbiddenActions = try container.decode([IOSPhoneGoalActionSpec.Action].self, forKey: .forbiddenActions)
+        }
         textSlots = try container.decodeIfPresent([IOSPhoneTextSlot].self, forKey: .textSlots) ?? []
         if let scope = try container.decodeIfPresent(Scope.self, forKey: .controlScope),
            scope == .samePage && pageAnchor == nil {
@@ -300,6 +324,9 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
         if let steps { try container.encode(steps, forKey: .steps) }
         else if !usesLiveCandidates { try container.encode(actions, forKey: .actions) }
         try container.encode(completion, forKey: .completion)
+        if !subgoals.isEmpty { try container.encode(subgoals, forKey: .subgoals) }
+        if !forbiddenLabels.isEmpty { try container.encode(forbiddenLabels, forKey: .forbiddenLabels) }
+        if !forbiddenActions.isEmpty { try container.encode(forbiddenActions, forKey: .forbiddenActions) }
         if !textSlots.isEmpty { try container.encode(textSlots, forKey: .textSlots) }
         try container.encode(maxSteps, forKey: .maxSteps)
     }
@@ -326,6 +353,22 @@ struct IOSPhoneGoalRequest: Codable, Equatable, Sendable {
             for step in steps { try step.validate() }
         } else if !usesLiveCandidates {
             try Self.validateActions(actions)
+        }
+        guard subgoals.count <= Self.maximumSteps, subgoals.isEmpty || usesLiveCandidates else {
+            throw IOSPhoneGoalValidationError.invalid("subgoals 仅用于动态目标，最多 30 项，不能与 actions 或 steps 混用。")
+        }
+        for step in subgoals {
+            try IOSPhoneGoalValidationError.requireText(step.description, maximum: 256, field: "subgoal description")
+            guard step.completion?.kind != .goalReached, step.completion != nil || step.intent != .other else {
+                throw IOSPhoneGoalValidationError.invalid("子目标需要能在本机验证的完成条件。")
+            }
+            try step.completion?.validate()
+        }
+        guard forbiddenLabels.count <= 32, forbiddenActions.count <= 3 else {
+            throw IOSPhoneGoalValidationError.invalid("最多提供 32 个禁用标签和 3 种禁用动作。")
+        }
+        for label in forbiddenLabels {
+            try IOSPhoneGoalValidationError.requireText(label, maximum: 128, field: "forbidden_labels")
         }
         guard textSlots.count <= 4, Set(textSlots.map(\.slotID)).count == textSlots.count,
               usesLiveCandidates || textSlots.isEmpty else {

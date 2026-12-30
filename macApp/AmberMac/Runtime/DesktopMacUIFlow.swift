@@ -90,7 +90,8 @@ struct DesktopMacUIFlow {
         func resolve(_ frame: MacUIFrame) throws -> String {
             guard let selector else { return try bind(snapshot: frame.id, ref: nil) }
             let rows = frame.tree.rows.filter { selector.matches($0.node) }
-            guard rows.count == 1, !frame.tree.truncated, !frame.tree.trimmed else { throw MacUIError.target_changed }
+            try MacUILocationFailure.check(count: rows.count, incomplete: rows.isEmpty && (frame.root == nil || frame.tree.truncated || frame.tree.trimmed),
+                                           enabled: rows.first?.node.enabled == true)
             return try bind(snapshot: frame.id, ref: rows[0].ref)
         }
     }
@@ -144,16 +145,55 @@ extension DesktopMacUIService {
         throw MacUIError.wait_timeout
     }
 
+    func canRestore(_ window: MacUIWindow, windows: [MacUIWindow], front: pid_t?) -> Bool {
+        verifyPeer == nil && front == getpid() && canPerform(.l2) && window.launched != nil && !window.protected &&
+            MacUIWindow.select(windows, id: call.windowID, front: nil, bundle: window.bundle) == window
+    }
+
+    private func restoreFromAmber(_ window: MacUIWindow) async throws {
+        try await verifyAccess()
+        let lease = try input.arm()
+        defer { input.finish(lease) }
+        try await input.installMonitor(lease)
+        try checkStep()
+        guard !IsSecureEventInputEnabled() else { throw MacUIError.secure_input }
+        let windows = MacUIWindow.visible()
+        guard canRestore(window, windows: windows, front: NSWorkspace.shared.frontmostApplication?.processIdentifier),
+              let app = NSRunningApplication(processIdentifier: window.pid), app.launchDate == window.launched,
+              app.bundleIdentifier == window.bundle else { throw MacUIError.target_changed }
+        let needsRaise = windows.first { $0.pid == window.pid && $0.layer == 0 } != window
+        if needsRaise && !AXIsProcessTrusted() { throw MacUIError.ax_denied }
+        discardFrame()
+        try input.commit(lease) {}
+        guard app.activate(options: []) else { throw MacUIError.outcome_unknown }
+        if needsRaise { try await raiseWindow(window) }
+        for _ in 0..<16 {
+            try checkStep()
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if front == window.pid,
+               MacUIWindow.visible().first(where: { $0.pid == window.pid && $0.layer == 0 }) == window { return }
+            guard front == getpid() || front == window.pid else { throw MacUIError.target_changed }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw MacUIError.target_changed
+    }
+
     func runFlow(_ raw: String) async throws -> String {
-        lastVia = ""
-        metrics.runCalls += 1
         let active = decisionActive
         let generation = decision?.generation
         let flow = try DesktopMacUIFlow(raw, active: active)
+        call.bind(flow)
         let start = ContinuousClock.now
         try checkStep()
         let windows = MacUIWindow.visible()
-        guard let window = MacUIWindow.select(windows, id: flow.windowID, front: nil, bundle: flow.bundle) else { throw MacUIError.target_changed }
+        guard let window = MacUIWindow.select(windows, id: flow.windowID, front: nil, bundle: flow.bundle) else {
+            discardFrame()
+            throw MacUILocationFailure.missing
+        }
+        call.expected = window
+        if verifyPeer == nil, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+            try await restoreFromAmber(window)
+        }
         let scope = try DesktopMacUITools.Observation(DesktopMacUITools.json(["window_id":window.id]))
         try await snapshot(scope, allowEmpty: true, expectedWindow: window)
         if let frame, try await flow.completion.met(frame) {
@@ -174,35 +214,78 @@ extension DesktopMacUIService {
                 return try receipt("completed", verified: true)
             }
         }
+        return try await runSteps(flow, initialWindow: window, scope: scope, active: active, generation: generation, start: start) { plan, version in
+            try await performStep(.window(plan), approved: false, automatic: true, decisionGeneration: version)
+        }
+    }
+
+    func runSteps(_ flow: DesktopMacUIFlow, initialWindow: MacUIWindow, scope: DesktopMacUITools.Observation,
+                  active: Bool, generation: Int?, start: ContinuousClock.Instant,
+                  dispatch: (Plan, Int?) async throws -> Void) async throws -> String {
+        var window = initialWindow
         var index = 0
         var goal = DesktopMacUIGoal(slots: flow.slots)
         let key = DesktopMacUIFlow.GoalKey(bundle: flow.bundle, goal: flow.goal)
         var progress = try beginGoal(key, screen: frame?.fingerprint ?? "")
-        for _ in 0..<20 {
+        var completed = false
+        defer { corrections[key] = completed ? nil : progress }
+        for stepIndex in 0..<20 {
+            call.index = stepIndex
+            call.menuRequested = false
+            call.selector = nil
+            call.strategy = nil
+            call.stage = .locate
             try checkStep()
             guard start.elapsedMs < 180_000 else { throw MacUIError.step_limit }
-            guard let before = frame, before.window == window else { throw MacUIError.target_changed }
+            guard var before = frame, before.window == window else { throw MacUIError.target_changed }
             let dynamic = index >= flow.steps.count
             var answer: SharedGUIDecisionLoopCore.Decision?
             var request: String?
             if !dynamic {
-                request = try flow.steps[index].resolve(before)
+                let step = flow.steps[index]
+                call.selector = step.selector
+                request = try step.resolve(before)
                 if decision?.mode == .shadow, decision?.reason == nil {
                     _ = try? await goal.next(service: self, frame: before, flow: flow, progress: progress)
                     try checkStep()
                 }
                 index += 1
             } else {
+                call.stage = .decision
                 guard active else { throw MacUIError.completion_unmet }
                 guard decision?.generation == generation, decision?.active == true else { throw MacUIError.decision_unavailable }
-                let choice = try await goal.next(service: self, frame: before, flow: flow, progress: progress)
+                var choice = try await goal.next(service: self, frame: before, flow: flow, progress: progress)
+                let needsImage = choice.answer.action == .needsImage
+                let review = needsImage
+                    ? call.beginImageReview(frame: before, allowed: decision?.screenshots == true &&
+                        decision?.provider.supportsImages == true && CGPreflightScreenCaptureAccess())
+                    : call.beginReview(choice.answer, frame: before)
+                if review {
+                    // Rebuild the mask and references on this same root after the model round trip.
+                    let refresh = try DesktopMacUITools.Observation(DesktopMacUITools.json(["window_id":window.id, "image":false]))
+                    try await snapshot(refresh, allowEmpty: true, expectedWindow: window)
+                    guard let next = frame, next.root == before.root, generation == decision?.generation else {
+                        throw MacUIError.target_changed
+                    }
+                    if try await flow.completion.met(next) {
+                        completed = true
+                        return try receipt("completed", verified: true)
+                    }
+                    if needsImage {
+                        guard next.maskCoverage == "complete" else { throw GUIHandbackReason.handback }
+                    } else {
+                        guard next.hasNewEvidence(comparedTo: before),
+                              try !goal.candidates(next, watchdog: progress.watchdog).isEmpty else { throw GUIHandbackReason.lowConfidence }
+                    }
+                    before = next
+                    choice = try await goal.next(service: self, frame: next, flow: flow, progress: progress, requireImage: needsImage)
+                }
                 answer = choice.answer
                 switch choice.answer.action {
-                case .verifyDone: return try receipt("verify_goal")
+                case .verifyDone: completed = true; return try receipt("verify_goal")
                 case .wait: break
                 case .select: request = choice.request
                 case .handback(let reason):
-                    corrections[key] = progress
                     throw reason
                 case .needsText, .needsImage: throw GUIHandbackReason.handback
                 }
@@ -211,20 +294,20 @@ extension DesktopMacUIService {
             var kind = DeterministicLoopWatchdog.ActionKind.wait
             var actionKey = "wait"
             if let request {
+                call.stage = .pre_write
                 guard case .window(let plan) = try prepare(request, fromDecision: dynamic), plan.window == window else { throw MacUIError.target_changed }
                 let action = plan.request.action
                 kind = action == .scroll ? .scroll : action == .click ? .click : action == .type || action == .set_value ? .type : .other
                 actionKey = plan.semanticKey
                 if progress.watchdog.isIneffective(screenFingerprint: before.fingerprint, actionKey: actionKey) {
-                    corrections[key] = progress
                     throw GUIHandbackReason.screenUnchanged
                 }
                 if let condition = plan.request.condition {
                     try await waitUntil(condition, window: window)
                 } else {
                     guard canPerform(plan.level), !plan.finalCommit || canPerform(.l3) else { throw MacUIError.approval_required }
-                    try await performStep(.window(plan), approved: false, automatic: true,
-                                          decisionGeneration: dynamic ? generation : nil)
+                    try checkStrategy(plan, frame: before)
+                    try await dispatch(plan, dynamic ? generation : nil)
                     if dynamic { metrics.decisionAppliedSteps += 1 } else { metrics.localDeterministicSteps += 1 }
                 }
             } else {
@@ -232,22 +315,24 @@ extension DesktopMacUIService {
                 try await snapshot(scope, expectedWindow: window)
             }
             try checkStep()
-            guard let current = frame, current.window == window else { throw MacUIError.target_changed }
-            if try await flow.completion.met(current) { return try receipt("completed", verified: true) }
+            guard let current = frame, let refreshed = current.window, window.sameIdentity(as: refreshed) else { throw MacUIError.target_changed }
+            window = refreshed
+            if try await flow.completion.met(current) {
+                completed = true
+                return try receipt("completed", verified: true)
+            }
             let visible = current.visibleLabels
             let ratio = Double(visible.subtracting(before.visibleLabels).count) / Double(max(1,visible.count))
             progress.record(actionKey, changed: current.fingerprint != before.fingerprint)
             if let stop = progress.watchdog.record(screenFingerprint: current.fingerprint, actionKey: actionKey, kind: kind,
                 newVisibleTextRatio: ratio, isLoading: kind == .wait, progress: answer?.progress, progressConfidence: answer?.progressConfidence) {
-                corrections[key] = progress
                 throw stop
             }
             if !active && index == flow.steps.count {
-                corrections[key] = progress
+                call.stage = .post_verify
                 throw MacUIError.completion_unmet
             }
         }
-        corrections[key] = progress
         throw MacUIError.step_limit
     }
 }
@@ -257,7 +342,8 @@ extension GUIHandbackReason: Error {}
 extension DesktopMacUITools.Plan {
     var semanticKey: String {
         if request.action == .click { return Self.clickKey(node: node, point: point) }
-        return [request.action.rawValue, node?.role ?? "", node?.label ?? "", request.key, String(request.dy.signum()),
+        let key = (request.modifiers.sorted() + [request.key]).joined(separator: "+")
+        return [request.action.rawValue, node?.role ?? "", node?.label ?? "", key, String(request.dy.signum()),
          String(request.dx.signum())].joined(separator: "|")
     }
     static func clickKey(node: MacUINode?, point: CGPoint?) -> String {

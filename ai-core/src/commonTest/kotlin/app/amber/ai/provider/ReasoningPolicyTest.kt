@@ -9,7 +9,7 @@ import kotlin.test.assertTrue
 class ReasoningPolicyTest {
     @Test
     fun kimiK3AndK31VariantsAreAlwaysLowHighMax() {
-        for (id in listOf("kimi-k3", "kimi-k3.1", "k3", "k3.1", "k3.1-pro", "k3-pro", "moonshot/k3.1-pro")) {
+        for (id in listOf("kimi-3.2-flash", "moonshot/kimi-3.2-flash", "kimi-k3", "kimi-k3.1", "k3", "k3.1", "k3.1-pro", "k3-pro", "moonshot/k3.1-pro")) {
             val options = options(id, kimi())
             assertEquals(
                 listOf(ReasoningLevel.LOW, ReasoningLevel.HIGH, ReasoningLevel.MAX),

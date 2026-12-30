@@ -276,6 +276,13 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
                 results[part.id] = .skipped(reason: "mode_off")
                 continue
             }
+            // 校验原文，避免拼接的分组标题掩盖空输入，或脚本空题影响同批其他请求。
+            if settings.apiStyle == .geminiDecisions,
+               part.state.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                part.questions.contains(where: { $0.instructions?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false }) {
+                results[part.id] = .failed(reason: "invalid_request")
+                continue
+            }
             guard settings.canSend(useCase: part.useCase, required: part.requiredScopes),
                   part.assets.isEmpty || settings.canSendPhoneScreenshots(for: part.useCase) else {
                 record(useCase: part.useCase, mode: mode, model: model, outcome: "skipped", latencyMs: 0, requestBytes: 0, responseBytes: 0, usage: nil, reason: "scope_not_allowed", suggestion: nil, runId: context.runId)
@@ -379,8 +386,7 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
             return results
         }
 
-        // Local policy is 32 questions/request. The official API describes typed question
-        // maps but does not publish a total request question limit; chunks run concurrently.
+        // Use the current provider’s question limit when forming concurrent batches.
         // Chunks are also packed by combined state bytes (same heading layout as
         // executeChunk), so parts that fit alone never fail as state_too_large
         // only because they share a chunk.
@@ -565,16 +571,16 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
             return .success(decision)
         } catch let error as IOSJevRequestError {
             switch error {
-            case .missingKey, .invalidRequest, .stateTooLarge, .requestTooLarge, .http(451, _):
+            case .missingKey, .invalidRequest, .stateTooLarge, .requestTooLarge, .http(451, _, _):
                 refundBudget(reservation)
             default:
                 finishBudget()
             }
             switch error {
-            case .http(let status, _) where status == 401 || status == 403:
+            case .http(let status, _, _) where status == 401 || status == 403:
                 synchronized { pausedForAuthFailure = true; consecutiveTransientFailures = 0 }
                 return .failed("auth_\(status)")
-            case .http(let status, _) where status == 451:
+            case .http(let status, _, _) where status == 451:
                 synchronized {
                     cooldownUntil = deps.now().addingTimeInterval(TimeInterval(settings.policy.cooldownSeconds))
                     consecutiveTransientFailures = 0
@@ -582,7 +588,7 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
                 return .failed("http_451")
             case .timeout, .transport, .http:
                 let transient: Bool
-                if case .http(let status, _) = error { transient = status == 429 || status >= 500 }
+                if case .http(let status, _, _) = error { transient = status == 429 || status >= 500 }
                 else { transient = true }
                 if transient {
                     synchronized {
@@ -607,7 +613,7 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
         case .missingKey: "missing_key"
         case .timeout: "timeout"
         case .cancelled: "cancelled"
-        case .http(let status, _): "http_\(status)"
+        case .http(let status, _, _): "http_\(status)"
         case .invalidResponse: "invalid_response"
         case .invalidRequest: "invalid_request"
         case .stateTooLarge: "state_too_large"
@@ -797,6 +803,7 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
         var modelVersion: String?
         var latencyMs: Int
         var errorReason: String?
+        var detail: String? = nil
         var inputTokens: Int?
         var outputTokens: Int?
     }
@@ -824,7 +831,7 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
             guard configurationIsCurrent(epochBefore), deps.settingsProvider().revision == settings.revision else {
                 return ConnectionTestResult(succeeded: false, modelVersion: nil, latencyMs: latency, errorReason: "config_changed", inputTokens: nil, outputTokens: nil)
             }
-            if let modelVersion, decision.modelVersion != modelVersion {
+            if let modelVersion, decision.modelVersion != IOSJevClient.sanitizedModelIdentifier(modelVersion, style: settings.apiStyle) {
                 return ConnectionTestResult(succeeded: false, modelVersion: decision.modelVersion, latencyMs: latency, errorReason: "model_version_mismatch", inputTokens: decision.usage?.inputTokens, outputTokens: decision.usage?.outputTokens)
             }
             // 显式连接测试成功即恢复认证暂停/冷却（用户拿新 Key 验证通过的场景）。
@@ -847,7 +854,11 @@ final class IOSJevDecisionCoordinator: @unchecked Sendable {
             if !configurationIsCurrent(epochBefore) || deps.settingsProvider().revision != settings.revision {
                 return ConnectionTestResult(succeeded: false, modelVersion: nil, latencyMs: latency, errorReason: "config_changed", inputTokens: nil, outputTokens: nil)
             }
-            return ConnectionTestResult(succeeded: false, modelVersion: nil, latencyMs: latency, errorReason: reasonCode(for: error), inputTokens: nil, outputTokens: nil)
+            var detail: String?
+            if case .http(_, _, let summary) = error { detail = summary }
+            return ConnectionTestResult(succeeded: false, modelVersion: nil, latencyMs: latency,
+                                        errorReason: reasonCode(for: error), detail: detail,
+                                        inputTokens: nil, outputTokens: nil)
         } catch {
             let reason = configurationIsCurrent(epochBefore) && deps.settingsProvider().revision == settings.revision
                 ? "unknown_error" : "config_changed"

@@ -36,15 +36,18 @@ final class DesktopTranscriptScrollBox {
     private var pendingJump: UUID?
 
     func jumpAfterSend(enabled: Bool, scroll: @escaping @MainActor () -> Void) {
+        // The new rows may already have changed geometry. Preserve the pre-send follow
+        // intent and any correction the follower has scheduled for that growth.
+        guard !enabled || !followsBottom else { return }
+        pause()
         let token = UUID()
         pendingJump = token
-        follower.stop()
-        followsBottom = enabled
         // Resolve the edge after SwiftUI has inserted the new bubble and resized the composer.
         DispatchQueue.main.async { [weak self] in
             guard let self, pendingJump == token else { return }
-            stopScrolling()
+            pendingJump = nil
             scroll()
+            followsBottom = enabled
         }
     }
 
@@ -84,13 +87,12 @@ final class DesktopTranscriptScrollBox {
 struct DesktopTranscriptScrollPositionModifier: ViewModifier {
     let box: DesktopTranscriptScrollBox
     let enabled: Bool
-    var localSendID: UUID? = nil
     var onUserScroll: (Bool) -> Void = { _ in }
     var onApproachTop: () -> Void = {}
     @Environment(\.desktopWindowVisible) private var windowVisible
     @Environment(\.desktopWindowRefreshRate) private var refreshRate
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var position = ScrollPosition()
     @State private var showsReturn = false
 
     private func update() {
@@ -126,13 +128,6 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
                 onUserScroll(box.userScrolling)
                 update()
             }
-            .onChange(of: localSendID) { _, id in
-                guard id != nil else { return }
-                box.jumpAfterSend(enabled: enabled) {
-                    showsReturn = false
-                    withTransaction(Transaction(animation: nil)) { position.scrollTo(edge: .bottom) }
-                }
-            }
             .onChange(of: enabled) { _, enabled in
                 box.followsBottom = enabled && !box.userScrolling && (box.geometry?.atBottom ?? true)
                 update()
@@ -151,7 +146,7 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
                         box.followsBottom = enabled
                         showsReturn = false
                         if enabled { update() }
-                        else { position.scrollTo(edge: .bottom) }
+                        else if let geometry = box.geometry { position.scrollTo(y: geometry.bottom) }
                     } label: {
                         Image(systemName: "arrow.down").font(.system(size: 13, weight: .medium))
                             .foregroundStyle(DesktopTheme.inkSecondary)
@@ -512,13 +507,12 @@ struct DesktopTranscript: View {
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("retry-generation")
                     }
-                    Color.clear.frame(height: 1).id("conversation-bottom")
+                    Color.clear.frame(height: 1).padding(.bottom, 32).id("conversation-bottom")
                 }
                 .coordinateSpace(.named(Self.contentSpace))
                 .frame(maxWidth: DesktopTheme.contentWidth)
                 .padding(.horizontal, 24)
                 .padding(.top, showsTopFade ? 48 : 32)
-                .padding(.bottom, 32)
                 .frame(maxWidth: .infinity)
                 // Streaming text growth is not an animatable event for the list; only explicit withAnimation moves rows.
                 .transaction(value: conversation.messages.last?.text.utf8.count) { $0.animation = nil }
@@ -538,10 +532,19 @@ struct DesktopTranscript: View {
             }
             .modifier(DesktopTranscriptScrollPositionModifier(
                 box: scrollBox, enabled: workspace.settings.automaticallyFollowGeneration,
-                localSendID: workspace.lastLocalSendID,
                 onUserScroll: { workspace.transcriptIsUserScrolling = $0 },
                 onApproachTop: { triggerLoadOlder(anchorID: rows.first?.element.rowIdentity, proxy: proxy) }
             ))
+            .onChange(of: workspace.lastLocalSendID) { _, id in
+                guard id != nil else { return }
+                scrollBox.jumpAfterSend(enabled: workspace.settings.automaticallyFollowGeneration) {
+                    // Target the last row, including its inset. LazyVStack's estimated edge
+                    // can move as the newly revealed rows are measured.
+                    withTransaction(Transaction(animation: nil)) {
+                        proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                    }
+                }
+            }
             .onScrollGeometryChange(for: Int.self) { geometry in
                 DesktopLiveRows.contentWidth(
                     forContainerWidth: geometry.containerSize.width,

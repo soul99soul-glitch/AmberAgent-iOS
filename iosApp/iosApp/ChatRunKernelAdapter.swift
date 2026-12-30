@@ -322,6 +322,9 @@ final class ChatRunKernelAdapter {
                 ),
                 ledger: ledger,
                 ledgerRunId: request.runId,
+                automationModel: { [settings = toolRuntime.sharedSettings] _ in
+                    budget.automationRoute { settings.automationRoute() }
+                },
                 phoneAutomaticReasoning: request.phoneAutomaticReasoning,
                 phoneSessionIsActive: { @MainActor @Sendable [phoneControl = request.phoneControl] runID in
                     let controller = phoneControl ?? IOSPhoneControlController.shared
@@ -371,7 +374,7 @@ final class ChatRunKernelAdapter {
                         // 保证提示文案/系统消息形状单一来源(删除 CGC 自循环时
                         // 该静态随 Host 拆分迁出)。
                         var upload = messages
-                        if budget.usedCount >= maxToolResumeCount {
+                        if budget.exhausted {
                             let inbox = UncheckedMessagesBox(upload)
                             let outbox = await MainActor.run {
                                 UncheckedMessagesBox(
@@ -1342,7 +1345,7 @@ final class ChatRunKernelAdapter {
     }
 
     /// run 级预算计数器(跨引擎多次 run 调用累计,@Sendable 钩子内可变)。
-    private final class ToolRoundBudget: @unchecked Sendable {
+    final class ToolRoundBudget: @unchecked Sendable {
         private var used = 0
         private let limit: Int
         init(limit: Int) { self.limit = limit }
@@ -1354,6 +1357,10 @@ final class ChatRunKernelAdapter {
         }
         /// G7 收尾提示的判定读数(语义同 CGC currentToolResumeCount)。
         var usedCount: Int { used }
+        var exhausted: Bool { used >= limit }
+        @MainActor func automationRoute(_ resolve: () -> AutomationModelRoute?) -> AutomationModelRoute? {
+            exhausted ? nil : resolve()
+        }
     }
 }
 

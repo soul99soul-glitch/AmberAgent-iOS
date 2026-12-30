@@ -43,6 +43,8 @@ public enum PhoneHardwareButton: String, Sendable, CaseIterable {
 
 /// Visual quiet is an observation aid, not evidence that an action achieved its goal.
 public struct PhoneScreenStability: Sendable, Encodable, Equatable {
+    public var isSettled: Bool { stable && blank == false && frames >= 2 && changedPixels >= 0 }
+
     public let stable: Bool
     public let blank: Bool?
     public let waitedMs: Double

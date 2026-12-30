@@ -224,9 +224,15 @@ final class IOSHarnessDeguardWave2ATests: XCTestCase {
 
     private func adviseWithTwoScreens(style: IOSJevAPIStyle) async throws -> (JevStubTransport, IOSJevPhoneControlService.Advice) {
         let transport = JevStubTransport { request in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            let questions = try XCTUnwrap(body["questions"] as? [String: Any])
+            let key = try XCTUnwrap(questions.keys.first)
+            if style == .geminiDecisions {
+                XCTAssertNotNil(key.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression))
+            }
             let payload: [String: Any] = [
                 "model": "jev-phone-fixture-v1",
-                "answers": ["single.next_step": ["type": "choice", "choice": "handback", "confidence": 0.95]],
+                "answers": [key: ["type": "choice", "choice": "handback", "confidence": 0.95]],
             ]
             return (try JSONSerialization.data(withJSONObject: payload),
                     HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)

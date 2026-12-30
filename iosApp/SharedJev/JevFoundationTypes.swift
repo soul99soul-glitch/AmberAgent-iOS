@@ -136,8 +136,10 @@ enum IOSJevAPIStyle: String, Codable, CaseIterable, Identifiable, Sendable {
     case perplexityDecisions
     /// Liquid AI decision models（`POST /decisions/v1/systemone`，d1 / d1-ultra）。
     case liquidSystemone
-    /// Google Gemini Decisions API（`POST /v1beta/decisions`，gemini-decision-1）。
+    /// Google Gemini Decisions API（`POST /v1beta/decisions`）。
     case geminiDecisions
+    /// 阿里云百炼决策模型（DashScope System One）。
+    case bailianSystemone
     /// OpenCode Go Decision Models（`POST /inference/go/systemone/v1/systemone`）。
     case opencodeGoSystemone
 
@@ -196,12 +198,13 @@ struct IOSJevProvider: Equatable, Sendable {
         .perplexity,
         .liquid,
         .gemini,
+        .bailian,
         .opencodeGo,
     ]
 
     /// 历史默认模型。早期只有 Gateway 一种非原生形态，存量 `vercelModel` 可能
     /// 仍是这些值；切供应商时按"未自定义"处理，避免把旧 slug 发到新厂商。
-    static let legacyDefaultModels: Set<String> = ["typesafe-ai/jev"]
+    static let legacyDefaultModels: Set<String> = ["typesafe-ai/jev", "gemini-decision-1"]
 
     static func `for`(_ style: IOSJevAPIStyle) -> IOSJevProvider {
         all.first { $0.style == style } ?? .typesafe
@@ -277,11 +280,25 @@ struct IOSJevProvider: Equatable, Sendable {
         displayName: "Gemini 原生",
         contract: .geminiDecisions,
         endpoint: URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!,
-        defaultModel: "gemini-decision-1",
-        modelPlaceholder: "如 gemini-decision-1",
+        defaultModel: "gemini-decision-2",
+        modelPlaceholder: "如 gemini-decision-2 或 gemini-decision-1",
         keyPlaceholder: "粘贴 Gemini API Key",
         serviceIdentifier: "google.gemini_decisions",
         statusValue: "gemini_decisions",
+        supportsBoxQuestions: false,
+        supportsImages: true
+    )
+
+    static let bailian = IOSJevProvider(
+        style: .bailianSystemone,
+        displayName: "阿里云百炼",
+        contract: .systemone,
+        endpoint: URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/systemone")!,
+        defaultModel: "decision-model",
+        modelPlaceholder: "如 decision-model 或 decision-model-preview",
+        keyPlaceholder: "粘贴阿里云百炼 API Key",
+        serviceIdentifier: "aliyun.bailian_decisions",
+        statusValue: "bailian_systemone",
         supportsBoxQuestions: false,
         supportsImages: true
     )
@@ -326,6 +343,11 @@ struct IOSJevPolicy: Codable, Equatable, Sendable {
 
     /// 按方言给出生效上限：只放宽仍等于默认值的字段，手工改过的值原样保留。
     func resolved(for style: IOSJevAPIStyle) -> IOSJevPolicy {
+        if style == .bailianSystemone {
+            var policy = self
+            policy.maxQuestions = min(maxQuestions, 16)
+            return policy
+        }
         guard style == .geminiDecisions else { return self }
         let defaults = IOSJevPolicy()
         var policy = self
@@ -554,7 +576,14 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
     private var storedPolicy: IOSJevPolicy = IOSJevPolicy()
     var policy: IOSJevPolicy {
         get { storedPolicy.resolved(for: apiStyle) }
-        set { storedPolicy = newValue.unresolved(for: apiStyle) }
+        set {
+            var updated = newValue.unresolved(for: apiStyle)
+            // 修改其他策略时，不把百炼的接口上限写回其他供应商共用的策略。
+            if apiStyle == .bailianSystemone, updated.maxQuestions == policy.maxQuestions {
+                updated.maxQuestions = storedPolicy.maxQuestions
+            }
+            storedPolicy = updated
+        }
     }
 
     static var productionEndpoint: URL { IOSJevProvider.typesafe.endpoint }
@@ -568,11 +597,7 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
     }
 
     var supportsPhoneScreenshots: Bool {
-        switch apiStyle {
-        case .systemone, .geminiDecisions: true
-        case .vercelGateway: providerModel == Self.vercelDefaultModel
-        case .perplexityDecisions, .liquidSystemone, .opencodeGoSystemone: false
-        }
+        apiStyle.supportsImages && (apiStyle != .vercelGateway || providerModel == Self.vercelDefaultModel)
     }
 
     /// 当前 apiStyle 的出站 endpoint。
@@ -741,6 +766,7 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
     }
 
     mutating func setAPIStyle(_ style: IOSJevAPIStyle) {
+        let switching = apiStyle != style
         apiStyle = style
         // 非原生形态必须有模型才能出站：空值、或模型不属于这家（上一家遗留）、
         // 或仍是某家默认值（说明用户没自定义过），都换上新家的默认值。
@@ -749,7 +775,7 @@ struct IOSJevSettings: Codable, Equatable, Sendable {
             let isProviderDefault = IOSJevProvider.all.contains { $0.defaultModel == trimmed }
                 || IOSJevProvider.legacyDefaultModels.contains(trimmed)
             let ownedByTarget = providerModelStyle == style
-            if trimmed.isEmpty || !ownedByTarget || isProviderDefault {
+            if trimmed.isEmpty || !ownedByTarget || (switching && isProviderDefault) {
                 providerModel = style.provider.defaultModel
                 providerModelStyle = style
             }

@@ -797,7 +797,7 @@ allowed-tools: tool_search provider_config_status provider_config_apply provider
 3. **已有壳**（含 MiMo 等）：`provider_config_apply`（优先 `provider_id`）— 等审批；结果只有 `has_api_key`，**永不回显密钥**。
 4. 缺 key 时用 `ask_user` 或请用户本轮粘贴；**不要编造 key**。
 5. 若 `chat_model_count` 为 0：`provider_refresh_models`（默认 `merge`）。
-6. `settings_set_model_slot` 只能用固定槽：`chat` / `assistant_chat` / `title` / `ocr` / `compress` / `suggestion` / `image_generation`。**mimo 是 brand 不是 slot**。`model_ref` 多匹配时改用 `model_id`。优先 `chat_streaming_supported=true` 的模型。
+6. `settings_set_model_slot` 只能用固定槽：`chat` / `assistant_chat` / `voice` / `automation` / `title` / `ocr` / `compress` / `suggestion` / `image_generation`。**mimo 是 brand 不是 slot**。`model_ref` 多匹配时改用 `model_id`。优先 `chat_streaming_supported=true` 的模型。
 7. 再 `provider_config_status` 复核，用自然语言汇报。
 
 ## 规则

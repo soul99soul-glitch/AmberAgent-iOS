@@ -458,6 +458,10 @@ final class IOSProviderConfigToolService {
         let modelIdArg = (args["model_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let modelRef = (args["model_ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        if slotRaw == "automation", modelIdArg == "" {
+            sharedSettings.defaults.removeObject(forKey: TaskModelSlot.automationModelKey)
+            return Self.ok(["slot": slotRaw, "model_id": "", "follow": true])
+        }
         if slotRaw == "voice", modelIdArg == "" {
             sharedSettings.defaults.removeObject(forKey: TaskModelSlot.voiceModelKey)
             return Self.ok(["slot": "voice", "model_id": "", "follow": true])
@@ -518,6 +522,11 @@ final class IOSProviderConfigToolService {
         switch slotRaw {
         case "chat":
             sharedSettings.setCurrentChatModelId(hex)
+        case "automation":
+            guard IOSAutomationModel.target(in: sharedSettings.snapshot, selectedID: hex) != nil else {
+                return fail("settings_set_model_slot", "请选用支持工具调用的可用聊天模型")
+            }
+            sharedSettings.defaults.set(hex, forKey: TaskModelSlot.automationModelKey)
         case "voice":
             guard VoiceChatTarget.resolve(in: sharedSettings.snapshot, selectedID: hex)?.model.id == model.id else {
                 return fail("settings_set_model_slot", "语音对话模型未配置或不可用")
@@ -538,7 +547,7 @@ final class IOSProviderConfigToolService {
         default:
             return fail(
                 "settings_set_model_slot",
-                "不支持的 slot。可用：chat, assistant_chat, voice, title, ocr, compress, suggestion, image_generation。"
+                "不支持的 slot。可用：chat, assistant_chat, voice, automation, title, ocr, compress, suggestion, image_generation。"
             )
         }
 
@@ -578,10 +587,13 @@ final class IOSProviderConfigToolService {
     // MARK: - Helpers
 
     static func slotMap(snapshot: Settings, defaults: UserDefaults = .standard) -> [String: [String: Any]] {
-        func resolve(_ raw: String?, wantImage: Bool) -> [String: Any] {
+        func resolve(_ raw: String?, wantImage: Bool, automation: Bool = false) -> [String: Any] {
             let id = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty else {
                 return ["model_id": "", "resolved": false, "label": NSNull()]
+            }
+            if automation && IOSAutomationModel.target(in: snapshot, selectedID: id) == nil {
+                return ["model_id": id, "resolved": false, "label": NSNull()]
             }
             for provider in snapshot.providers {
                 for model in provider.models {
@@ -604,6 +616,7 @@ final class IOSProviderConfigToolService {
         let assistantChatModelId = snapshot.getCurrentAssistant().chatModelId ?? snapshot.chatModelId
         return [
             "chat": resolve(hex(snapshot.chatModelId), wantImage: false),
+            "automation": resolve(defaults.string(forKey: TaskModelSlot.automationModelKey), wantImage: false, automation: true),
             "voice": resolve(defaults.string(forKey: TaskModelSlot.voiceModelKey), wantImage: false),
             "assistant_chat": resolve(hex(assistantChatModelId), wantImage: false),
             "title": resolve(hex(snapshot.titleModelId), wantImage: false),
@@ -620,7 +633,7 @@ final class IOSProviderConfigToolService {
 
     /// Fixed global model roles — not free-form provider names (e.g. "mimo" is a brand, not a slot).
     static let availableSlots: [String] = [
-        "chat", "assistant_chat", "voice", "title", "ocr", "compress", "suggestion", "image_generation",
+        "chat", "assistant_chat", "voice", "automation", "title", "ocr", "compress", "suggestion", "image_generation",
     ]
 
     private static func looksLikePlaceholderKey(_ value: String) -> Bool {

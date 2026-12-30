@@ -74,6 +74,21 @@ class ModelRegistryFrontier2026Test {
     }
 
     @Test
+    fun kimi3AliasesAndUnknownChatDefaults() {
+        for (id in listOf("kimi-3.2-flash", "moonshot/kimi-3.2-flash", "Kimi 3.1")) {
+            assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id), id)
+            assertEquals(toolReasoning, ModelRegistry.MODEL_ABILITIES.getData(id), id)
+            assertEquals(1_048_576, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id), id)
+        }
+        assertEquals(262_144, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("kimi-coding-3"))
+        assertEquals(256_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("kimi-k2-3"))
+        assertTrue(ModelRegistry.MODEL_ABILITIES.getData("kimi-30").isEmpty())
+        assertTrue(ModelRegistry.MODEL_ABILITIES.getData("unlisted-chat").isEmpty())
+        assertEquals(listOf(ModelAbility.TOOL), ModelRegistry.chatAbilities("unlisted-chat", emptyList()))
+        assertTrue(ModelRegistry.chatAbilities("qwen-mt-plus", emptyList()).isEmpty())
+    }
+
+    @Test
     fun domesticModelsMatch2026OfficialSpecs() {
         for (id in listOf("qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-max", "qwen3.7-plus")) {
             assertEquals(1_000_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id), id)

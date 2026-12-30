@@ -225,7 +225,9 @@ extension IOSChatBackgroundGenerationCoordinator {
             // live edge again at invocation, including for legacy checkpoints.
             let allowEditable = IOSEditableTool.allowed(in: payload.conversationId.toHexDashString(),
                                                        isOrchestratedChild: payload.subAgentTimeoutSeconds != nil)
+            let allowsTools = persistedParams.model.supportsToolCalls
             func permitted(_ name: String) -> Bool {
+                guard allowsTools else { return false }
                 if removeStoryline && name == CloudStorylineTool.name { return false }
                 return !IOSEditableTool.names.contains(name)
                     || (allowEditable && dependencies.toolRuntime.isToolCapabilityEnabledNow(name))
@@ -333,27 +335,15 @@ extension IOSChatBackgroundGenerationCoordinator {
             conversationId: conversationId
         )
         let runtimeBodies = assistantBodies + configuredModel.customBodies
-        let runtimeModel = Model(
-            modelId: configuredModel.modelId,
-            displayName: configuredModel.displayName,
-            id: configuredModel.id,
-            type: configuredModel.type,
-            customHeaders: configuredModel.customHeaders,
-            customBodies: configuredModel.customBodies,
-            inputModalities: configuredModel.inputModalities,
-            outputModalities: configuredModel.outputModalities,
-            abilities: configuredModel.resolvingTaskAbilities.abilities,
-            tools: configuredModel.tools,
-            contextWindowTokens: configuredModel.contextWindowTokens,
-            providerOverwrite: configuredModel.providerOverwrite
-        )
+        let resolved = configuredModel.resolvingTaskAbilities
+        let runtimeModel = resolved.supportsToolCalls ? resolved : resolved.withoutBuiltInTools
         return TextGenerationParams(
             model: runtimeModel,
             temperature: persistedParams.temperature,
             topP: persistedParams.topP,
             maxTokens: persistedParams.maxTokens,
-            tools: persistedParams.tools,
-            reasoningLevel: persistedParams.reasoningLevel,
+            tools: runtimeModel.supportsToolCalls ? persistedParams.tools : [],
+            reasoningLevel: runtimeModel.abilities.contains(.reasoning) ? persistedParams.reasoningLevel : .off,
             customHeaders: runtimeHeaders,
             customBody: runtimeBodies
         )

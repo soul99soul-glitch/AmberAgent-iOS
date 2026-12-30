@@ -275,6 +275,7 @@ extension IOSChatBackgroundGenerationCoordinator {
             configuration: Self.backgroundToolLoopConfiguration,
             ledger: toolLedger,
             ledgerRunId: job.runId,
+            automationModel: { [settings = job.toolRuntime.sharedSettings] _ in settings.automationRoute() },
             phoneAutomaticReasoning: job.phoneAutomaticReasoning,
             phoneSessionIsActive: { @MainActor @Sendable runID in
                 let controller = IOSPhoneControlController.shared
@@ -455,6 +456,7 @@ extension IOSChatBackgroundGenerationCoordinator {
                         configuration: Self.backgroundToolLoopConfiguration,
                         ledger: toolLedger,
                         ledgerRunId: job.runId,
+                        automationModel: { [settings = job.toolRuntime.sharedSettings] _ in settings.automationRoute() },
                         phoneAutomaticReasoning: job.phoneAutomaticReasoning,
                         phoneSessionIsActive: { @MainActor @Sendable runID in
                             let controller = IOSPhoneControlController.shared

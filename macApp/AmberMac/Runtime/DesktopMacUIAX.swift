@@ -87,17 +87,26 @@ extension MacAX {
         return nil
     }
 
-    private var menuChildren: [MacAX] {
-        list(kAXChildrenAttribute).flatMap { child in
-            child.value(kAXRoleAttribute) as? String == kAXMenuRole ? child.list(kAXChildrenAttribute) : [child]
+    private func menuChildren() throws -> [MacAX] {
+        var incomplete = false
+        func read(_ parent: Self) -> [Self] {
+            let children = parent.children(incomplete: &incomplete)
+            if children.count >= 801 { incomplete = true }
+            return children
         }
+        let items = read(self).flatMap { child in
+            child.value(kAXRoleAttribute) as? String == kAXMenuRole ? read(child) : [child]
+        }
+        if incomplete { throw MacUILocationFailure.tree_incomplete }
+        return items
     }
 
     func menuItem(_ path: [String]) throws -> MacAX {
         guard var current = element(kAXMenuBarAttribute) else { throw MacUIError.ax_unavailable }
         for title in path {
-            let matches = current.menuChildren.filter { !$0.secure && $0.value(kAXTitleAttribute) as? String == title }
-            guard matches.count == 1, matches[0].value(kAXEnabledAttribute) as? Bool != false else { throw MacUIError.target_changed }
+            let matches = try current.menuChildren().filter { !$0.secure && $0.value(kAXTitleAttribute) as? String == title }
+            try MacUILocationFailure.check(count: matches.count, incomplete: false,
+                                           enabled: matches.first?.value(kAXEnabledAttribute) as? Bool != false)
             current = matches[0]
         }
         guard current.value(kAXRoleAttribute) as? String == kAXMenuItemRole else { throw MacUIError.unsupported_action }
@@ -107,11 +116,11 @@ extension MacAX {
     func shortcuts() -> [String] {
         var lines = [String]()
         let end = ContinuousClock.now + .milliseconds(400)
-        for menu in element(kAXMenuBarAttribute)?.menuChildren ?? [] {
+        for menu in (try? element(kAXMenuBarAttribute)?.menuChildren()) ?? [] {
             guard ContinuousClock.now < end, let title = menu.value(kAXTitleAttribute) as? String else { break }
-            for item in menu.menuChildren {
+            for item in (try? menu.menuChildren()) ?? [] {
                 guard ContinuousClock.now < end, lines.count < 60 else { return lines }
-                guard !item.secure, let fields = item.attributes([kAXTitleAttribute, kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute]),
+                guard !item.secure, item.value(kAXEnabledAttribute) as? Bool != false, let fields = item.attributes([kAXTitleAttribute, kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute]),
                       let label = fields[kAXTitleAttribute] as? String, let key = fields[kAXMenuItemCmdCharAttribute] as? String, !key.isEmpty else { continue }
                 let flags = fields[kAXMenuItemCmdModifiersAttribute] as? Int ?? 0
                 let prefix = (flags & 8 == 0 ? "⌘" : "") + (flags & 1 != 0 ? "⇧" : "") +
@@ -151,5 +160,34 @@ extension DesktopMacUIService {
         }
         if changed { try await Task.sleep(for: .seconds(2)) }
         return changed
+    }
+}
+
+// AX uses points and can round its origin and size differently from WindowServer.
+// Never apply this tolerance to CG identity, layout or a pixel hit test.
+extension CGRect {
+    func matchesAX(_ other: CGRect?) -> Bool {
+        guard let other else { return false }
+        return abs(minX - other.minX) <= 2 && abs(minY - other.minY) <= 2 &&
+            abs(width - other.width) <= 2 && abs(height - other.height) <= 2
+    }
+}
+
+extension MacUINode {
+    func stillMatches(_ original: Self, at point: CGPoint?) -> Bool {
+        guard !secure, !hidden, !incomplete, enabled, actionsKnown,
+              role == original.role, label == original.label, editable == original.editable,
+              let bounds, bounds.matchesAX(original.bounds) else { return false }
+        return point.map(bounds.contains) ?? true
+    }
+}
+
+extension DesktopMacUITools.Request {
+    func needsStableFocus(editable: Bool) -> Bool {
+        if action == .type { return true }
+        guard action == .hotkey, editable else { return false }
+        if ["return", "delete", "space"].contains(key) { return true }
+        if modifiers.contains("cmd") { return ["v", "x"].contains(key) }
+        return key.count == 1 && !modifiers.contains("ctrl")
     }
 }

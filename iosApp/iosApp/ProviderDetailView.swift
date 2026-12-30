@@ -1763,6 +1763,7 @@ struct ProviderDetailView: View {
             contextWindowTokens: draft.contextWindowTokens,
             modelType: modelType,
             inputModalities: draft.inputModalities,
+            manualAbilities: draft.manualAbilities,
             headers: draft.headers.map { ($0.name, $0.value) }
         ) else {
             showModelSaveFailure()

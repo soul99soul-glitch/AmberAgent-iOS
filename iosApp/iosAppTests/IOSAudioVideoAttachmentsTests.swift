@@ -62,7 +62,8 @@ final class IOSAudioVideoAttachmentsTests: XCTestCase {
             maxOutputTokens: nil,
             metadataLabel: nil,
             supportedReasoningLevels: nil,
-            providerOverwrite: nil
+            providerOverwrite: nil,
+            abilitiesExplicit: false
         )
     }
 

@@ -102,7 +102,7 @@ extension ChatToolRuntime {
         if action == "get" {
             let tips = [
                 "ssh_hosts": "id 选主机或密钥，kind=key 新建或导入密钥。凭据仅显示配置状态。",
-                "models": "slot 和 model_id 使用 slots 中的角色和模型 UUID，voice 传空字符串跟随对话。reasoning 为 chat、voice、compression、vision 到思考等级的映射。",
+                "models": "slot 和 model_id 使用 slots 中的角色和模型 UUID，voice、automation 传空字符串跟随对话。reasoning 为 chat、voice、automation、compression、vision 到思考等级的映射。",
                 "providers": "指定 id 修改服务商。用 slot 和 model_id 切换模型。",
                 "cloud": "云端仅报告密钥状态。credentials 按键名写入，空串清除。delete 清除主模型密钥。",
                 "display": "长文本转为附件默认关闭。阈值 100–10000 字，步长 100，默认 1000。超过才转为 .txt。",
@@ -113,7 +113,7 @@ extension ChatToolRuntime {
                 "voice_tts": "callInterruptMode 可用 auto、headphones_only、push_to_talk。customVocabulary 为 Gemini 转写词表。profile 用 name、provider、model、baseUrl、voiceId，api_key 放在 profile 外。",
                 "persona_bots": "id=main 指主化身，无 id 新建专职助手。专职助手 avatarPath 填 /workspace 图片路径，更换时填写新路径，空字符串恢复默认。",
                 "rules_automation": "规则用 instruction；新计划用 kind=task、prompt 和 ISO8601 fire_at 或 event。delete 归档规则或取消计划。",
-                "jev": "modes 按场景填写 off、shadow 或 active。"
+                "jev": "apiStyle 可选 \(IOSJevAPIStyle.allCases.map(\.rawValue).joined(separator: "、"))。modes 按场景填写 off、shadow 或 active。"
             ]
             return ["ok": true, "fields": fields, "values": before, "hint": tips[domain] ?? ""]
         }

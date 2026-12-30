@@ -21,6 +21,8 @@ data class Model(
     val metadataLabel: String? = null,
     val supportedReasoningLevels: List<String>? = null,
     val providerOverwrite: ProviderSetting? = null,
+    // An empty list can also mean the user deliberately unchecked both abilities.
+    val abilitiesExplicit: Boolean = false,
 ) {
     /** Preserves the legacy 12-parameter Kotlin/Native Swift initializer for iOS/macOS callers. */
     constructor(

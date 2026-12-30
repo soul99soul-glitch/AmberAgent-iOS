@@ -52,7 +52,7 @@ enum MagpieGatewayModels {
                 type: .chat, customHeaders: [], customBodies: [], inputModalities: input, outputModalities: [.text],
                 abilities: abilities, tools: [], contextWindowTokens: tokens("context_length") ?? tokens("context_window"),
                 maxOutputTokens: tokens("max_output_tokens"), metadataLabel: label,
-                supportedReasoningLevels: levels.isEmpty ? nil : levels, providerOverwrite: nil
+                supportedReasoningLevels: levels.isEmpty ? nil : levels, providerOverwrite: nil, abilitiesExplicit: false
             )
             buckets[id.hasPrefix("group/") ? 0 : id.hasPrefix("auto/") ? 1 : 2].append(model)
         }
@@ -81,10 +81,12 @@ extension IOSSharedSettingsStore {
                 modelId: current.modelId, displayName: current.displayName, id: current.id, type: current.type,
                 customHeaders: current.customHeaders, customBodies: current.customBodies,
                 inputModalities: existing.contains(current.modelId) ? current.inputModalities : fresh.inputModalities,
-                outputModalities: current.outputModalities, abilities: fresh.abilities, tools: current.tools,
+                outputModalities: current.outputModalities,
+                abilities: current.abilitiesExplicit ? current.abilities : fresh.abilities, tools: current.tools,
                 contextWindowTokens: current.contextWindowTokens ?? fresh.contextWindowTokens,
                 maxOutputTokens: current.maxOutputTokens ?? fresh.maxOutputTokens, metadataLabel: fresh.metadataLabel,
-                supportedReasoningLevels: fresh.supportedReasoningLevels, providerOverwrite: current.providerOverwrite
+                supportedReasoningLevels: fresh.supportedReasoningLevels, providerOverwrite: current.providerOverwrite,
+                abilitiesExplicit: current.abilitiesExplicit
             )
         }
         return restoreSnapshot(proposed)

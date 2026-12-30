@@ -65,6 +65,7 @@ targets:
       - path: ../iosApp/iosApp/GrokWebLoginView.swift
       - path: ../iosApp/iosApp/AgentResponseStage.swift
       - path: ../iosApp/iosApp/IOSAgentToolEngine.swift
+      - path: ../iosApp/iosApp/AgentRuntime/ToolEngine/AutomationModelRoute.swift
       - path: ../iosApp/iosApp/AgentRuntime/ToolEngine/IOSAgentToolContracts.swift
       - path: ../iosApp/iosApp/AgentRuntime/ToolEngine/IOSAgentProviderStep.swift
       - path: ../iosApp/iosApp/AgentRuntime/ToolEngine/IOSAgentToolBatchExecutor.swift

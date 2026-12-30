@@ -20,7 +20,7 @@ enum IOSEditableTool {
         return [
             declaration("mcp_manage", "管理本机 MCP。按 name 局部修改 URL、认证头或启用状态，省略字段保留。自动重连并刷新工具。认证信息始终脱敏。",
                 #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","get","add","update","delete","set_enabled","reconnect"]},"name":{"type":"string"},"url":{"type":"string"},"transport":{"type":"string","enum":["streamable_http","sse"]},"headers":{"type":"object","additionalProperties":{"type":"string"}},"enabled":{"type":"boolean"}},"additionalProperties":false}"#),
-            declaration("app_config", "查看或修改 Amber 设置、权限、语音、SSH、云端、provider 和 API key。先 list_domains 或 get 查询字段，values 只填变更项。凭据只返回配置状态。",
+            declaration("app_config", "查看或修改 Amber 设置、权限、语音、SSH、云端、provider 和 API key。自动化模型用 models 域的 automation 槽和 reasoning.automation。先 list_domains 或 get 查询字段，values 只填变更项。凭据只返回配置状态。",
                 #"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"values":{"type":"object"}},"additionalProperties":false}"#),
             declaration("data_manage", """
                 按 domain/action 管理个人数据。id 指定目标，values 只放变更项。list 可用 state=active/archived/all。

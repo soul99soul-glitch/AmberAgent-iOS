@@ -134,7 +134,7 @@ enum DesktopToolRegistry {
         DesktopCurrentTime.toolDeclaration,
         DesktopToolDeclaration(name: CurrentLocationTool.name, description: CurrentLocationTool.description,
                                parametersJSON: CurrentLocationTool.schema, needsApproval: false),
-        DesktopToolDeclaration(name: "runtime_status", description: "只读查询 Mac 桌面操作决策的实际路由与降级原因。",
+        DesktopToolDeclaration(name: "runtime_status", description: "只读查询 Mac 桌面操作决策的实际路由、降级原因及自动化模型与思考等级。",
             parametersJSON: #"{"type":"object","properties":{}}"#, needsApproval: false),
         DesktopToolDeclaration(name: "app_config",
             description: "读取或更改本机设置。先 list_domains，再 get 指定 domain 的白名单，set/upsert 用 values 或 key/value。返回生效时机及回读值。凭据只查是否配置。",

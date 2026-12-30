@@ -264,6 +264,7 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
 }
 
 fun Model.reasoningFamily(provider: ProviderSetting?): ReasoningFamily {
+    if (abilitiesExplicit && ModelAbility.REASONING !in abilities) return ReasoningFamily.NONE
     val id = modelId.normalizedModelId()
     val providerKey = provider.providerRoutingKey()
     return when {
@@ -392,9 +393,13 @@ private fun reasoningOptionsOf(vararg levels: ReasoningLevel): List<ReasoningOpt
 internal fun String.normalizedModelId(): String =
     lowercase().replace('_', '-').replace(' ', '-')
 
+private val kimi3Alias = Regex("""(^|[^a-z0-9])kimi[-_ ]?3([._ -]|$)""", RegexOption.IGNORE_CASE)
+
+internal fun String.isKimi3Alias(): Boolean = kimi3Alias.containsMatchIn(this)
+
 internal fun String.isKimiK3(): Boolean {
     val id = normalizedModelId()
-    return id.contains("kimi-k3") ||
+    return id.isKimi3Alias() || id.contains("kimi-k3") ||
         id.contains("kimi/k3") ||
         Regex("""(^|/)k3(\.\d+)?([-._]|$)""").containsMatchIn(id)
 }

@@ -20,6 +20,7 @@ import app.amber.ai.core.ReasoningLevel
 import app.amber.core.model.Assistant
 import app.amber.core.settings.DEFAULT_AUTO_MODEL_ID
 import app.amber.core.settings.Settings
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -476,6 +477,29 @@ class IosSettingsMutationsProviderTest {
                 (sol.id.toString() to ReasoningLevel.OFF),
         )))
         assertEquals(chosenOff, IosSettingsMutations.migrateLegacyCodexGpt6Reasoning(chosenOff))
+    }
+
+    @Test
+    fun manualAbilitiesSurviveJsonAndMetadataEditsIncludingBothOff() {
+        val legacy = Json.decodeFromString<Model>("""{"modelId":"kimi-3.2-flash","abilities":[]}""")
+        assertFalse(legacy.abilitiesExplicit)
+        fun save(model: Model, manual: List<ModelAbility>?): Model {
+            val provider = ProviderSetting.OpenAI(models = listOf(model))
+            return IosSettingsMutations.upsertProviderChatModel(
+                settings = Settings(providers = listOf(provider)), providerId = provider.id.toString(),
+                modelUuid = model.id.toString(), modelId = model.modelId, displayName = "Edited",
+                contextWindowTokens = null, modelType = ModelType.CHAT, headerPairs = emptyList(),
+                manualAbilities = manual,
+            ).providers.single().models.single()
+        }
+        assertEquals(listOf(ModelAbility.TOOL, ModelAbility.REASONING), save(legacy, null).abilities)
+        for (choice in listOf(emptyList(), listOf(ModelAbility.REASONING), listOf(ModelAbility.TOOL))) {
+            val saved = save(legacy, choice)
+            val restored = Json.decodeFromString<Model>(Json.encodeToString(Model.serializer(), saved))
+            assertTrue(restored.abilitiesExplicit)
+            assertEquals(choice, save(restored, null).abilities)
+            assertEquals(legacy.id, restored.id)
+        }
     }
 
     @Test

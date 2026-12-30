@@ -74,6 +74,13 @@ enum IOSTaintEgressGate {
     ]
 }
 
+#if os(macOS)
+// Host state only. Neither tool JSON nor replayed screen text is a stop signal.
+protocol DesktopToolGuardSource: Sendable {
+    @MainActor var stopAfterReplan: Bool { get }
+}
+#endif
+
 struct IOSAgentToolBatchExecutor {
     private static let toolTerminalLedgerFailureMessage = "tool result ledger write failed"
     private let executors: [String: any IOSToolExecutor]
@@ -333,6 +340,11 @@ struct IOSAgentToolBatchExecutor {
                     break
                 case .replay(let resultPayload, let replayRequiresReplan):
                     requiresReplan = replayRequiresReplan
+                    #if os(macOS)
+                    if requiresReplan, let host = executors[tool.toolName] as? any DesktopToolGuardSource {
+                        guardStopped = await host.stopAfterReplan
+                    }
+                    #endif
                     if let replayed = Self.decodeToolOutput(resultPayload) {
                         if !replayed.isEmpty && IOSTaintEgressGate.isUntrustedSource(tool.toolName) {
                             turnIsTainted = true
@@ -429,6 +441,11 @@ struct IOSAgentToolBatchExecutor {
                 outcome = "completed_requires_replan"
                 resultParts = parts
                 requiresReplan = true
+                #if os(macOS)
+                if requiresReplan, let host = executors[tool.toolName] as? any DesktopToolGuardSource {
+                    guardStopped = await host.stopAfterReplan
+                }
+                #endif
             case .needsApproval(let reason):
                 outcome = "paused_for_approval"
                 firstApproval = IOSPendingToolApproval(

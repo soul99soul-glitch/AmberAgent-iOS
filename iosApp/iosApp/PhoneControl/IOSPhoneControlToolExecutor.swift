@@ -771,9 +771,10 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             case .ready(let runner):
                 let preferred = controller.driver
                 let decisionFirst = controller.driverRoute().effective == .decisionFirst
-                let batch = decisionFirst || request.completion.kind == .goalReached || !request.textSlots.isEmpty
+                let batch = decisionFirst || request.completion.kind == .goalReached || !request.textSlots.isEmpty || !request.subgoals.isEmpty
                 let completionRead = CompletionRead(runner: runner, required:
-                    request.completion.requiresFullTree || request.steps?.contains { $0.expectation.requiresFullTree } == true)
+                    request.completion.requiresFullTree || request.steps?.contains { $0.expectation.requiresFullTree } == true
+                        || request.subgoals.contains { $0.completion?.requiresFullTree == true })
                 let loop = IOSPhoneGoalLoop(deps: .init(
                     observe: { try await completionRead.observe() },
                     act: { await self.dispatch($0, pageAnchorRef: $1, pageAnchorRegion: $2,
@@ -797,7 +798,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     waitForStability: { try await runner.waitForStability() },
                     observeAfterAction: {
                         let tapBudget = PhoneControlPerformancePolicy.settleBudgetMs(for: .tap(ref: ""))
-                        return try await completionRead.observe(settleBudgetMs: tapBudget)
+                        return try await completionRead.observe(settleBudgetMs: tapBudget, adaptiveSettle: true)
                     },
                     candidateLimit: {
                         max(1, IOSJevPhoneControlService.candidateCap(IOSSharedSettingsStore.loadPersistedJevSettings()) - (batch ? 4 : 3))
@@ -823,6 +824,14 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     "retry_safe": result.steps.isEmpty && result.status != .unknown,
                 ]
                 if let verification = result.verification { fields["verification"] = Self.object(verification) }
+                if !request.subgoals.isEmpty {
+                    fields["completed_subgoals"] = result.completedSubgoals
+                    fields["subgoal_count"] = request.subgoals.count
+                    if let index = result.activeSubgoalIndex {
+                        fields["active_subgoal_index"] = index
+                        fields["active_subgoal"] = request.subgoals[index].description
+                    }
+                }
                 if let metrics = controller.goalProgress?.metrics {
                     fields["gui_metrics"] = Self.object(metrics)
                     fields["run_share"] = metrics.runShare
@@ -906,8 +915,9 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             self.canExpand = required
         }
 
-        func observe(settleBudgetMs: Int? = nil) async throws -> PhoneObservation {
-            let frame = try await runner.observe(maxNodes: 1_000, includeScreenSize: true, settleBudgetMs: settleBudgetMs)
+        func observe(settleBudgetMs: Int? = nil, adaptiveSettle: Bool = false) async throws -> PhoneObservation {
+            let frame = try await runner.observe(maxNodes: 1_000, includeScreenSize: true,
+                                                 settleBudgetMs: settleBudgetMs, adaptiveSettle: adaptiveSettle)
             if firstRead {
                 firstRead = false
                 return frame
@@ -1306,7 +1316,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             guard IOSPhoneControlController.validBundleID(request.bundleID) else { throw InvalidArguments("bundle_id 无效。") }
             return .runFlow(request)
         case "phone_run_goal":
-            guard Set(object.keys).isSubset(of: ["goal", "bundle_id", "page_anchor", "actions", "steps", "completion", "max_steps", "control_scope", "text_slots"]) else {
+            guard Set(object.keys).isSubset(of: ["goal", "bundle_id", "page_anchor", "actions", "steps", "completion", "max_steps", "control_scope", "text_slots", "subgoals", "forbidden_labels", "forbidden_actions"]) else {
                 throw InvalidArguments("phone_run_goal 包含未知参数。")
             }
             guard object["actions"] == nil || object["steps"] == nil else {
@@ -1314,6 +1324,15 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             }
             guard object["page_anchor"] == nil || object["steps"] == nil else {
                 throw InvalidArguments("phone_run_goal 的根级 page_anchor 不能与 steps 同时使用。")
+            }
+            if let subgoals = object["subgoals"] {
+                guard let list = subgoals as? [[String: Any]] else { throw InvalidArguments("subgoals 应为数组。") }
+                for step in list {
+                    guard Set(step.keys).isSubset(of: ["description", "completion"]) else {
+                        throw InvalidArguments("子目标只接受 description 和 completion。")
+                    }
+                    if let condition = step["completion"] { try validateExpectationObject(condition) }
+                }
             }
             if let slots = object["text_slots"] {
                 guard let list = slots as? [[String: Any]], list.count <= 4,

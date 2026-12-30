@@ -634,8 +634,8 @@ extension ChatViewModel {
         }
         let targetModel = voiceTarget?.model ?? botTarget?.model
         let modelId = targetModel?.modelId.trimmingCharacters(in: .whitespacesAndNewlines) ?? currentModelId
-        let modelAbilities = targetModel?.abilities ?? currentModelAbilities
-        let searchEnabled = sharedSettings.snapshot.enableWebSearch
+        let modelAbilities = targetModel?.taskAbilities ?? currentModelAbilities
+        let searchEnabled = modelAbilities.contains(.tool) && sharedSettings.snapshot.enableWebSearch
         // 图片生成现在挂载在「指定的生图模型」上(辅助任务 → 生图模型 / imageGenerationModelId),
         // 不再依赖独立的图片生成配置页。模型能解析到且其 provider 有有效 apiKey/baseURL 才挂工具。
         let imageGenerationConfigured: Bool = {
@@ -715,8 +715,35 @@ extension ChatViewModel {
             abilities: modelAbilities,
             tools: Set(builtInTools),
             contextWindowTokens: contextWindow,
-            providerOverwrite: currentModel?.providerOverwrite
+            maxOutputTokens: currentModel?.maxOutputTokens,
+            metadataLabel: currentModel?.metadataLabel,
+            supportedReasoningLevels: currentModel?.supportedReasoningLevels,
+            providerOverwrite: currentModel?.providerOverwrite,
+            abilitiesExplicit: currentModel?.abilitiesExplicit ?? false
         )
+        let resolvedReasoningLevel = voiceTarget.map {
+            TaskModelSlot.voice.level(settings: snapshot, model: $0.model, provider: $0.provider, defaults: sharedSettings.defaults)
+        } ?? snapshot.chatReasoningLevel(
+            model: model, fallback: resolved.reasoningLevel, messages: messages, anchor: reasoningAnchor,
+            adapt: adaptReasoning && !isSpecialistBot && !state.isOrchestratedChild
+        )
+        func parameters(tools: [Tool]) -> TextGenerationParams {
+            return TextGenerationParams(
+                model: model,
+                temperature: assistant.temperature.map { KotlinFloat(value: Float(truncating: $0)) },
+                topP: assistant.topP.map { KotlinFloat(value: Float(truncating: $0)) },
+                maxTokens: resolved.maxTokens.map { KotlinInt(value: Int32(truncating: $0)) },
+                tools: tools,
+                reasoningLevel: resolvedReasoningLevel,
+                customHeaders: mergedHeaders,
+                customBody: mergedBodies
+            )
+        }
+        guard modelAbilities.contains(.tool) else {
+            state.toolExposureBridge = IosToolExposureBridge(tools: [])
+            lastAssembledDynamicToolSnapshot = nil
+            return parameters(tools: [])
+        }
         // Tool declarations: iOS search/scrape, memory, WebMount, MCP,
         // sub-agent dispatch, and model-council run. Immutable Kotlin `Tool`
         // declarations are cached by configuration revision key so every send
@@ -884,12 +911,12 @@ extension ChatViewModel {
         // the whole run so hits become callable on the NEXT round.
         let competingPrimary = snapshot.agentRuntime.miniApp.enabled
             && ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil
-        let offersNativeUI = modelAbilities.contains(.tool) && !state.isOrchestratedChild
+        let offersNativeUI = !state.isOrchestratedChild
             && GenerativeUiPlanner.shared.shouldOfferAutonomousNativeUi(
                 setting: snapshot.agentRuntime.generativeUi, messages: messages,
                 hasCompetingPrimarySurface: competingPrimary
             )
-        let offersLiveWidget = modelAbilities.contains(.tool) && !state.isOrchestratedChild
+        let offersLiveWidget = !state.isOrchestratedChild
             && GenerativeUiPlanner.shared.shouldOfferAutonomousLiveWidget(
                 setting: snapshot.agentRuntime.generativeUi, messages: messages,
                 hasCompetingPrimarySurface: competingPrimary
@@ -909,14 +936,14 @@ extension ChatViewModel {
         var extraVoiceCallTools: [Tool] = inActiveVoiceCall
             ? VoiceCallSession.activeCallToolDeclarations.filter { !excludedToolNames.contains($0.name) }
             : []
-        if modelAbilities.contains(.tool), !state.isOrchestratedChild, !inActiveVoiceCall,
+        if !state.isOrchestratedChild, !inActiveVoiceCall,
            !excludedToolNames.contains(VoiceMessageTool.name) {
             extraVoiceCallTools.append(VoiceMessageTool.declaration)
         }
-        if modelAbilities.contains(.tool), !state.isOrchestratedChild, !excludedToolNames.contains(MediaPlaybackTool.name) {
+        if !state.isOrchestratedChild, !excludedToolNames.contains(MediaPlaybackTool.name) {
             extraVoiceCallTools.append(MediaPlaybackTool.declaration)
         }
-        if modelAbilities.contains(.tool), !state.isOrchestratedChild, !excludedToolNames.contains(IOSWatchVideo.name) {
+        if !state.isOrchestratedChild, !excludedToolNames.contains(IOSWatchVideo.name) {
             extraVoiceCallTools.append(IOSWatchVideo.declaration)
         }
         // Pairing can change independently of the static catalog revision.
@@ -991,22 +1018,7 @@ extension ChatViewModel {
             exposureBridge.exposeToolNames(names: PromptTranscript.shared.currentToolNames(messages: messages))
         }
         state.toolExposureBridge = exposureBridge
-        let resolvedReasoningLevel = voiceTarget.map {
-            TaskModelSlot.voice.level(settings: snapshot, model: $0.model, provider: $0.provider, defaults: sharedSettings.defaults)
-        } ?? snapshot.chatReasoningLevel(
-            model: model, fallback: resolved.reasoningLevel, messages: messages, anchor: reasoningAnchor,
-            adapt: adaptReasoning && !isSpecialistBot && !state.isOrchestratedChild
-        )
-        return TextGenerationParams(
-            model: model,
-            temperature: assistant.temperature.map { KotlinFloat(value: Float(truncating: $0)) },
-            topP: assistant.topP.map { KotlinFloat(value: Float(truncating: $0)) },
-            maxTokens: resolved.maxTokens.map { KotlinInt(value: Int32(truncating: $0)) },
-            tools: exposureBridge.visibleTools(),
-            reasoningLevel: resolvedReasoningLevel,
-            customHeaders: mergedHeaders,
-            customBody: mergedBodies
-        )
+        return parameters(tools: exposureBridge.visibleTools())
     }
 
     func currentToolDeclarationNames() -> [String] {
@@ -1502,7 +1514,7 @@ final class ChatStaticToolDeclarationCache {
                 "model_id": ["type": "string"], "model_ref": ["type": "string"]
             ]]
             return IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
-                toolId: tool.name, version: "1", description: "按模型 UUID 或唯一匹配的 model_ref 设置模型槽。voice 的 model_id 传空字符串跟随对话。",
+                toolId: tool.name, version: "1", description: "按模型 UUID 或唯一匹配的 model_ref 设置模型槽。voice 或 automation 的 model_id 传空字符串跟随对话。",
                 inputsJson: IOSWorkspaceStore.json(schema), effectClass: "pure")
         })
         tools.append(contentsOf: ToolKt.iosToolDeclarations(names: Array(IOSThemePackToolCatalog.toolNames).sorted()))

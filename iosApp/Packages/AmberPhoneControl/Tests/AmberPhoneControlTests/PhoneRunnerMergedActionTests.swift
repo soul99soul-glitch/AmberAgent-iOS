@@ -178,3 +178,41 @@ extension PhoneRunnerClientTests {
         }
     }
 }
+
+extension PhoneRunnerClientTests {
+    func testGoalReusesStableMergedFrameButResamplesBlankOrMovingUI() async throws {
+        for (stable, blank) in [(true, false), (true, true), (false, false)] {
+            var headers = mergedHeaders
+            headers["X-IPU-Act-Completed"] = "1"
+            let tree = try XCTUnwrap(JSONDecoder().decode(JSONValue.self, from: Data(Fixture.tree.utf8))["value"])
+            let measurements: JSONValue = .object([
+                "stable": .bool(stable), "blank": .bool(blank), "waited_ms": .number(190),
+                "frames": .number(3), "changed_px": .number(0), "capture_ms": .number(8), "budget_ms": .number(450)
+            ])
+            let data = try JSONEncoder().encode(JSONValue.object(["value": .object(["tree": tree, "stability": measurements])]))
+            var replies = capableObservation + [
+                .json("POST", "/amber/act", String(decoding: data, as: UTF8.self), headers: headers), Fixture.active,
+            ]
+            if stable && !blank { replies.append(Fixture.active) }
+            else {
+                replies += [Fixture.settle(stable: true, blank: false),
+                            .json("GET", "/source", Fixture.tree, headers: mergedHeaders), Fixture.active]
+            }
+            let fixture = Fixture(replies)
+            let client = try makeClient(fixture)
+            let before = try await client.observe(maxNodes: 1_000, includeScreenSize: true)
+            let receipt = await client.act(.tap(ref: try XCTUnwrap(before.nodes[1].ref)))
+            XCTAssertEqual(receipt, .completed)
+            if stable && !blank {
+                let sample = try await client.waitForStability()
+                XCTAssertEqual(sample.waitedMs, 190)
+            }
+            let after = try await client.observe(maxNodes: 1_000, includeScreenSize: true,
+                                                 settleBudgetMs: 800, adaptiveSettle: true)
+            XCTAssertEqual(after.screenStability?.isSettled, true)
+            XCTAssertEqual(fixture.requests.filter { $0.method == "POST" }.count, 1)
+            XCTAssertEqual(fixture.requests.filter { $0.path == "/wda/settle" }.map(\.url.query),
+                           stable && !blank ? [] : ["budget_ms=800&quiet_ms=90"])
+        }
+    }
+}

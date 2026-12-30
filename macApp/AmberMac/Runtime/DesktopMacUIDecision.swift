@@ -76,7 +76,8 @@ import Observation
     }
 
     func choose(goal: String, lines: String, candidates: [String:String?], semantic: Bool,
-                image: Data?, recentSteps: [String] = [], localAutonomy: Bool = false, transport: (any IOSJevTransport)? = nil) async throws -> SharedGUIDecisionLoopCore.Decision {
+                image: Data?, recentSteps: [String] = [], localAutonomy: Bool = false,
+                confidence: (Double) -> Void = { _ in }, transport: (any IOSJevTransport)? = nil) async throws -> SharedGUIDecisionLoopCore.Decision {
         guard reason == nil, let key = key() else { throw MacUIError.decision_unavailable }
         let style = provider, original = generation
         let policy = IOSJevPolicy()
@@ -104,8 +105,11 @@ import Observation
         do {
             let result = try await IOSJevClient(transport: transport ?? Self.transport).decide(prepared, policy: policy, deadlineMs: policy.webActionsDeadlineMs)
             guard generation == original, reason == nil else { throw MacUIError.decision_unavailable }
-            return batch.parse(result.answers)
-        } catch IOSJevRequestError.http(let status, let retry) {
+            let answer = batch.parse(result.answers)
+            if answer.action != .handback(.invalidAnswer),
+               let score = result.answers.first(where: { $0.id == "next" })?.confidence { confidence(score) }
+            return answer
+        } catch IOSJevRequestError.http(let status, let retry, _) {
             if generation == original, [401,403,451,429].contains(status) {
                 suspended[style] = Date().addingTimeInterval(retry ?? 300)
             }

@@ -54,8 +54,8 @@ final class IOSJevSettingsViewLifecycleTests: XCTestCase {
         XCTAssertEqual(saved.allowedScopes(for: .phoneActions), scopes)
     }
 
-    func testMountAndUnmountPreserveGeminiDecisionsAndOpenCodeGoSettings() async throws {
-        for style in [IOSJevAPIStyle.geminiDecisions, .opencodeGoSystemone] {
+    func testMountAndUnmountPreserveProviderModelAndScreenshotCapability() async throws {
+        for style in [IOSJevAPIStyle.geminiDecisions, .opencodeGoSystemone, .bailianSystemone] {
             let suite = "JevSettingsLifecycle-\(style.rawValue).\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -90,6 +90,15 @@ final class IOSJevSettingsViewLifecycleTests: XCTestCase {
             host.view.frame = window.bounds
             window.layoutIfNeeded()
             await fulfillment(of: [appeared], timeout: 2)
+            if style == .geminiDecisions || style == .bailianSystemone {
+                let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                    XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
+                }
+                let evidence = XCTAttachment(image: image)
+                evidence.name = "Jev-\(style.rawValue)"
+                evidence.lifetime = .keepAlways
+                add(evidence)
+            }
 
             host.rootView = AnyView(EmptyView())
             window.layoutIfNeeded()
@@ -97,10 +106,10 @@ final class IOSJevSettingsViewLifecycleTests: XCTestCase {
 
             let saved = IOSSharedSettingsStore(userDefaults: defaults).jevSettings
             XCTAssertEqual(saved.apiStyle, style)
-            XCTAssertEqual(saved.providerModel, "gemini-decision-1")
+            XCTAssertEqual(saved.providerModel, style.provider.defaultModel)
             XCTAssertEqual(saved.providerModelStyle, style)
             XCTAssertEqual(saved.effectiveMode(for: .phoneActions), .active)
-            XCTAssertEqual(saved.canSendPhoneScreenshots(for: .phoneActions), style == .geminiDecisions)
+            XCTAssertEqual(saved.canSendPhoneScreenshots(for: .phoneActions), style != .opencodeGoSystemone)
         }
     }
 }

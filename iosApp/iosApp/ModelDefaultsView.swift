@@ -1,7 +1,7 @@
 import SwiftUI
 import Shared
 
-private struct ModelDefaultOption: Identifiable {
+struct ModelDefaultOption: Identifiable {
     let id: String
     let providerName: String
     let modelId: String
@@ -20,6 +20,7 @@ struct ModelDefaultsView: View {
     @Bindable var settingsStore: SettingsStore
     let sharedSettings: IOSSharedSettingsStore
     let providerRegistry: ProviderRegistryStore?
+    @AppStorage(TaskModelSlot.automationModelKey) private var automationModelID = ""
     @AppStorage(TaskModelSlot.voiceModelKey) private var voiceModelID = ""
     @Environment(\.dismiss) private var dismiss
 
@@ -51,6 +52,7 @@ struct ModelDefaultsView: View {
                 .scrollIndicators(.hidden)
             }
         }
+        .defaultAppStorage(sharedSettings.defaults)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -158,13 +160,14 @@ struct ModelDefaultsView: View {
         return modelOptions(type: .chat, keeping: sharedSettings.snapshot.getCurrentChatModel()?.id)
     }
 
-    private func modelOptions(type: ModelType, keeping currentID: KotlinUuid?) -> [ModelDefaultOption] {
+    func modelOptions(type: ModelType, keeping currentID: KotlinUuid?, requiringTools: Bool = false) -> [ModelDefaultOption] {
         _ = sharedSettings.revision
         var seen = Set<String>()
         var options: [ModelDefaultOption] = []
         for provider in sharedSettings.snapshot.providers where provider.enabled {
             if type == .chat && !ChatProviderConfiguration.supportsChatStreaming(provider) { continue }
             for model in sharedSettings.pickerModels(in: provider, keeping: currentID?.description()) where model.type == type {
+                if requiringTools && !model.supportsToolCalls { continue }
                 let uuid = model.id.description()
                 guard seen.insert(uuid).inserted else { continue }
                 let modelID = model.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,6 +220,15 @@ struct ModelDefaultsView: View {
                 )
                 ModelDefaultsDivider()
                 auxRow(
+                    icon: "cursorarrow.click",
+                    title: "自动化模型",
+                    subtitle: "用于手机与网页自动操作",
+                    currentId: IOSOrchestrationLaunchPolicy.parseKotlinUuid(automationModelID),
+                    slot: .automation,
+                    set: { automationModelID = $0 }
+                )
+                ModelDefaultsDivider()
+                auxRow(
                     icon: "text.line.first.and.arrowtriangle.forward",
                     title: "标题总结模型",
                     subtitle: "总结对话标题",
@@ -260,20 +272,23 @@ struct ModelDefaultsView: View {
         icon: String,
         title: String,
         subtitle: String,
-        currentId: KotlinUuid,
+        currentId: KotlinUuid?,
         slot: TaskModelSlot? = nil,
         type: ModelType = .chat,
         clearTitle: String = "清除（回退当前聊天模型）",
         set: @escaping (String) -> Void
     ) -> some View {
-        let options = modelOptions(type: type, keeping: currentId)
+        let options = modelOptions(type: type, keeping: currentId, requiringTools: slot == .automation)
+        let selected = currentId.flatMap { id in
+            slot != .automation || options.contains(where: { $0.id == id.description() }) ? id : nil
+        }
         if options.isEmpty {
             ModelDefaultStaticRow(
                 systemImage: icon,
                 iconColor: AmberTheme.accent,
                 title: title,
                 subtitle: subtitle,
-                value: "未添加",
+                value: slot == .automation ? "跟随聊天模型" : "未添加",
                 valueStyle: AmberTheme.accentAmber
             )
         } else {
@@ -282,8 +297,8 @@ struct ModelDefaultsView: View {
                 iconColor: AmberTheme.accent,
                 title: title,
                 subtitle: subtitle,
-                value: auxModelName(currentId),
-                slot: slot, levels: slot == nil ? [] : Self.levels(for: currentId, in: sharedSettings.snapshot)
+                value: selected.map(auxModelName) ?? "跟随聊天模型",
+                slot: slot, levels: slot == nil ? [] : selected.map { Self.levels(for: $0, in: sharedSettings.snapshot) } ?? []
             ) {
                 ForEach(options) { option in
                     Button(option.menuTitle) { set(option.id) }

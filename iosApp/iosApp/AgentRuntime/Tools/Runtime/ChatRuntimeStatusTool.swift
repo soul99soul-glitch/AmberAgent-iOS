@@ -66,9 +66,10 @@ final class ChatRuntimeStatusTool {
 
         var jev: [String: Any] = [
             "role": "internal_fast_judgment",
-            "summary": "快速判断模型（默认 Jev，可在设置里切换 TypeSafe / Vercel AI Gateway / Perplexity / Liquid / Gemini 原生 / OpenCode Go）是宿主侧快速判断服务，不是模型也不可被直接调用。host 用它排序 tool_search 候选、召回记忆、筛选超长工具输出、为子代理选模型、驱动 wm_run_goal 网页循环、为缺省角色定义的 spawn 荐角色并产出对齐标注、为待审批动作产出三态分诊标注（只标注不授权）、判断压缩前旧工具结果是否保留原文、在自动批准生效时复核高风险调用（只会收紧为人工审批）、在本轮改动未验证却宣称完成时提示用户；手机效果检查只辅助带验收条件的 phone_act 判断后续步骤，手机快速操作通过 phone_run_goal 执行当前界面的有限导航/搜索/草稿操作，真实完成仍由新界面证据核验；script_judgment 为 active 时 exec 脚本可经 `jev` 全局主动调用（数据范围为工具输出）。出站契约见 service / api_mode；每个用途独立 off/shadow/active；off 零网络，shadow 只观测不改业务结果，active 需已验收固定模型版本。",
+            "summary": "快速判断模型（默认 Jev，可在设置里切换 \(IOSJevAPIStyle.allCases.map(\.displayName).joined(separator: " / "))）是宿主侧快速判断服务，不是模型也不可被直接调用。host 用它排序 tool_search 候选、召回记忆、筛选超长工具输出、为子代理选模型、驱动 wm_run_goal 网页循环、为缺省角色定义的 spawn 荐角色并产出对齐标注、为待审批动作产出三态分诊标注（只标注不授权）、判断压缩前旧工具结果是否保留原文、在自动批准生效时复核高风险调用（只会收紧为人工审批）、在本轮改动未验证却宣称完成时提示用户；手机效果检查只辅助带验收条件的 phone_act 判断后续步骤，手机快速操作通过 phone_run_goal 执行当前界面的有限导航/搜索/草稿操作，真实完成仍由新界面证据核验；script_judgment 为 active 时 exec 脚本可经 `jev` 全局主动调用（数据范围为工具输出）。出站契约见 service / api_mode；每个用途独立 off/shadow/active；off 零网络，shadow 只观测不改业务结果，active 需已验收固定模型版本。",
             "service": jevSettings.apiStyle.serviceIdentifier,
             "api_mode": jevSettings.apiStyle.statusValue,
+            "supports_phone_screenshots": jevSettings.supportsPhoneScreenshots,
             "model": jevSettings.modelConfigured ? jevSettings.activeModelVersion : NSNull(),
             "model_configured": jevSettings.modelConfigured,
             "key_configured": jevKeyConfigured,
@@ -122,6 +123,7 @@ final class ChatRuntimeStatusTool {
                                              keyConfigured: jevKeyConfigured, coordinator: jevCoordinatorStatus)
         let runtime: [String: Any] = [
             "phone_control_driver": phoneRoute.status,
+            "automation": runtime.sharedSettings.automationStatus,
             "search_enabled": runtime.effectiveWebSearchEnabled,
             "exec_javascript_enabled": runtime.effectiveExecJavaScriptEnabled,
             "webmount_enabled": runtime.isWebMountRuntimeEnabled,

@@ -229,13 +229,25 @@ public actor PhoneRunnerClient {
     /// Waits for the current screen to settle on the device. The previous observation is consumed;
     /// call observe() afterwards before using any element reference or trusting the new screen.
     public func waitForStability() async throws -> PhoneScreenStability {
-        try await beginOperation(.observe)
+        try await beginOperation(.observe, consumingFrame: true)
         defer { finishOperation() }
         snapshot = nil
+        let frame = actionFrame
+        actionFrame = nil
 
         let before = try await activeApp()
         try checkScope(before)
         try checkCanContinue()
+        // /amber/act already sampled consecutive frames. Keep its tree for the
+        // following observe(), which independently checks freshness and process.
+        if let frame, frame.app == before,
+           Self.milliseconds(since: frame.capturedAt) <= PhoneControlPerformancePolicy.settleTreeReuseWindowMs,
+           let measurements = frame.response.value["stability"],
+           let budget = measurements["budget_ms"]?.integer, (50...900).contains(budget),
+           let sample = try? parseScreenStability(measurements, budgetMs: budget), sample.isSettled {
+            actionFrame = frame
+            return sample
+        }
         let response = try await request(stage: .settle, path: "/wda/settle", query: [
             "budget_ms": "2000", "quiet_ms": "150",
         ])
@@ -254,7 +266,8 @@ public actor PhoneRunnerClient {
     /// For a completeness-dependent check only, bypassLightweightLimit requests up to 1,000
     /// nodes once. Callers must still check the runner's truncation flag.
     public func observe(maxNodes: Int = 500, includeScreenSize: Bool = false,
-                        settleBudgetMs: Int? = nil, bypassLightweightLimit: Bool = false) async throws -> PhoneObservation {
+                        settleBudgetMs: Int? = nil, bypassLightweightLimit: Bool = false,
+                        adaptiveSettle: Bool = false) async throws -> PhoneObservation {
         try await beginOperation(.observe, consumingFrame: true)
         defer { finishOperation() }
         let frame = actionFrame
@@ -279,8 +292,9 @@ public actor PhoneRunnerClient {
            Self.milliseconds(since: frame.capturedAt) <= PhoneControlPerformancePolicy.settleTreeReuseWindowMs,
            let tree = frame.response.value["tree"], let size = Self.windowSize(frame.response),
            let measurements = frame.response.value["stability"],
-           let budget = measurements["budget_ms"]?.integer, budget >= (settleBudgetMs ?? 0),
+           let budget = measurements["budget_ms"]?.integer, (50...900).contains(budget),
            let stability = try? parseScreenStability(measurements, budgetMs: budget),
+           budget >= (settleBudgetMs ?? 0) || (adaptiveSettle && stability.isSettled),
            let observation = try? buildObservation(
                from: RunnerResponse(value: tree, response: frame.response.response),
                app: before, bounds: includeScreenSize ? size.bounds : nil,
@@ -312,7 +326,7 @@ public actor PhoneRunnerClient {
             ) {
                 stability = nil
             } else {
-                stability = try await settleScreen(budgetMs: settleBudgetMs)
+                stability = try await settleScreen(budgetMs: settleBudgetMs, adaptive: adaptiveSettle)
                 try checkCanContinue()
             }
         } else {
@@ -1102,9 +1116,13 @@ public actor PhoneRunnerClient {
         return nil
     }
 
-    private func settleScreen(budgetMs: Int) async throws -> PhoneScreenStability {
+    private func settleScreen(budgetMs: Int, adaptive: Bool = false) async throws -> PhoneScreenStability {
+        // The runner restarts the quiet window on every change. Shorten that
+        // window for goal reads without reducing the animation timeout.
+        var query = ["budget_ms": String(budgetMs)]
+        if adaptive { query["quiet_ms"] = "90" }
         let response = try await request(stage: .settle, path: "/wda/settle",
-                                         query: ["budget_ms": String(budgetMs)],
+                                         query: query,
                                          timeoutInterval: Double(budgetMs) / 1_000 + 2)
         return try parseScreenStability(response.value, budgetMs: budgetMs)
     }

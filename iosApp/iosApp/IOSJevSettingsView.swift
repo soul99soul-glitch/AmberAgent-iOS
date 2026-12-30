@@ -449,9 +449,11 @@ struct IOSJevSettingsView: View {
         }
     }
 
-    static func connectionFailureText(reason: String, apiStyle: IOSJevAPIStyle) -> String {
+    static func connectionFailureText(reason: String, apiStyle: IOSJevAPIStyle, detail: String? = nil) -> String {
         let hint: String
-        if reason == "config_changed" {
+        if let detail, !detail.isEmpty {
+            hint = detail
+        } else if reason == "config_changed" {
             hint = IOSAppLocalization.string("设置或 Key 已变化，请重新测试。", defaultValue: "设置或 Key 已变化，请重新测试。")
         } else if reason == "http_401" || reason == "http_403" || reason == "missing_key" {
             hint = IOSAppLocalization.string("请检查 Key。", defaultValue: "请检查 Key。")
@@ -543,7 +545,8 @@ struct IOSJevSettingsView: View {
                 let reason = result.errorReason ?? "unknown"
                 let failureText = Self.connectionFailureText(
                     reason: reason,
-                    apiStyle: sharedSettings.jevSettings.apiStyle
+                    apiStyle: sharedSettings.jevSettings.apiStyle,
+                    detail: result.detail
                 )
                 presentation = ConnectionTestPresentation(succeeded: false, text: failureText)
             }

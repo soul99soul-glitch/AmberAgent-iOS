@@ -82,7 +82,7 @@ enum IOSPhoneControlToolCatalog {
             ),
             declaration(
                 name: "phone_run_goal",
-                description: "在已打开的授权 App 内完成一段动态目标，默认同 App 跨页，单页才给 page_anchor。给 goal、bundle_id、completion，优先用可验证条件，否则用 goal_reached 交回读屏确认。可预置 text_slots，判断模型只选本机候选。确定顺序可给 steps。最终提交交回主模型核对原始授权后单独 phone_act。handback 只规划剩余内容，unknown 停手禁止重放。最多 180 秒。",
+                description: "在已打开的授权 App 内完成一段动态目标，默认同 App 跨页，单页才给 page_anchor。给 goal、bundle_id、completion，优先用可验证条件，否则用 goal_reached 交回读屏确认。多段浏览按序给 subgoals，禁点目标和动作写入 forbidden_labels、forbidden_actions。可预置 text_slots，判断模型只选本机候选。确定顺序可给 steps。最终提交交回主模型核对原始授权后单独 phone_act。handback 只规划剩余内容，unknown 停手禁止重放。最多 180 秒。",
                 schema: goalSchema,
                 effect: "sideEffect"
             ),
@@ -154,6 +154,16 @@ enum IOSPhoneControlToolCatalog {
             "goal": ["type": "string", "minLength": 1, "maxLength": 1000],
             "bundle_id": ["type": "string", "description": "当前已打开的授权 App 的准确 ID。"],
             "page_anchor": targetSchema,
+            "subgoals": ["type": "array", "minItems": 1, "maxItems": 30,
+                "description": "动态目标按序验收，每项一个动作，不能与 steps/actions 混用。优先附动作后可核验的 completion。省略时仅支持明确的上滑、下滑、返回、进入或点击准确标签。",
+                "items": ["type": "object", "properties": [
+                    "description": ["type": "string", "minLength": 1, "maxLength": 256],
+                    "completion": expectationSchema,
+                ], "required": ["description"], "additionalProperties": false]],
+            "forbidden_labels": ["type": "array", "maxItems": 32, "description": "禁用控件标签或标识中的文字，如节目、播放。",
+                "items": ["type": "string", "minLength": 1, "maxLength": 128]],
+            "forbidden_actions": ["type": "array", "maxItems": 3, "description": "禁用动作，tap 包含弹窗点击。",
+                "items": ["type": "string", "description": "动作类型。", "enum": ["tap", "type", "swipe"]]],
             "steps": ["type": "array", "minItems": 1, "maxItems": 12, "description": "已知顺序时使用的有序步骤；每步 actions 表示候选分支，并需具体页面锚点和本步验收条件。不提供 steps 时使用目标模式。", "items": [
                 "type": "object", "properties": [
                     "page_anchor": targetSchema,

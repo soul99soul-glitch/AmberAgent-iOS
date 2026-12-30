@@ -110,7 +110,7 @@ private struct DesktopActiveBubbleEntrance: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .opacity(visible ? 1 : 0)
+            .opacity(ticket.localSend || part == .status || visible ? 1 : 0)
             .offset(y: !visible && !reduceMotion && ticket.localSend ? 5 : 0)
             .onAppear {
                 guard !visible else { return }

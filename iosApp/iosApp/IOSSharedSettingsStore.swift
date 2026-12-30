@@ -938,6 +938,7 @@ final class IOSSharedSettingsStore {
         contextWindowTokens: Int?,
         modelType: ModelType,
         inputModalities: [Modality] = [.text],
+        manualAbilities: [ModelAbility]? = nil,
         headers: [(name: String, value: String)]
     ) -> ProviderSetting? {
         let pairs = headers.map {
@@ -952,7 +953,8 @@ final class IOSSharedSettingsStore {
             contextWindowTokens: contextWindowTokens.map { KotlinInt(value: Int32($0)) },
             modelType: modelType,
             inputModalities: inputModalities,
-            headerPairs: pairs
+            headerPairs: pairs,
+            manualAbilities: manualAbilities
         )
         guard restoreSnapshot(merged) else { return nil }
         return snapshot.providers.first { ($0.id.description() as String) == providerId }

@@ -7,6 +7,8 @@ final class IOSPhoneGoalProgress {
     private var goal: String?
     private var watchdog: DeterministicLoopWatchdog?
     private var pendingCorrection = false
+    private var visitedTargets = Set<String>()
+    private var lastDeparture: (from: String, to: String, target: String)?
     private(set) var metrics = GUILoopMetrics()
 
     struct Screen {
@@ -26,7 +28,7 @@ final class IOSPhoneGoalProgress {
                     ignoredDepth = node.depth
                     continue
                 }
-                guard let bounds = observation.screenBounds, IOSPhoneGoalVerification.hasVisibleFrame(node, within: bounds) else { continue }
+                guard let bounds = observation.screenBounds, IOSPhoneGoalVerification.hasDecisionFrame(node, within: bounds) else { continue }
                 if node.type.hasSuffix("ActivityIndicator") { loading = true; continue }
                 if node.type.hasSuffix("Other"), node.value?.hasSuffix("%") == true,
                    node.label?.lowercased().contains("scroll bar") == true || node.label?.contains("滚动条") == true { continue }
@@ -48,7 +50,9 @@ final class IOSPhoneGoalProgress {
 
     func begin(_ request: IOSPhoneGoalRequest, screen: Screen) -> Bool {
         let key = request.bundleID + "\n" + request.goal
+        lastDeparture = nil
         if goal != key || !pendingCorrection {
+            visitedTargets.removeAll()
             watchdog = DeterministicLoopWatchdog(screenFingerprint: screen.fingerprint)
             goal = key
         } else if watchdog?.beginCorrection() == .correctionLimit {
@@ -63,7 +67,7 @@ final class IOSPhoneGoalProgress {
     }
 
     func record(before: Screen, after: Screen, candidate: IOSPhoneGoalLoop.Candidate,
-                decision: SharedGUIDecisionLoopCore.Decision?) -> GUIHandbackReason? {
+                decision: SharedGUIDecisionLoopCore.Decision?, advancedSubgoal: Bool = false) -> GUIHandbackReason? {
         let kind: DeterministicLoopWatchdog.ActionKind
         switch candidate.action {
         case .swipe: kind = .scroll
@@ -71,8 +75,23 @@ final class IOSPhoneGoalProgress {
         default: kind = .click
         }
         let ratio = after.text.isEmpty ? nil : Double(after.text.subtracting(before.text).count) / Double(after.text.count)
+        // Credit only a first, confirmed excursion back to the originating
+        // directory. A fresh ref, a changed clock or an arbitrary A-B-A is not progress.
+        var visitedNewTarget = false
+        if case .tap = candidate.action, !after.loading, before.fingerprint != after.fingerprint,
+           let label = candidate.spec.target.label, !label.isEmpty {
+            if IOSPhoneSubgoal.backButton(label) {
+                if let lastDeparture, lastDeparture.from == after.fingerprint, lastDeparture.to == before.fingerprint {
+                    visitedNewTarget = visitedTargets.insert(lastDeparture.target).inserted
+                }
+                lastDeparture = nil
+            } else {
+                lastDeparture = (before.fingerprint, after.fingerprint, before.fingerprint + "|" + label)
+            }
+        } else { lastDeparture = nil }
         return watchdog?.record(screenFingerprint: after.fingerprint, actionKey: candidate.fingerprint,
                                 kind: kind, newVisibleTextRatio: ratio, isLoading: after.loading,
+                                hasEvidenceProgress: advancedSubgoal || visitedNewTarget,
                                 progress: decision?.progress, progressConfidence: decision?.progressConfidence)
     }
 

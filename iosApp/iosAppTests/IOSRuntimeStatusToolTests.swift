@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @preconcurrency import Shared
 @testable import iosApp
 
@@ -451,7 +452,7 @@ final class IOSRuntimeStatusToolTests: XCTestCase {
         let geminiJev = jevObject(parseJSON(geminiOutput))
         XCTAssertEqual(geminiJev["api_mode"] as? String, "gemini_decisions")
         XCTAssertEqual(geminiJev["service"] as? String, "google.gemini_decisions")
-        XCTAssertEqual(geminiJev["model"] as? String, "gemini-decision-1")
+        XCTAssertEqual(geminiJev["model"] as? String, "gemini-decision-2")
         XCTAssertEqual(geminiJev["key_configured"] as? Bool, true)
 
         // 切到 OpenCode Go 时不得串用 Gemini 的 Key。
@@ -466,6 +467,59 @@ final class IOSRuntimeStatusToolTests: XCTestCase {
     }
 
     // MARK: - 后台与子代理路径
+
+    func testMissingAutomationModelFollowsChatInStatusAndDefaultsView() async throws {
+        let defaults = isolatedDefaults()
+        let missing = UUID().uuidString
+        defaults.set(missing, forKey: TaskModelSlot.automationModelKey)
+        let store = IOSSharedSettingsStore(userDefaults: defaults)
+        XCTAssertEqual(store.automationStatus["follows_chat"] as? Bool, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let page = ModelDefaultsView(settingsStore: SettingsStore(userDefaults: defaults), sharedSettings: store)
+            .defaultAppStorage(defaults)
+        window.rootViewController = UIHostingController(rootView: page)
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: true))
+        }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "AutomationModelFallback"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertEqual(defaults.string(forKey: TaskModelSlot.automationModelKey), missing)
+    }
+
+    func testBailianAppConfigAndRuntimeStatusAgree() async throws {
+        let settings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
+        let runtime = makeRuntime(sharedSettings: settings)
+        let call = UIMessagePart.Tool(toolCallId: "bailian-set", toolName: "app_config", input: "{}",
+                                      output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let pending = ChatPendingToolApproval(toolCall: call, providerSetting: makeProviderSetting(), params: makeParams(),
+                                              runId: "bailian", startedAt: 1, inputDigest: "", conversationId: nil,
+                                              baseMessages: [makeAssistantMessage(parts: [call])])
+        defer { settings.clearJevApiKey(for: .bailianSystemone) }
+        let values = ["apiStyle": "bailianSystemone", "api_key": "bailian-test-secret"]
+        let result = try await runtime.appConfig("set", ["domain": "jev", "values": values], pending)
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        let readback = try await runtime.appConfig("get", ["domain": "jev"], pending)
+        let fields = try XCTUnwrap(readback["values"] as? [String: Any])
+        XCTAssertEqual(fields["apiStyle"] as? String, "bailianSystemone")
+        XCTAssertEqual(fields["providerModel"] as? String, "decision-model")
+        XCTAssertEqual(fields["keyConfigured"] as? Bool, true)
+        XCTAssertFalse(String(describing: readback).contains("bailian-test-secret"))
+        let output = await executeRuntimeStatus(runtime: runtime, toolCall: makeToolCall())
+        let jev = jevObject(parseJSON(output))
+        XCTAssertEqual(jev["api_mode"] as? String, "bailian_systemone")
+        XCTAssertEqual(jev["service"] as? String, "aliyun.bailian_decisions")
+        XCTAssertEqual(jev["model"] as? String, "decision-model")
+        XCTAssertEqual(jev["key_configured"] as? Bool, true)
+        XCTAssertEqual(jev["supports_phone_screenshots"] as? Bool, true)
+        XCTAssertFalse(output.contains("bailian-test-secret"))
+    }
 
     func testBackgroundExecutorReturnsSameContract() async throws {
         let sharedSettings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())

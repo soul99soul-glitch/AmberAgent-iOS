@@ -5,6 +5,91 @@ import XCTest
 
 /// Multi-turn execution, approval, request snapshots, and tool exposure.
 final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
+    @MainActor
+    func testAutomationContinuationUsesSeparateProviderAndReturnsToChat() async throws {
+        for (first, finish) in [("phone_observe", "phone_return_to_amber"), ("wm_click", "wm_run_goal")] {
+            let chat = ParamsRecordingProvider([
+                toolCallMessage(toolCallId: "1", toolName: first, input: "{}"), assistantText("done")
+            ])
+            let auxiliary = ParamsRecordingProvider([toolCallMessage(toolCallId: "2", toolName: finish, input: "{}")])
+            let route = AutomationModelRoute(provider: makeProviderSetting(),
+                params: makeParams(tools: []).replacingReasoningLevel(.high), transport: auxiliary,
+                settings: IOSSharedSettingsStore(userDefaults: UserDefaults(suiteName: UUID().uuidString)!).snapshot)
+            let engine = IOSAgentToolEngine(provider: chat, executors: [
+                first: RecordingExecutor(.filled("observed")),
+                finish: RecordingExecutor(.filled(#"{"status":"completed"}"#))
+            ], automationModel: { _ in route })
+            let params = makeParams(tools: []).replacingTools(IOSPhoneControlToolCatalog.declarations).replacingReasoningLevel(.low)
+            let result = await engine.run(providerSetting: makeProviderSetting(), messages: [userMessage("ask")], params: params)
+            XCTAssertEqual(result.messages.last?.toText(), "done")
+            XCTAssertEqual(chat.recordedParams.map(\.reasoningLevel), [.low, .low])
+            XCTAssertEqual(auxiliary.recordedParams.map(\.reasoningLevel), [.high])
+            XCTAssertEqual(auxiliary.recordedParams.first?.tools.map(\.name), params.tools.map(\.name))
+        }
+    }
+
+    @MainActor
+    func testAutomationHonorsToolBudgetAndFinalUploadWindowWithoutRepeatingPreparation() async throws {
+        let settings = IOSSharedSettingsStore(userDefaults: UserDefaults(suiteName: UUID().uuidString)!).snapshot
+        let tools = IOSPhoneControlToolCatalog.declarations.filter { $0.name == "phone_observe" }
+        XCTAssertFalse(tools.isEmpty)
+        for (budgetLimit, chatWindow, automationWindow, useAutomation) in [
+            (1, 128_000, 128_000, false), (2, 128_000, 8_000, false), (2, 8_000, 128_000, true)
+        ] {
+            let budget = ChatRunKernelAdapter.ToolRoundBudget(limit: budgetLimit)
+            let chat = ParamsRecordingProvider([
+                toolCallMessage(toolCallId: "1", toolName: "phone_observe", input: "{}"), assistantText("chat")
+            ])
+            let auxiliary = ParamsRecordingProvider([assistantText("automation")])
+            let route = AutomationModelRoute(provider: makeProviderSetting(),
+                params: makeParams(tools: [], window: KotlinInt(value: Int32(automationWindow))),
+                transport: auxiliary, settings: settings)
+            let preparations = AssistantTextRecorder()
+            let engine = IOSAgentToolEngine(provider: chat, executors: ["phone_observe": RecordingExecutor(.filled("observed"))],
+                automationModel: { _ in budget.automationRoute { route } })
+            let params = makeParams(tools: [], window: KotlinInt(value: Int32(chatWindow))).replacingTools(tools)
+            let result = await engine.run(providerSetting: makeProviderSetting(), messages: [userMessage("ask")],
+                params: params, prepareRequestMessages: { messages in
+                    preparations.append("prepared")
+                    if messages.last?.role == .assistant && chatWindow > 8_000 {
+                        return [UIMessage.companion.system(prompt: String(repeating: "abcd ", count: 12_000))] + messages
+                    }
+                    return messages
+                }, preemptToolBatch: { _ in budget.admit() ? nil : "budget exhausted" })
+            XCTAssertEqual(result.messages.last?.toText(), useAutomation ? "automation" : "chat")
+            XCTAssertEqual(preparations.snapshot.count, 2)
+            XCTAssertEqual(chat.recordedParams.count, useAutomation ? 1 : 2)
+            XCTAssertEqual(auxiliary.recordedParams.count, useAutomation ? 1 : 0)
+            XCTAssertEqual(budget.usedCount, 1)
+            if useAutomation {
+                XCTAssertEqual(auxiliary.recordedParams.first?.tools.map(\.name), tools.map(\.name))
+            }
+        }
+    }
+
+    func testAutomationChecksEveryMediaPartAndEscalatesDeepCorrections() {
+        let image = UIMessagePart.Image(url: "fixture", metadata: nil)
+        let audio = UIMessagePart.Audio(url: "fixture", fileName: "a.m4a", mime: "audio/mp4", metadata: nil)
+        let video = UIMessagePart.Video(url: "fixture", mime: "video/mp4", metadata: nil)
+        func output(_ parts: [UIMessagePart]) -> UIMessage {
+            makeMessage(role: .assistant, parts: [UIMessagePart.Tool(toolCallId: "1", toolName: "phone_run_goal",
+                input: "{}", output: parts, approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)])
+        }
+        let vision = makeParams(tools: [], inputs: [.text, .image]).model
+        let all = makeParams(tools: [], inputs: [.text, .image, .audio, .video]).model
+        for media in [audio, video] as [UIMessagePart] {
+            let direct = makeMessage(role: .user, parts: [image, media])
+            XCTAssertFalse(AutomationModelRoute.accepts([direct], model: vision))
+            XCTAssertFalse(AutomationModelRoute.accepts([output([image, media])], model: vision))
+            XCTAssertTrue(AutomationModelRoute.accepts([direct, output([media])], model: all))
+        }
+        for code in ["loop_detected", "oscillation", "correction_limit", "user_redirected", "task_stopped", "page_changed"] {
+            let body = #"{"status":"handback","reason_code":"\#(code)"}"#
+            XCTAssertEqual(AutomationModelRoute.continuesAutomation([output([UIMessagePart.Text(text: body, metadata: nil)])]),
+                           code == "page_changed", code)
+        }
+    }
+
     // MARK: - Tests
 
     @MainActor
@@ -355,20 +440,35 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
         let params = makeParams(tools: []).replacingTools(
             ToolKt.iosToolDeclarations(names: ["provider_config_create"])
         )
+        let setting = makeProviderSetting()
+        let prompts = ChatToolRuntime.IOSForegroundApprovalPromptBox()
+        let policy = IOSExecutionPolicySnapshot(
+            capabilityPolicies: [:], globalAutoApproveEnabled: false,
+            highRiskAutoApproveEnabled: true, execJavaScriptEnabled: false, webSearchEnabled: false
+        )
         let executors = runtime.foregroundToolExecutors(
-            providerSetting: makeProviderSetting(), params: params,
+            providerSetting: setting, params: params,
             runId: "provider-engine", startedAt: 1, inputDigest: "test", conversationId: nil,
             toolExposureBridge: nil, baseMessagesProvider: { messages },
-            approvalPromptBox: ChatToolRuntime.IOSForegroundApprovalPromptBox(),
-            executionPolicy: IOSExecutionPolicySnapshot(
-                capabilityPolicies: [:], globalAutoApproveEnabled: false,
-                highRiskAutoApproveEnabled: true, execJavaScriptEnabled: false, webSearchEnabled: false
-            )
+            approvalPromptBox: prompts, executionPolicy: policy
         )
         let engine = IOSAgentToolEngine(provider: provider, executors: executors)
-        let result = await engine.run(
-            providerSetting: makeProviderSetting(), messages: [messages[0]], params: params
+        let paused = await engine.run(providerSetting: setting, messages: [messages[0]], params: params)
+        let approval = try XCTUnwrap(paused.pendingApproval)
+        XCTAssertFalse(store.snapshot.providers.contains { $0.name == "Engine Provider" })
+        guard case .mcp(let request) = prompts.take(approval.toolCallId) else {
+            return XCTFail("Creating a provider with credentials must ask for confirmation")
+        }
+        XCTAssertFalse(request.argumentsPreview.contains(secret))
+        let tool = try XCTUnwrap(paused.messages.last?.getTools().first { $0.toolCallId == approval.toolCallId })
+        let pending = ChatPendingToolApproval(
+            toolCall: tool, providerSetting: setting, params: params, runId: "provider-engine",
+            startedAt: 1, inputDigest: "test", conversationId: nil, baseMessages: paused.messages,
+            executionPolicy: policy
         )
+        // Hand the immutable KMP snapshot to the engine once, with no concurrent readers.
+        nonisolated(unsafe) let approved = await runtime.finishMcpApproval(pending: pending, allow: true)
+        let result = await engine.run(providerSetting: setting, messages: approved, params: params)
         let saved = try XCTUnwrap(store.snapshot.providers.first { $0.name == "Engine Provider" } as? ProviderSetting.OpenAI)
         defer { _ = store.removeProvider(providerId: saved.id.description()) }
         XCTAssertEqual(saved.apiKey, secret, "execution must still receive the original key")
