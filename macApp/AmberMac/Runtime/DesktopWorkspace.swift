@@ -1650,12 +1650,13 @@ final class DesktopWorkspace {
         var resolved = config
         if let model = resolved.selectedModel,
            let index = resolved.models.firstIndex(where: { $0.id == model.id }) {
+            resolved.models[index].applyMediaDefaults()
             let supported = DesktopThinkingPolicy.supportedLevels(for: model, provider: resolved)
-            if model.reasoning == .auto, let chatText,
+            if model.reasoning == .auto, supported.contains(.auto), let chatText,
                let level = ChatTurnGuidance.automaticLevel(for: chatText, supported: supported, name: { $0.rawValue }) {
                 resolved.models[index].reasoning = level
             } else {
-                resolved.models[index].reasoning = DesktopThinkingPolicy.coercedLevel(model.reasoning, supported: supported)
+                resolved.models[index].reasoning = DesktopThinkingPolicy.coercedLevel(model.reasoning, supported: supported, modelID: model.modelID)
             }
         }
         return (resolved, key)

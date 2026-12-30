@@ -134,7 +134,7 @@ enum DesktopContextBudget {
     /// The prompt budget for a model: its window minus the reply headroom it may use. The reserve never
     /// takes more than half the window, so a small window still leaves a usable prompt budget.
     static func promptBudget(for model: DesktopModelConfiguration?) -> Int? {
-        guard let limit = model?.contextWindowTokens, limit > 0 else { return nil }
+        guard let limit = model?.effectiveContextWindowTokens, limit > 0 else { return nil }
         let reserve = min(model?.maxOutputTokens ?? defaultOutputReserve, limit / 2)
         return max(minimumBudget, limit - reserve)
     }
@@ -142,7 +142,7 @@ enum DesktopContextBudget {
     /// True when this conversation is close enough to the window that a summary should be produced
     /// before the next turn. Requires a model window; without one there is nothing to measure against.
     static func needsCompaction<S: Sequence>(_ messages: S, model: DesktopModelConfiguration?, extraText: String = "") -> Bool where S.Element == DesktopMessage {
-        guard let limit = model?.contextWindowTokens, limit > 0 else { return false }
+        guard let limit = model?.effectiveContextWindowTokens, limit > 0 else { return false }
         return estimate(messages, extraText: extraText) >= Int(Double(limit) * autoCompactionRatio)
     }
 

@@ -173,12 +173,17 @@ import XCTest
         try settings.saveProvider(provider, apiKey: "test")
         settings.selectModel(second.id)
         settings.setAuxiliaryModel(second.id, for: .recap)
+        settings.setAuxiliaryModel(second.id, for: .automation)
+        settings.setAuxiliaryLevel(.high, for: .automation)
         XCTAssertEqual(settings.configuration(for: .recap)?.selectedModel?.id, second.id)
         provider.selectedModelID = second.id
         provider.models[1].enabled = false
         try settings.saveProvider(provider, apiKey: "test")
         XCTAssertEqual(settings.selectedModelID, first.id)
         XCTAssertNil(settings.auxiliaryModelIDs[DesktopAuxiliaryModelTask.recap.rawValue])
+        XCTAssertNil(settings.auxiliaryModelIDs[DesktopAuxiliaryModelTask.automation.rawValue])
+        XCTAssertNil(settings.auxiliaryLevel(for: .automation))
+        XCTAssertNil(DesktopSettings(defaults: defaults, credentials: credentials).auxiliaryLevel(for: .automation))
         XCTAssertEqual(settings.configuration(for: .recap)?.selectedModel?.id, first.id)
         settings.setAuxiliaryModel(first.id, for: .suggestions)
         try settings.deleteProvider(provider.id)
@@ -710,6 +715,27 @@ extension DesktopModelSettingsTests {
         let timing = try await workspace.manageAppConfig(domain: "voice_tts", action: "set",
             arguments: ["key": "silenceTimeout", "value": 42])
         XCTAssertEqual(timing["status"] as? String, "unsupported")
+    }
+
+    func testCatalogExplicitReasoningTakesPriorityOverChatInference() throws {
+        let catalog = try DesktopCatalogModel.magpieModels(Data(#"""
+        {"data":[{"id":"next-chat","reasoning_levels":[],"reasoning":true},
+                 {"id":"gemini-4-neon","reasoning_levels":["low","xhigh"]},
+                 {"id":"k3.2-flash","reasoning":true},
+                 {"id":"kimi-k3.2-flash","reasoning_levels":[],"reasoning":true},
+                 {"id":"moonshot/k3-2-flash","reasoning_levels":["medium","max"]}]}
+        """#.utf8))
+        let models = DesktopModelCatalogMerge.merge(catalog, into: [])
+        let disabled = try XCTUnwrap(models.first { $0.modelID == "next-chat" })
+        let neon = try XCTUnwrap(models.first { $0.modelID == "gemini-4-neon" })
+        XCTAssertEqual(DesktopThinkingPolicy.supportedLevels(for: disabled, provider: nil), [])
+        XCTAssertEqual(DesktopThinkingPolicy.supportedLevels(for: neon, provider: nil), [.low, .xhigh])
+        for (id, expected) in [("k3.2-flash", [DesktopReasoningLevel.low, .high, .max]),
+                               ("kimi-k3.2-flash", []), ("moonshot/k3-2-flash", [.max])] {
+            let model = try XCTUnwrap(models.first { $0.modelID == id })
+            XCTAssertEqual(DesktopThinkingPolicy.supportedLevels(for: model, provider: nil), expected, id)
+            XCTAssertEqual(DesktopThinkingPolicy.editorLevels(for: model, kind: .openAI), expected, id)
+        }
     }
 
     func testModelPatchValidatesAgainstDestinationBeforeSaving() async throws {

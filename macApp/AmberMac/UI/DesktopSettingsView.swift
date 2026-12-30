@@ -772,14 +772,16 @@ struct DesktopSettingsView: View {
         TextField("上下文窗口", text: parameterBinding(id, \.context), prompt: Text("可留空，单位 token"))
         TextField("Temperature", text: parameterBinding(id, \.temperature), prompt: Text(draft.kind == .claude ? "默认，或 0–1" : "默认，或 0–2"))
         TextField("最大输出", text: parameterBinding(id, \.output), prompt: Text("可留空，单位 token"))
-        Picker("推理强度", selection: modelBinding(id, \.reasoning, fallback: .off)) {
-            ForEach(DesktopThinkingPolicy.editorLevels(
-                for: model,
-                kind: draft.kind,
-                providerName: draft.name,
-                baseURL: draft.baseURL,
-                authMode: draft.authMode
-            )) { Text($0.title).tag($0) }
+        let levels = DesktopThinkingPolicy.editorLevels(for: model, kind: draft.kind, providerName: draft.name,
+                                                        baseURL: draft.baseURL, authMode: draft.authMode)
+        if !levels.isEmpty {
+            let reasoning = modelBinding(id, \.reasoning, fallback: .off)
+            Picker("推理强度", selection: Binding(
+                get: { DesktopThinkingPolicy.coercedLevel(reasoning.wrappedValue, supported: levels, modelID: model.modelID) },
+                set: { reasoning.wrappedValue = $0 }
+            )) {
+                ForEach(levels) { Text($0.title).tag($0) }
+            }
         }
         VStack(alignment: .leading, spacing: 6) {
             Text("输入能力")

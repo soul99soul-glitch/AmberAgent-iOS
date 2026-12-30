@@ -255,6 +255,7 @@ private extension DesktopRunContext {
                     sourceMessageIDs: latestUserMessage.map { [$0.id.uuidString.lowercased()] } ?? [],
                     prompt: latestUserMessage?.plainDisplayText ?? "", responseID: responseID.uuidString.lowercased(),
                     genUiTurnArbiter: turnArbiter)
+                executor.automationChat = configuration
                 if let access = context.macUIAccess, declarations.contains(where: { $0.name == DesktopMacUITools.snapshot }) {
                     let service = DesktopMacUIService(run: id, supportsImages: model.supportsImageInput,
                         verifyPeer: access.verifyPeer) { [tasks] in
@@ -521,7 +522,7 @@ private extension DesktopRunContext {
             configuration: .init(maxSteps: max(0, budget), honorApprovalPause: true), ledger: wiring.ledger,
             ledgerRunId: wiring.runID.uuidString,
             automationModel: { [weak controlWorkspace] input in
-                controlWorkspace?.automationRoute(macUI: executor.macUI, messages: input.messages)
+                controlWorkspace?.automationRoute(macUI: executor.macUI, messages: input.messages, chat: executor.automationChat)
             }, executorRebuilder: { _ in executor.executorRegistry() })
         let result = await engine.run(providerSetting: wiring.provider, messages: messages, params: wiring.params,
             toolExposureBridge: wiring.exposure, drainSteer: {
@@ -896,6 +897,8 @@ final class DesktopEngineTranscript: @unchecked Sendable {
 final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unchecked Sendable {
     @MainActor var stopAfterReplan: Bool { macUI?.shouldStopAfterReplan == true }
     @MainActor var macUI: DesktopMacUIService?
+    // Capture the actual chat route, including vision fallback, for continuations and runtime_status.
+    @MainActor var automationChat: DesktopProviderConfiguration?
     let runID: UUID
     let owner: UUID
     let tasks: DesktopAgentTasks
@@ -1402,7 +1405,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             case "tools_list": output = await MainActor.run { exposure.executeToolsList() }
             case "runtime_status":
                 guard let controlWorkspace else { return .denied("此操作仅限本机主助手。") }
-                output = try await MainActor.run { try controlWorkspace.automationRuntimeStatus() }
+                output = try await MainActor.run { try controlWorkspace.automationRuntimeStatus(chat: self.automationChat) }
             case "app_config", "data_manage":
                 guard let controlWorkspace, !isSpecialistBot, approvalPolicy == nil else {
                     return .denied("此操作仅限本机主助手。")

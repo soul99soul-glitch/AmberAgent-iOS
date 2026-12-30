@@ -27,12 +27,17 @@ enum DesktopReasoningLevel: String, Codable, CaseIterable, Identifiable, Sendabl
 ///   for DeepSeek models. It never raises, lowers, or resets the thinking level, and turning it off
 ///   leaves the chosen level untouched.
 enum DesktopThinkingPolicy {
+    private static let generic: [DesktopReasoningLevel] = [.off, .auto, .low, .medium, .high, .xhigh]
+    private static let fiveLevels: [DesktopReasoningLevel] = [.low, .medium, .high, .xhigh, .max]
+
+    fileprivate static let kimiFlashLevels: [DesktopReasoningLevel] = [.low, .high, .max]
+
     static func supportedLevels(
         for model: DesktopModelConfiguration?,
         provider: DesktopProviderConfiguration?
     ) -> [DesktopReasoningLevel] {
         guard let model, model.enabled else { return [] }
-        if let declared = model.supportedReasoningLevels {
+        if let declared = model.effectiveDeclaredLevels {
             return declared
         }
         return supportedLevels(
@@ -46,7 +51,7 @@ enum DesktopThinkingPolicy {
 
     /// Normalizes gateway-declared reasoning effort strings (e.g. Magpie `/v1/models` `reasoning_levels`)
     /// into `DesktopReasoningLevel` options. Returns `nil` when the gateway omitted the field.
-    static func parseDeclaredLevels(_ raw: [String]?) -> [DesktopReasoningLevel]? {
+    static func parseDeclaredLevels(_ raw: [String]?, modelID: String = "") -> [DesktopReasoningLevel]? {
         guard let raw else { return nil }
         if raw.isEmpty { return [] }
         var levels: [DesktopReasoningLevel] = []
@@ -67,7 +72,10 @@ enum DesktopThinkingPolicy {
             }
         }
         guard !levels.isEmpty else { return [] }
-        if !levels.contains(.off) {
+        // Preserve the legacy optional effort for gateway groups, but never invent an
+        // off choice for a family whose native policy requires thinking.
+        let inferred = supportedLevels(modelID: modelID, kind: .openAI)
+        if !levels.contains(.off), inferred.isEmpty || inferred.contains(.off) {
             levels.insert(.off, at: 0)
         }
         return levels
@@ -85,10 +93,37 @@ enum DesktopThinkingPolicy {
         if host(of: baseURL) == "grok.com" { return [] }
         let routingKey = providerRoutingKey(kind: kind, name: providerName, baseURL: baseURL, authMode: authMode)
 
+        let leaf = id.split(separator: "/").last.map(String.init) ?? id
+        if leaf == "3.1-flash-lite-image" || leaf.hasPrefix("gemini-3.1-flash-lite-image") { return [.off, .auto, .high] }
+        if leaf.contains("nano-banana") || leaf.contains("-image") || leaf.hasPrefix("image-")
+            || leaf.contains("embedding") || leaf.contains("rerank") || leaf.contains("whisper")
+            || leaf.split(separator: "-").contains("tts") || leaf.contains("moderation")
+            || leaf.range(of: #"^gpt-(?:4o?|3|5-chat|5[.-]3)(?:$|[-.:])"#, options: .regularExpression) != nil
+            || (leaf.contains("qwen") && (leaf.contains("coder") || leaf.contains("qwen-mt")))
+            || isMiniMaxM2(id) || isKimiK27Code(id) { return [] }
+
+        if isClaudeAlwaysThinking(leaf) {
+            return isClaudeFixedEffort(leaf) ? fiveLevels : [.auto] + fiveLevels
+        }
+        if leaf.range(of: #"^(?:claude-)?haiku-5[.-]5(?:$|[-.:])"#, options: .regularExpression) != nil {
+            return [.off] + fiveLevels
+        }
+        if isGemini4(leaf) {
+            return isGemini4XHigh(leaf)
+                ? [.low, .medium, .high, .xhigh] : [.low, .medium, .high]
+        }
+        if isGlm54(leaf) { return [.low, .high, .max] }
+        if isKimi32Flash(leaf) { return kimiFlashLevels }
+        if isMiniMaxM4(leaf) || isStep5(leaf) { return fiveLevels }
+        if isQwen4Max(leaf) { return [.off, .low, .high, .xhigh] }
+        if isOpenAIGpt6(leaf) {
+            return leaf.hasPrefix("gpt-6.1-terra") || leaf.hasPrefix("gpt-6-1-terra") ? [.off] + fiveLevels : fiveLevels
+        }
+
         if id.contains("claude") || kind == .claude {
-            guard isClaudeReasoningModel(id) else { return [] }
-            if isClaudeAlwaysThinking(id) {
-                return [.off, .auto, .low, .medium, .high, .xhigh, .max]
+            guard isClaudeReasoningModel(id) else {
+                let legacy = leaf.range(of: #"^(?:claude-)?(?:(?:opus|sonnet|haiku)-)?[123](?:$|[-.])"#, options: .regularExpression) != nil
+                return legacy ? [] : generic
             }
             if isClaudeOpus47(id) || isClaudeCurrentFull(id) {
                 return [.off, .auto, .low, .medium, .high, .xhigh, .max]
@@ -102,8 +137,7 @@ enum DesktopThinkingPolicy {
             return [.off, .auto, .low, .medium, .high, .xhigh]
         }
 
-        if isKimiK3(id) { return [.low, .high, .max] }
-        if isKimiK27Code(id) { return [] }
+        if isKimiK3(leaf) { return [.low, .high, .max] }
         if id.contains("kimi") || id.contains("moonshot") || routingKey == "kimi" {
             return [.off, .auto]
         }
@@ -122,12 +156,9 @@ enum DesktopThinkingPolicy {
 
         if isQwen38Max(id) { return [.off, .low, .medium, .xhigh] }
         if id.contains("mimo") || routingKey == "mimo" { return [.off, .auto] }
-        if isMiniMaxM2(id) { return [] }
         if isMiniMaxM3(id) || routingKey == "minimax" { return [.off, .auto] }
         if isQwenPlusBinary(id) { return [.off, .auto] }
-        if isQwenReasoningModel(id) {
-            return [.off, .auto, .low, .medium, .high, .xhigh]
-        }
+        if isQwenReasoningModel(id) { return generic }
 
         if kind == .gemini || routingKey == "gemini" || id.contains("gemini") {
             return geminiLevels(id)
@@ -140,28 +171,45 @@ enum DesktopThinkingPolicy {
             return [.off, .low, .medium, .high]
         }
 
-        if isOpenAIGpt6(id) {
-            return [.low, .medium, .high, .xhigh, .max]
-        }
         if isOpenAIReasoningModel(id) {
             return [.off, .low, .medium, .high, .xhigh, .max]
         }
 
-        if id.contains("doubao-1-6") || id.contains("doubao-1.6")
+        if routingKey == "ark" || leaf.hasPrefix("doubao-seed") || leaf.hasPrefix("seed-2-") || leaf.hasPrefix("seed-2.")
+            || id.contains("doubao-1-6") || id.contains("doubao-1.6")
             || id.contains("doubao-1-8") || id.contains("doubao-1.8")
             || id.contains("step-3") || id.contains("intern-s1") {
             return [.off, .auto]
         }
 
-        return []
+        return generic
+    }
+
+    private static func preferredLevel(for modelID: String) -> DesktopReasoningLevel? {
+        let id = normalizedModelID(modelID)
+        let leaf = id.split(separator: "/").last.map(String.init) ?? id
+        if isKimi32Flash(leaf) { return .high }
+        if isKimiK3(leaf) || isGlm54(leaf) || isMiniMaxM4(leaf) { return .max }
+        if isGemini4(leaf) { return isGemini4XHigh(leaf) ? .high : .medium }
+        if isOpenAIGpt6(leaf) { return .medium }
+        if isClaudeFixedEffort(leaf) {
+            return leaf.contains("fable") || leaf.contains("mythos") ? .high : .medium
+        }
+        if isStep5(leaf) || isGrok46(leaf) || isGrok47(leaf) || isQwen4Max(leaf) { return .high }
+        return nil
     }
 
     static func coercedLevel(
         _ level: DesktopReasoningLevel,
-        supported: [DesktopReasoningLevel]
+        supported: [DesktopReasoningLevel], modelID: String? = nil, auxiliary: Bool = false
     ) -> DesktopReasoningLevel {
         guard !supported.isEmpty else { return .off }
         if supported.contains(level) { return level }
+        // Chat stores an unset effort as off. An auxiliary off explicitly asks for minimum effort.
+        if level == .auto || (level == .off && !auxiliary),
+           let modelID, let preferred = preferredLevel(for: modelID), supported.contains(preferred) {
+            return preferred
+        }
         if level == .off { return supported.first ?? .off }
         if level == .auto {
             for candidate in [DesktopReasoningLevel.medium, .high, .low] where supported.contains(candidate) {
@@ -186,22 +234,16 @@ enum DesktopThinkingPolicy {
         baseURL: String = "",
         authMode: DesktopProviderAuthMode = .apiKey
     ) -> [DesktopReasoningLevel] {
-        let supported = model.supportedReasoningLevels ?? supportedLevels(
+        model.effectiveDeclaredLevels ?? supportedLevels(
             modelID: model.modelID,
             kind: kind,
             providerName: providerName,
             baseURL: baseURL,
             authMode: authMode
         )
-        if supported.isEmpty { return DesktopReasoningLevel.allCases }
-        if supported.contains(model.reasoning) { return supported }
-        var result: [DesktopReasoningLevel] = [.off]
-        for item in supported where !result.contains(item) { result.append(item) }
-        if !result.contains(model.reasoning) { result.append(model.reasoning) }
-        return result
     }
 
-    private static func normalizedModelID(_ raw: String) -> String {
+    fileprivate static func normalizedModelID(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "_", with: "-")
@@ -240,6 +282,7 @@ enum DesktopThinkingPolicy {
             }
             let endpoint = "\(baseURL) \(name)".lowercased()
             let parsedHost = host(of: baseURL)
+            if parsedHost == "ark.cn-beijing.volces.com" { return "ark" }
             if endpoint.contains("deepseek") { return "deepseek" }
             if endpoint.contains("moonshot") || endpoint.contains("kimi") { return "kimi" }
             if endpoint.contains("bigmodel") || endpoint.contains("zhipu") { return "zhipu" }
@@ -254,14 +297,19 @@ enum DesktopThinkingPolicy {
     }
 
     private static func isClaudeReasoningModel(_ id: String) -> Bool {
-        if isClaudeAlwaysThinking(id) || isClaudeOpus47(id) || isClaudeCurrentFull(id) { return true }
+        if isClaudeOpus47(id) || isClaudeCurrentFull(id) { return true }
         if id.contains("3-7") || id.contains("3.7") { return true }
         return id.range(of: #"(?:^|[-/])claude-(?:(?:opus|sonnet|haiku)-)?[45](?:$|[-.])"#, options: .regularExpression) != nil
             || id.range(of: #"(?:^|[-/])(?:opus|sonnet|haiku)-[45](?:$|[-.])"#, options: .regularExpression) != nil
     }
 
+    private static func isClaudeFixedEffort(_ id: String) -> Bool {
+        id.range(of: #"(?:^|-)(?:(?:opus|sonnet)-5[.-]6|(?:fable|mythos)-5[.-]2)(?:$|[-.:])"#, options: .regularExpression) != nil
+    }
+
     private static func isClaudeAlwaysThinking(_ id: String) -> Bool {
         id.contains("fable") || id.contains("mythos") || id.contains("opus-5-5") || id.contains("opus-5.5")
+            || isClaudeFixedEffort(id)
     }
 
     private static func isClaudeOpus47(_ id: String) -> Bool {
@@ -273,9 +321,37 @@ enum DesktopThinkingPolicy {
         return id.contains("opus") && (id.contains("4-8") || id.contains("4.8"))
     }
 
-    private static func isKimiK3(_ id: String) -> Bool {
-        let leaf = id.split(separator: "/").last.map(String.init) ?? id
-        return id.contains("kimi-k3") || leaf.range(of: #"^(k|kimi-?)3($|[-.])"#, options: .regularExpression) != nil
+    fileprivate static func isKimiK3(_ leaf: String) -> Bool {
+        leaf.range(of: #"^(?:k|kimi-?k?)3($|[-.])"#, options: .regularExpression) != nil
+    }
+
+    static func isKimi32Flash(_ modelID: String) -> Bool {
+        normalizedModelID(modelID).range(of: #"(?:^|/)(?:kimi-?k?|k)3[.-]2-flash(?:$|[-.:])"#,
+                                         options: .regularExpression) != nil
+    }
+
+    private static func isGemini4XHigh(_ leaf: String) -> Bool {
+        leaf.hasPrefix("gemini-4-neon") || leaf.hasPrefix("gemini-4-hydrogen")
+    }
+
+    private static func isGemini4(_ leaf: String) -> Bool {
+        leaf == "gemini-4" || leaf.hasPrefix("gemini-4-") || leaf.hasPrefix("gemini-4.")
+    }
+
+    private static func isQwen4Max(_ leaf: String) -> Bool {
+        leaf.hasPrefix("qwen4-max") || leaf.hasPrefix("qwen-4-max")
+    }
+
+    fileprivate static func isGlm54(_ leaf: String) -> Bool {
+        leaf.range(of: #"^glm-5[.-]4(?:$|-)"#, options: .regularExpression) != nil
+    }
+
+    fileprivate static func isMiniMaxM4(_ leaf: String) -> Bool {
+        leaf.range(of: #"^mini-?max-m4(?:$|[-.])"#, options: .regularExpression) != nil
+    }
+
+    fileprivate static func isStep5(_ leaf: String) -> Bool {
+        leaf == "step-5" || leaf.hasPrefix("step-5-")
     }
 
     private static func isKimiK27Code(_ id: String) -> Bool {
@@ -297,7 +373,7 @@ enum DesktopThinkingPolicy {
     }
 
     private static func isDeepSeekV4(_ id: String) -> Bool {
-        id == "deepseek-flash" || (id.contains("deepseek") && (id.contains("v4") || id.contains("-4-")))
+        id.split(separator: "/").last == "deepseek-flash" || (id.contains("deepseek") && (id.contains("v4") || id.contains("-4-")))
     }
 
     private static func isQwen38Max(_ id: String) -> Bool {
@@ -321,21 +397,15 @@ enum DesktopThinkingPolicy {
 
     private static func isQwenReasoningModel(_ id: String) -> Bool {
         guard id.contains("qwen"), !id.contains("coder"), !id.contains("qwen-mt") else { return false }
-        if id.contains("qwen3") || id.contains("qwen-3") { return true }
+        if id.contains("qwen3") || id.contains("qwen-3") || id.contains("qwen4") || id.contains("qwen-4") { return true }
         return id.contains("qwen-plus") || id.contains("qwen-flash") || id.contains("qwen-turbo")
     }
 
     private static func geminiLevels(_ id: String) -> [DesktopReasoningLevel] {
-        if id.contains("nano-banana") || id.contains("2.0-flash") || id.contains("2-0-flash")
-            || id.contains("gemini-1") || id.contains("2.5-flash-image") || id.contains("3-pro-image") {
-            return []
-        }
+        if id.contains("2.0-flash") || id.contains("2-0-flash") || id.contains("gemini-1.") || id.contains("gemini-1-") || id.hasSuffix("gemini-1") { return [] }
         guard id.contains("2.5") || id.contains("2-5") || id.contains("gemini-3") || id.contains("3.")
             || id.contains("3-") || id == "gemini-flash-latest" || id == "gemini-pro-latest" else {
-            return []
-        }
-        if id.contains("3.1") && id.contains("flash-lite") && id.contains("image") {
-            return [.off, .auto, .high]
+            return generic
         }
         if id.contains("gemini-3-pro") && !id.contains("3.1") {
             return [.off, .auto, .low, .high]
@@ -360,8 +430,7 @@ enum DesktopThinkingPolicy {
     }
 
     private static func isOpenAIReasoningModel(_ id: String) -> Bool {
-        if id.contains("gpt-5-chat") || id.contains("gpt-5.3") || id.contains("gpt-5-3") { return false }
-        if id.contains("gpt-5") || isOpenAIGpt6(id) || id.contains("codex") || id.contains("gpt-oss") {
+        if id.contains("gpt-5") || id.contains("codex") || id.contains("gpt-oss") {
             return true
         }
         return id.range(of: #"(?:^|[-/])o\d+(?:$|[-.])"#, options: .regularExpression) != nil
@@ -427,6 +496,16 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var supportsToolCall: Bool? = nil
 
     var displayName: String { name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? modelID : name }
+    fileprivate var effectiveDeclaredLevels: [DesktopReasoningLevel]? {
+        guard let declared = supportedReasoningLevels, DesktopThinkingPolicy.isKimi32Flash(modelID) else {
+            return supportedReasoningLevels
+        }
+        // Keep explicit opt-out/subsets, but discard stale five-level gateway metadata.
+        guard !declared.isEmpty else { return [] }
+        let compatible = DesktopThinkingPolicy.kimiFlashLevels.filter(declared.contains)
+        return compatible.isEmpty ? nil : compatible
+    }
+
     var isCustomRoutingGroup: Bool { DesktopModelRouting.isCustomRoutingGroup(modelID: modelID) }
     var isRoutingGroup: Bool { DesktopModelRouting.isRoutingGroup(modelID: modelID) }
 
@@ -442,11 +521,47 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
         return set
     }
 
+    private static func mediaDefaults(for modelID: String) -> (window: Int?, inputs: Set<DesktopInputModality>)? {
+        let id = DesktopThinkingPolicy.normalizedModelID(modelID)
+        let leaf = id.split(separator: "/").last.map(String.init) ?? id
+        if DesktopThinkingPolicy.isGlm54(leaf) || DesktopThinkingPolicy.isKimi32Flash(leaf) {
+            return (1_048_576, [.text, .image, .video])
+        }
+        if DesktopThinkingPolicy.isMiniMaxM4(leaf) || DesktopThinkingPolicy.isStep5(leaf) {
+            return (1_000_000, [.text, .image, .video])
+        }
+        if leaf.range(of: #"^(?:doubao-)?seed-2[.-]1(?:$|[-.:])"#, options: .regularExpression) != nil {
+            return (nil, leaf.contains("turbo") ? [.text, .image] : [.text, .image, .audio, .video])
+        }
+        if leaf.range(of: #"^mimo-v2[.-]6(?:$|[-.:])"#, options: .regularExpression) != nil {
+            return (nil, [.text, .image, .audio, .video])
+        }
+        if DesktopThinkingPolicy.isKimiK3(leaf) || leaf == "deepseek-flash"
+            || leaf.range(of: #"^deepseek-v4[.-]1(?:$|[-.:])"#, options: .regularExpression) != nil
+            || (!leaf.contains("omni") && leaf.range(of: #"^qwen-?4(?:$|[-.:])"#, options: .regularExpression) != nil) {
+            return (nil, [.text, .image])
+        }
+        return nil
+    }
+
+    var effectiveContextWindowTokens: Int? { contextWindowTokens ?? Self.mediaDefaults(for: modelID)?.window }
+
+    // Materialize only these defaults in the request copy. Existing models keep their registry fallback.
+    mutating func applyMediaDefaults() {
+        guard let defaults = Self.mediaDefaults(for: modelID) else { return }
+        if contextWindowTokens == nil { contextWindowTokens = defaults.window }
+        if inputModalities == nil {
+            let inputs = effectiveInputModalities
+            inputModalities = DesktopInputModality.allCases.filter(inputs.contains)
+        }
+    }
+
     var supportsImageInput: Bool { effectiveInputModalities.contains(.image) }
     var supportsVideoInput: Bool { effectiveInputModalities.contains(.video) }
     var supportsAudioInput: Bool { effectiveInputModalities.contains(.audio) }
 
     static func inferredDefaultModalities(for modelID: String) -> Set<DesktopInputModality> {
+        if let defaults = mediaDefaults(for: modelID) { return defaults.inputs }
         let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.contains("gemini") {
             return [.text, .image, .video, .audio]

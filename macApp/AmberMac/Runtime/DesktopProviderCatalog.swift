@@ -110,7 +110,7 @@ enum DesktopModelCatalogMerge {
                 maxOutputTokens: item.maxOutputTokens,
                 supportsVision: item.supportsVision,
                 inputModalities: DesktopInputModality.parse(item.inputModalities),
-                supportedReasoningLevels: DesktopThinkingPolicy.parseDeclaredLevels(item.supportedReasoningLevels),
+                supportedReasoningLevels: DesktopThinkingPolicy.parseDeclaredLevels(item.supportedReasoningLevels, modelID: item.modelID),
                 supportsToolCall: item.supportsToolCall
             )
         }
@@ -203,7 +203,7 @@ extension DesktopCatalogModel {
             let modalities = DesktopInputModality.parse(input)?.map(\.rawValue)
             let rawLevels = row["reasoning_levels"] as? [Any] ?? row["supported_reasoning_levels"] as? [Any]
             var levels = rawLevels?.compactMap { $0 as? String ?? ($0 as? [String: Any])?["effort"] as? String }
-            if levels?.isEmpty != false, let reasoning = row["reasoning"] as? Bool {
+            if rawLevels == nil, let reasoning = row["reasoning"] as? Bool {
                 levels = reasoning ? ["auto"] : []
             }
             return DesktopCatalogModel(modelID: id, name: text("display_name") ?? label ?? id,

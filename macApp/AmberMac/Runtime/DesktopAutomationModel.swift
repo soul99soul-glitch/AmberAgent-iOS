@@ -3,29 +3,35 @@ import Foundation
 @preconcurrency import Shared
 
 extension DesktopWorkspace {
-    func automationRuntimeStatus() throws -> String {
-        try DesktopMacUITools.json(["mac_ui": settings.macDecision.status, "automation": automationStatus])
+    func automationRuntimeStatus(chat: DesktopProviderConfiguration? = nil) throws -> String {
+        let route = automationRoute(macUI: nil, chat: chat)
+        let status: [String: Any] = [
+            "model_id": settings.auxiliaryModelIDs["automation"]?.uuidString ?? "",
+            "follows_chat": route == nil || settings.configuredAuxiliaryModel(for: .automation) == nil,
+            "reasoning": route?.params.reasoningLevel.name.lowercased() ?? "chat"
+        ]
+        return try DesktopMacUITools.json(["mac_ui": settings.macDecision.status, "automation": status])
     }
 
-    private var automationStatus: [String: Any] {
-        let usable = automationRoute(macUI: nil) != nil
-        return ["model_id": settings.auxiliaryModelIDs["automation"]?.uuidString ?? "",
-                "follows_chat": !usable,
-                "reasoning": usable ? settings.configuration(for: .automation)?.selectedModel?.reasoning.rawValue ?? "chat" : "chat"]
+    func automationRoute(macUI: DesktopMacUIService?, messages: [UIMessage] = [],
+                         chat: DesktopProviderConfiguration? = nil) -> AutomationModelRoute? {
+        try? prepareAutomationRoute(macUI: macUI, messages: messages, chat: chat)
     }
 
-    func automationRoute(macUI: DesktopMacUIService?, messages: [UIMessage] = []) -> AutomationModelRoute? {
-        try? prepareAutomationRoute(macUI: macUI, messages: messages)
-    }
-
-    private func prepareAutomationRoute(macUI: DesktopMacUIService?, messages: [UIMessage]) throws -> AutomationModelRoute? {
-        guard settings.configuredAuxiliaryModel(for: .automation) != nil,
-              let model = settings.configuration(for: .automation)?.selectedModel,
-              model.supportsToolCall != false else { return nil }
+    private func prepareAutomationRoute(macUI: DesktopMacUIService?, messages: [UIMessage],
+                                        chat: DesktopProviderConfiguration?) throws -> AutomationModelRoute? {
+        let auxiliary = settings.configuredAuxiliaryModel(for: .automation)
+        if auxiliary == nil {
+            guard settings.requestedAuxiliaryLevel(for: .automation) != nil,
+                  !settings.thinkingLevels(for: .automation, auxiliary: nil, fallback: chat ?? settings.selectedProvider).isEmpty
+            else { return nil }
+        }
+        guard let candidate = settings.configuration(for: .automation, chat: chat) else { return nil }
+        let (config, key) = try validatedRequest(candidate)
+        guard let model = config.selectedModel, model.supportsToolCall != false else { return nil }
         let bridge = DesktopProviderBridge.shared
         let params = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
         guard AutomationModelRoute.accepts(messages, model: params.model) else { return nil }
-        let (config, key) = try requestConfiguration(.automation)
         let id = config.id.uuidString.lowercased()
         switch config.authMode {
         case .codexOAuth: guard settings.loadCodexTokens(id) != nil else { return nil }

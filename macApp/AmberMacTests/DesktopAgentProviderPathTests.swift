@@ -62,6 +62,55 @@ import XCTest
         XCTAssertEqual(settings.selectedProvider?.id, chat.id)
     }
 
+    func testAutomationEffortFollowsChatModelIndependently() async throws {
+        let suite = "amber.follow.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        var chat = DesktopProviderConfiguration(name: "Local", kind: .openAI, baseURL: "http://localhost:1234/v1", modelID: "next-chat")
+        chat.models[0].reasoning = .high
+        try settings.saveProvider(chat, apiKey: "")
+        settings.selectModel(chat.models[0].id)
+        XCTAssertNil(settings.auxiliaryLevel(for: .automation))
+        XCTAssertNil(workspace.automationRoute(macUI: nil))
+        XCTAssertEqual(settings.thinkingLevels(for: .automation), [.off, .auto, .low, .medium, .high, .xhigh])
+        let patch = try await workspace.manageAppConfig(domain: "models", action: "set",
+            arguments: ["values": ["automation": NSNull(), "automationThinking": "low"]])
+        XCTAssertEqual(patch["ok"] as? Bool, true)
+        let loaded = DesktopSettings(defaults: defaults, credentials: credentials)
+        XCTAssertNil(loaded.configuredAuxiliaryModel(for: .automation))
+        XCTAssertEqual(loaded.configuration(for: .automation)?.selectedModel?.reasoning, .low)
+        let read = try await workspace.manageAppConfig(domain: "models", action: "get", arguments: [:])
+        XCTAssertEqual((read["values"] as? [String: Any])?["automationThinking"] as? String, "low")
+        let route = try XCTUnwrap(workspace.automationRoute(macUI: nil))
+        XCTAssertEqual(route.params.model.modelId, "next-chat")
+        XCTAssertEqual(route.params.reasoningLevel, .low)
+        let status = try XCTUnwrap(DesktopMacUITools.object(workspace.automationRuntimeStatus())["automation"] as? [String:Any])
+        XCTAssertEqual(status["model_id"] as? String, "")
+        XCTAssertEqual(status["follows_chat"] as? Bool, true)
+        XCTAssertEqual(status["reasoning"] as? String, "low")
+        settings.setAuxiliaryLevel(.off, for: .automation)
+        XCTAssertEqual(workspace.automationRoute(macUI: nil)?.params.reasoningLevel, .off)
+        var alternate = chat
+        alternate.models[0].modelID = "glm-5.4"
+        let other = try XCTUnwrap(workspace.automationRoute(macUI: nil, chat: alternate))
+        XCTAssertEqual(other.params.model.modelId, "glm-5.4")
+        XCTAssertTrue(other.params.model.inputModalities.contains(.image))
+        XCTAssertTrue(other.params.model.inputModalities.contains(.video))
+        XCTAssertEqual(other.params.reasoningLevel, .low)
+        let alternateStatus = try DesktopMacUITools.object(workspace.automationRuntimeStatus(chat: alternate))
+        XCTAssertEqual((alternateStatus["automation"] as? [String: Any])?["reasoning"] as? String, "low")
+        XCTAssertEqual(try workspace.requestConfiguration().0.selectedModel?.reasoning, .high)
+        let clear = try await workspace.manageAppConfig(domain: "models", action: "set",
+            arguments: ["values": ["automationThinking": NSNull()]])
+        XCTAssertEqual(clear["ok"] as? Bool, true)
+        XCTAssertNil(workspace.automationRoute(macUI: nil))
+        XCTAssertEqual(settings.configuration(for: .automation), settings.selectedProvider)
+    }
+
     func testOnlyAutomationPreparationFailureCanFallBackToChat() async throws {
         struct Automation: IOSAgentTextProvider, IOSAgentStreamingProvider {
             enum Failure { case prepare, cancel, stream }

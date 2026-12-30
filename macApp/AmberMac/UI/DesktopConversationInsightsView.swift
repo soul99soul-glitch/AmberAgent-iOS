@@ -33,7 +33,7 @@ struct DesktopConversationInsightsView: View {
                         Text("下次请求约 \(tokens.formatted()) tokens").font(.callout.weight(.medium))
                         Text("包含系统提示与当前草稿，仅为估算。")
                             .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
-                        if let limit = workspace.settings.selectedProvider?.selectedModel?.contextWindowTokens {
+                        if let limit = workspace.settings.selectedProvider?.selectedModel?.effectiveContextWindowTokens {
                             ProgressView(value: Double(min(tokens, limit)), total: Double(limit))
                                 .tint(tokens >= limit ? DesktopTheme.danger : DesktopTheme.accent)
                             Text("模型窗口 \(limit.formatted()) tokens\(tokens >= limit ? "，建议先压缩上下文" : "")")
@@ -52,7 +52,7 @@ struct DesktopConversationInsightsView: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 5) {
-                        if let limit = workspace.settings.selectedProvider?.selectedModel?.contextWindowTokens, tokens > 0 {
+                        if let limit = workspace.settings.selectedProvider?.selectedModel?.effectiveContextWindowTokens, tokens > 0 {
                             ProgressView(value: Double(min(tokens, limit)), total: Double(limit))
                                 .tint(tokens >= limit ? DesktopTheme.danger : DesktopTheme.accent)
                         }
