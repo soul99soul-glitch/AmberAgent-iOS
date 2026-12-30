@@ -70,7 +70,10 @@ class ClaudeThinkingCompatibilityTest {
         }
         val sonnet = request("claude-sonnet-5-5", ReasoningLevel.OFF)
         assertEquals("between_tools", sonnet["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)
-        for (id in listOf("claude-opus-5-5", "claude-opus-5.5", "claude-fable-5", "claude-mythos-preview")) {
+        for (id in listOf(
+            "claude-opus-5-5", "claude-opus-5.5", "claude-fable-5", "claude-mythos-preview",
+            "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-mythos-5-2",
+        )) {
             val body = request(id, ReasoningLevel.OFF)
             assertEquals("adaptive", body["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content, id)
             assertEquals("low", body["output_config"]!!.jsonObject["effort"]!!.jsonPrimitive.content, id)

@@ -10,6 +10,64 @@ import kotlinx.serialization.json.jsonPrimitive
 
 class ReasoningWireTest {
     @Test
+    fun frontierWireRetainsOnlySupportedFields() {
+        for (id in listOf("gemini-4-neon-preview", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon")) {
+            val highest = if ("neon" in id || "hydrogen" in id) "xhigh" else "high"
+            assertEquals("low", geminiThinkingConfig(id, ReasoningLevel.OFF).thinkingLevel)
+            assertEquals(highest, geminiThinkingConfig(id, ReasoningLevel.XHIGH).thinkingLevel)
+        }
+        for (id in listOf("claude-opus-5-6", "claude-sonnet-5.6", "claude-fable-5-2", "claude-mythos-5-2")) {
+            assertNull(claudeThinkingTypeForOff(id), id)
+        }
+        assertEquals("none", openAIResponsesReasoningEffort(ReasoningLevel.OFF, "openai/gpt-6.1-terra"))
+        for (level in ReasoningLevel.entries) {
+            for (id in listOf("MiniMax-M4-Highspeed", "step-5")) {
+                val effort = when (level) {
+                    ReasoningLevel.OFF -> "low"
+                    ReasoningLevel.AUTO -> if (id == "step-5") "high" else "max"
+                    else -> level.effort
+                }
+                assertEquals(OpenAICompatibleThinkingFields(reasoningEffort = effort),
+                    plan("example.org", OpenAIBrand.GENERIC, id, level), id)
+            }
+            val qwen = plan("dashscope.aliyuncs.com", OpenAIBrand.GENERIC, "qwen-4-max", level)
+            val effort = when (level) {
+                ReasoningLevel.OFF -> null
+                ReasoningLevel.LOW -> "low"
+                ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "xhigh"
+                else -> "high"
+            }
+            assertEquals(OpenAICompatibleThinkingFields(enableThinking = level.isEnabled, reasoningEffort = effort), qwen)
+            val glm = plan("api.z.ai", OpenAIBrand.ZHIPU, "glm-5-4", level)
+            assertEquals("enabled", glm.thinkingType)
+            assertEquals(when (level) {
+                ReasoningLevel.LOW, ReasoningLevel.OFF -> "low"
+                ReasoningLevel.MEDIUM, ReasoningLevel.HIGH -> "high"
+                else -> "max"
+            }, glm.reasoningEffort)
+        }
+    }
+
+    @Test
+    fun kimi32FlashOnlySendsThreeSupportedEfforts() {
+        val ids = listOf("k3.2-flash", "kimi-k3.2-flash", "kimi-3.2-flash", "moonshot/k3.2-flash", "moonshot/kimi-3.2-flash")
+        for (id in ids) {
+            for (level in ReasoningLevel.entries) {
+                val effort = when (level) {
+                    ReasoningLevel.OFF, ReasoningLevel.LOW -> "low"
+                    ReasoningLevel.AUTO, ReasoningLevel.MEDIUM, ReasoningLevel.HIGH -> "high"
+                    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> "max"
+                }
+                val fields = plan("api.moonshot.cn", OpenAIBrand.KIMI, id, level)
+                assertEquals(OpenAICompatibleThinkingFields(reasoningEffort = effort), fields, "$id $level")
+                val body = buildJsonObject { putOpenAICompatibleThinking(fields) }
+                assertEquals(setOf("reasoning_effort"), body.keys)
+                assertEquals(effort, body.getValue("reasoning_effort").jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test
     fun kimiK3SendsReasoningEffortAndOmitsThinking() {
         for (id in listOf("kimi-3.2-flash", "moonshot/kimi-3.2-flash", "kimi-k3", "k3", "k3.1", "k3.1-pro")) {
             val fields = plan(

@@ -480,6 +480,20 @@ class IosSettingsMutationsProviderTest {
     }
 
     @Test
+    fun legacyUnknownChatInheritsReasoningUntilExplicitlyDisabled() {
+        val legacy = Json.decodeFromString<Model>("""{"modelId":"new-chat","abilities":[]}""")
+        fun settings(model: Model) = Settings(providers = listOf(ProviderSetting.OpenAI(models = listOf(model))),
+            chatModelId = model.id, assistants = listOf(Assistant(chatModelId = model.id)))
+        val saved = settings(legacy)
+        assertEquals(ReasoningLevel.entries.filterNot { it == ReasoningLevel.MAX },
+            IosSettingsMutations.currentAssistantReasoningLevels(saved))
+        val high = IosSettingsMutations.updateCurrentAssistantReasoningLevel(saved, ReasoningLevel.HIGH)
+        assertEquals(ReasoningLevel.HIGH, IosSettingsMutations.currentAssistantReasoningLevel(high))
+        val disabled = settings(legacy.copy(abilitiesExplicit = true, abilities = listOf(ModelAbility.TOOL)))
+        assertEquals(listOf(ReasoningLevel.OFF), IosSettingsMutations.currentAssistantReasoningLevels(disabled))
+    }
+
+    @Test
     fun manualAbilitiesSurviveJsonAndMetadataEditsIncludingBothOff() {
         val legacy = Json.decodeFromString<Model>("""{"modelId":"kimi-3.2-flash","abilities":[]}""")
         assertFalse(legacy.abilitiesExplicit)

@@ -502,6 +502,26 @@ final class IOSGeminiProviderTests: XCTestCase {
         XCTAssertEqual(thinking?["includeThoughts"] as? Bool, true)
     }
 
+    func testGemini4CatalogAndWirePreserveNeonXhigh() {
+        let base = "gemini-4-neon"
+        XCTAssertEqual(IOSAntigravityModelId.split(base + "-xhigh").base, base)
+        XCTAssertEqual(IOSAntigravityModelId.wireModelId(base, reasoning: .xhigh,
+            variants: [base: ["high", "xhigh"]]), base + "-xhigh")
+        XCTAssertEqual(IOSAntigravityModelId.wireModelId(base, reasoning: .xhigh,
+            variants: [base: ["high"]]), base + "-high")
+        let id = "gemini-4-neon-preview"
+        let abilities = IOSGeminiPayloadBuilder.catalogAbilities(for: id)
+        XCTAssertEqual(abilities, [.tool, .reasoning])
+        let params = TextGenerationParams(model: makeModel(id, abilities: abilities),
+            temperature: nil, topP: nil, maxTokens: nil, tools: [], reasoningLevel: .xhigh,
+            customHeaders: [], customBody: [])
+        let config = IOSGeminiPayloadBuilder.generationConfig(params: params)
+        XCTAssertEqual(config["maxOutputTokens"] as? Int, 65_536)
+        XCTAssertEqual((config["thinkingConfig"] as? [String: Any])?["thinkingLevel"] as? String, "xhigh")
+        XCTAssertEqual(IOSGeminiPayloadBuilder.defaultMaxOutputTokens(for: "gemini-4-carbon"), 65_536)
+        XCTAssertEqual(IOSGeminiPayloadBuilder.defaultMaxOutputTokens(for: "gemini-2.0-flash"), 8_192)
+    }
+
     func testApiKeyCatalogMarksGemini37AsReasoningAndToolCapable() {
         let abilities = IOSGeminiPayloadBuilder.catalogAbilities(for: "gemini-3.7-flash")
         XCTAssertTrue(abilities.contains(ModelAbility.reasoning))

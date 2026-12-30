@@ -7,16 +7,41 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ReasoningPolicyTest {
+    private val full = listOf(ReasoningLevel.LOW, ReasoningLevel.MEDIUM, ReasoningLevel.HIGH, ReasoningLevel.XHIGH, ReasoningLevel.MAX)
+
     @Test
-    fun kimiK3AndK31VariantsAreAlwaysLowHighMax() {
-        for (id in listOf("kimi-3.2-flash", "moonshot/kimi-3.2-flash", "kimi-k3", "kimi-k3.1", "k3", "k3.1", "k3.1-pro", "k3-pro", "moonshot/k3.1-pro")) {
+    fun frontierEffortRangesAndDefaults() {
+        fun check(id: String, provider: ProviderSetting, levels: List<ReasoningLevel>, expected: ReasoningLevel) {
+            assertEquals(levels, options(id, provider), id)
+            assertEquals(expected, default(id, provider), id)
+        }
+        check("gemini-4-hydrogen-preview", gemini(), full.dropLast(1), ReasoningLevel.HIGH)
+        for (id in listOf("gemini-4-carbon", "gemini-4-argon", "gemini-4-other")) {
+            check(id, gemini(), full.take(3), ReasoningLevel.MEDIUM)
+        }
+        check("claude-opus-5.6", claude(), full, ReasoningLevel.MEDIUM)
+        check("claude-sonnet-5-6", claude(), full, ReasoningLevel.MEDIUM)
+        check("claude-haiku-5-5", claude(), listOf(ReasoningLevel.OFF) + full, ReasoningLevel.MEDIUM)
+        check("claude-fable-5-2", claude(), full, ReasoningLevel.HIGH)
+        check("MiniMax-M4-Highspeed", minimax(), full, ReasoningLevel.MAX)
+        check("step-5-preview", openai(), full, ReasoningLevel.HIGH)
+        check("kimi-k3.2-flash", kimi(), listOf(ReasoningLevel.LOW, ReasoningLevel.HIGH, ReasoningLevel.MAX), ReasoningLevel.HIGH)
+        check("glm-5.4", zhipu(), listOf(ReasoningLevel.LOW, ReasoningLevel.HIGH, ReasoningLevel.MAX), ReasoningLevel.MAX)
+        check("qwen4-max", dashscope(), listOf(ReasoningLevel.OFF, ReasoningLevel.LOW, ReasoningLevel.HIGH, ReasoningLevel.XHIGH), ReasoningLevel.HIGH)
+    }
+
+    @Test
+    fun kimiK3VariantsMatchTheirEffortRanges() {
+        val flash = listOf("k3.2-flash", "kimi-k3.2-flash", "kimi-3.2-flash", "moonshot/k3.2-flash", "moonshot/kimi-3.2-flash")
+        val older = listOf("kimi-k3", "kimi-k3.1", "k3", "k3.1", "k3.1-pro", "k3-pro", "moonshot/k3.1-pro")
+        for (id in flash + older) {
             val options = options(id, kimi())
             assertEquals(
                 listOf(ReasoningLevel.LOW, ReasoningLevel.HIGH, ReasoningLevel.MAX),
                 options,
                 id,
             )
-            assertEquals(ReasoningLevel.MAX, default(id, kimi()), id)
+            assertEquals(if (id in flash) ReasoningLevel.HIGH else ReasoningLevel.MAX, default(id, kimi()), id)
         }
     }
 
@@ -113,12 +138,24 @@ class ReasoningPolicyTest {
     }
 
     @Test
-    fun openAiGpt6ModelsExcludeOffAndCoerceOffToLow() {
+    fun codex53SupportsReasoningUnlessExplicitlyDisabled() {
+        for (id in listOf("gpt-5.3-codex", "gpt-5.3-codex-spark")) {
+            val catalog = Model(modelId = id)
+            val toolsOnly = catalog.copy(abilities = listOf(ModelAbility.TOOL))
+            assertEquals(ReasoningFamily.OPENAI, catalog.reasoningFamily(openai()), id)
+            assertEquals(ReasoningFamily.OPENAI, toolsOnly.reasoningFamily(openai()), id)
+            assertEquals(ReasoningFamily.NONE, toolsOnly.copy(abilitiesExplicit = true).reasoningFamily(openai()), id)
+        }
+        assertEquals(ReasoningFamily.NONE, Model(modelId = "gpt-5.3").reasoningFamily(openai()))
+    }
+
+    @Test
+    fun openAiGpt6OnlyTerra61AllowsOff() {
         for (id in listOf(
             "gpt-6",
             "gpt-6.2",
             "gpt-6.2-sol",
-            "gpt-6.2-astra",
+            "gpt-6.2-astra", "gpt-6.3-astra",
             "gpt-6.1-sol",
             "gpt-6.1-terra",
             "gpt-6.1-mini",
@@ -129,21 +166,12 @@ class ReasoningPolicyTest {
             "openai/gpt-6.2-sol",
         )) {
             val opts = options(id, openai())
-            assertEquals(
-                listOf(
-                    ReasoningLevel.LOW,
-                    ReasoningLevel.MEDIUM,
-                    ReasoningLevel.HIGH,
-                    ReasoningLevel.XHIGH,
-                    ReasoningLevel.MAX,
-                ),
-                opts,
-                id,
-            )
-            assertFalse(ReasoningLevel.OFF in opts, id)
+            val terra = id == "gpt-6.1-terra"
+            assertEquals(if (terra) listOf(ReasoningLevel.OFF) + full else full, opts, id)
+            assertEquals(terra, ReasoningLevel.OFF in opts, id)
             assertEquals(ReasoningLevel.MEDIUM, default(id, openai()), id)
             assertEquals(
-                ReasoningLevel.LOW,
+                if (terra) ReasoningLevel.OFF else ReasoningLevel.LOW,
                 ReasoningLevel.OFF.coerceToReasoningOptions(model(id).reasoningOptions(openai()), default(id, openai())),
                 id,
             )
@@ -210,7 +238,7 @@ class ReasoningPolicyTest {
         assertFalse(ReasoningLevel.OFF in options("claude-opus-5-5", claude()))
         assertTrue(ReasoningLevel.OFF in options("claude-sonnet-5-5", claude()))
         assertEquals(
-            listOf(ReasoningLevel.OFF, ReasoningLevel.AUTO, ReasoningLevel.LOW, ReasoningLevel.MEDIUM, ReasoningLevel.HIGH),
+            full.dropLast(1),
             options("gemini-4-neon", gemini()),
         )
         assertEquals(

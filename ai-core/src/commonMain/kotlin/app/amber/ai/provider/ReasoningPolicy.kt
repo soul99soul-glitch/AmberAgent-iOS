@@ -1,6 +1,7 @@
 package app.amber.ai.provider
 
 import app.amber.ai.core.ReasoningLevel
+import app.amber.ai.registry.ModelRegistry
 
 data class ReasoningOption(
     val level: ReasoningLevel,
@@ -9,6 +10,14 @@ data class ReasoningOption(
 
 enum class ReasoningFamily {
     ALWAYS_LOW_HIGH_MAX,
+    KIMI_32_FLASH,
+    ALWAYS_FULL_MAX,
+    ALWAYS_FULL_HIGH,
+    ALWAYS_FULL_MEDIUM,
+    CLAUDE_HAIKU_55,
+    QWEN_4_MAX,
+    GEMINI_4,
+    GEMINI_4_XHIGH,
     ALWAYS_ON,
     DEEPSEEK,
     GLM_52,
@@ -100,6 +109,7 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
         )
     }
     return when (reasoningFamily(provider)) {
+        ReasoningFamily.KIMI_32_FLASH,
         ReasoningFamily.ALWAYS_LOW_HIGH_MAX -> reasoningOptionsOf(
             ReasoningLevel.LOW,
             ReasoningLevel.HIGH,
@@ -125,6 +135,13 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
             ReasoningLevel.OFF,
             ReasoningLevel.LOW,
             ReasoningLevel.MEDIUM,
+            ReasoningLevel.HIGH,
+            ReasoningLevel.XHIGH,
+        )
+
+        ReasoningFamily.QWEN_4_MAX -> reasoningOptionsOf(
+            ReasoningLevel.OFF,
+            ReasoningLevel.LOW,
             ReasoningLevel.HIGH,
             ReasoningLevel.XHIGH,
         )
@@ -172,6 +189,7 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
             ReasoningLevel.HIGH,
         )
 
+        ReasoningFamily.CLAUDE_HAIKU_55,
         ReasoningFamily.OPENAI -> reasoningOptionsOf(
             ReasoningLevel.OFF,
             ReasoningLevel.LOW,
@@ -181,6 +199,9 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
             ReasoningLevel.MAX,
         )
 
+        ReasoningFamily.ALWAYS_FULL_MAX,
+        ReasoningFamily.ALWAYS_FULL_HIGH,
+        ReasoningFamily.ALWAYS_FULL_MEDIUM,
         ReasoningFamily.OPENAI_NO_NONE -> reasoningOptionsOf(
             ReasoningLevel.LOW,
             ReasoningLevel.MEDIUM,
@@ -232,6 +253,7 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
             ReasoningLevel.HIGH,
         )
 
+        ReasoningFamily.GEMINI_4_XHIGH,
         ReasoningFamily.GROK_XHIGH -> reasoningOptionsOf(
             ReasoningLevel.LOW,
             ReasoningLevel.MEDIUM,
@@ -239,6 +261,7 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
             ReasoningLevel.XHIGH,
         )
 
+        ReasoningFamily.GEMINI_4,
         ReasoningFamily.GROK_HIGH -> reasoningOptionsOf(
             ReasoningLevel.LOW,
             ReasoningLevel.MEDIUM,
@@ -264,11 +287,23 @@ fun Model?.reasoningOptions(provider: ProviderSetting?): List<ReasoningOption> {
 }
 
 fun Model.reasoningFamily(provider: ProviderSetting?): ReasoningFamily {
-    if (abilitiesExplicit && ModelAbility.REASONING !in abilities) return ReasoningFamily.NONE
+    if (ModelAbility.REASONING !in abilities) {
+        if (abilitiesExplicit || type != ModelType.CHAT) return ReasoningFamily.NONE
+        if (ModelAbility.REASONING !in ModelRegistry.chatAbilities(modelId, abilities)) return ReasoningFamily.NONE
+    }
     val id = modelId.normalizedModelId()
     val providerKey = provider.providerRoutingKey()
     return when {
         provider.isGrokWebEndpoint() -> ReasoningFamily.NONE
+
+        id.isKimi32Flash() -> ReasoningFamily.KIMI_32_FLASH
+        id.isMiniMaxM4() -> ReasoningFamily.ALWAYS_FULL_MAX
+        id.isStep5() -> ReasoningFamily.ALWAYS_FULL_HIGH
+        id.isQwen4Max() -> ReasoningFamily.QWEN_4_MAX
+        id.isGlm54() -> ReasoningFamily.ALWAYS_LOW_HIGH_MAX
+        id.isClaude56() -> ReasoningFamily.ALWAYS_FULL_MEDIUM
+        id.isClaudeHaiku55() -> ReasoningFamily.CLAUDE_HAIKU_55
+        id.isClaudeFable52() -> ReasoningFamily.ALWAYS_FULL_HIGH
 
         "claude" in id || provider is ProviderSetting.Claude -> when {
             id.isClaudeAlwaysThinking() -> ReasoningFamily.CLAUDE_ALWAYS_FULL
@@ -303,6 +338,7 @@ fun Model.reasoningFamily(provider: ProviderSetting?): ReasoningFamily {
             ReasoningFamily.GROK_XHIGH
         id.isGrok45() || (provider.isXaiApiEndpoint() && id.contains("grok")) -> ReasoningFamily.GROK_HIGH
 
+        id.isTerra61() -> ReasoningFamily.OPENAI
         id.isOpenAiGpt6() -> ReasoningFamily.OPENAI_NO_NONE
 
         id.contains("gpt-5") || id.contains("codex") || Regex("\\bo\\d+").containsMatchIn(id) ->
@@ -310,19 +346,26 @@ fun Model.reasoningFamily(provider: ProviderSetting?): ReasoningFamily {
 
         provider.isArkEndpoint() -> ReasoningFamily.BINARY
 
-        ModelAbility.REASONING in abilities -> ReasoningFamily.GENERIC
-        else -> ReasoningFamily.NONE
+        else -> ReasoningFamily.GENERIC
     }
 }
 
 fun ReasoningFamily.defaultLevel(): ReasoningLevel = when (this) {
+    ReasoningFamily.ALWAYS_FULL_MAX,
     ReasoningFamily.ALWAYS_LOW_HIGH_MAX -> ReasoningLevel.MAX
+    ReasoningFamily.KIMI_32_FLASH,
+    ReasoningFamily.ALWAYS_FULL_HIGH,
+    ReasoningFamily.QWEN_4_MAX,
+    ReasoningFamily.GEMINI_4_XHIGH -> ReasoningLevel.HIGH
+    ReasoningFamily.ALWAYS_FULL_MEDIUM,
+    ReasoningFamily.GEMINI_4 -> ReasoningLevel.MEDIUM
     ReasoningFamily.ALWAYS_ON -> ReasoningLevel.AUTO
     ReasoningFamily.DEEPSEEK -> ReasoningLevel.HIGH
     ReasoningFamily.GLM_52 -> ReasoningLevel.MAX
     ReasoningFamily.GLM_5 -> ReasoningLevel.HIGH
     ReasoningFamily.BINARY -> ReasoningLevel.AUTO
     ReasoningFamily.QWEN_38 -> ReasoningLevel.XHIGH
+    ReasoningFamily.CLAUDE_HAIKU_55,
     ReasoningFamily.OPENAI,
     ReasoningFamily.OPENAI_NO_NONE -> ReasoningLevel.MEDIUM
     ReasoningFamily.GEMINI,
@@ -397,6 +440,9 @@ private val kimi3Alias = Regex("""(^|[^a-z0-9])kimi[-_ ]?3([._ -]|$)""", RegexOp
 
 internal fun String.isKimi3Alias(): Boolean = kimi3Alias.containsMatchIn(this)
 
+private val kimi32Flash = Regex("""(^|/)(?:kimi-?k?|k)3[.-]2-flash($|[-.:])""")
+internal fun String.isKimi32Flash() = kimi32Flash.containsMatchIn(normalizedModelId())
+
 internal fun String.isKimiK3(): Boolean {
     val id = normalizedModelId()
     return id.isKimi3Alias() || id.contains("kimi-k3") ||
@@ -408,6 +454,24 @@ fun String.isOpenAiGpt6(): Boolean {
     val id = normalizedModelId()
     return Regex("""(^|[^a-z0-9])gpt-6($|[-.])""").containsMatchIn(id)
 }
+
+private val terra61 = Regex("""(^|[^a-z0-9])gpt-6[.-]1-terra($|[-.:/])""")
+private val glm54 = Regex("""(^|[^a-z0-9])glm-5[.-]4($|[-.:/])""")
+private val qwen4Max = Regex("""(^|[^a-z0-9])qwen-?4-max($|[-.:/])""")
+private val miniMaxM4 = Regex("""(^|[^a-z0-9])minimax-m4($|[-.:/])""")
+private val step5 = Regex("""(^|[^a-z0-9])step-5($|[-.:/])""")
+private val claude56 = Regex("""(^|[^a-z0-9])(opus|sonnet)-5[.-]6($|[-.:/])""")
+private val claudeHaiku55 = Regex("""(^|[^a-z0-9])haiku-5[.-]5($|[-.:/])""")
+private val claudeFable52 = Regex("""(^|[^a-z0-9])(fable|mythos)-5[.-]2($|[-.:/])""")
+
+internal fun String.isTerra61() = terra61.containsMatchIn(this)
+internal fun String.isGlm54() = glm54.containsMatchIn(this)
+internal fun String.isQwen4Max() = qwen4Max.containsMatchIn(this)
+internal fun String.isMiniMaxM4() = miniMaxM4.containsMatchIn(this)
+internal fun String.isStep5() = step5.containsMatchIn(this)
+private fun String.isClaude56() = claude56.containsMatchIn(this)
+private fun String.isClaudeHaiku55() = claudeHaiku55.containsMatchIn(this)
+private fun String.isClaudeFable52() = claudeFable52.containsMatchIn(this)
 
 internal fun String.isKimiK27Code(): Boolean {
     val id = normalizedModelId()
@@ -484,13 +548,15 @@ internal fun String.isClaudeCurrentFull(): Boolean {
 
 internal fun String.isClaudeAlwaysThinking(): Boolean {
     val id = normalizedModelId()
-    return id.contains("fable") || id.contains("mythos") ||
+    return id.isClaude56() || id.contains("fable") || id.contains("mythos") ||
         id.contains("opus-5-5") || id.contains("opus-5.5")
 }
 
 internal fun String.geminiFamily(): ReasoningFamily {
     val id = normalizedModelId()
     return when {
+        id.contains("gemini-4-neon") || id.contains("gemini-4-hydrogen") -> ReasoningFamily.GEMINI_4_XHIGH
+        id.contains("gemini-4-") || id.endsWith("gemini-4") -> ReasoningFamily.GEMINI_4
         id.contains("3.7") && id.contains("flash") -> ReasoningFamily.GEMINI_LOW_MEDIUM_HIGH
         id.contains("3.1") && id.contains("flash-lite") && id.contains("image") ->
             ReasoningFamily.GEMINI_MINIMAL_HIGH

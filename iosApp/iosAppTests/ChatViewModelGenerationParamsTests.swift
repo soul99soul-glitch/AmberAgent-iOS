@@ -28,6 +28,10 @@ final class ChatViewModelGenerationParamsTests: XCTestCase {
         draft.modelId = "qwen-mt"
         XCTAssertTrue(draft.selectedAbilities.isEmpty)
         draft.modelId = model.modelId
+        XCTAssertEqual(draft.selectedAbilities, [.tool, .reasoning])
+        XCTAssertEqual(settings.currentAssistantReasoningLevels(), [.off, .auto_, .low, .medium, .high, .xhigh])
+        draft.toggleAbility(.reasoning)
+        XCTAssertEqual(draft.selectedAbilities, [.tool])
         draft.toggleAbility(.tool)
         draft.toggleAbility(.reasoning)
         func save() throws {

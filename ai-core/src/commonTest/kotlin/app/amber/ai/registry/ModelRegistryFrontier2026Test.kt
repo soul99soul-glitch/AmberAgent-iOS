@@ -25,11 +25,17 @@ class ModelRegistryFrontier2026Test {
             assertEquals(toolReasoning, ModelRegistry.MODEL_ABILITIES.getData(id), id)
             assertEquals("openai_reasoning", ModelRegistry.sessionDefaultGroupForModel(id)?.id, id)
         }
+        for (id in listOf("gpt-5.3-codex", "gpt-5.3-codex-spark")) {
+            assertEquals(400_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id), id)
+            assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id), id)
+            assertEquals(toolReasoning, ModelRegistry.MODEL_ABILITIES.getData(id), id)
+            assertEquals("openai_reasoning", ModelRegistry.sessionDefaultGroupForModel(id)?.id, id)
+        }
         assertEquals(400_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("gpt-5.4-mini"))
         assertEquals(listOf(ModelAbility.TOOL), ModelRegistry.MODEL_ABILITIES.getData("gpt-5-chat"))
 
         for (id in listOf(
-            "claude-opus-5-5",
+            "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
             "claude-fable-5-2",
@@ -75,8 +81,9 @@ class ModelRegistryFrontier2026Test {
 
     @Test
     fun kimi3AliasesAndUnknownChatDefaults() {
-        for (id in listOf("kimi-3.2-flash", "moonshot/kimi-3.2-flash", "Kimi 3.1")) {
-            assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id), id)
+        for (id in listOf("k3.2-flash", "moonshot/k3.2-flash", "kimi-3.2-flash",
+            "moonshot/kimi-3.2-flash", "kimi-k3.2-flash", "Kimi 3.1")) {
+            assertEquals(if (id == "Kimi 3.1") vision else vision + Modality.VIDEO, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id), id)
             assertEquals(toolReasoning, ModelRegistry.MODEL_ABILITIES.getData(id), id)
             assertEquals(1_048_576, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id), id)
         }
@@ -84,12 +91,40 @@ class ModelRegistryFrontier2026Test {
         assertEquals(256_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData("kimi-k2-3"))
         assertTrue(ModelRegistry.MODEL_ABILITIES.getData("kimi-30").isEmpty())
         assertTrue(ModelRegistry.MODEL_ABILITIES.getData("unlisted-chat").isEmpty())
-        assertEquals(listOf(ModelAbility.TOOL), ModelRegistry.chatAbilities("unlisted-chat", emptyList()))
+        for (stored in listOf(emptyList(), listOf(ModelAbility.TOOL), listOf(ModelAbility.REASONING))) {
+            assertEquals(toolReasoning, ModelRegistry.chatAbilities("unlisted-chat", stored))
+        }
+        for (id in listOf("gpt-4o", "gpt-4.1", "gpt-5-chat", "gpt-5.3", "claude-3-5-sonnet", "gemini-2.0-flash")) {
+            assertEquals(listOf(ModelAbility.TOOL), ModelRegistry.chatAbilities(id, emptyList()), id)
+        }
         assertTrue(ModelRegistry.chatAbilities("qwen-mt-plus", emptyList()).isEmpty())
+        assertEquals(toolReasoning, ModelRegistry.chatAbilities("gemini-4-neon", listOf(ModelAbility.TOOL)))
+        assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData("step-3.5-flash"))
+    }
+
+    @Test
+    fun catalogAbilitiesAreEnrichedWithoutChangingLegacyOrSpecializedDefaults() {
+        val tools = listOf(ModelAbility.TOOL)
+        for (id in listOf(
+            "gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-6.3-astra", "claude-opus-5-6",
+            "k3.2-flash", "glm-5.4", "MiniMax-M4", "step-5", "qwen4-max",
+        )) {
+            assertEquals(toolReasoning, ModelRegistry.chatAbilities(id, tools), id)
+            assertEquals(toolReasoning, ModelRegistry.chatAbilities(id, listOf(ModelAbility.REASONING)), id)
+        }
+        for (id in listOf("gpt-5.3", "gpt-4o", "qwen-mt-plus", "claude-3-5-sonnet")) {
+            assertEquals(tools, ModelRegistry.chatAbilities(id, tools), id)
+        }
     }
 
     @Test
     fun domesticModelsMatch2026OfficialSpecs() {
+        for (id in listOf("glm-5.4", "glm-5-4", "MiniMax-M4", "MiniMax-M4-Highspeed", "step-5", "step-5-preview",
+            "qwen4-max", "qwen-4-max")) {
+            assertEquals(if (id.startsWith("glm")) 1_048_576 else 1_000_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id), id)
+            assertEquals(if (id.startsWith("qwen")) vision else vision + Modality.VIDEO, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id), id)
+            assertEquals(toolReasoning, ModelRegistry.MODEL_ABILITIES.getData(id), id)
+        }
         for (id in listOf("qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-max", "qwen3.7-plus")) {
             assertEquals(1_000_000, ModelRegistry.MODEL_CONTEXT_WINDOW.getData(id), id)
             assertEquals(vision, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id), id)

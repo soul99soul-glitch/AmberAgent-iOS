@@ -80,7 +80,7 @@ enum IOSGeminiError: LocalizedError, Equatable {
 enum IOSAntigravityModelId {
     /// Longer tokens first so `extra-low` wins over `low`.
     static let variantSuffixes = [
-        "extra-low", "low", "medium", "high",
+        "extra-low", "low", "medium", "high", "xhigh",
         "tiered", "preview", "latest",
     ]
 
@@ -131,6 +131,8 @@ enum IOSAntigravityModelId {
             return ["", "low", "extra-low", "tiered", "medium", "high", "preview"]
         case "tiered":
             return ["tiered", "", "high", "medium", "low", "extra-low", "preview"]
+        case "xhigh":
+            return ["xhigh", "high", "tiered", "medium", "low", "", "preview"]
         case "high":
             return ["high", "tiered", "medium", "low", "extra-low", "", "preview"]
         case "medium":
@@ -149,7 +151,10 @@ enum IOSAntigravityModelId {
     ) -> String {
         let (base, _) = split(modelId)
         let available = variants[base] ?? []
-        return pick(base: base, wanted: wantedVariant(for: reasoning), available: available)
+        let wanted = base.lowercased().hasPrefix("gemini-4-")
+            ? ReasoningWireKt.geminiThinkingConfig(modelId: base, level: reasoning).thinkingLevel
+            : wantedVariant(for: reasoning)
+        return pick(base: base, wanted: wanted, available: available)
     }
 
     static func pick(base: String, wanted: String?, available: Set<String>) -> String {
@@ -165,7 +170,7 @@ enum IOSAntigravityModelId {
         if let match = preference(for: wanted).first(where: { available.contains($0) }) {
             return resolve(match.isEmpty ? nil : match)
         }
-        return resolve(wanted)
+        return available.contains("xhigh") ? resolve("xhigh") : resolve(wanted)
     }
 }
 
@@ -447,13 +452,12 @@ enum IOSGeminiPayloadBuilder {
 
     /// Gemini's implicit default is often 8192. Thinking models spend that
     /// budget on thoughts and finish with empty visible text — novel then
-    /// reports `empty_completion`. Send an explicit floor for 2.5/3.x.
+    /// reports `empty_completion`. Keep the larger default for thinking models and legacy 2.5 aliases.
     static let thinkingModelOutputTokenFloor = 65_536
     static let legacyOutputTokenFloor = 8_192
 
     static func defaultMaxOutputTokens(for modelId: String) -> Int {
-        let id = modelId.lowercased()
-        if id.contains("gemini-3") || id.contains("2.5") {
+        if isThinkingModel(modelId) || modelId.contains("2.5") {
             return thinkingModelOutputTokenFloor
         }
         return legacyOutputTokenFloor
@@ -461,6 +465,7 @@ enum IOSGeminiPayloadBuilder {
 
     static func isThinkingModel(_ modelId: String) -> Bool {
         let id = modelId.lowercased()
+        if id.contains("gemini-4-") || id.hasSuffix("gemini-4") { return !id.contains("image") }
         return id.contains("gemini-3") || (id.contains("gemini") && id.contains("2.5"))
     }
 
@@ -470,13 +475,6 @@ enum IOSGeminiPayloadBuilder {
             abilities.append(ModelAbility.reasoning)
         }
         return abilities
-    }
-
-    static func shouldRequestThoughtSummaries(
-        modelId: String,
-        hasReasoningAbility: Bool
-    ) -> Bool {
-        hasReasoningAbility || isThinkingModel(modelId)
     }
 
     static func generationConfig(
@@ -491,10 +489,8 @@ enum IOSGeminiPayloadBuilder {
         } else {
             config["maxOutputTokens"] = defaultMaxOutputTokens(for: params.model.modelId)
         }
-        if shouldRequestThoughtSummaries(
-            modelId: params.model.modelId,
-            hasReasoningAbility: params.model.abilities.contains(ModelAbility.reasoning)
-        ) {
+        let hasReasoning = params.model.abilities.contains(.reasoning)
+        if hasReasoning || (!params.model.abilitiesExplicit && isThinkingModel(params.model.modelId)) {
             if includeThinkingConfig {
                 let thinking = ReasoningWireKt.geminiThinkingConfig(
                     modelId: params.model.modelId,

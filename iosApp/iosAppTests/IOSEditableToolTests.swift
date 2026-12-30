@@ -644,7 +644,8 @@ extension IOSEditableToolTests {
         let settings = rt.sharedSettings
         let provider = settings.addProvider(IosSettingsMutations.shared.buildBlankOpenAIProvider(
             name: "Automation", apiKey: "fixture", baseUrl: "https://example.invalid/v1"))
-        let ids = ["kimi-3.2-flash", "moonshot/kimi-3.2-flash", "unlisted-chat", "qwen-mt", "qwen-mt-plus"]
+        let flashIDs = ["k3.2-flash", "kimi-k3.2-flash", "kimi-3.2-flash", "moonshot/k3.2-flash", "moonshot/kimi-3.2-flash"]
+        let ids = flashIDs + ["unlisted-chat", "qwen-mt", "qwen-mt-plus"]
         let configured = try XCTUnwrap(settings.mergeProviderChatModels(providerId: provider.id.description(),
             models: ids.map { (modelId: $0, displayName: $0) }))
         let view = ModelDefaultsView(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
@@ -662,9 +663,10 @@ extension IOSEditableToolTests {
             let route = try XCTUnwrap(settings.automationRoute())
             XCTAssertEqual(route.params.model.id, model.id)
             XCTAssertTrue(route.params.model.abilities.contains(.tool))
-            if model.modelId.contains("kimi") {
-                XCTAssertTrue(model.inputModalities.contains(.image))
+            if flashIDs.contains(model.modelId) {
+                XCTAssertEqual(model.inputModalities, [.text, .image, .video])
                 XCTAssertEqual(TaskModelSlot.options(model, configured), [.low, .high, .max])
+                XCTAssertEqual(model.defaultReasoningLevel(provider: configured), .high)
             } else {
                 XCTAssertTrue(model.abilities.isEmpty)
                 var draft = ProviderModelDraft(model: model)
@@ -679,6 +681,32 @@ extension IOSEditableToolTests {
                 let slots = IOSProviderConfigToolService.slotMap(snapshot: settings.snapshot, defaults: settings.defaults)
                 XCTAssertEqual(slots["automation"]?["resolved"] as? Bool, false)
             }
+        }
+    }
+
+    func testIndependentAutomationReasoningWhileFollowingChat() async throws {
+        let rt = try runtime()
+        let settings = rt.sharedSettings
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildOpenAIProvider(
+            name: "Chat", apiKey: "fixture", baseUrl: "https://example.invalid/v1",
+            modelName: "Custom", modelId: "unlisted-chat"))
+        let model = try XCTUnwrap(provider.models.first)
+        settings.setCurrentChatModelId(model.id.description())
+        settings.setCurrentAssistantChatModelId(model.id.description())
+        settings.updateCurrentAssistantReasoningLevel(.medium)
+        XCTAssertNil(settings.automationRoute())
+        for level in ["high", "off", "low", "follow"] {
+            let result = try await configure(rt, "models", ["reasoning": ["automation": level]])
+            XCTAssertEqual(result["ok"] as? Bool, true)
+            let status = rt.dispatchRuntimeStatusToolCall(pending("runtime_status", [:]).toolCall)
+            let runtime = try XCTUnwrap(ChatToolCallParsing.jsonObject(status)?["runtime"] as? [String: Any])
+            let automation = try XCTUnwrap(runtime["automation"] as? [String: Any])
+            XCTAssertEqual(automation["model_id"] as? String, "")
+            XCTAssertEqual(automation["follows_chat"] as? Bool, true)
+            XCTAssertEqual(automation["reasoning"] as? String, level)
+            XCTAssertEqual(settings.currentAssistantReasoningLevel(), .medium)
+            if level == "follow" { XCTAssertNil(settings.automationRoute()) }
+            else { XCTAssertEqual(settings.automationRoute()?.params.model.id, model.id) }
         }
     }
 
