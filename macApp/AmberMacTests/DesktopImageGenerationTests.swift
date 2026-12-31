@@ -64,12 +64,33 @@ import Observation
         XCTAssertEqual(transport.requests.count, 1)
     }
 
+    func testChatToolRoutesExplicitCustomImageAliasWithoutDefault() async throws {
+        let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        let provider = DesktopProviderConfiguration(name: "Studio", kind: .openAI, baseURL: "https://studio.example/v1",
+            models: [.init(modelID: "studio-v2", modelType: .image)])
+        try settings.saveProvider(provider, apiKey: "fixture-key")
+        let history = IOSImageGenerationHistoryStore(userDefaults: defaults())
+        let root = directory()
+        defer { history.clear(); try? FileManager.default.removeItem(at: root) }
+        let transport = ImageFixtureTransport(body: try json(["data": [["b64_json": png]]]))
+        let generator = DesktopImageGeneration(settings: settings, files: DesktopWorkspaceFiles(), enabled: true,
+            history: history, transport: transport)
+        let result = try await generator.generateForChat(#"{"prompt":"lamp","model":"studio-v2"}"#, messages: [],
+            repository: .init(historyStore: history, outputDirectory: root))
+        guard case .filledParts = result else { return XCTFail("Missing generated image") }
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.url?.host, "studio.example")
+        let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+        XCTAssertEqual(body?["model"] as? String, "studio-v2")
+        XCTAssertNil(settings.configuredAuxiliaryModel(for: .imageGeneration))
+    }
+
     func testQwenLegacyEndpointShowsWorkspaceHint() async throws {
         let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
         let provider = DesktopProviderConfiguration(name: "Bailian", kind: .openAI,
             baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", modelID: "qwen-image-3.5")
         try settings.saveProvider(provider, apiKey: "fixture")
-        settings.setAuxiliaryModel(provider.selectedModelID, for: .imageGeneration)
+        settings.setAuxiliaryModel(provider.models[0].id, for: .imageGeneration)
         let transport = ImageFixtureTransport(body: Data(), statusCode: 404)
         let generator = DesktopImageGeneration(settings: settings, files: DesktopWorkspaceFiles(), enabled: true,
             history: IOSImageGenerationHistoryStore(userDefaults: defaults()), transport: transport)
@@ -85,7 +106,7 @@ import Observation
         let provider = DesktopProviderConfiguration(name: "Bailian", kind: .openAI,
             baseURL: "https://ws.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", modelID: "qwen-image-3.5")
         try settings.saveProvider(provider, apiKey: "fixture")
-        settings.setAuxiliaryModel(provider.selectedModelID, for: .imageGeneration)
+        settings.setAuxiliaryModel(provider.models[0].id, for: .imageGeneration)
         let root = directory(), staging = directory()
         defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: staging) }
         let files = DesktopWorkspaceFiles(directory: root)
@@ -96,7 +117,8 @@ import Observation
         let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([owner]),
             provider: ImageTestTextProvider(), initialConversations: [owner], files: files, imageGeneration: generator)
         XCTAssertTrue(generator.supportsReferenceImage)
-        XCTAssertTrue(provider.selectedModel?.supportsImageInput == true)
+        XCTAssertNil(provider.selectedModelID)
+        XCTAssertTrue(settings.configuredAuxiliaryModel(for: .imageGeneration)?.selectedModel?.supportsImageInput == true)
         let first = try await workspace.generateImages(ownerID: owner.id, prompt: "Lamp")
         let document = try XCTUnwrap(first.first?.document)
         try workspace.addGeneratedImageAttachments([document], to: owner.id)

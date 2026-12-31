@@ -59,8 +59,18 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
         return isMagpieGateway ?? (name == "Magpie（本机网关）" || baseURL == "http://127.0.0.1:3425/v1")
     }
 
+    private var firstChatModel: DesktopModelConfiguration? {
+        models.first { $0.enabled && !$0.hidden && $0.effectiveModelType == .chat }
+    }
+
+    // Preserve explicit task routes and legacy selections. Only chat is an implicit default.
     var selectedModel: DesktopModelConfiguration? {
-        models.first { $0.id == selectedModelID && $0.enabled } ?? models.first { $0.enabled && !$0.hidden }
+        models.first { $0.id == selectedModelID && $0.enabled } ?? firstChatModel
+    }
+
+    mutating func repairChatSelection() {
+        let current = selectedModel
+        selectedModelID = current?.effectiveModelType == .chat ? current?.id : firstChatModel?.id
     }
 
     var modelID: String {
@@ -72,6 +82,7 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
                 models.append(model)
                 selectedModelID = model.id
             }
+            repairChatSelection()
         }
     }
 
@@ -82,7 +93,7 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
         self.baseURL = baseURL
         let model = DesktopModelConfiguration(modelID: modelID)
         models = [model]
-        selectedModelID = model.id
+        selectedModelID = model.effectiveModelType == .chat ? model.id : nil
         authMode = .apiKey
     }
 
@@ -91,8 +102,9 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
          authMode: DesktopProviderAuthMode = .apiKey, promptCaching: Bool = false) {
         self.id = id; self.name = name; self.kind = kind; self.baseURL = baseURL
         self.models = models
-        self.selectedModelID = selectedModelID ?? models.first { $0.enabled && !$0.hidden }?.id
+        self.selectedModelID = selectedModelID
         self.authMode = authMode; self.promptCaching = promptCaching
+        repairChatSelection()
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -111,13 +123,14 @@ struct DesktopProviderConfiguration: Codable, Equatable, Identifiable, Sendable 
         } else {
             models = [DesktopModelConfiguration(modelID: try values.decodeIfPresent(String.self, forKey: .modelID) ?? "")]
         }
-        selectedModelID = try values.decodeIfPresent(UUID.self, forKey: .selectedModelID) ?? models.first { $0.enabled && !$0.hidden }?.id
+        selectedModelID = try values.decodeIfPresent(UUID.self, forKey: .selectedModelID)
         authMode = try values.decodeIfPresent(DesktopProviderAuthMode.self, forKey: .authMode) ?? .apiKey
         promptCaching = try values.decodeIfPresent(Bool.self, forKey: .promptCaching) ?? false
         isMagpieGateway = try values.decodeIfPresent(Bool.self, forKey: .isMagpieGateway)
         lanPrimaryURL = try values.decodeIfPresent(String.self, forKey: .lanPrimaryURL)
         lanBackupURL = try values.decodeIfPresent(String.self, forKey: .lanBackupURL)
         publicTunnelURL = try values.decodeIfPresent(String.self, forKey: .publicTunnelURL)
+        if selectedModelID == nil { selectedModelID = firstChatModel?.id }
     }
 
     func encode(to encoder: any Encoder) throws {

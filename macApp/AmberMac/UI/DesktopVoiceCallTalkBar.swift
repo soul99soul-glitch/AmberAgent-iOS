@@ -488,7 +488,7 @@ private struct DesktopVoiceFiveBars: View {
     }
 }
 
-/// Subtle ambient bottom glow over the transcript while a voice call is active.
+/// Subtle ambient bottom glow behind the call bar while a voice call is active.
 struct DesktopVoiceCallBottomGlow: View {
     let phase: VoiceCallPhase
     let isMuted: Bool
@@ -525,8 +525,9 @@ struct DesktopVoiceCallBottomGlow: View {
             startPoint: .top,
             endPoint: .bottom
         )
-        .frame(height: 84)
+        .frame(height: 136)
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: phase)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isMuted)
     }

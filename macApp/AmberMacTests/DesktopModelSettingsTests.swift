@@ -6,6 +6,66 @@ import XCTest
         UserDefaults(suiteName: "amber.models.tests.\(UUID().uuidString)")!
     }
 
+    func testLegacyModelTypeInferenceAndExplicitCatalogOverride() throws {
+        for (expected, ids) in [(DesktopModelType.image, ["Qwen-Image-3.5", "google/gemini-3-pro-image-preview",
+            "nano-banana", "gpt-image-1", "chatgpt-image", "dall-e-3", "imagen-4", "flux.1", "doubao-seedream-4", "ideogram"]),
+            (.embedding, ["text-embedding-3", "vendor/bge-m3", "rerank-v2"]), (.chat, ["custom", "gemini-4-neon"])] {
+            for id in ids {
+                let data = try JSONEncoder().encode(["modelID": id])
+                let model = try JSONDecoder().decode(DesktopModelConfiguration.self, from: data)
+                XCTAssertNil(model.modelType)
+                XCTAssertNil(model.supportsToolCall)
+                XCTAssertEqual(model.effectiveModelType, expected, id)
+            }
+        }
+        let manual = DesktopModelConfiguration(modelID: "qwen-image-3.5", modelType: .chat)
+        let restored = try JSONDecoder().decode(DesktopModelConfiguration.self, from: JSONEncoder().encode(manual))
+        let merged = DesktopModelCatalogMerge.merge([manual.modelID, "flux.1"].map {
+            DesktopCatalogModel(modelID: $0, name: "")
+        }, into: [restored])
+        XCTAssertEqual(merged.first, manual)
+        XCTAssertEqual(merged.map(\.effectiveModelType), [.chat, .image])
+    }
+
+    func testLegacyImageSelectionRemainsVisibleButDoesNotBecomeAnImportedChatDefault() throws {
+        let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        var provider = DesktopProviderConfiguration(name: "Legacy", kind: .openAI, baseURL: "https://example.org/v1",
+            models: [.init(modelID: "gpt-image-1"), .init(modelID: "chat")])
+        provider.selectedModelID = provider.models[0].id
+        let legacy = try JSONDecoder().decode(DesktopProviderConfiguration.self, from: JSONEncoder().encode(provider))
+        XCTAssertEqual(legacy.selectedModelID, provider.models[0].id)
+        let ids = try settings.importProviderCopies([legacy])
+        XCTAssertEqual(settings.providers.first { $0.id == ids.first }?.selectedModel?.modelID, "chat")
+    }
+
+    func testPickerRolesAndDefaultRepairKeepImageTaskSeparate() throws {
+        let settings = DesktopSettings(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        let image = DesktopModelConfiguration(modelID: "qwen-image-3.5")
+        let vector = DesktopModelConfiguration(modelID: "bge-m3")
+        let chat = DesktopModelConfiguration(modelID: "chat", supportsToolCall: false)
+        let alternate = DesktopModelConfiguration(modelID: "chat-2")
+        var provider = DesktopProviderConfiguration(name: "Mixed", kind: .openAI, baseURL: "https://example.org/v1",
+            models: [image, vector, chat, alternate])
+        XCTAssertEqual(provider.selectedModelID, chat.id)
+        try settings.saveProvider(provider, apiKey: "")
+        settings.selectModel(vector.id)
+        XCTAssertEqual(settings.selectedModelID, chat.id)
+        XCTAssertEqual(settings.modelSelections.map(\.id), [chat.id, alternate.id])
+        XCTAssertEqual(settings.modelSelections(including: nil, requiringTools: true).map(\.id), [alternate.id])
+        XCTAssertEqual(settings.modelSelections(including: nil, type: .image).map(\.id), [image.id])
+        XCTAssertEqual(settings.modelSelections(including: chat.id, type: .image).map(\.id), [image.id, chat.id])
+        XCTAssertEqual(settings.modelSelections(including: image.id).map(\.id), [image.id, chat.id, alternate.id])
+        settings.setAuxiliaryModel(image.id, for: .imageGeneration)
+        provider.models[2].modelType = .image
+        try settings.saveProvider(provider, apiKey: "")
+        XCTAssertEqual(settings.selectedModelID, alternate.id)
+        provider.models[3].enabled = false
+        try settings.saveProvider(provider, apiKey: "")
+        XCTAssertNil(settings.providers.first { $0.id == provider.id }?.selectedModelID)
+        XCTAssertNil(settings.selectedModelID)
+        XCTAssertEqual(settings.configuredAuxiliaryModel(for: .imageGeneration)?.modelID, image.modelID)
+    }
+
     func testModelGroupsSortPreserveOrderAndSearchBothNameAndID() throws {
         let models = ["zeta/a", "auto/fast", "group/my", "alpha/b", "alpha/a", "plain"].map {
             DesktopModelConfiguration(modelID: $0, name: $0 == "alpha/b" ? "常用" : "")
@@ -781,7 +841,7 @@ extension DesktopModelSettingsTests {
         let second = reasoning.models[0].id
         settings.selectModel(first)
         let get = try await workspace.manageAppConfig(domain: "providers", action: "get", arguments: ["id": reasoning.id.uuidString])
-        XCTAssertEqual(get["writable"] as? [String], ["name", "promptCaching"])
+        XCTAssertEqual(get["writable"] as? [String], ["name", "promptCaching", "modelType"])
         let read = try await workspace.manageAppConfig(domain: "providers", action: "get", arguments: ["id": basic.id.uuidString, "key": "promptCaching"])
         XCTAssertEqual(read["writable"] as? Bool, false)
         let ok = try await workspace.manageAppConfig(domain: "models", action: "set", arguments: ["values": [
@@ -793,6 +853,33 @@ extension DesktopModelSettingsTests {
             "default": first.uuidString, "defaultThinking": "high"]])
         XCTAssertEqual(bad["ok"] as? Bool, false)
         XCTAssertEqual(settings.selectedModelID, second)
+    }
+
+    func testAppConfigProviderTypeAndTaskSelection() async throws {
+        let defaults = defaults()
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        let provider = DesktopProviderConfiguration(name: "Models", kind: .openAI, baseURL: "https://example.com/v1",
+            models: [.init(modelID: "alias"), .init(modelID: "other")])
+        try settings.saveProvider(provider, apiKey: "private-fixture-value")
+        let id = provider.id.uuidString, alias = provider.models[0].id.uuidString
+        let patch = try await workspace.manageAppConfig(domain: "providers", action: "set",
+            arguments: ["id": id, "values": ["modelID": "alias", "modelType": "image"]])
+        XCTAssertEqual(patch["ok"] as? Bool, true)
+        XCTAssertEqual(settings.selectedModelID, provider.models[1].id)
+        let read = try await workspace.manageAppConfig(domain: "providers", action: "get", arguments: ["id": id, "key": "models"])
+        XCTAssertEqual((read["value"] as? [[String: String]])?.first?["modelType"], "image")
+        let invalid = try await workspace.manageAppConfig(domain: "providers", action: "set",
+            arguments: ["id": id, "values": ["modelID": alias, "modelType": "invalid"]])
+        XCTAssertEqual(invalid["ok"] as? Bool, false)
+        for key in ["default", "voice", "imageGeneration"] {
+            let result = try await workspace.manageAppConfig(domain: "models", action: "set",
+                arguments: ["key": key, "value": alias])
+            XCTAssertEqual(result["ok"] as? Bool, key == "imageGeneration")
+        }
+        XCTAssertEqual(settings.configuredAuxiliaryModel(for: .imageGeneration)?.modelID, "alias")
+        XCTAssertEqual(try settings.apiKey(for: provider.id), "private-fixture-value")
     }
 
     func testAppConfigModelsSearchAndProviderLifecycle() async throws {

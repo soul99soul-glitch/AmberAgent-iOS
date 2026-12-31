@@ -396,10 +396,11 @@ final class DesktopSettings {
 
     var modelSelections: [DesktopModelSelection] { modelSelections(including: nil) }
 
-    func modelSelections(including currentID: UUID?, requiringTools: Bool = false) -> [DesktopModelSelection] {
+    func modelSelections(including currentID: UUID?, type: DesktopModelType = .chat, requiringTools: Bool = false) -> [DesktopModelSelection] {
         providers.flatMap { provider in
             let enabled = provider.models.filter {
-                $0.enabled && (!$0.hidden || $0.id == currentID) && (!requiringTools || $0.supportsToolCall != false)
+                $0.enabled && ($0.id == currentID || (!$0.hidden && $0.effectiveModelType == type))
+                    && (!requiringTools || $0.supportsToolCall != false)
                     && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             let ordered = enabled.filter(\.isCustomRoutingGroup)
@@ -413,7 +414,7 @@ final class DesktopSettings {
     }
 
     func selectModel(_ id: UUID) {
-        guard let index = providers.firstIndex(where: { $0.models.contains(where: { $0.id == id && $0.enabled }) }) else { return }
+        guard let index = providers.firstIndex(where: { $0.models.contains(where: { $0.id == id && $0.enabled && $0.effectiveModelType == .chat }) }) else { return }
         providers[index].selectedModelID = id
         if selectedProviderID != providers[index].id { selectedProviderID = providers[index].id }
         else { persist() }
@@ -496,6 +497,7 @@ final class DesktopSettings {
            value.models.contains(where: { $0.id == current && $0.enabled }) {
             value.selectedModelID = current
         }
+        value.repairChatSelection()
         let otherIDs = providers.filter { $0.id != value.id }.flatMap { $0.models.map(\.id) }
         guard Set(otherIDs).isDisjoint(with: value.models.map(\.id)) else {
             throw DesktopRuntimeError.message("模型标识重复，请重新添加该模型。")
@@ -521,6 +523,7 @@ final class DesktopSettings {
                 return value
             }
             copy.selectedModelID = source.selectedModelID.flatMap { modelIDs[$0] }
+            copy.repairChatSelection()
             return try validatedProvider(copy)
         }
         guard !copies.isEmpty else { return [] }
@@ -904,8 +907,13 @@ final class DesktopSettings {
             f.values["profileIds"] = profiles
             f.bind("activeTtsProfileId", s.voiceSettings.activeTtsProfileId, valid: profiles.contains) { s.selectActiveTtsProfile(id: $0) }
         case "models":
-            let ids = Set(s.modelSelections.map(\.id))
-            f.values["available"] = s.modelSelections.map {
+            let chats = s.modelSelections
+            let ids = Set(chats.map(\.id))
+            let images = s.modelSelections(including: nil, type: .image)
+            f.values["available"] = chats.map {
+                ["id": $0.id.uuidString, "providerId": $0.providerID.uuidString, "model": DesktopHistoryRedaction.redact($0.modelID)]
+            }
+            f.values["availableImages"] = images.map {
                 ["id": $0.id.uuidString, "providerId": $0.providerID.uuidString, "model": DesktopHistoryRedaction.redact($0.modelID)]
             }
             f.bind("default", s.selectedModelID, valid: { $0.map(ids.contains) ?? false }) {
@@ -923,7 +931,12 @@ final class DesktopSettings {
                 }
             }
             for task in DesktopAuxiliaryModelTask.allCases {
-                let allowed = task == .automation ? Set(s.modelSelections(including: nil, requiringTools: true).map(\.id)) : ids
+                let allowed: Set<UUID>
+                switch task {
+                case .automation: allowed = Set(s.modelSelections(including: nil, requiringTools: true).map(\.id))
+                case .imageGeneration: allowed = Set(images.map(\.id))
+                default: allowed = ids
+                }
                 f.bind(task.rawValue, s.auxiliaryModelIDs[task.rawValue], valid: { $0.map(allowed.contains) ?? true }) {
                     s.setAuxiliaryModel($0, for: task)
                 }
@@ -1023,8 +1036,16 @@ private extension DesktopSettings {
             let reference = p.id.uuidString.lowercased()
             var item: [String: Any] = ["id": p.id.uuidString, "kind": p.kind.rawValue,
                 "name": DesktopHistoryRedaction.redact(p.name), "authMode": p.authMode.rawValue,
-                "promptCaching": p.promptCaching, "writable": p.kind == .claude ? ["name", "promptCaching"] : ["name"],
+                "promptCaching": p.promptCaching, "writable": p.kind == .claude ? ["name", "promptCaching", "modelType"] : ["name", "modelType"],
                 "credentialWritable": false, "credentialRef": reference]
+            item["models"] = p.models.map {
+                ["id": $0.id.uuidString, "modelID": DesktopHistoryRedaction.redact($0.modelID),
+                 "modelType": $0.effectiveModelType.rawValue]
+            }
+            if let model = p.selectedModel ?? (p.models.count == 1 ? p.models.first : nil) {
+                item["modelID"] = DesktopHistoryRedaction.redact(model.modelID)
+                item["modelType"] = model.effectiveModelType.rawValue
+            }
             switch p.authMode {
             case .codexOAuth: item["configured"] = loadCodexTokens(reference) != nil
             case .chatgptSiwc: item["configured"] = loadSIWCCredentials(reference) != nil
@@ -1033,7 +1054,7 @@ private extension DesktopSettings {
             }
             return item
         }
-        return id == nil ? ["providers": items, "writable": ["name", "kind", "baseURL", "modelID"]] : items.first ?? [:]
+        return id == nil ? ["providers": items, "writable": ["name", "kind", "baseURL", "modelID", "modelType"]] : items.first ?? [:]
     }
 
     func manageProvider(action: String, id: String?, patch: [String: Any]) throws -> [String: Any] {
@@ -1041,6 +1062,8 @@ private extension DesktopSettings {
         let existing = providers.first { $0.id == id.flatMap(UUID.init(uuidString:)) }
         var target = existing?.id
         let before = existing.map { agentProviders(id: $0.id.uuidString) } ?? [:]
+        let type = (patch["modelType"] as? String).flatMap(DesktopModelType.init(rawValue:))
+        guard patch["modelType"] == nil || type != nil else { return unsupported }
         if action == "delete" {
             guard let target, patch.isEmpty, let existing else { return unsupported }
             switch existing.authMode {
@@ -1049,7 +1072,24 @@ private extension DesktopSettings {
             default: try deleteProvider(target)
             }
         } else if var provider = existing {
-            guard Set(patch.keys).isSubset(of: ["name", "promptCaching"]) else { return unsupported }
+            guard Set(patch.keys).isSubset(of: ["name", "promptCaching", "modelID", "modelType"]),
+                  patch["modelID"] == nil || type != nil else { return unsupported }
+            if let type {
+                let modelIndex: Int?
+                if let raw = patch["modelID"] {
+                    guard let key = raw as? String else { return unsupported }
+                    let matches = provider.models.indices.filter {
+                        provider.models[$0].id == UUID(uuidString: key) || provider.models[$0].modelID == key
+                    }
+                    guard matches.count == 1 else { return unsupported }
+                    modelIndex = matches.first
+                } else {
+                    modelIndex = provider.models.count == 1 ? 0 : provider.models.firstIndex { $0.id == provider.selectedModelID }
+                }
+                guard let modelIndex else { return unsupported }
+                provider.models[modelIndex].modelType = type
+                provider.repairChatSelection()
+            }
             if let value = patch["name"] {
                 guard let name = value as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       name.count <= 128, name == DesktopHistoryRedaction.redact(name) else { return unsupported }
@@ -1063,14 +1103,16 @@ private extension DesktopSettings {
             guard let index = providers.firstIndex(where: { $0.id == provider.id }), provider.usesMagpie == existing?.usesMagpie
             else { return unsupported }
             providers[index] = provider
+            if type != nil { repairSelection() }
             persist()
         } else {
-            guard id == nil, action == "upsert", Set(patch.keys) == ["name", "kind", "baseURL", "modelID"],
+            guard id == nil, action == "upsert", Set(patch.keys).subtracting(["modelType"]) == ["name", "kind", "baseURL", "modelID"],
                   let name = patch["name"] as? String, name == DesktopHistoryRedaction.redact(name),
                   let raw = patch["kind"] as? String, let kind = DesktopProviderKind(rawValue: raw),
                   let url = patch["baseURL"] as? String, let model = patch["modelID"] as? String,
                   !model.isEmpty, model == DesktopHistoryRedaction.redact(model) else { return unsupported }
-            let p = DesktopProviderConfiguration(name: name, kind: kind, baseURL: url, modelID: model)
+            var p = DesktopProviderConfiguration(name: name, kind: kind, baseURL: url, modelID: model)
+            p.models[0].modelType = type
             try saveProvider(p, apiKey: "")
             target = p.id
         }

@@ -67,7 +67,7 @@ import Observation
             for provider in settings.providers where provider.authMode == .apiKey && provider.kind != .claude {
                 let models = provider.models.filter { model in
                     let id = model.modelID.lowercased()
-                    return model.enabled && (model.id == selected?.selectedModelID ||
+                    return model.enabled && (model.effectiveModelType == .image || model.id == selected?.selectedModelID ||
                         IOSImageGenerationRequest.isQwenImage(id) || IOSImageGenerationRequest.isGeminiImage(id) ||
                         id.hasPrefix("gpt-image") || id.hasPrefix("chatgpt-image"))
                 }

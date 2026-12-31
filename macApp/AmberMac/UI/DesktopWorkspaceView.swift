@@ -121,17 +121,9 @@ struct DesktopWorkspaceView: View {
                                 Button("重新读取") { workspace.reloadSelectedConversation() }
                             }
                         } else if workspace.selectedConversationHasMessages {
-                            ZStack(alignment: .bottom) {
-                                DesktopSelectedTranscript(workspace: workspace, focusRequest: transcriptFocus, findRequest: findRequest &+ localFindRequest)
-                                    .id(workspace.selectedID)
-                                if workspace.voiceCall.isActive {
-                                    DesktopVoiceCallBottomGlow(
-                                        phase: workspace.voiceCall.phase,
-                                        isMuted: workspace.voiceCall.isMuted
-                                    )
-                                }
-                            }
-                            .transition(.identity)
+                            DesktopSelectedTranscript(workspace: workspace, focusRequest: transcriptFocus, findRequest: findRequest &+ localFindRequest)
+                                .id(workspace.selectedID)
+                                .transition(.identity)
                         } else {
                             welcome
                                 .transition(.opacity)
@@ -162,6 +154,12 @@ struct DesktopWorkspaceView: View {
                             .disabled(workspace.isLoading || workspace.isLoadingSelectedConversation || workspace.selectedConversationUnavailable || workspace.isManagingBackup)
                     }
                     .frame(maxWidth: .infinity, maxHeight: windowGeometry.size.height)
+                    .background(alignment: .bottom) {
+                        if workspace.voiceCall.isActive {
+                            DesktopVoiceCallBottomGlow(phase: workspace.voiceCall.phase, isMuted: workspace.voiceCall.isMuted)
+                                .ignoresSafeArea(edges: .bottom)
+                        }
+                    }
                 }
                 if docked {
                     inspector

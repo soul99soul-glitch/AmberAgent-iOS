@@ -427,6 +427,34 @@ final class DesktopConversationLayoutTests: XCTestCase {
         XCTAssertNotNil(menu(DesktopMessage(role: .assistant, text: "可以了。")).onToggleReaction)
     }
 
+    @MainActor func testCallGlowReachesBottomWithAndWithoutMessages() throws {
+        for hasMessages in [false, true] {
+            let conversation = DesktopConversation(title: "Glow", messages: hasMessages ? [.init(role: .user, text: "Hi")] : [])
+            let workspace = sendWorkspace(conversation)
+            XCTAssertEqual(workspace.selectedConversationHasMessages, hasMessages)
+            workspace.voiceCall.phase = .hearing
+            let root = DesktopWorkspaceView(workspace: workspace, searchRequest: 0)
+                .frame(width: 1200, height: 720).environment(\.colorScheme, .light)
+            let controller = NSHostingController(rootView: root)
+            let window = NSWindow(contentViewController: controller)
+            window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+            window.orderFront(nil)
+            defer { window.orderOut(nil) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+            let host = controller.view
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let attachment = XCTAttachment(image: NSImage(cgImage: try XCTUnwrap(rep.cgImage), size: host.bounds.size))
+            attachment.name = hasMessages ? "Glow-chat" : "Glow-welcome"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            // Sample beneath the capsule, where the old transcript-only gradient was absent.
+            let color = try XCTUnwrap(rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh - 6)?.usingColorSpace(.sRGB))
+            XCTAssertGreaterThan(color.greenComponent - color.redComponent, 0.05)
+        }
+    }
+
     @MainActor func testSettingsPagesFitResizableWindow() throws {
         let workspace = DesktopWorkspace.uiFixture()
         let suite = "mac.settings.test.\(UUID())"

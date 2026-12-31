@@ -477,6 +477,33 @@ enum DesktopInputModality: String, Codable, CaseIterable, Identifiable, Sendable
     }
 }
 
+enum DesktopModelType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case chat, image, embedding
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .chat: "聊天"
+        case .image: "生图"
+        case .embedding: "嵌入"
+        }
+    }
+
+    static func inferred(from modelID: String) -> Self {
+        let id = DesktopThinkingPolicy.normalizedModelID(modelID)
+        let leaf = id.components(separatedBy: "/").last ?? id
+        if leaf.contains("embedding") || leaf.contains("rerank") || leaf.hasPrefix("bge-") {
+            return .embedding
+        }
+        if IOSImageGenerationRequest.isQwenImage(leaf) || IOSImageGenerationRequest.isGeminiImage(leaf)
+            || ["gpt-image", "chatgpt-image", "dall-e", "imagen", "flux", "seedream", "ideogram"]
+                .contains(where: leaf.hasPrefix)
+            || leaf.hasPrefix("doubao-seedream") {
+            return .image
+        }
+        return .chat
+    }
+}
+
 struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var modelID: String
@@ -494,6 +521,8 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
     var inputModalities: [DesktopInputModality]? = nil
     var supportedReasoningLevels: [DesktopReasoningLevel]? = nil
     var supportsToolCall: Bool? = nil
+    var modelType: DesktopModelType?
+    var effectiveModelType: DesktopModelType { modelType ?? .inferred(from: modelID) }
 
     var displayName: String { name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? modelID : name }
     fileprivate var effectiveDeclaredLevels: [DesktopReasoningLevel]? {
@@ -614,13 +643,14 @@ struct DesktopModelConfiguration: Codable, Equatable, Identifiable, Sendable {
 
 extension DesktopModelConfiguration {
     private enum CodingKeys: String, CodingKey {
-        case id, modelID, name, enabled, isHidden, contextWindowTokens, temperature, maxOutputTokens, reasoning
+        case id, modelID, modelType, name, enabled, isHidden, contextWindowTokens, temperature, maxOutputTokens, reasoning
         case customHeaders, customBody, supportsVision, inputModalities, supportedReasoningLevels, supportsToolCall
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         modelID = try values.decode(String.self, forKey: .modelID)
+        modelType = try values.decodeIfPresent(DesktopModelType.self, forKey: .modelType)
         name = try values.decodeIfPresent(String.self, forKey: .name) ?? ""
         enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         isHidden = try values.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false

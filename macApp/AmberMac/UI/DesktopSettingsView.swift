@@ -175,8 +175,7 @@ struct DesktopSettingsView: View {
         .onChange(of: parameters) { clearSavedStatus(); invalidateModelTest() }
         .onChange(of: draft.models) {
             invalidateModelTest()
-            let selected = draft.selectedModel?.id
-            if draft.selectedModelID != selected { draft.selectedModelID = selected }
+            draft.repairChatSelection()
         }
         .onChange(of: draft.selectedModelID) { invalidateModelTest() }
         .onChange(of: requestIdentity) { catalogRequest.cancel() }
@@ -734,6 +733,12 @@ struct DesktopSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(model.displayName.isEmpty ? "新模型" : model.displayName).lineLimit(1)
+                        if model.effectiveModelType != .chat {
+                            Text(model.effectiveModelType.title)
+                                .font(.caption).foregroundStyle(DesktopTheme.inkSecondary)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(DesktopTheme.paperDeep, in: Capsule())
+                        }
                         if model.isRoutingGroup {
                             routingGroupBadge(custom: model.isCustomRoutingGroup)
                         }
@@ -759,35 +764,50 @@ struct DesktopSettingsView: View {
     @ViewBuilder private func modelEditor(id: UUID, model: DesktopModelConfiguration) -> some View {
         TextField("模型 ID", text: modelBinding(id, \.modelID, fallback: ""), prompt: Text("服务商提供的精确 ID")).accessibilityIdentifier("provider-model-id")
         TextField("显示名称", text: modelBinding(id, \.name, fallback: ""), prompt: Text("可留空"))
-        TextField("上下文窗口", text: parameterBinding(id, \.context), prompt: Text("可留空，单位 token"))
-        TextField("Temperature", text: parameterBinding(id, \.temperature), prompt: Text(draft.kind == .claude ? "默认，或 0–1" : "默认，或 0–2"))
-        TextField("最大输出", text: parameterBinding(id, \.output), prompt: Text("可留空，单位 token"))
-        let levels = DesktopThinkingPolicy.editorLevels(for: model, kind: draft.kind, providerName: draft.name,
-                                                        baseURL: draft.baseURL, authMode: draft.authMode)
-        if !levels.isEmpty {
-            let reasoning = modelBinding(id, \.reasoning, fallback: .off)
-            Picker("推理强度", selection: Binding(
-                get: { DesktopThinkingPolicy.coercedLevel(reasoning.wrappedValue, supported: levels, modelID: model.modelID) },
-                set: { reasoning.wrappedValue = $0 }
-            )) {
-                ForEach(levels) { Text($0.title).tag($0) }
-            }
+        let type = modelBinding(id, \.modelType, fallback: nil)
+        Picker("模型类型", selection: Binding(
+            get: { type.wrappedValue ?? model.effectiveModelType },
+            set: { type.wrappedValue = $0 }
+        )) {
+            ForEach(DesktopModelType.allCases) { Text($0.title).tag($0) }
         }
-        VStack(alignment: .leading, spacing: 6) {
-            Text("输入能力")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(DesktopTheme.inkSecondary)
-            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 6) {
-                ForEach(DesktopInputModality.allCases) { modality in
-                    Toggle(modality.title, isOn: modalityBinding(id: id, modality: modality))
-                        .toggleStyle(.checkbox)
+        if model.effectiveModelType == .chat {
+            TextField("上下文窗口", text: parameterBinding(id, \.context), prompt: Text("可留空，单位 token"))
+            TextField("Temperature", text: parameterBinding(id, \.temperature), prompt: Text(draft.kind == .claude ? "默认，或 0–1" : "默认，或 0–2"))
+            TextField("最大输出", text: parameterBinding(id, \.output), prompt: Text("可留空，单位 token"))
+            let levels = DesktopThinkingPolicy.editorLevels(for: model, kind: draft.kind, providerName: draft.name,
+                                                            baseURL: draft.baseURL, authMode: draft.authMode)
+            if !levels.isEmpty {
+                let reasoning = modelBinding(id, \.reasoning, fallback: .off)
+                Picker("推理强度", selection: Binding(
+                    get: { DesktopThinkingPolicy.coercedLevel(reasoning.wrappedValue, supported: levels, modelID: model.modelID) },
+                    set: { reasoning.wrappedValue = $0 }
+                )) {
+                    ForEach(levels) { Text($0.title).tag($0) }
                 }
             }
-            Text("附件支持图片、视频和音频，按模型勾选的能力直传。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(DesktopTheme.inkTertiary)
+            let tools = modelBinding(id, \.supportsToolCall, fallback: nil)
+            Toggle("支持工具调用", isOn: Binding(
+                get: { tools.wrappedValue ?? true }, set: { tools.wrappedValue = $0 }
+            )).toggleStyle(.checkbox)
         }
-        .padding(.vertical, 2)
+        if model.effectiveModelType != .embedding {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("输入能力")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 6) {
+                    ForEach(DesktopInputModality.allCases) { modality in
+                        Toggle(modality.title, isOn: modalityBinding(id: id, modality: modality))
+                            .toggleStyle(.checkbox)
+                    }
+                }
+                Text("附件支持图片、视频和音频，按模型勾选的能力直传。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+            }
+            .padding(.vertical, 2)
+        }
         DisclosureGroup("自定义请求覆盖") {
             VStack(alignment: .leading, spacing: 8) {
                 Text("请求头 · JSON 字符串字典").font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
@@ -800,21 +820,30 @@ struct DesktopSettingsView: View {
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
             }.padding(.top, 6)
         }
-        Button(draft.selectedModelID == id ? "当前模型" : "保存并使用此模型") {
-            save(using: id)
-        }.disabled(!model.enabled || !canSave)
+        if model.effectiveModelType == .chat {
+            Button(draft.selectedModelID == id ? "当前模型" : "保存并使用此模型") {
+                save(using: id)
+            }.disabled(!model.enabled || !canSave)
+        } else if model.effectiveModelType == .image {
+            let current = settings.auxiliaryModelIDs[DesktopAuxiliaryModelTask.imageGeneration.rawValue] == id
+            Button(current ? "默认生图模型" : "设为默认生图模型") {
+                if save() {
+                    settings.setAuxiliaryModel(id, for: .imageGeneration)
+                    modelBeingEdited = id
+                }
+            }.disabled(current || !model.enabled || !canSave || model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
     }
 
     private var catalogPicker: some View {
         DesktopCatalogPicker(models: catalogRequest.models, provider: draft) { selectedModels in
             draft.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            if let selected = draft.selectedModelID, !draft.models.contains(where: { $0.id == selected }) { draft.selectedModelID = nil }
             if let editing = modelBeingEdited, !draft.models.contains(where: { $0.id == editing }) { modelBeingEdited = nil }
             let previous = Set(draft.models.map(\.id))
             draft.models = DesktopModelCatalogMerge.merge(selectedModels, into: draft.models)
             for model in draft.models where !previous.contains(model.id) { parameters[model.id] = ModelParameters(model) }
-            if draft.selectedModelID == nil { draft.selectedModelID = draft.selectedModel?.id }
-            if modelBeingEdited == nil { modelBeingEdited = draft.selectedModelID }
+            draft.repairChatSelection()
+            if modelBeingEdited == nil { modelBeingEdited = draft.selectedModelID ?? draft.models.first?.id }
             catalogPresented = false
             catalogRequest.cancel()
         }
@@ -1021,9 +1050,7 @@ struct DesktopSettingsView: View {
         var value = draft
         // A row added by「手动添加模型」and never filled carries no meaning; drop it rather than block saving.
         value.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if let selected = value.selectedModelID, !value.models.contains(where: { $0.id == selected }) {
-            value.selectedModelID = value.selectedModel?.id
-        }
+        value.repairChatSelection()
         for index in value.models.indices {
             guard let fields = parameters[value.models[index].id] else { continue }
             func integer(_ input: String, label: String) throws -> Int? {
@@ -1032,12 +1059,14 @@ struct DesktopSettingsView: View {
                 guard let number = Int(text) else { throw DesktopRuntimeError.message("\(label)须为正整数。") }
                 return number
             }
-            value.models[index].contextWindowTokens = try integer(fields.context, label: "上下文窗口")
-            value.models[index].maxOutputTokens = try integer(fields.output, label: "最大输出")
-            let temperature = fields.temperature.trimmingCharacters(in: .whitespacesAndNewlines)
-            if temperature.isEmpty { value.models[index].temperature = nil }
-            else if let number = Double(temperature) { value.models[index].temperature = number }
-            else { throw DesktopRuntimeError.message("Temperature 须为数字。") }
+            if value.models[index].effectiveModelType == .chat {
+                value.models[index].contextWindowTokens = try integer(fields.context, label: "上下文窗口")
+                value.models[index].maxOutputTokens = try integer(fields.output, label: "最大输出")
+                let temperature = fields.temperature.trimmingCharacters(in: .whitespacesAndNewlines)
+                if temperature.isEmpty { value.models[index].temperature = nil }
+                else if let number = Double(temperature) { value.models[index].temperature = number }
+                else { throw DesktopRuntimeError.message("Temperature 须为数字。") }
+            }
             let headers = fields.headers.trimmingCharacters(in: .whitespacesAndNewlines)
             if headers.isEmpty { value.models[index].customHeaders = [:] }
             else if let data = headers.data(using: .utf8),
@@ -1051,9 +1080,7 @@ struct DesktopSettingsView: View {
     private func removeModels(_ ids: Set<UUID>) {
         draft.models.removeAll { ids.contains($0.id) }
         for id in ids { parameters[id] = nil }
-        if let selected = draft.selectedModelID, ids.contains(selected) {
-            draft.selectedModelID = draft.selectedModel?.id
-        }
+        draft.repairChatSelection()
         if let editing = modelBeingEdited, ids.contains(editing) { modelBeingEdited = nil }
     }
     private func clearSavedStatus() {
@@ -1102,7 +1129,7 @@ struct DesktopSettingsView: View {
         }
         // The first-run template carries one empty model slot; models come from「获取模型列表」, so hide it.
         draft.models.removeAll { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if let selected = draft.selectedModelID, !draft.models.contains(where: { $0.id == selected }) { draft.selectedModelID = nil }
+        draft.repairChatSelection()
         status = nil; failed = false; credentialLoadFailed = false; apiKey = ""
         if let id {
             do { apiKey = try settings.apiKey(for: id) }
@@ -1453,11 +1480,13 @@ struct DesktopDefaultModelRows: View {
         let title = task?.title ?? "对话模型"
         let binding = selection(for: task)
         let id = binding.wrappedValue
-        let choices = settings.modelSelections(including: id, requiringTools: task == .automation)
+        let choices = settings.modelSelections(including: id, type: task == .imageGeneration ? .image : .chat,
+                                               requiringTools: task == .automation)
         let placeholder = task == nil || task == .imageGeneration ? "未配置" : task == .vision ? "不自动回退" : "跟随聊天模型"
         let levels = task.map { settings.thinkingLevels(for: $0) } ?? []
         let current = choices.first { $0.id == id }
-        let value = current.map { "\($0.providerName) · \($0.modelName)" } ?? placeholder
+        let empty = task == .imageGeneration && choices.isEmpty ? "请先在服务商中启用生图模型" : placeholder
+        let value = current.map { "\($0.providerName) · \($0.modelName)" } ?? empty
         return HStack(spacing: 14) {
             Text(title)
                 .padding(.leading, task == nil || task == .voice ? 0 : 17)
