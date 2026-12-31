@@ -500,9 +500,14 @@ private final class VoiceCallTeardownHandle: @unchecked Sendable {
     var keepAliveOwner: String?
     var conversationId: String?
     var audioInterruptionObserver: NSObjectProtocol?
+    var voiceSettingsObserver: NSObjectProtocol?
     var reconnectBackgroundTask = UIBackgroundTaskIdentifier.invalid
 
-    func removeAudioInterruptionObserver() {
+    func removeAudioObservers() {
+        if let voiceSettingsObserver {
+            NotificationCenter.default.removeObserver(voiceSettingsObserver)
+            self.voiceSettingsObserver = nil
+        }
         if let audioInterruptionObserver {
             NotificationCenter.default.removeObserver(audioInterruptionObserver)
             self.audioInterruptionObserver = nil
@@ -518,7 +523,7 @@ private final class VoiceCallTeardownHandle: @unchecked Sendable {
 
     @MainActor
     func teardown() {
-        removeAudioInterruptionObserver()
+        removeAudioObservers()
         endReconnectBackgroundTask()
         asrService?.teardown()
         asrService = nil
@@ -1239,6 +1244,7 @@ final class VoiceCallSession {
     }
 
     private func cancelCascadedTurn(_ trimmed: String) {
+        audioPipeline.resetCapture()
         thinkingCueTask?.cancel()
         thinkingCueTask = nil
         interruptedSettleTask?.cancel()
@@ -1600,6 +1606,14 @@ final class VoiceCallSession {
         let handle = VoiceCallTeardownHandle()
         handle.keepAliveOwner = owner
         handle.conversationId = activeConversationId
+        handle.voiceSettingsObserver = NotificationCenter.default.addObserver(
+            forName: IOSSharedSettingsStore.voiceSettingsChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.callGeneration == generation, self.isCompanionModeActive else { return }
+                self.updateCompanionCapture()
+            }
+        }
         handle.transport = resolvedTransport
         handle.cuePlayer = cuePlayer
         teardownHandle = handle
@@ -1920,9 +1934,13 @@ final class VoiceCallSession {
 
     func endPushToTalk() {
         guard isPushToTalkActive else { return }
-        isPushToTalkActive = false
-        audioPipeline.setMuted(true)
-        asrService?.commitNow()
+        let generation = callGeneration
+        audioPipeline.finishPress { [weak self] in
+            guard let self, self.callGeneration == generation, self.isPushToTalkActive else { return }
+            self.isPushToTalkActive = false
+            self.audioPipeline.setMuted(true)
+            self.asrService?.commitNow()
+        }
     }
 
     /// Barge-in: fade out speech and keep an active task available for a spoken follow-up.
@@ -2432,7 +2450,7 @@ final class VoiceCallSession {
         clearFallbackNotice()
         interruptedSettleTask?.cancel()
         interruptedSettleTask = nil
-        if phase == .listening || phase == .interrupted || phase == .speaking {
+        if !isMuted && (phase == .listening || phase == .interrupted || phase == .speaking) {
             phase = .hearing
         }
         if pendingUserTranscript.isEmpty {
@@ -2564,6 +2582,7 @@ final class VoiceCallSession {
     }
 
     private func handleRealtimePhaseChanged(_ nextPhase: VoiceCallPhase) {
+        if isMuted && nextPhase == .hearing { return }
         guard isActive, phase != .reconnecting else { return }
         if callEngineMode.usesRealtimePCM, nextPhase == .listening { timedTurnVersion = nil }
         if nextPhase == .listening && awaitingPlaybackDrain && pendingAudio { return }
@@ -2988,6 +3007,7 @@ final class VoiceCallSession {
         let boundTransportGen = transportGeneration
         transport = targetTransport
         teardownHandle?.transport = targetTransport
+        updateCompanionCapture()
         var callbacks = VoiceCallTransportCallbacks(
             onAssistantTextDelta: { [weak self] delta in
                 guard let self, self.callGeneration == generation, self.transportGeneration == boundTransportGen else { return }
@@ -3776,6 +3796,7 @@ final class VoiceCallSession {
         audioPipeline.onRouteChanged = { [weak self] route in
             guard let self else { return }
             self.audioRoute = route
+            if self.cascadedNearFieldMode != .off { self.discardCascadedBacklog() }
             self.updatePipelineSpeakingGate()
             self.updateSpeakingASR()
         }
@@ -4038,6 +4059,29 @@ final class VoiceCallSession {
         ])
     }
 
+    @ObservationIgnored private var cascadedNearFieldMode: CompanionNearFieldMode = .off
+
+    private func discardCascadedBacklog() {
+        guard didStartCascadedAudioPipeline, canForwardCascadedInput else { return }
+        // Invalidate downstream handshake, barge-in pre-roll and incomplete ASR chunks too.
+        asrService?.stopListening()
+        liveUserTranscript = ""
+        if phase == .hearing && !isPushToTalkActive { phase = .listening }
+        startASR()
+    }
+
+    private func updateCompanionCapture() {
+        let mode: CompanionNearFieldMode = isCompanionModeActive
+            ? (boundSettingsStore?.voiceSettings.companionNearFieldMode ?? .nearFieldGate) : .off
+        if isRealtimeFullDuplex {
+            (transport as? GeminiLiveVoiceTransport)?.setNearFieldMode(mode)
+        } else if cascadedNearFieldMode != mode {
+            cascadedNearFieldMode = mode
+            audioPipeline.setNearFieldMode(mode)
+            discardCascadedBacklog()
+        }
+    }
+
     private func setCompanion(_ request: VoiceCompanionRequest) -> String {
         let now = Date()
         guard isActive, pacing.configure(request, now: now) else {
@@ -4050,6 +4094,7 @@ final class VoiceCallSession {
         }
         let refreshBrief = !isCompanionModeActive || request.contextHint != nil
         isCompanionModeActive = pacing.isCompanionActive
+        updateCompanionCapture()
         cancelPendingPulse()
         if !request.enabled || request.changesPacing,
            let version = timedTurnVersion, version != pacing.pacingVersion {
@@ -4104,7 +4149,8 @@ final class VoiceCallSession {
     private func canSpeakProactively(approval: Bool = false) -> Bool {
         guard reading.state != .reading, !isAudioSessionInterrupted, !gracefulHangup.isPending, !isSpeakingInteractionPrompt,
               !isTTSStillPlaying, !isPushToTalkActive, !pendingAudio,
-              !didBeginUserUtterance, pendingUserTranscript.isEmpty, !realtimeMicWasActive,
+              // A muted stream can leave a partial caption without a server final.
+              isMuted || (!didBeginUserUtterance && pendingUserTranscript.isEmpty && !realtimeMicWasActive),
               realtimeAssistantBuffer.isEmpty, realtimeAcknowledgementBuffer.isEmpty,
               !isRealtimeFullDuplex || levelMeter.outputLevel < 0.015 else { return false }
         // An approval can itself be what is keeping the agent in its acting phase.
@@ -4339,7 +4385,7 @@ final class VoiceCallSession {
         resetUserUtterance()
         suppressRealtimeDelegationForUserTurn = false
         isSpeakingInteractionPrompt = false
-        teardownHandle?.removeAudioInterruptionObserver()
+        teardownHandle?.removeAudioObservers()
         teardownHandle?.endReconnectBackgroundTask()
         asrRestartTask?.cancel()
         asrRestartTask = nil
@@ -4378,6 +4424,7 @@ final class VoiceCallSession {
         cuePlayer.stop()
         if didStartCascadedAudioPipeline {
             didStartCascadedAudioPipeline = false
+            cascadedNearFieldMode = .off
             ttsPlayer.interrupt(fadeOutMs: VoiceBargeInPolicy.interruptFadeOutMs)
             audioPipeline.stop()
         }

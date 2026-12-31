@@ -461,7 +461,8 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         ])
         let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings,
                                autoGenerateResponses: false, auxiliaryTextProvider: aux)
-        let session = VoiceCallSession(permissionChecker: GrantedPermissionChecker(), audioPipeline: NoopAudioPipeline(),
+        let pipeline = StubVoiceAudioPipeline()
+        let session = VoiceCallSession(permissionChecker: GrantedPermissionChecker(), audioPipeline: pipeline,
             cuePlayer: NoopCuePlayer(), ttsPlayer: player,
             transportFactory: { MockCascadedVoiceTransport(replyText: "") }, postCallDigestEnabled: false)
         await session.startCall(viewModel: vm, sharedSettings: settings)
@@ -471,8 +472,14 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         func set(_ input: String) async -> String {
             await VoiceCallSession.executeSetCompanionTool(input, conversationID: id, expectedEpoch: epoch, session: session)
         }
+        XCTAssertEqual(pipeline.nearFieldMode, .off)
         let first = await set(#"{"enabled":true,"contextHint":"同一场景"}"#)
         XCTAssertTrue(first.contains(#""intervalSeconds":10"#))
+        XCTAssertEqual(pipeline.nearFieldMode, .nearFieldGate)
+        settings.voiceSettings.companionNearFieldMode = .agcOff
+        XCTAssertEqual(pipeline.nearFieldMode, .agcOff)
+        session.toggleMute()
+        XCTAssertTrue(pipeline.isMuted)
         let end = session.companionEndDate
         let status = { VoiceCallSession.executeGetCompanionStatusTool(conversationID: id, expectedEpoch: epoch, session: session) }
         session.pollProactiveVoice(now: Date().addingTimeInterval(11))
@@ -500,11 +507,14 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         session.pollProactiveVoice(now: Date().addingTimeInterval(1750))
         XCTAssertEqual(aux.prompts.count, 3)
         XCTAssertEqual(recorder.spokenTexts, ["喝口水吧。"])
+        XCTAssertTrue(session.isMuted)
         XCTAssertFalse(vm.messages.contains { $0.toText().contains("intervalSeconds") })
         let invalid = await set(#"{"enabled":true,"intervalSeconds":-1}"#)
         XCTAssertTrue(invalid.contains("至少 5"))
         XCTAssertEqual(session.companionEndDate, end)
         XCTAssertTrue(status().contains(#""quietMode":true"#))
+        _ = await set(#"{"enabled":false}"#)
+        XCTAssertEqual(pipeline.nearFieldMode, .off)
     }
 
     func testOrdinarySilenceDoesNotBurnOrHangUpOverWork() {
@@ -1754,6 +1764,28 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             "mic.slash.fill"
         )
         XCTAssertFalse(VoiceCallBarPresentation.showsCompanionCycleIcon(phase: .reconnecting, isMuted: false, isCompanionModeActive: true))
+    }
+
+    func testMutedCompanionStillSpeaksAndAcceptsTypingAfterPartialCaption() async throws {
+        let settings = makeIsolatedSettingsStore()
+        settings.voiceSettings.callEngineMode = .codexRealtime
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let transport = MockRealtimeVoiceTransport()
+        let session = VoiceCallSession(permissionChecker: GrantedPermissionChecker(),
+            audioPipeline: NoopAudioPipeline(), cuePlayer: NoopCuePlayer(),
+            realtimeTransportFactory: { _ in transport }, postCallDigestEnabled: false)
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 30))
+        transport.emitUserDelta("还没说完")
+        session.toggleMute()
+        transport.emitUserDelta("迟到的转写")
+        session.pollProactiveVoice(now: Date().addingTimeInterval(550))
+        try await waitUntil { !transport.injectedContexts.isEmpty }
+        XCTAssertTrue(transport.injectedContexts.first?.text.contains("陪伴还剩") == true)
+        XCTAssertTrue(session.isMuted)
+        XCTAssertTrue(session.sendCallText("继续工作"))
+        try await waitUntil { transport.injectedContexts.contains { $0.text.contains("继续工作") } }
     }
 
     func testMutingActiveRealtimeMicAllowsOrdinaryAndCompanionGoodbyes() async throws {

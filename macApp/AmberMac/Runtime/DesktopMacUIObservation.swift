@@ -77,10 +77,20 @@ extension DesktopMacUIService {
     }
 
     func receipt(_ status: String, error: MacUIError? = nil, fresh: Bool = true, verified: Bool = false) throws -> String {
+        // A rejected request never observed a new frame. Keep the prior observation attached
+        // to its original tool result, separately from the rejection's own diagnostics.
+        let retained = !fresh && error == .invalid_args && !call.schemaValid && call.dispatched == 0 && frame != nil
         var fields: [String: Any] = ["ok":error == nil, "status":status, "via":lastVia,
             "verification":verified ? "verified" : "unverified",
-            "fresh_observation_available":fresh && frame != nil]
+            "fresh_observation_available":(fresh || retained) && frame != nil]
         if verified, let window = frame?.window { recordProgress(in: window) }
+        if let trace = call.arguments {
+            fields["raw_arguments_present"] = trace.present
+            fields["argument_types"] = trace.fields
+            fields["parsed_steps_count"] = trace.steps
+            fields["schema_valid"] = call.schemaValid
+            fields["normalized_steps_count"] = call.schemaValid ? call.stepCount : 0
+        }
         fields["llm_ms"] = llmMs
         fields["duration_ms"] = call.started.elapsedMs
         fields["mode"] = call.mode.rawValue
@@ -92,6 +102,8 @@ extension DesktopMacUIService {
         if error != nil {
             fields["stage"] = call.stage.rawValue
             fields["reason"] = call.reason
+            fields["failed_predicate"] = call.reason
+            fields["field"] = call.field
             fields["failed_step_index"] = call.index
             fields["message"] = call.hint
             if error == .user_yielded || error == .cancelled { fields["cancelled"] = true }
@@ -112,18 +124,19 @@ extension DesktopMacUIService {
             fields["masked"] = !frame.tree.masks.isEmpty
             fields["image_attached"] = frame.image != nil
         }
-        if fresh { fields["snapshot_id"] = frame?.id }
+        if fresh || retained { fields["snapshot_id"] = frame?.id }
         var counters = try DesktopMacUITools.object(String(decoding: JSONEncoder().encode(metrics), as: UTF8.self))
         counters["run_share"] = metrics.runShare
         counters["decision_step_share"] = metrics.decisionStepShare
         counters["decision_acceptance"] = Double(metrics.decisionAppliedSteps) / Double(max(1, metrics.decisionRequests))
         fields["metrics"] = counters
         lastReceipt = try DesktopMacUITools.json(fields)
+        if !retained { observationReceipt = lastReceipt }
         return lastReceipt
     }
 
     func liveOutput() throws -> MacUILiveOutput? {
-        guard var frame, let receipt = try? DesktopMacUITools.object(lastReceipt),
+        guard var frame, let receipt = try? DesktopMacUITools.object(observationReceipt),
               receipt["snapshot_id"] as? String == frame.id else { return nil }
         frame.includeWindows = lastDeliveredWindows != frame.windows
         let nodes = frame.tree.rows.map(\.node)
@@ -193,21 +206,34 @@ extension DesktopMacUIService {
     }
 }
 
+// Carry the failed check across the AX queue without copying screen evidence.
+enum MacUITargetFailure: String, Error {
+    case window_binding_missing, window_not_visible, window_id_changed, window_ambiguous
+    case bundle_id_mismatch, window_id_mismatch
+    case process_changed, frontmost_changed, window_frame_changed, display_layout_changed
+    case point_obscured, ax_window_mismatch, focus_root_changed, input_focus_changed
+    case target_ref_stale, pixel_changed, launch_timeout
+}
+
 // One invocation, scoped to its original target. Never persist identities or screen evidence.
 struct MacUICall {
-    enum Stage: String { case window_select, locate, pre_write, post_verify, decision }
+    enum Stage: String { case parse, window_select, locate, pre_write, post_verify, decision }
     enum Mode: String { case snapshot, act, steps, goal, run }
     struct Key: Hashable {
         let bundle: String
         let window: String?
         let stage: Stage
         let reason: String
+        let strategy: String?
     }
     let started = ContinuousClock.now
     var mode: Mode = .snapshot
     var stage: Stage = .window_select
     var reason: String?
+    var arguments: DesktopMacUITools.ArgumentTrace?
+    var schemaValid = false
     var hint: String?
+    var field: String?
     var expected: MacUIWindow?
     var bundle = ""
     var windowID: String?
@@ -231,6 +257,7 @@ struct MacUICall {
     var strategy: String?
 
     mutating func bind(_ flow: DesktopMacUIFlow) {
+        schemaValid = true
         mode = flow.steps.isEmpty ? .goal : .steps
         stepCount = flow.steps.count
         bundle = flow.bundle
@@ -305,6 +332,12 @@ extension DesktopMacUIService {
         }
     }
 
+    func beginRejectedAction(_ raw: String) {
+        beginCall(DesktopMacUITools.act)
+        call.arguments = .init(raw, name: DesktopMacUITools.act, active: false)
+        call.schemaValid = (try? DesktopMacUITools.Request(raw)) != nil
+    }
+
     func recordProgress(in window: MacUIWindow) {
         noProgress = 0
         failures = failures.filter { $0.key.bundle != window.bundle || ($0.key.window != nil && $0.key.window != window.id) }
@@ -337,10 +370,28 @@ extension DesktopMacUIService {
         let handback = error as? GUIHandbackReason
         if call.menuRequested, location != nil, !call.awaitingVerification { call.stage = .locate }
         let drift = location == nil && (code == .target_changed || code == .stale_snapshot)
-        let reason = location?.rawValue ?? handback?.rawValue ?? (drift ? "window_changed" : code.rawValue)
+        let predicate = (error as? MacUITargetFailure) ?? (error as? DesktopMacUIInput.DispatchFailure)?.predicate
+        let reason: String
+        if code == .invalid_args, call.arguments?.missing == true { reason = "arguments_missing" }
+        else if code == .stale_snapshot { reason = "snapshot_expired" }
+        else if code == .target_changed, let predicate { reason = predicate.rawValue }
+        else if drift, call.frontmost == false { reason = MacUITargetFailure.frontmost_changed.rawValue }
+        else { reason = location?.rawValue ?? handback?.rawValue ?? code.rawValue }
         call.reason = reason
         call.hint = location?.hint ?? code.message
-        if call.stage == .window_select && location == .missing {
+        if code == .invalid_args, let issue = error as? DesktopMacUITools.InvalidArgument {
+            call.field = issue.field
+            call.hint = "\(issue.field)\(issue.hint)，未执行。"
+        } else if code == .target_changed, predicate == .bundle_id_mismatch || predicate == .window_id_mismatch {
+            call.field = predicate == .bundle_id_mismatch ? "bundle_id" : "window_id"
+            call.hint = "指定的应用或窗口与快照不一致，请重新观察目标窗口。"
+        } else if code == .stale_snapshot {
+            call.field = "snapshot_id"
+        } else if reason == "arguments_missing" {
+            call.hint = "缺少必填参数，未执行。请按工具定义补齐。"
+        } else if predicate == .point_obscured {
+            call.hint = "无法确认点击点命中目标，请检查遮挡并重新观察。"
+        } else if call.stage == .window_select && (location == .missing || predicate == .window_not_visible) {
             call.hint = "没有匹配窗口。核对应用和窗口，尚未启动时单独使用 open_app。"
         } else if handback == .lowConfidence {
             call.hint = "决策证据不足。仅继续当前帧能唯一定位的确定步骤，禁止重放已派发动作。"
@@ -373,9 +424,9 @@ extension DesktopMacUIService {
             discardFrame()
         }
         guard call.mode != .snapshot || location == .child_sheet_opened,
-              ![.steered, .approval_required, .busy].contains(code) else { return }
+              ![.steered, .approval_required, .busy, .invalid_args].contains(code) else { return }
         let key = MacUICall.Key(bundle: call.expected?.bundle ?? call.bundle,
-            window: call.expected?.id ?? call.windowID, stage: call.stage, reason: reason)
+            window: call.expected?.id ?? call.windowID, stage: call.stage, reason: reason, strategy: call.strategy)
         // A fresh observation from this attempt already spends the observation budget.
         // Never probe an unbound, stale or switched window just to obtain a second sample.
         if call.menuRequested, location != nil, let current = frame,
@@ -446,26 +497,27 @@ struct MacUILaunch {
         let targets = windows.filter { $0.layer == 0 && $0.bundle == bundle }
         if bound == nil, !activated, front == initialFront, front != pid,
            !launcherExited || !targets.contains(where: { $0.pid == front }) { return nil }
-        guard let front, front == pid || launcherExited else { throw MacUIError.target_changed }
+        guard let front, front == pid || launcherExited else { throw MacUITargetFailure.frontmost_changed }
         if front != pid, targets.contains(where: { $0.pid != front }) {
-            throw MacUIError.target_changed
+            throw MacUITargetFailure.window_ambiguous
         }
+        let candidate = MacUIWindow.foremost(targets, pid: front)
         if let bound {
-            guard front == bound.pid, let current = targets.first(where: { $0.pid == front }),
-                  bound.sameIdentity(as: current) else { throw MacUIError.target_changed }
+            guard front == bound.pid else { throw MacUITargetFailure.frontmost_changed }
+            let current = try bound.requireIdentity(candidate)
             if current.frame != bound.frame { stableRoot = nil; self.bound = current }
             return current
         }
         activated = true
-        guard let first = targets.first(where: { $0.pid == front }) else { return nil }
+        guard let first = candidate else { return nil }
         guard first.launched != nil, !first.frame.isEmpty,
-              front != pid || first.launched == launched else { throw MacUIError.target_changed }
+              front != pid || first.launched == launched else { throw MacUITargetFailure.process_changed }
         bound = first
         return first
     }
 
     mutating func ready(root: MacAX?, elapsed: Int) throws -> MacUIWindow? {
-        guard elapsed < Self.budgetMs else { throw MacUIError.target_changed }
+        guard elapsed < Self.budgetMs else { throw MacUITargetFailure.launch_timeout }
         guard let root else { stableRoot = nil; return nil }
         if root != stableRoot {
             stableRoot = root
@@ -501,7 +553,7 @@ extension DesktopMacUIService {
             }
             try await Task.sleep(for: .milliseconds(min(60, max(1, MacUILaunch.budgetMs - start.elapsedMs))))
         }
-        throw MacUIError.target_changed
+        throw MacUITargetFailure.launch_timeout
     }
 }
 

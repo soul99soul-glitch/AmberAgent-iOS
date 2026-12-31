@@ -524,6 +524,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var geminiLiveVoice: GeminiLiveVoice = .fola
     var geminiLiveModel: GeminiLiveModel = .standard
     var dashScopeVoice = DashScopeVoiceOptions()
+    var companionNearFieldMode: CompanionNearFieldMode = .nearFieldGate
     var callInterruptMode: IOSVoiceCallInterruptMode = .auto
     var asrMode: IOSVoiceASRMode = .onDevicePreferred
     var cloudAsrBaseUrl: String = ""
@@ -541,7 +542,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         case codexRealtimeVoice
         case geminiLiveVoice
         case geminiLiveModel, dashScopeVoice
-        case callInterruptMode
+        case callInterruptMode, companionNearFieldMode
         case asrMode
         case cloudAsrBaseUrl
         case cloudAsrModel
@@ -596,6 +597,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         geminiLiveVoice = (try? container.decodeIfPresent(GeminiLiveVoice.self, forKey: .geminiLiveVoice)) ?? .fola
         dashScopeVoice = (try? container.decodeIfPresent(DashScopeVoiceOptions.self, forKey: .dashScopeVoice)) ?? .init()
         geminiLiveModel = (try? container.decodeIfPresent(GeminiLiveModel.self, forKey: .geminiLiveModel)) ?? .standard
+        companionNearFieldMode = (try? container.decode(CompanionNearFieldMode.self, forKey: .companionNearFieldMode)) ?? .nearFieldGate
         callInterruptMode = try container.decodeIfPresent(IOSVoiceCallInterruptMode.self, forKey: .callInterruptMode) ?? .auto
         asrMode = try container.decodeIfPresent(IOSVoiceASRMode.self, forKey: .asrMode) ?? .onDevicePreferred
         cloudAsrBaseUrl = try container.decodeIfPresent(String.self, forKey: .cloudAsrBaseUrl) ?? ""
@@ -616,6 +618,7 @@ struct IOSOpenAICompatibleProviderSummary: Identifiable, Equatable, Sendable {
 
 #if os(iOS)
 extension IOSSharedSettingsStore {
+    static let voiceSettingsChanged = Notification.Name("Amber.voiceSettingsChanged")
     static let voiceSettingsDefaultsKey = "app.amber.ios.voiceSettings.v1"
 
     static func readVoiceSettings(defaults: UserDefaults = .standard) -> IOSVoiceSettings {
@@ -632,6 +635,7 @@ extension IOSSharedSettingsStore {
             guard let data = try? JSONEncoder().encode(newValue) else { return }
             defaults.set(data, forKey: Self.voiceSettingsDefaultsKey)
             notifyVoiceSettingsChanged()
+            NotificationCenter.default.post(name: Self.voiceSettingsChanged, object: self)
         }
     }
 

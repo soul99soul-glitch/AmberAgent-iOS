@@ -855,7 +855,7 @@ final class DesktopEngineTranscript: @unchecked Sendable {
             let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
             let failure = (json?["code"] as? String).flatMap(MacUIError.init(rawValue:))
             if forModel {
-                if let live, json?["snapshot_id"] as? String == live.id, live.id == keepingSnapshot {
+                if failure != .invalid_args, let live, json?["snapshot_id"] as? String == live.id, live.id == keepingSnapshot {
                     var output: [UIMessagePart] = [UIMessagePart.Text(text: live.envelope, metadata: nil),
                                                    UIMessagePart.Text(text: live.lines, metadata: nil)]
                     if let image = live.image { output.append(UIMessagePart.Image(url: image, metadata: nil)) }
@@ -866,7 +866,12 @@ final class DesktopEngineTranscript: @unchecked Sendable {
                 }
                 guard failure == nil,
                       let ok = json?["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), ok.boolValue,
-                      let id = json?["snapshot_id"] as? String, !id.isEmpty, id != keepingSnapshot else { return part }
+                      let id = json?["snapshot_id"] as? String, !id.isEmpty, id != keepingSnapshot else {
+                    if json?["error"] as? String == "tool_arguments_invalid" {
+                        return PromptTranscript.shared.doCopyTool(tool: tool, input: "{}", output: tool.output)
+                    }
+                    return part
+                }
             }
             let summary = failure?.message ?? (tool.toolName == DesktopMacUITools.snapshot ? "窗口观察已结束" : "Mac 操作已结束")
             let output: [UIMessagePart] = tool.output.isEmpty ? [] : [UIMessagePart.Text(text: summary, metadata: nil)]
@@ -1125,10 +1130,15 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             return .replanRequired([UIMessagePart.Text(text: service.lastReceipt, metadata: nil)])
         }
         service.beginCall(name)
+        if name != DesktopMacUITools.run {
+            service.call.arguments = .init(raw, name: name, active: false)
+        }
         let previous = service.frame?.id
         do {
             if name == DesktopMacUITools.snapshot {
-                try await service.snapshot(.init(raw))
+                let request = try DesktopMacUITools.Observation(raw)
+                service.call.schemaValid = true
+                try await service.snapshot(request)
                 return .filled(try service.receipt("observed"))
             }
             if name == DesktopMacUITools.run {
@@ -1138,6 +1148,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 }
                 return .filled(receipt)
             }
+            service.call.schemaValid = plan != nil || (try? DesktopMacUITools.Request(raw)) != nil
             if let plan {
                 if case .window(let action) = plan, let frame = service.frame {
                     try service.checkStrategy(action, frame: frame)
@@ -1155,7 +1166,12 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
 
     @MainActor static func macHandback(_ service: DesktopMacUIService, error: Error, previous: String?) async -> IOSAgentToolOutcome {
         let dispatch = error as? DesktopMacUIInput.DispatchFailure
-        let fallback: MacUIError = error is MacUILocationFailure ? .target_changed : .completion_unmet
+        let fallback: MacUIError
+        switch error {
+        case is DesktopMacUITools.InvalidArgument: fallback = .invalid_args
+        case is MacUILocationFailure, is MacUITargetFailure: fallback = .target_changed
+        default: fallback = .completion_unmet
+        }
         let code = service.input.yielded ? MacUIError.user_yielded :
             (dispatch?.reason ?? error as? MacUIError ?? (Task.isCancelled ? .cancelled : fallback))
         let partial = dispatch?.partial == true
@@ -1239,7 +1255,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 macPlan = try await service.prepare(tool.input)
                 localMacAction = policy == nil && service.verifyPeer == nil
             } catch {
-                await service.beginCall(tool.toolName)
+                await service.beginRejectedAction(tool.input)
                 return await Self.macHandback(service, error: error, previous: service.frame?.id)
             }
         } else { macPlan = nil; localMacAction = false }

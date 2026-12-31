@@ -286,6 +286,14 @@ struct IOSAgentToolBatchExecutor {
             // `parseInputStrict()`. Refusing costs one visible retry via the
             // model's next turn; executing anyway costs an invisible wrong answer.
             if let invalid = tool.parseInputStrict() as? ToolInputParse.Invalid {
+                #if os(macOS)
+                // A parser error or raw prefix can contain the entire text intended for another app.
+                if DesktopMacUITools.contains(tool.toolName) {
+                    let receipt = #"{"ok":false,"error":"tool_arguments_invalid","code":"invalid_args","reason":"invalid_json","failed_predicate":"invalid_json","schema_valid":false,"dispatched_steps":0,"effect":"none"}"#
+                    outputs.append((tool, [UIMessagePart.Text(text: receipt, metadata: nil)]))
+                    continue
+                }
+                #endif
                 outputs.append((tool, [UIMessagePart.Text(
                     text: toolArgumentsInvalidJSON(
                         message: IOSSecretArgumentRedaction.needsRedaction(tool.toolName) ? "敏感工具参数不是有效的 JSON。" : invalid.message,

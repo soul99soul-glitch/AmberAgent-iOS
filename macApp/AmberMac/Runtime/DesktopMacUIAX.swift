@@ -3,6 +3,19 @@ import ApplicationServices
 import Carbon
 
 extension MacAX {
+    func requireDirectHit(at point: CGPoint?, hitTest: (CGPoint) -> MacAX? = MacAX.systemHit) throws {
+        guard let point, hitTest(point) == self else { throw MacUITargetFailure.point_obscured }
+    }
+
+    private static func systemHit(_ point: CGPoint) -> MacAX? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.2)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+              let hit else { return nil }
+        return MacAX(raw: hit)
+    }
+
     // nil means the query failed. Unsupported attributes are simply absent.
     func attributes(_ names: [String]) -> [String: AnyObject]? {
         var array: CFArray?

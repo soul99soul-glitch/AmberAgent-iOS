@@ -418,7 +418,7 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
     }
 
     func testCompanionFunctionKeepsControlInThisCallAndPulsesAfterSilence() async throws {
-        let (session, vm, socket, _, executor) = try await startLiveCall()
+        let (session, vm, socket, audio, executor) = try await startLiveCall()
         defer { session.endCall() }
 
         // Casual spoken request alone must not force companion mode on before the model calls the tool.
@@ -439,6 +439,7 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         let result = try XCTUnwrap(reply["result"] as? String)
         XCTAssertTrue(result.contains("45 分钟"))
         XCTAssertTrue(session.isCompanionModeActive)
+        XCTAssertEqual(audio.nearFieldMode, .nearFieldGate)
         let endAfterStart = try XCTUnwrap(session.companionEndDate)
         socket.emitJSON(["serverContent": ["inputTranscription": ["text": "   "]]])
         XCTAssertEqual(session.phase, .listening)
@@ -479,6 +480,7 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         for _ in 0..<50 where socket.responses.count < 4 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(session.isCompanionModeActive)
         XCTAssertNil(session.companionEndDate)
+        XCTAssertEqual(audio.nearFieldMode, .off)
         XCTAssertTrue(session.isActive)
     }
 
@@ -1435,6 +1437,8 @@ final class MockGeminiLiveAudioEngine: GeminiLiveAudioEngine {
 
     var started = false
     var muted = false
+    var nearFieldMode: CompanionNearFieldMode = .off
+    func setNearFieldMode(_ mode: CompanionNearFieldMode) { nearFieldMode = mode }
     var enqueuedPCM: [Data] = []
     var flushCount = 0
 

@@ -43,6 +43,13 @@ final class IOSSettingsWiringTests: XCTestCase {
             XCTAssertEqual(settings.agentRuntime.memoryRecall.maxItems, 12)
         }
 
+        XCTAssertEqual(settings.voiceSettings.companionNearFieldMode, .nearFieldGate)
+        for mode in CompanionNearFieldMode.allCases {
+            let saved = try await set("voice_tts", ["companionNearFieldMode": mode.rawValue])
+            XCTAssertEqual(saved["ok"] as? Bool, true)
+            XCTAssertEqual(saved["effective"] as? String, "immediate")
+            XCTAssertEqual(IOSSharedSettingsStore(userDefaults: defaults).voiceSettings.companionNearFieldMode, mode)
+        }
         let voice = try await set("voice_tts", ["asrMode": "qwen_audio_4_asr", "callInterruptMode": "push_to_talk", "showLiveTranscriptInCall": false,
                                                "customVocabulary": ["Amber", "琥珀"]])
         XCTAssertEqual(voice["ok"] as? Bool, true)

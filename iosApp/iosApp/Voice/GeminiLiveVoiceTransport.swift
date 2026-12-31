@@ -643,12 +643,16 @@ protocol GeminiLiveAudioEngine: AnyObject {
     func enqueuePCM24k(_ pcmData: Data)
     func flushPlayback()
     func setInputMuted(_ muted: Bool)
+    func setNearFieldMode(_ mode: CompanionNearFieldMode)
+    func resetCapture()
     func setRemoteVolume(_ value: Double)
     func toggleSpeakerRoute()
     func currentAudioRoute() -> VoiceAudioRoute
 }
 
 extension GeminiLiveAudioEngine {
+    func setNearFieldMode(_ mode: CompanionNearFieldMode) {}
+    func resetCapture() {}
     var onPlaybackProgress: ((Int, Int) -> Void)? { get { nil } set {} }
 }
 
@@ -665,6 +669,9 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     private var isStarted = false
     private var ownsAudioSession = false
     private var isMuted = false
+    private let capture = VoiceCaptureStream()
+    private var nearFieldMode: CompanionNearFieldMode = .off
+    private var gain = VoiceGainPolicy()
     private var preferSpeaker = true
     private var remoteVolume: Float = 1.0
     var onPlaybackProgress: ((Int, Int) -> Void)?
@@ -745,7 +752,13 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         #else
         if voiceProcessing { try audioEngine.inputNode.setVoiceProcessingEnabled(true) }
         #endif
-        try startIO(audioEngine, player: player)
+        do {
+            try startIO(audioEngine, player: player)
+        } catch {
+            gain.apply(.off, to: audioEngine.inputNode)
+            gain = VoiceGainPolicy()
+            throw error
+        }
         self.engine = audioEngine
         self.playerNode = player
     }
@@ -760,17 +773,24 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
             throw GeminiLiveError.setupFailed("无法初始化 16kHz 音频转换器")
         }
 
+        gain.apply(nearFieldMode, to: inputNode)
+        let capture = capture
+        let tap = capture.reset(replacingTap: true)
         let targetFormat = captureFormat16k
         captureGeneration &+= 1
         let generation = captureGeneration
         inputNode.installTap(onBus: 0, bufferSize: 1_024, format: hwFormat) { @Sendable [weak self] buffer, _ in
-            guard buffer.format == converter.inputFormat,
+            guard let ticket = capture.ticket(for: tap), buffer.format == converter.inputFormat,
                   let pcm = Self.convertToPCM16k(buffer: buffer, converter: converter, targetFormat: targetFormat),
                   !pcm.isEmpty else { return }
-            let level = Self.pcm16NormalizedRMS(pcm)
-            Task { @MainActor [weak self] in
-                guard let self, self.captureGeneration == generation, self.isStarted, !self.isMuted else { return }
-                self.onMicPCM16kChunk?(pcm, level)
+            capture.submit(ticket) { [weak self] gate, gated in
+                let filtered = gated ? gate.filterPCM16k(pcm) : pcm
+                let level = Self.pcm16NormalizedRMS(filtered)
+                return { [weak self] in
+                    guard let self, self.captureGeneration == generation, self.isStarted,
+                          !self.isMuted, !self.interrupted else { return }
+                    self.onMicPCM16kChunk?(filtered, level)
+                }
             }
         }
 
@@ -794,6 +814,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
     // Reuse the active session and nodes. Reconfiguring voice processing during a route
     // transition can trigger another hardware change. Never tear down inside the notification.
     private func scheduleRecovery() {
+        resetCapture()
         guard isStarted, !interrupted, recovery == nil else { return }
         recovery = Task { @MainActor [weak self] in
             for delay in [150, 450, 900] {
@@ -815,8 +836,9 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
                         if self.tapFormat != nil { engine.inputNode.removeTap(onBus: 0) }
                         self.tapFormat = nil
                         try self.startIO(engine, player: player)
-                    } else if !player.isPlaying {
-                        player.play()
+                    } else {
+                        self.gain.apply(self.nearFieldMode, to: engine.inputNode)
+                        if !player.isPlaying { player.play() }
                     }
                     self.recovery = nil
                     self.onPlaybackProgress?(self.playedSamples, self.pendingSamples)
@@ -837,6 +859,9 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         recovery = nil
         interrupted = false
         isStarted = false
+        capture.reset(replacingTap: true)
+        if let node = engine?.inputNode { gain.apply(.off, to: node) }
+        gain = VoiceGainPolicy()
         playbackGeneration &+= 1
         captureGeneration &+= 1
         playedSamples = 0
@@ -913,7 +938,16 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         onOutputLevelChanged?(0)
     }
 
+    func setNearFieldMode(_ mode: CompanionNearFieldMode) {
+        nearFieldMode = mode
+        capture.reset(mode: mode)
+        if let node = engine?.inputNode { gain.apply(mode, to: node) }
+    }
+
+    func resetCapture() { capture.reset() }
+
     func setInputMuted(_ muted: Bool) {
+        if isMuted != muted { capture.reset(muted: muted) }
         isMuted = muted
     }
 
@@ -993,6 +1027,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
                 guard let self, self.isStarted else { return }
                 self.interrupted = interrupted
                 if interrupted {
+                    self.resetCapture()
                     self.recovery?.cancel()
                     self.recovery = nil
                 } else {
@@ -1264,6 +1299,21 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
         delegationExecutor.steerActiveDelegation(instruction)
     }
 
+    private var nearFieldMode: CompanionNearFieldMode = .off
+
+    func setNearFieldMode(_ mode: CompanionNearFieldMode) {
+        guard nearFieldMode != mode else { return }
+        nearFieldMode = mode
+        if !inputMuted { outgoingAudio.removeAll() }
+        audioEngine.setNearFieldMode(mode)
+    }
+
+    private func discardMicBacklog() {
+        guard nearFieldMode != .off else { return }
+        audioEngine.resetCapture()
+        if !inputMuted { outgoingAudio.removeAll() }
+    }
+
     func setInputMuted(_ muted: Bool) {
         inputMuted = muted
         audioEngine.setInputMuted(muted)
@@ -1357,6 +1407,7 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
     }
 
     func cancelCurrentTurn() {
+        discardMicBacklog()
         interruptPlayback()
         if let id = activeDelegation?.id {
             handleToolCallCancellation([id])
@@ -1558,6 +1609,7 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
             handleSocketClosed(socket: previous, reason: "语音配置已变化，请重新拨打", recoverable: false)
             return
         }
+        discardMicBacklog()
         isSilentHandoffInProgress = true
         isSetupComplete = false
         keepalive?.cancel()
@@ -1626,6 +1678,7 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
     private func performSilentSessionHandoff(from previous: any GeminiLiveWebSocketTransporting, handle: String) async {
         guard let config = configurationProvider(), config.apiKey == connectionKey,
               let wsURL = socketURL(config) else { return }
+        discardMicBacklog()
         isSilentHandoffInProgress = true
         defer {
             if !Task.isCancelled {
@@ -1705,6 +1758,7 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
         }
         audioEngine.onRouteChanged = { [weak self] route in
             guard let self, !self.isStopped else { return }
+            if self.nearFieldMode != .off && !self.inputMuted { self.outgoingAudio.removeAll() }
             self.callbacks?.onAudioRouteChanged?(route)
         }
         audioEngine.onRecoveryFailed = { [weak self] in
@@ -1942,6 +1996,7 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
         isSetupComplete = false
         webSocket = nil
         // The session may still be draining a farewell. stop() and stopForReconnect() clear it.
+        audioEngine.resetCapture()
         stopSendingAudio(keepPlayback: true)
         socket.close()
         if !isSilentHandoffInProgress {

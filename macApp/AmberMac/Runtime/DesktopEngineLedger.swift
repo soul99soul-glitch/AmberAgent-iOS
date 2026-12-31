@@ -107,8 +107,16 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
         for key in ["ok", "cancelled", "strategy_exhausted", "fresh_observation_available", "traversal_incomplete", "output_trimmed",
                     "duration_ms", "llm_ms", "steps_count", "dispatched_steps", "failed_step_index", "ax_count",
                     "candidate_count", "same_process", "same_window", "same_frame", "frontmost", "masked",
+                    "raw_arguments_present", "parsed_steps_count", "schema_valid", "normalized_steps_count",
                     "image_sent", "image_attached"] {
             safe[key] = object[key] as? NSNumber
+        }
+        typealias Trace = DesktopMacUITools.ArgumentTrace
+        if let field = object["field"] as? String, Trace.keys.contains(field) || ["target.ref", "arguments"].contains(field) {
+            safe["field"] = field
+        }
+        if let types = object["argument_types"] as? [String:String] {
+            safe["argument_types"] = types.filter { Trace.keys.contains($0.key) && Trace.types.contains($0.value) }
         }
         let categories = ["via": ["", "workspace", "ax", "cg", "menu", "AXPress"],
                           "verification": ["verified", "unverified"],
@@ -126,8 +134,12 @@ final class DesktopEngineLedger: IOSAgentRunLedgering, @unchecked Sendable {
         if let mode = object["mode"] as? String { safe["mode"] = MacUICall.Mode(rawValue: mode)?.rawValue }
         if let stage = object["stage"] as? String { safe["stage"] = MacUICall.Stage(rawValue: stage)?.rawValue }
         if let reason = object["reason"] as? String,
-           reason == "window_changed" || MacUILocationFailure(rawValue: reason) != nil ||
-           GUIHandbackReason(rawValue: reason) != nil || MacUIError(rawValue: reason) != nil { safe["reason"] = reason }
+           ["window_changed", "arguments_missing", "snapshot_expired"].contains(reason) ||
+           MacUITargetFailure(rawValue: reason) != nil || MacUILocationFailure(rawValue: reason) != nil ||
+           GUIHandbackReason(rawValue: reason) != nil || MacUIError(rawValue: reason) != nil {
+            safe["reason"] = reason
+            if object["failed_predicate"] as? String == reason { safe["failed_predicate"] = reason }
+        }
         if let route = object["decision_route"] as? String, IOSJevAPIStyle(rawValue: route) != nil { safe["decision_route"] = route }
         if let id = object["snapshot_id"] as? String, UUID(uuidString: id) != nil { safe["snapshot_id"] = id }
         if let counters = object["metrics"] as? [String: Any],

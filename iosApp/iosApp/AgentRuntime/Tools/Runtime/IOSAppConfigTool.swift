@@ -56,7 +56,7 @@ extension ChatToolRuntime {
             "proactive": ["heartbeatIntervalMinutes","heartbeatMaxDigsPerDay","heartbeatMaxTokensPerDay",
                           "heartbeatMaxDeliveriesPerDay","pulseEnabled","pulseTime","quietHoursEnabled","quietHoursStart","quietHoursEnd","dailyMaxPushes",
                           "dailyMaxNotifications","commitmentExtractionEnabled","autoReactionsEnabled"],
-            "voice_tts": ["dashScopeVoice","personaKey","autoReadout","speakerPrivacy","activeTtsProfileId","systemSpeechSpeed","callEngineMode","codexRealtimeVoice","geminiLiveVoice","geminiLiveModel","callInterruptMode","asrMode","cloudAsrBaseUrl","cloudAsrModel","cloudAsrLinkedProviderId","showLiveTranscriptInCall","customVocabulary","cloudAsrApiKey","geminiLive","profile","api_key"],
+            "voice_tts": ["dashScopeVoice","personaKey","autoReadout","speakerPrivacy","activeTtsProfileId","systemSpeechSpeed","callEngineMode","codexRealtimeVoice","geminiLiveVoice","geminiLiveModel","companionNearFieldMode","callInterruptMode","asrMode","cloudAsrBaseUrl","cloudAsrModel","cloudAsrLinkedProviderId","showLiveTranscriptInCall","customVocabulary","cloudAsrApiKey","geminiLive","profile","api_key"],
             "jev": ["apiStyle","endpoint","providerModel","pinnedModelVersion","modes","api_key"],
             "persona_bots": ["name","instructions","tagline","avatarEmoji","avatarPath","userAddressing","avatarPresetId"],
             "permissions": ["mode","autoApprovalGate","policies"],
@@ -110,7 +110,7 @@ extension ChatToolRuntime {
                 "memory": "maxItems 为 1–40，maxPromptChars 为 256–12000。maxDailyRuns 和 dreamMaxDailyRuns 分别为每日自动提炼和整理次数上限。",
                 "sync": "clipboard 允许已配对设备在前台按需读写剪贴板。局域网加速由系统自动选择。",
                 "execution": "chatMaxToolResumeCount 是每轮工具循环上限，可选 \(SettingsStore.chatMaxToolResumeCountOptions)。子代理支持 1–60 分钟、1–10 路并发。",
-                "voice_tts": "全能模式 asrMode 可选 on_device_preferred、gemini_transcribe_live、qwen_audio_4_asr。dashScopeVoice 可按需提供 model、voice、workspaceID、region（cn-beijing 或 ap-southeast-1）、vad（semantic_vad 或 server_vad），下次通话生效。personaKey 可选仅耳机带人设、始终带人设、始终中性。callInterruptMode 可用 auto、headphones_only、push_to_talk。customVocabulary 为 Gemini 转写词表。profile 用 name、provider、model、baseUrl、voiceId，api_key 放在 profile 外。",
+                "voice_tts": "全能模式 asrMode 可选 on_device_preferred、gemini_transcribe_live、qwen_audio_4_asr。dashScopeVoice 可按需提供 model、voice、workspaceID、region（cn-beijing 或 ap-southeast-1）、vad（semantic_vad 或 server_vad），下次通话生效。personaKey 可选仅耳机带人设、始终带人设、始终中性。陪伴拾音 companionNearFieldMode 可选 off、agcOff、nearFieldGate（默认），标准语音、Gemini Live 和百炼陪伴中即时生效。callInterruptMode 可用 auto、headphones_only、push_to_talk。customVocabulary 为 Gemini 转写词表。profile 用 name、provider、model、baseUrl、voiceId，api_key 放在 profile 外。",
                 "persona_bots": "id=main 指主化身，无 id 新建专职助手。专职助手 avatarPath 填 /workspace 图片路径，更换时填写新路径，空字符串恢复默认。",
                 "rules_automation": "规则用 instruction；新计划用 kind=task、prompt 和 ISO8601 fire_at 或 event。delete 归档规则或取消计划。",
                 "jev": "apiStyle 可选 \(IOSJevAPIStyle.allCases.map(\.rawValue).joined(separator: "、"))。endpoint 填域名或完整接口地址，空串恢复默认。modes 按场景填写 off、shadow 或 active。"
@@ -251,7 +251,7 @@ extension ChatToolRuntime {
             }
         }
         if ["memory", "search", "sync", "proactive", "execution", "display"].contains(domain) ||
-            domain == "voice_tts" && Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy","personaKey","callInterruptMode","showLiveTranscriptInCall","customVocabulary"]) ||
+            domain == "voice_tts" && Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy","personaKey","companionNearFieldMode","callInterruptMode","showLiveTranscriptInCall","customVocabulary"]) ||
             domain == "settings" && Set(values.keys).isSubset(of: preferences.keys) {
             let mismatch = values.keys.filter { !(values[$0] as? NSObject ?? NSNull()).isEqual(after[$0]) }
             if !mismatch.isEmpty { return ["ok": false, "error": "设置回读不一致", "fields": mismatch.sorted(), "after": summary(after)] }
@@ -264,7 +264,7 @@ extension ChatToolRuntime {
             }
         }
         let effective: String
-        if domain == "voice_tts" && !Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy","personaKey"]) ||
+        if domain == "voice_tts" && !Set(values.keys).isSubset(of: ["autoReadout","speakerPrivacy","personaKey","companionNearFieldMode"]) ||
             values["slot"] as? String == "voice" { effective = "next_call" }
         else if domain == "settings", !Set(values.keys).isDisjoint(with: Self.phoneDriverFields) { effective = "next_plan" }
         else if ["models", "providers", "memory", "search", "persona_bots", "jev", "cloud", "execution"].contains(domain) { effective = "next_turn" }
@@ -716,6 +716,11 @@ extension ChatToolRuntime {
             }
             persona = choice
         } else { persona = nil }
+        if let raw = values["companionNearFieldMode"] {
+            guard let name = raw as? String, CompanionNearFieldMode(rawValue: name) != nil else {
+                throw InvalidEdit("陪伴拾音可选 off、agcOff、nearFieldGate")
+            }
+        }
         if let raw = values["dashScopeVoice"] {
             guard let options = DashScopeRealtimeWire.applying(raw, to: voice.dashScopeVoice) else {
                 throw InvalidEdit("百炼实时语音参数无效，请核对模型、音色、区域、工作空间与 VAD")

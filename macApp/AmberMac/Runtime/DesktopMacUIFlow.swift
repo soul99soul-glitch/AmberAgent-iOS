@@ -68,7 +68,8 @@ struct DesktopMacUIFlow {
 
         init(_ raw: Tools.Object) throws {
             var arguments = raw
-            guard arguments["snapshot_id"] == nil, arguments["to"] == nil else { throw MacUIError.invalid_args }
+            guard arguments["snapshot_id"] == nil, arguments["to"] == nil,
+                  arguments["bundle_id"] == nil, arguments["window_id"] == nil else { throw MacUIError.invalid_args }
             if let target = arguments.removeValue(forKey: "target") {
                 guard var object = target as? [String:String], Set(object.keys).isSubset(of: ["role","label"]) else { throw MacUIError.invalid_args }
                 object["kind"] = "visible"
@@ -108,14 +109,13 @@ struct DesktopMacUIFlow {
         guard Set(args.keys).isSubset(of: ["goal","bundle_id","window_id","completion","steps","text_slots"]),
               let goal = args["goal"] as? String, !goal.isEmpty,
               let bundle = args["bundle_id"] as? String, !MacUIWindow.protectedBundle(bundle),
-              args["window_id"] == nil || args["window_id"] is String,
               let prefix = (args["steps"] ?? []) as? [Tools.Object], prefix.count <= 12,
               !prefix.isEmpty || (active && args["steps"] == nil),
               let slots = (args["text_slots"] ?? []) as? [[String:String]], slots.count <= 4, active || slots.isEmpty
         else { throw MacUIError.invalid_args }
         self.goal = goal
         self.bundle = bundle
-        windowID = args["window_id"] as? String
+        windowID = try args["window_id"].map(Tools.windowID)
         completion = try MacUICondition(args["completion"], semantic: active)
         steps = try prefix.map(Step.init)
         self.slots = try slots.map(MacUITextSlot.init)
@@ -161,7 +161,7 @@ extension DesktopMacUIService {
         guard canRestore(window, windows: windows, front: NSWorkspace.shared.frontmostApplication?.processIdentifier),
               let app = NSRunningApplication(processIdentifier: window.pid), app.launchDate == window.launched,
               app.bundleIdentifier == window.bundle else { throw MacUIError.target_changed }
-        let needsRaise = windows.first { $0.pid == window.pid && $0.layer == 0 } != window
+        let needsRaise = MacUIWindow.foremost(windows, pid: window.pid) != window
         if needsRaise && !AXIsProcessTrusted() { throw MacUIError.ax_denied }
         discardFrame()
         try input.commit(lease) {}
@@ -171,25 +171,35 @@ extension DesktopMacUIService {
             try checkStep()
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
             if front == window.pid,
-               MacUIWindow.visible().first(where: { $0.pid == window.pid && $0.layer == 0 }) == window { return }
-            guard front == getpid() || front == window.pid else { throw MacUIError.target_changed }
+               MacUIWindow.foremost(MacUIWindow.visible(), pid: window.pid) == window { return }
+            guard front == getpid() || front == window.pid else { throw MacUITargetFailure.frontmost_changed }
             try await Task.sleep(for: .milliseconds(50))
         }
         throw MacUIError.target_changed
     }
 
+    func flowWindow(_ flow: DesktopMacUIFlow, windows: [MacUIWindow]) throws -> MacUIWindow {
+        let selected = MacUIWindow.select(windows, id: flow.windowID, front: nil, bundle: flow.bundle)
+        // A new observation may rebind. An implicit continuation cannot follow a switch or relaunch.
+        if let prior = lastTarget, prior.bundle == flow.bundle, flow.windowID == nil || flow.windowID == prior.id {
+            call.expected = prior
+            try prior.requireIdentity(selected)
+        }
+        guard let selected else { throw MacUITargetFailure.window_not_visible }
+        return selected
+    }
+
     func runFlow(_ raw: String) async throws -> String {
         let active = decisionActive
         let generation = decision?.generation
+        call.arguments = .init(raw, name: DesktopMacUITools.run, active: active)
+        call.stage = .parse
         let flow = try DesktopMacUIFlow(raw, active: active)
         call.bind(flow)
+        call.stage = .window_select
         let start = ContinuousClock.now
         try checkStep()
-        let windows = MacUIWindow.visible()
-        guard let window = MacUIWindow.select(windows, id: flow.windowID, front: nil, bundle: flow.bundle) else {
-            discardFrame()
-            throw MacUILocationFailure.missing
-        }
+        let window = try flowWindow(flow, windows: MacUIWindow.visible())
         call.expected = window
         if verifyPeer == nil, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
             try await restoreFromAmber(window)
@@ -237,7 +247,7 @@ extension DesktopMacUIService {
             call.stage = .locate
             try checkStep()
             guard start.elapsedMs < 180_000 else { throw MacUIError.step_limit }
-            guard var before = frame, before.window == window else { throw MacUIError.target_changed }
+            guard var before = frame, before.window == window else { throw MacUITargetFailure.window_binding_missing }
             let dynamic = index >= flow.steps.count
             var answer: SharedGUIDecisionLoopCore.Decision?
             var request: String?
@@ -295,7 +305,7 @@ extension DesktopMacUIService {
             var actionKey = "wait"
             if let request {
                 call.stage = .pre_write
-                guard case .window(let plan) = try prepare(request, fromDecision: dynamic), plan.window == window else { throw MacUIError.target_changed }
+                guard case .window(let plan) = try prepare(request, fromDecision: dynamic), plan.window == window else { throw MacUITargetFailure.window_binding_missing }
                 let action = plan.request.action
                 kind = action == .scroll ? .scroll : action == .click ? .click : action == .type || action == .set_value ? .type : .other
                 actionKey = plan.semanticKey
@@ -324,8 +334,11 @@ extension DesktopMacUIService {
             let visible = current.visibleLabels
             let ratio = Double(visible.subtracting(before.visibleLabels).count) / Double(max(1,visible.count))
             progress.record(actionKey, changed: current.fingerprint != before.fingerprint)
+            // A finite prefix may intentionally return to its starting screen (e.g. clear, then re-enter).
+            // Keep unchanged-screen, ineffective-action and budget stops for both paths.
             if let stop = progress.watchdog.record(screenFingerprint: current.fingerprint, actionKey: actionKey, kind: kind,
-                newVisibleTextRatio: ratio, isLoading: kind == .wait, progress: answer?.progress, progressConfidence: answer?.progressConfidence) {
+                newVisibleTextRatio: ratio, isLoading: kind == .wait, progress: answer?.progress, progressConfidence: answer?.progressConfidence),
+               dynamic || stop != .oscillation {
                 throw stop
             }
             if !active && index == flow.steps.count {

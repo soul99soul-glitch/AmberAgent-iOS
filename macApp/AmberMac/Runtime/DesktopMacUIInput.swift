@@ -92,6 +92,7 @@ final class DesktopMacUIInput: @unchecked Sendable {
     struct DispatchFailure: Error {
         let reason: MacUIError
         let partial: Bool
+        var predicate: MacUITargetFailure?
     }
 
     @MainActor func dispatch(_ operation: () async throws -> String) async throws -> String {
@@ -101,7 +102,7 @@ final class DesktopMacUIInput: @unchecked Sendable {
             if !partial, !yielded, error is MacUILocationFailure { throw error }
             let reason = yielded ? MacUIError.user_yielded :
                 (error as? MacUIError ?? (Task.isCancelled ? .cancelled : .target_changed))
-            throw DispatchFailure(reason: reason, partial: partial)
+            throw DispatchFailure(reason: reason, partial: partial, predicate: error as? MacUITargetFailure)
         }
     }
 

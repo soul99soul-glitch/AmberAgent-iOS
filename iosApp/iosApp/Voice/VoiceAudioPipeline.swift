@@ -141,6 +141,9 @@ protocol VoiceAudioPipelineControlling: AnyObject {
     func stop()
     func resumeAfterInterruption() async throws
     func setMuted(_ muted: Bool)
+    func setNearFieldMode(_ mode: CompanionNearFieldMode)
+    func resetCapture()
+    func finishPress(_ completion: @escaping @MainActor @Sendable () -> Void)
     func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool)
     func toggleSpeakerOverride()
     /// Plays a gentle 180ms ready cue when the call enters ready-to-speak state
@@ -154,6 +157,9 @@ extension VoiceAudioPipelineControlling {
     var onEngineRecovered: (() -> Void)? { get { nil } set {} }
     func resumeAfterInterruption() async throws {}
     func toggleSpeakerOverride() {}
+    func setNearFieldMode(_ mode: CompanionNearFieldMode) {}
+    func resetCapture() {}
+    func finishPress(_ completion: @escaping @MainActor @Sendable () -> Void) { completion() }
 }
 
 /// Native Apple full-duplex voice audio pipeline:
@@ -190,11 +196,15 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     // Owned by the shared audio work queue, including while start is suspended.
     private final class EngineState: @unchecked Sendable {
+        var mode: CompanionNearFieldMode = .off
+        var gain = VoiceGainPolicy()
         var engine: AVAudioEngine?
         var cuePlayer: AVAudioPlayer?
 
         func stopEngine() {
             guard let engine else { return }
+            gain.apply(.off, to: engine.inputNode)
+            gain = VoiceGainPolicy()
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             if engine.inputNode.isVoiceProcessingEnabled {
@@ -265,7 +275,10 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     /// State shared with the realtime audio tap callback, synchronized via a lock.
     private final class TapSharedState: @unchecked Sendable {
         let lock = NSLock()
-        var isMuted = false
+        let capture = VoiceCaptureStream()
+        // Only the capture queue mutates the detector and its history.
+        var lastTicket: Int?
+        var lastSpeaker = false
         var isAgentSpeaking = false
         var allowAutoBargeIn = true
         var hasVoiceProcessing = false
@@ -295,10 +308,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         interruptionProbeTask = nil
         #endif
         tapState.lock.withLock {
-            tapState.isMuted = isMuted
             tapState.isAgentSpeaking = false
-            tapState.vad.reset()
-            tapState.lastSpeechState = false
         }
 
         try await activateSessionAndStartEngine(generation: startGeneration)
@@ -335,10 +345,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         interruptionProbeTask?.cancel()
         interruptionProbeTask = nil
         #endif
-        tapState.lock.withLock {
-            tapState.vad.reset()
-            tapState.lastSpeechState = false
-        }
+        resetCapture()
 
         var lastError: Error?
         for attempt in 0..<2 {
@@ -437,6 +444,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                     continuation.resume(returning: false)
                     return
                 }
+                engineState.gain.apply(engineState.mode, to: engine.inputNode)
                 if engine.isRunning {
                     continuation.resume(returning: true)
                     return
@@ -484,11 +492,14 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             throw CocoaError(.featureUnsupported)
             #endif
         }
+        engineState.gain.apply(engineState.mode, to: inputNode)
         installInputTap(on: inputNode, format: format, generation: generation)
         engine.prepare()
         do {
             try engine.start()
         } catch {
+            engineState.gain.apply(.off, to: inputNode)
+            engineState.gain = VoiceGainPolicy()
             inputNode.removeTap(onBus: 0)
             engine.stop()
             if inputNode.isVoiceProcessingEnabled {
@@ -513,6 +524,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         interruptionProbeTask = nil
         #endif
         removeObservers()
+        tapState.capture.reset(mode: .off, replacingTap: true)
+        nearFieldMode = .off
         let engineState = engineState
         tapState.lock.withLock { tapState.hasVoiceProcessing = false }
         onInputLevelChanged?(0)
@@ -524,6 +537,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             engineState.cuePlayer?.stop()
             engineState.cuePlayer = nil
             engineState.stopEngine()
+            engineState.mode = .off
             #if os(iOS)
             if shouldDeactivateRealAudioSession {
                 try? AVAudioSession.sharedInstance().setAllowHapticsAndSystemSoundsDuringRecording(false)
@@ -533,15 +547,44 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
         }
     }
 
-    func setMuted(_ muted: Bool) {
-        isMuted = muted
-        tapState.lock.withLock {
-            tapState.isMuted = muted
-            if muted {
-                tapState.vad.reset()
-                tapState.lastSpeechState = false
+    private var nearFieldMode: CompanionNearFieldMode = .off
+    private var pressFormat: AVAudioFormat?
+
+    func finishPress(_ completion: @escaping @MainActor @Sendable () -> Void) {
+        guard nearFieldMode == .nearFieldGate else { completion(); return }
+        tapState.capture.finishPress { [weak self] tail in
+            if let self, !self.isMuted, !tail.isEmpty, let format = self.pressFormat,
+               let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(tail.count)) {
+                pcm.frameLength = pcm.frameCapacity
+                Self.replaceChannels(pcm, samples: tail)
+                self.onAudioBuffer?(pcm)
             }
+            completion()
         }
+    }
+
+    func setNearFieldMode(_ mode: CompanionNearFieldMode) {
+        guard mode != nearFieldMode else { return }
+        nearFieldMode = mode
+        tapState.capture.reset(mode: mode)
+        refreshGain()
+    }
+
+    private func refreshGain() {
+        let mode = nearFieldMode
+        Self.enqueueAudioWork { [engineState] in
+            engineState.mode = mode
+            if let node = engineState.engine?.inputNode { engineState.gain.apply(mode, to: node) }
+        }
+    }
+
+    func resetCapture() {
+        tapState.capture.reset()
+    }
+
+    func setMuted(_ muted: Bool) {
+        if muted != isMuted { tapState.capture.reset(muted: muted) }
+        isMuted = muted
         if muted {
             onInputLevelChanged?(0)
             onSpeechActivityChanged?(false)
@@ -550,9 +593,6 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     func setAgentSpeaking(_ speaking: Bool, allowAutoBargeIn: Bool) {
         tapState.lock.withLock {
-            if tapState.isAgentSpeaking != speaking {
-                tapState.vad.reset()
-            }
             tapState.isAgentSpeaking = speaking
             tapState.allowAutoBargeIn = allowAutoBargeIn
         }
@@ -626,111 +666,77 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     private nonisolated func installInputTap(on inputNode: AVAudioInputNode, format: AVAudioFormat?, generation: Int) {
         let sharedState = tapState
+        let tap = sharedState.capture.reset(replacingTap: true)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable [weak self] buffer, _ in
-            guard buffer.frameLength > 0 else { return }
-            let frameCount = Int(buffer.frameLength)
-            let sampleRate = buffer.format.sampleRate
+            guard let ticket = sharedState.capture.ticket(for: tap), buffer.frameLength > 0,
+                  let copy = Self.copyPCMBuffer(buffer) else { return }
             let now = ProcessInfo.processInfo.systemUptime
-
-            let evaluationResult: (Bool, VoiceActivityDetector.Evaluation?, Bool, Bool?, Bool)?
-            if let floatData = buffer.floatChannelData?[0] {
-                let samples = UnsafeBufferPointer(start: floatData, count: frameCount)
-                evaluationResult = Self.evaluateTapSamples(samples, sampleRate: sampleRate, now: now, sharedState: sharedState)
-            } else if let int16Data = buffer.int16ChannelData?[0] {
-                var converted = [Float](repeating: 0, count: frameCount)
-                let scale: Float = 1.0 / 32768.0
-                for idx in 0..<frameCount {
-                    converted[idx] = Float(int16Data[idx]) * scale
+            sharedState.capture.submit(ticket) { [weak self] gate, gated in
+                let pcm = copy.buffer
+                let rate = pcm.format.sampleRate
+                guard var samples = Self.firstChannel(pcm) else { return nil }
+                if gated {
+                    gate.filter(&samples, sampleRate: rate)
+                    // Never leave an unfiltered second channel for a downstream converter.
+                    Self.replaceChannels(pcm, samples: samples)
                 }
-                evaluationResult = converted.withUnsafeBufferPointer {
-                    Self.evaluateTapSamples($0, sampleRate: sampleRate, now: now, sharedState: sharedState)
+                let (speaking, allowBarge) = sharedState.lock.withLock {
+                    (sharedState.isAgentSpeaking, sharedState.allowAutoBargeIn)
                 }
-            } else if let int32Data = buffer.int32ChannelData?[0] {
-                var converted = [Float](repeating: 0, count: frameCount)
-                let scale: Float = 1.0 / 2147483648.0
-                for idx in 0..<frameCount {
-                    converted[idx] = Float(int32Data[idx]) * scale
+                let newCapture = ticket != sharedState.lastTicket
+                if newCapture || speaking != sharedState.lastSpeaker {
+                    sharedState.vad.reset()
+                    sharedState.lastSpeaker = speaking
+                    sharedState.lastTicket = ticket
                 }
-                evaluationResult = converted.withUnsafeBufferPointer {
-                    Self.evaluateTapSamples($0, sampleRate: sampleRate, now: now, sharedState: sharedState)
-                }
-            } else {
-                return
-            }
-
-            guard let (muted, eval, shouldEmitLevel, speechChanged, shouldTriggerBargeIn) = evaluationResult,
-                  !muted else { return }
-            let copiedBuffer = Self.copyPCMBuffer(buffer)
-
-            Task { @MainActor [weak self] in
-                guard let self, self.isRunning, !self.isInterrupted, self.generation == generation else { return }
-                if let copiedBuffer {
-                    self.onAudioBuffer?(copiedBuffer.buffer)
-                }
-                if shouldEmitLevel, let eval {
-                    self.onInputLevelChanged?(eval.normalizedLevel)
-                }
-                if let speechChanged {
-                    self.onSpeechActivityChanged?(speechChanged)
-                }
-                if shouldTriggerBargeIn {
-                    self.onBargeInDetected?()
+                let result = sharedState.vad.process(samples: samples, sampleRate: rate, isAgentSpeaking: speaking)
+                let emitLevel = now - sharedState.lastLevelDispatchUptime >= 0.05
+                if emitLevel { sharedState.lastLevelDispatchUptime = now }
+                let changed = result.isSpeechFrame != sharedState.lastSpeechState || (newCapture && result.isSpeechFrame)
+                sharedState.lastSpeechState = result.isSpeechFrame
+                return { [weak self] in
+                    guard let self, self.isRunning, !self.isInterrupted, !self.isMuted,
+                          self.generation == generation else { return }
+                    if gated { self.pressFormat = copy.buffer.format }
+                    self.onAudioBuffer?(copy.buffer)
+                    if emitLevel { self.onInputLevelChanged?(result.normalizedLevel) }
+                    if changed { self.onSpeechActivityChanged?(result.isSpeechFrame) }
+                    if result.triggeredBargeIn && allowBarge { self.onBargeInDetected?() }
                 }
             }
         }
     }
 
-    private nonisolated static func evaluateTapSamples(
-        _ samples: UnsafeBufferPointer<Float>,
-        sampleRate: Double,
-        now: TimeInterval,
-        sharedState: TapSharedState
-    ) -> (Bool, VoiceActivityDetector.Evaluation?, Bool, Bool?, Bool) {
-        sharedState.lock.withLock {
-            if sharedState.isMuted {
-                return (true, nil, false, nil, false)
+    private nonisolated static func firstChannel(_ pcm: AVAudioPCMBuffer) -> [Float]? {
+        let frames = 0..<Int(pcm.frameLength)
+        let stride = pcm.stride
+        if let data = pcm.floatChannelData?[0] { return frames.map { data[$0 * stride] } }
+        if let data = pcm.int16ChannelData?[0] { return frames.map { Float(data[$0 * stride]) / 32768 } }
+        if let data = pcm.int32ChannelData?[0] { return frames.map { Float(data[$0 * stride]) / 2147483648 } }
+        return nil
+    }
+
+    private nonisolated static func replaceChannels(_ pcm: AVAudioPCMBuffer, samples: [Float]) {
+        let stride = pcm.stride
+        for channel in 0..<Int(pcm.format.channelCount) {
+            if let data = pcm.floatChannelData?[channel] {
+                for i in samples.indices { data[i * stride] = samples[i] }
+            } else if let data = pcm.int16ChannelData?[channel] {
+                for i in samples.indices { data[i * stride] = Int16(clamping: Int(samples[i] * 32768)) }
+            } else if let data = pcm.int32ChannelData?[channel] {
+                for i in samples.indices { data[i * stride] = Int32(clamping: Int(samples[i] * 2147483648)) }
             }
-            let result = sharedState.vad.process(
-                samples: samples,
-                sampleRate: sampleRate,
-                isAgentSpeaking: sharedState.isAgentSpeaking
-            )
-            let emitLevel = (now - sharedState.lastLevelDispatchUptime) >= 0.05
-            if emitLevel {
-                sharedState.lastLevelDispatchUptime = now
-            }
-            var speechDelta: Bool?
-            if result.isSpeechFrame != sharedState.lastSpeechState {
-                sharedState.lastSpeechState = result.isSpeechFrame
-                speechDelta = result.isSpeechFrame
-            }
-            let bargeIn = result.triggeredBargeIn && sharedState.allowAutoBargeIn
-            return (false, result, emitLevel, speechDelta, bargeIn)
         }
     }
 
     private nonisolated static func copyPCMBuffer(_ source: AVAudioPCMBuffer) -> PCMBufferTransfer? {
-        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
-            return nil
-        }
+        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else { return nil }
         copy.frameLength = source.frameLength
-        let channels = Int(source.format.channelCount)
-        let frames = Int(source.frameLength)
-        if let srcFloat = source.floatChannelData, let dstFloat = copy.floatChannelData {
-            let bytes = frames * MemoryLayout<Float>.size
-            for ch in 0..<channels {
-                memcpy(dstFloat[ch], srcFloat[ch], bytes)
-            }
-        } else if let srcInt16 = source.int16ChannelData, let dstInt16 = copy.int16ChannelData {
-            let bytes = frames * MemoryLayout<Int16>.size
-            for ch in 0..<channels {
-                memcpy(dstInt16[ch], srcInt16[ch], bytes)
-            }
-        } else if let srcInt32 = source.int32ChannelData, let dstInt32 = copy.int32ChannelData {
-            let bytes = frames * MemoryLayout<Int32>.size
-            for ch in 0..<channels {
-                memcpy(dstInt32[ch], srcInt32[ch], bytes)
-            }
+        let buffers = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for (index, input) in UnsafeMutableAudioBufferListPointer(source.mutableAudioBufferList).enumerated() {
+            guard let src = input.mData, let dst = buffers[index].mData,
+                  input.mDataByteSize <= buffers[index].mDataByteSize else { return nil }
+            memcpy(dst, src, Int(input.mDataByteSize))
         }
         return PCMBufferTransfer(buffer: copy)
     }
@@ -746,6 +752,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning, self.generation == generation else { return }
+                    self.resetCapture()
+                    self.refreshGain()
                     self.refreshCurrentRoute()
                     if let rawReason,
                        let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
@@ -776,6 +784,8 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                         // notifications with no matching `.ended`. Recover the engine instead of stalling forever.
                         let isAppSuspendedReason = rawReason == 1 || (reason == nil && wasSuspended)
                         if isAppSuspendedReason || reason == .routeDisconnected {
+                            self.resetCapture()
+                            self.refreshGain()
                             self.refreshCurrentRoute()
                             self.scheduleEngineRecoveryIfNeeded(expectedGeneration: generation, changedEngineID: nil)
                             return
@@ -842,6 +852,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     }
 
     private func pauseEngineForInterruption() {
+        tapState.capture.reset(replacingTap: true)
         let engineState = engineState
         tapState.lock.withLock { tapState.hasVoiceProcessing = false }
         onInputLevelChanged?(0)
@@ -904,6 +915,13 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
 
     private func scheduleEngineRecoveryIfNeeded(expectedGeneration: Int, changedEngineID: ObjectIdentifier?) {
         guard isRunning, !isInterrupted, recoveryID == nil, generation == expectedGeneration else { return }
+        if let changedEngineID {
+            Self.enqueueAudioWork { [engineState, tapState] in
+                guard let engine = engineState.engine, ObjectIdentifier(engine) == changedEngineID else { return }
+                tapState.capture.reset()
+                engineState.gain.apply(engineState.mode, to: engine.inputNode)
+            }
+        }
         configRecoveryTask?.cancel()
         configRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }

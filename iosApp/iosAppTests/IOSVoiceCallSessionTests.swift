@@ -2143,6 +2143,8 @@ final class StubVoiceAudioPipeline: VoiceAudioPipelineControlling {
     var currentRoute: VoiceAudioRoute = .speaker
     var supportsAutomaticBargeIn = true
     var isMuted = false
+    var nearFieldMode: CompanionNearFieldMode = .off
+    func setNearFieldMode(_ mode: CompanionNearFieldMode) { nearFieldMode = mode }
     var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
     var onInputLevelChanged: ((Float) -> Void)?
     var onSpeechActivityChanged: ((Bool) -> Void)?

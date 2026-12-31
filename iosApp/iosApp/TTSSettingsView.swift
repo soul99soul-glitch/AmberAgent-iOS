@@ -330,6 +330,24 @@ struct TTSSettingsView: View {
                         voiceAccountRow(codexAccount: codexAccount)
                     }
                 }
+
+                TTSSettingsDivider()
+                TTSMenuRow(title: "陪伴拾音", value: voiceSettings.companionNearFieldMode.title) {
+                    ForEach(CompanionNearFieldMode.allCases, id: \.self) { mode in
+                        Button {
+                            var updated = voiceSettings
+                            updated.companionNearFieldMode = mode
+                            sharedSettings.voiceSettings = updated
+                        } label: {
+                            if mode == voiceSettings.companionNearFieldMode {
+                                Label(mode.title, systemImage: "checkmark")
+                            } else {
+                                Text(mode.title)
+                            }
+                        }
+                    }
+                }
+                .menuOrder(.fixed)
             }
 
         }
