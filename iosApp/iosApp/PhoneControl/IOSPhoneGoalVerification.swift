@@ -14,6 +14,53 @@ struct IOSPhoneGoalVerificationResult: Codable, Equatable, Sendable {
     }
 }
 
+/// Counts semantic content, not layout wrappers that merely have a positive frame.
+struct IOSPhoneTreeQuality {
+    static let visualHint = "界面树缺少有效控件。优先用本次 OCR 或截图；缺少时用 phone_observe(include_screen_text=true)。仅用最新截图 ID 定位明确目标，不能凭坐标输入或重放动作。"
+    let quality: String
+    let actionable, editable, scrollable: Int
+    var needsVisual: Bool { quality == "sparse" || quality == "empty" }
+    var fields: [String: Any] {
+        ["tree_quality": quality, "actionable_nodes": actionable, "editable_nodes": editable,
+         "scrollable_nodes": scrollable, "visual_fallback_recommended": needsVisual]
+    }
+
+    init(_ observation: PhoneObservation) {
+        var actions = 0, inputs = 0, scrolls = 0
+        var content = false, visible = false
+        guard let bounds = IOSPhoneGoalVerification.validScreenBounds(observation) else {
+            quality = "unavailable"
+            actionable = 0
+            editable = 0
+            scrollable = 0
+            return
+        }
+        for node in observation.nodes where IOSPhoneGoalVerification.hasVisibleFrame(node, within: bounds) {
+            visible = true
+            let named = [node.label, node.identifier, node.value].contains {
+                !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            let input = IOSPhoneGoalVerification.isTextInput(node)
+            let scroll = ["XCUIElementTypeScrollView", "XCUIElementTypeTable", "XCUIElementTypeCollectionView"].contains(node.type)
+            let control = ["Button", "Link", "Cell", "TabBarItem", "Tab", "Switch", "Toggle", "MenuItem"].contains {
+                node.type == "XCUIElementType" + $0
+            }
+            if named || input || scroll || control || node.focused || node.type.contains("SecureTextField") { content = true }
+            guard node.ref != nil, node.enabled, IOSPhoneGoalVerification.hasDecisionFrame(node, within: bounds),
+                  !node.type.contains("SecureTextField") else { continue }
+            if input { inputs += 1 }
+            if scroll { scrolls += 1 }
+            if input || scroll || control || (named && ["XCUIElementTypeOther", "XCUIElementTypeStaticText"].contains(node.type)) {
+                actions += 1
+            }
+        }
+        actionable = actions
+        editable = inputs
+        scrollable = scrolls
+        quality = content ? "normal" : (visible ? "sparse" : "empty")
+    }
+}
+
 enum IOSPhoneGoalVerification {
     static func evaluate(action: PhoneAction, expectation: IOSPhoneGoalExpectation,
                          before: PhoneObservation?, after: PhoneObservation) -> IOSPhoneGoalVerificationResult {

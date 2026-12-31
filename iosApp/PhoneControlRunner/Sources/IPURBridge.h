@@ -122,6 +122,15 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
                                           rememberKey:(nullable NSString *)rememberKey
                                       includeElements:(BOOL)includeElements;
 
+/// Compare mapped attributes only on /source. Element and gesture reads use the normal overload.
++ (NSDictionary<NSString *, id> *)wdaTreeForAXElement:(id)axElement
+                                             maxDepth:(NSInteger)maxDepth
+                                             maxNodes:(NSInteger)maxNodes
+                                   extensionCallLimit:(NSInteger)extensionCallLimit
+                                          rememberKey:(nullable NSString *)rememberKey
+                                      includeElements:(BOOL)includeElements
+                                       fullAttributes:(BOOL)fullAttributes;
+
 /// Serializes an already-taken snapshot (public XCUIElementSnapshot or private XCElementSnapshot)
 /// into WDA's /source node shape.
 + (NSDictionary<NSString *, id> *)wdaTreeForSnapshot:(id)snapshot maxNodes:(NSInteger)maxNodes;
@@ -159,7 +168,8 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 /// Types into whatever holds keyboard focus. `charactersPerSecond` 0 → 60.
 + (nullable NSString *)synthesizeText:(NSString *)text
                   charactersPerSecond:(NSUInteger)charactersPerSecond
-                                  pid:(int)pid;
+                                  pid:(int)pid
+                    dispatchAttempted:(BOOL *)dispatchAttempted;
 
 // MARK: - Screen capture
 

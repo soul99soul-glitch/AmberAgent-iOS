@@ -58,6 +58,7 @@ typedef void (*IPURMsgSendTypeText)(id, SEL, NSString *, double, unsigned long l
 @property(nonatomic, strong) id snapshot;
 @property(nonatomic, strong) NSMutableDictionary *node;
 @property(nonatomic, assign) NSInteger depth;
+@property(nonatomic, assign) NSInteger absoluteDepth;
 @end
 
 @implementation IPURFrontier
@@ -68,7 +69,18 @@ typedef struct {
   NSInteger maxNodes;
   BOOL truncated;
   BOOL includeElements;
+  NSInteger rootChildren, childErrors, nonArrayChildren, missingChildren, windows;
+  NSInteger maxReached, requestDepth, boundaryLeaves, depthOffset;
 } IPURWalk;
+
+static NSDictionary *IPURTreeMetrics(IPURWalk walk, NSString *mode, NSInteger requested)
+{
+  return @{@"Attributes": mode, @"Requested-Depth": @(requested),
+           @"Reached-Depth": @(walk.maxReached), @"Root-Children": @(walk.rootChildren),
+           @"Child-Errors": @(walk.childErrors), @"Nonarray-Children": @(walk.nonArrayChildren),
+           @"Missing-Children": @(walk.missingChildren), @"Boundary-Leaves": @(walk.boundaryLeaves),
+           @"Windows": @(walk.windows)};
+}
 
 @implementation IPURBridge
 
@@ -427,9 +439,10 @@ static BOOL IPURUseRequestCache(void)
 /// The nine AX attributes the serializer reads, mapped from snapshot key paths by XCElementSnapshot
 /// (the AX server ignores raw key-path strings). The mapper adds expensive extras (automation type,
 /// window display id, base type); only the nine needed attributes are kept.
-+ (NSArray *)snapshotAttributes
++ (NSArray *)snapshotAttributes:(BOOL)full mode:(NSString **)mode
 {
-  static NSArray *attributes;
+  static NSArray *attributes, *complete;
+  static NSString *normalMode;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     NSArray<NSString *> *keyPaths = @[
@@ -437,6 +450,7 @@ static BOOL IPURUseRequestCache(void)
       @"enabled", @"selected", @"hasFocus", @"children",
     ];
     NSArray *mappedAttributes = keyPaths;
+    normalMode = @"keypaths";
     Class snapshotClass = NSClassFromString(@"XCElementSnapshot");
     SEL mapSelector = NSSelectorFromString(@"axAttributesForElementSnapshotKeyPaths:isMacOS:");
     if ([snapshotClass respondsToSelector:mapSelector]) {
@@ -457,15 +471,19 @@ static BOOL IPURUseRequestCache(void)
             }
           }
         }
-        mappedAttributes = filtered.count > 0 ? filtered.copy : mapped;
+        complete = [mapped copy];
+        normalMode = filtered.count > 0 ? @"reduced" : @"mapped";
+        mappedAttributes = filtered.count > 0 ? filtered.copy : complete;
       }
     }
     attributes = mappedAttributes;
   });
-  return attributes;
+  if (mode) *mode = full && complete ? @"mapped" : normalMode;
+  return full && complete ? complete : attributes;
 }
 
 + (nullable id)requestSnapshotForElement:(id)element
+                              attributes:(NSArray *)attributes
                                 maxDepth:(NSInteger)maxDepth
                                 maxNodes:(NSInteger)maxNodes
                                    error:(NSString **)errorMessage
@@ -488,7 +506,7 @@ static BOOL IPURUseRequestCache(void)
   id result = nil;
   @try {
     result = ((IPURMsgSendSnapshotRequest)objc_msgSend)(
-      axClient, selector, element, [self snapshotAttributes], parameters.copy, &error);
+      axClient, selector, element, attributes, parameters.copy, &error);
   } @catch (NSException *exception) {
     if (errorMessage) *errorMessage = [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason];
     return nil;
@@ -554,10 +572,17 @@ static NSString *IPURBoolString(id snapshot, NSString *key, BOOL fallback)
   return flag ? @"1" : @"0";
 }
 
-static NSArray *IPURChildren(id snapshot)
+static NSArray *IPURChildren(id snapshot, IPURWalk *walk)
 {
-  id children = IPURKVC(snapshot, @"children");
-  return [children isKindOfClass:NSArray.class] ? children : @[];
+  @try {
+    id children = [snapshot valueForKey:@"children"];
+    if ([children isKindOfClass:NSArray.class]) return children;
+    if (!children || children == NSNull.null) walk->missingChildren++;
+    else walk->nonArrayChildren++;
+  } @catch (__unused NSException *exception) {
+    walk->childErrors++;
+  }
+  return @[];
 }
 
 /// One snapshot node in WDA's /source?format=json shape. No isVisible / isAccessible / isHittable:
@@ -599,7 +624,12 @@ static NSMutableDictionary *IPURSerialize(
   }
 
   NSMutableArray *children = [NSMutableArray array];
-  for (id child in IPURChildren(snapshot)) {
+  NSArray *rawChildren = IPURChildren(snapshot, walk);
+  if (depth == 0) walk->rootChildren = rawChildren.count;
+  if ([node[@"type"] isEqual:@"XCUIElementTypeWindow"]) walk->windows++;
+  walk->maxReached = MAX(walk->maxReached, depth + walk->depthOffset);
+  if (!rawChildren.count && walk->requestDepth > 0 && depth >= walk->requestDepth - 1) walk->boundaryLeaves++;
+  for (id child in rawChildren) {
     NSMutableDictionary *childNode = IPURSerialize(child, depth + 1, walk, leaves);
     if (childNode != nil) [children addObject:childNode];
     if (walk->nodeCount >= walk->maxNodes) {
@@ -614,6 +644,7 @@ static NSMutableDictionary *IPURSerialize(
     leaf.snapshot = snapshot;
     leaf.node = node;
     leaf.depth = depth;
+    leaf.absoluteDepth = depth + walk->depthOffset;
     [leaves addObject:leaf];
   }
   return node;
@@ -678,6 +709,19 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
                                           rememberKey:(nullable NSString *)rememberKey
                                       includeElements:(BOOL)includeElements
 {
+  return [self wdaTreeForAXElement:axElement maxDepth:maxDepth maxNodes:maxNodes
+               extensionCallLimit:extensionCallLimit rememberKey:rememberKey
+                  includeElements:includeElements fullAttributes:NO];
+}
+
++ (NSDictionary<NSString *, id> *)wdaTreeForAXElement:(id)axElement
+                                             maxDepth:(NSInteger)maxDepth
+                                             maxNodes:(NSInteger)maxNodes
+                                   extensionCallLimit:(NSInteger)extensionCallLimit
+                                          rememberKey:(nullable NSString *)rememberKey
+                                      includeElements:(BOOL)includeElements
+                                       fullAttributes:(BOOL)fullAttributes
+{
   maxDepth = MAX(1, maxDepth);
   maxNodes = MAX(1, maxNodes);
   NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@(maxDepth)];
@@ -705,10 +749,12 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
 
   id root = nil;
   NSInteger acceptedDepth = 0;
+  NSString *mode = nil;
+  NSArray *attributes = [self snapshotAttributes:fullAttributes mode:&mode];
   NSString *lastError = @"AX snapshot request failed";
   for (NSNumber *depth in depths) {
     NSString *error = nil;
-    root = [self requestSnapshotForElement:axElement maxDepth:depth.integerValue maxNodes:maxNodes error:&error];
+    root = [self requestSnapshotForElement:axElement attributes:attributes maxDepth:depth.integerValue maxNodes:maxNodes error:&error];
     if (root != nil) {
       acceptedDepth = depth.integerValue;
       break;
@@ -727,6 +773,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
   }
 
   IPURWalk walk = {.nodeCount = 0, .maxNodes = maxNodes, .truncated = NO, .includeElements = includeElements};
+  walk.requestDepth = acceptedDepth;
   NSMutableArray<IPURFrontier *> *leaves = extensionCallLimit > 0 ? [NSMutableArray array] : nil;
   NSMutableDictionary *rootNode = IPURSerialize(root, 0, &walk, leaves);
   if (rootNode == nil) {
@@ -748,13 +795,15 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     if (element == nil) continue;
     calls += 1;
     id subRoot = [self requestSnapshotForElement:element
+                                       attributes:attributes
                                         maxDepth:acceptedDepth
                                         maxNodes:maxNodes - walk.nodeCount
                                            error:NULL];
     if (subRoot == nil) continue;
     NSMutableArray<IPURFrontier *> *subLeaves = [NSMutableArray array];
     NSMutableArray *children = [NSMutableArray array];
-    for (id child in IPURChildren(subRoot)) {
+    walk.depthOffset = frontier.absoluteDepth;
+    for (id child in IPURChildren(subRoot, &walk)) {
       NSMutableDictionary *childNode = IPURSerialize(child, 1, &walk, subLeaves);
       if (childNode != nil) [children addObject:childNode];
       if (walk.nodeCount >= maxNodes) {
@@ -771,6 +820,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     IPURTreeRootKey: rootNode,
     IPURTreeNodeCountKey: @(walk.nodeCount),
     IPURTreeDepthKey: @(acceptedDepth),
+    @"metrics": IPURTreeMetrics(walk, mode, maxDepth),
     IPURTreeTruncatedKey: @(walk.truncated),
     IPURTreeExtensionCallsKey: @(calls),
   };
@@ -795,6 +845,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     IPURTreeRootKey: rootNode,
     IPURTreeNodeCountKey: @(walk.nodeCount),
     IPURTreeDepthKey: @0,
+    @"metrics": IPURTreeMetrics(walk, @"xcui", 0),
     IPURTreeTruncatedKey: @(walk.truncated),
     IPURTreeExtensionCallsKey: @0,
   };
@@ -1015,7 +1066,9 @@ static NSString *IPURSynthesize(id record, id path)
 + (nullable NSString *)synthesizeText:(NSString *)text
                   charactersPerSecond:(NSUInteger)charactersPerSecond
                                   pid:(int)pid
+                    dispatchAttempted:(BOOL *)dispatchAttempted
 {
+  *dispatchAttempted = NO;
   @try {
     Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
     Class pathClass = NSClassFromString(@"XCPointerEventPath");
@@ -1035,6 +1088,7 @@ static NSString *IPURSynthesize(id record, id path)
     }
     ((IPURMsgSendTypeText)objc_msgSend)(
       path, typeText, text, 0.0, (unsigned long long)(charactersPerSecond > 0 ? charactersPerSecond : 60), NO);
+    *dispatchAttempted = YES;
     return IPURSynthesize(record, path);
   } @catch (NSException *exception) {
     return [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason];

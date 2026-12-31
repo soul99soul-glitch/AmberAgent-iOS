@@ -18,6 +18,10 @@ enum IOSPhoneActionRisk: Equatable {
             let secure = screen.nodes.filter { !$0.covered && $0.type.contains("SecureTextField") }
             switch action {
             case .tap(let ref), .longPress(let ref, _), .clear(let ref), .type(let ref, _):
+                if case .type = action, let field = screen.nodes.first(where: { $0.ref == ref }),
+                   IOSPhoneTextSlot.sensitive((field.label ?? "") + " " + (field.identifier ?? "")) {
+                    return true
+                }
                 return secure.contains { $0.ref == ref }
             case .tapPoint(_, let x, let y), .longPressPoint(_, let x, let y, _):
                 guard let bounds = screen.screenBounds else { return true }

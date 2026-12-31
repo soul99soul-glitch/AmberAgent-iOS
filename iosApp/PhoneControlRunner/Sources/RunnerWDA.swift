@@ -596,82 +596,61 @@ extension RunnerTests {
     return .value(NSNull())
   }
 
-  /// Makes `id` the keyboard target: taps it unless it already has focus, then waits briefly for
-  /// focus to land. `focused` is false when the element never reported focus (web views often
-  /// don't): callers then need a keyboard on screen and a value readback before claiming success.
-  private func focus(_ id: String) throws -> (node: UINode, focused: Bool) {
-    var node = try freshOrRelocated(id)
-    if node.isFocused { return (node, true) }
-    try ensureReachable(node, id: id)
-    try tapClearedPoint(node.center)
-    let deadline = Date().addingTimeInterval(1.0)
-    while Date() < deadline {
-      RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-      if let fresh = try? freshNode(id) {
-        node = fresh
-        if fresh.isFocused { return (node, true) }
+  /// A visible keyboard alone cannot identify its owner. A focus tap may already
+  /// have changed the page, so a later failure must not be marked dropped.
+  private func focusForTyping(_ id: String) throws -> UINode {
+    let node = try freshOrRelocated(id)
+    if !node.isFocused {
+      try ensureReachable(node, id: id)
+      try tapClearedPoint(node.center)
+      let deadline = Date().addingTimeInterval(1.0)
+      while Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        if let fresh = try? freshNode(id), fresh.isFocused { break }
       }
     }
-    return (node, false)
+    return try confirmedInput(id)
   }
 
-  /// Whether a keyboard is on screen and which element, if any, holds focus. The trees come first
-  /// (cheap); XCTest's keyboard query is the fallback because the keyboard can be hosted outside
-  /// the app's tree (hardware, iOS 27: Settings' search showed a keyboard no tree held).
-  private func keyboardState() -> (shown: Bool, focusedElsewhere: Bool) {
-    var focusedElsewhere = false
-    if let root = try? foregroundTree() {
-      let nodes = root.descendants()
-      focusedElsewhere = nodes.contains { $0.isFocused && $0.type != "XCUIElementTypeApplication" }
-      if nodes.contains(where: { $0.type == "XCUIElementTypeKeyboard" }) { return (true, focusedElsewhere) }
-      if springBoardTreeIfRelevant(foregroundPID: root.pid)?
-        .descendants().contains(where: { $0.type == "XCUIElementTypeKeyboard" }) == true {
-        return (true, focusedElsewhere)
-      }
-    }
-    let application = foreground().application
-    var shown = false
-    IPURBridge.performWithoutQuiescence(application) {
-      _ = IPURBridge.catchException { shown = application.keyboards.firstMatch.exists }
-    }
-    return (shown, focusedElsewhere)
+  private func confirmedInput(_ id: String) throws -> UINode {
+    IPURBridge.invalidateRequestCache()
+    return try Self.requireInputFocus(try? freshNode(id), currentPID: foreground().pid)
   }
 
-  /// Focus for typing: refuses (nothing typed) when the element did not take focus and either no
-  /// keyboard is up or another element holds focus — the text would land elsewhere, or nowhere.
-  /// A keyboard with no focused element anywhere is allowed (web views often report no focus);
-  /// the caller then proves the text landed by reading the value back.
-  private func focusForTyping(_ id: String) throws -> (node: UINode, focused: Bool) {
-    let result = try focus(id)
-    if result.focused { return result }
-    let keyboard = keyboardState()
-    if !keyboard.shown {
-      throw RunnerError.failed("element \(id) did not take keyboard focus and no keyboard is shown; nothing was typed")
+  static func requireInputFocus(_ node: UINode?, currentPID: Int32) throws -> UINode {
+    guard let node, node.axElement != nil, node.isFocused, node.isEnabled,
+          node.pid == currentPID, currentPID > 0,
+          ["XCUIElementTypeTextField", "XCUIElementTypeTextView", "XCUIElementTypeSearchField"].contains(node.type)
+    else {
+      throw RunnerError(status: 409, code: "focus_unverified", message: "无法确认输入焦点归属，已停止输入。")
     }
-    if keyboard.focusedElsewhere {
-      throw RunnerError.failed("element \(id) did not take keyboard focus; another element holds it; nothing was typed")
-    }
-    return result
+    return node
   }
 
-  /// Types text (with WebDriver private-use key codes mapped) into whatever has focus.
-  func typeIntoFocus(_ text: String, frequency: UInt = 60) throws -> String {
-    let mapped = Self.mapWebDriverKeys(text)
+  func typeIntoFocus(_ text: String, frequency: UInt = 60, inputID: String? = nil) throws -> String {
+    try sendText(Self.mapWebDriverKeys(text), frequency: frequency, inputID: inputID)
+  }
+
+  func sendText(_ mapped: String, frequency: UInt, inputID: String? = nil) throws -> String {
     if mapped.isEmpty { return "none" }
-    if let error = IPURBridge.synthesizeText(mapped, charactersPerSecond: frequency, pid: 0) {
-      NSLog("ipu-runner: text synthesis failed, using XCUIApplication.typeText: %@", error)
-      let application = foreground().application
-      let issuesBefore = recordedIssues.count
-      var exception: String?
-      IPURBridge.performWithoutQuiescence(application) {
-        exception = IPURBridge.catchException { application.typeText(mapped) }
-      }
-      if let failure = exception ?? (recordedIssues.count > issuesBefore ? recordedIssues.last : nil) {
-        throw RunnerError.failed("typing failed (synthesis: \(error); typeText: \(failure))")
-      }
-      return "xcui-typetext"
+    let pid = try inputID.map { try confirmedInput($0).pid } ?? 0
+    var attempted: ObjCBool = false
+    if IPURBridge.synthesizeText(mapped, charactersPerSecond: frequency, pid: pid,
+                                 dispatchAttempted: &attempted) == nil { return "synthesized" }
+    guard !attempted.boolValue else {
+      throw RunnerError(status: 500, code: "input_outcome_unknown", message: "输入结果未知，请核对内容，勿重复输入。")
     }
-    return "synthesized"
+    if let inputID { _ = try confirmedInput(inputID) }
+    let application = foreground().application
+    let issuesBefore = recordedIssues.count
+    var exception: String?
+    IPURBridge.performWithoutQuiescence(application) {
+      exception = IPURBridge.catchException { application.typeText(mapped) }
+    }
+    if exception != nil || recordedIssues.count > issuesBefore {
+      throw RunnerError.failed("Text input failed. Check the field before continuing.")
+    }
+    return "xcui-typetext"
   }
 
   /// WebDriver encodes special keys as private-use code points (U+E000…); XCTest typing wants
@@ -725,36 +704,38 @@ extension RunnerTests {
     guard let text = textArgument(body, preferText: true) else {
       throw RunnerError.invalidArgument("'value' or 'text' is required")
     }
-    let (before, focused) = try focusForTyping(id)
-    let path = try typeIntoFocus(text, frequency: UInt((body["frequency"] as? NSNumber)?.intValue ?? 60))
-    // An element that never reported focus (a web field) must show the text afterwards; otherwise
-    // the keystrokes went to some other field and success would be a lie.
-    if !focused, !text.isEmpty, let after = try? freshNode(id), (after.value ?? "") == (before.value ?? "") {
-      throw RunnerError.failed(
-        "typed into the focused field, but element \(id) did not report focus and its value did not change; the text may have gone to another field")
+    let before = try focusForTyping(id)
+    let path = try typeIntoFocus(text, frequency: UInt(max(1, (body["frequency"] as? NSNumber)?.intValue ?? 60)), inputID: id)
+    // Return/Search may intentionally remove the field. Its receipt does not verify the next page.
+    if !text.isEmpty && !text.hasSuffix("\u{E007}") && !text.hasSuffix("\u{E006}") && !text.hasSuffix("\n") {
+      try Self.checkTypedValue(before: before, after: try? freshNode(id), text: text)
     }
     return .value(NSNull(), headers: ["X-IPU-Gesture": path])
   }
 
+  static func checkTypedValue(before: UINode, after: UINode?, text: String) throws {
+    guard let after, after.pid == before.pid, after.type == before.type,
+          let value = after.value, value != before.value, value.contains(text) else {
+      throw RunnerError(status: 409, code: "input_value_unverified", message: "无法回读确认输入内容，请核对，勿重放。")
+    }
+  }
+
   private func clearElement(_ id: String) throws -> HTTPResponse {
-    var node = try focusForTyping(id).node
-    var remaining = Self.clearableCount(node)
+    var remaining = try Self.clearableCount(focusForTyping(id))
     for _ in 0..<3 where remaining > 0 {
-      _ = try typeIntoFocus(String(repeating: XCUIKeyboardKey.delete.rawValue, count: min(remaining, 500)), frequency: 120)
-      guard let fresh = try? freshNode(id) else { break }
-      node = fresh
-      remaining = Self.clearableCount(node)
+      _ = try sendText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: min(remaining, 500)),
+                       frequency: 120, inputID: id)
+      remaining = try Self.clearableCount(freshNode(id))
     }
-    if remaining > 0 {
-      throw RunnerError.failed("could not clear element \(id): \(remaining) characters remain")
-    }
+    guard remaining == 0 else { throw RunnerError.failed("The input is not empty after clearing.") }
     return .value(NSNull())
   }
 
-  /// Characters still in a field (its placeholder shown as its value counts as empty).
-  static func clearableCount(_ node: UINode) -> Int {
-    let current = node.value ?? ""
-    return current == node.placeholder ? 0 : current.count
+  static func clearableCount(_ node: UINode) throws -> Int {
+    guard let value = node.value else {
+      throw RunnerError(status: 409, code: "input_value_unverified", message: "输入框内容无法读取，不能确认清空。")
+    }
+    return value == node.placeholder ? 0 : value.count
   }
 
   /// Resolves a registered node to an XCUIElement (for the few XCUI-only APIs: picker/slider

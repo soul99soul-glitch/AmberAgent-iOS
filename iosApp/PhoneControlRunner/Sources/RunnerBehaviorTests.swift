@@ -3,6 +3,52 @@ import XCTest
 
 // Keep regression assertions outside the long-running server's issue-suppression policy.
 final class RunnerBehaviorTests: XCTestCase {
+  func testFullMappedReadIsUnavailableInOrdinarySessions() {
+    let request = HTTPRequest(method: "GET", path: "/source", query: ["attributes": "full"], headers: [:], body: Data())
+    XCTAssertThrowsError(try RunnerTests().source(request)) { error in
+      XCTAssertEqual((error as? RunnerError)?.status, 400)
+    }
+  }
+
+  func testSourceMetricsKeepUnnamedParentsAndReportUnreadableChildren() throws {
+    let root: NSDictionary = ["elementType": 2, "children": [
+      ["elementType": 4, "children": [
+        ["elementType": 1, "children": [["elementType": 9, "label": "Search", "children": []] as NSDictionary]]
+      ]] as NSDictionary,
+      ["elementType": 1, "children": "invalid"] as NSDictionary, NSObject()
+    ] as [NSObject]]
+    let tree = IPURBridge.wdaTree(forSnapshot: root, maxNodes: 50)
+    let metrics = try XCTUnwrap(tree["metrics"] as? [String: Any])
+    XCTAssertEqual(tree[IPURTreeNodeCountKey] as? Int, 6)
+    XCTAssertEqual(metrics["Root-Children"] as? Int, 3)
+    XCTAssertEqual(metrics["Windows"] as? Int, 1)
+    XCTAssertEqual(metrics["Reached-Depth"] as? Int, 3)
+    XCTAssertEqual(metrics["Nonarray-Children"] as? Int, 1)
+    XCTAssertEqual(metrics["Child-Errors"] as? Int, 1)
+    XCTAssertFalse(String(describing: metrics).contains("Search"))
+  }
+
+  func testTypingNeedsLiveFocusAndReadback() throws {
+    func field(_ value: String?, focused: Bool = true) -> UINode {
+      var raw: [String: Any] = ["type": "XCUIElementTypeTextField", "isFocused": focused ? "1" : "0",
+                                IPURNodeAXElementKey: NSObject()]
+      raw["value"] = value
+      return UINode(raw: raw, parent: nil, pid: 42)
+    }
+    XCTAssertThrowsError(try RunnerTests.requireInputFocus(field("", focused: false), currentPID: 42)) {
+      XCTAssertEqual(($0 as? RunnerError)?.code, "focus_unverified")
+    }
+    XCTAssertThrowsError(try RunnerTests.requireInputFocus(field(""), currentPID: 43))
+    XCTAssertThrowsError(try RunnerTests.clearableCount(field(nil)))
+    XCTAssertEqual(try RunnerTests.clearableCount(field("")), 0)
+    XCTAssertThrowsError(try RunnerTests.checkTypedValue(before: field(""), after: nil, text: "三文鱼"))
+    XCTAssertThrowsError(try RunnerTests.checkTypedValue(before: field(""), after: field("三文"), text: "三文鱼"))
+    for text in ["新紮師兄", "三文鱼牛油果", "Wagas 色拉", "黑椒鸡排饭", "中文， 空格。"] {
+      XCTAssertEqual(RunnerTests.mapWebDriverKeys(text), text)
+      XCTAssertNoThrow(try RunnerTests.checkTypedValue(before: field("A"), after: field("A" + text), text: text))
+    }
+  }
+
   @MainActor func testAmberActAdvertisesWindowAndRefusesWrongProcessBeforeLookup() throws {
     let runner = RunnerTests()
     let headers = runner.treeHeaders([IPURTreeTruncatedKey: true], backend: "private-ax", pid: 42)

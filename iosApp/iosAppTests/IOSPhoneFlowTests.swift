@@ -218,7 +218,7 @@ final class IOSPhoneFlowTests: XCTestCase {
         let result = await fixture.flow().run(oneStep())
 
         XCTAssertEqual(result.status, .unknown)
-        XCTAssertEqual(result.unknownProblem, problem)
+        XCTAssertEqual(result.actionProblem, problem)
         XCTAssertEqual(result.steps, [.init(index: 0, outcome: "unknown")])
         XCTAssertEqual(fixture.observeCount, 1)
         XCTAssertEqual(fixture.actions.count, 1)
@@ -234,6 +234,7 @@ final class IOSPhoneFlowTests: XCTestCase {
 
         XCTAssertEqual(result.status, .handback)
         XCTAssertEqual(result.steps, [.init(index: 0, outcome: "unsent")])
+        XCTAssertEqual(result.actionProblem?.kind, .staleObservation)
         XCTAssertEqual(fixture.observeCount, 1)
         XCTAssertNil(result.observation)
     }

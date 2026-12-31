@@ -98,6 +98,16 @@ final class IOSPhoneScrollSearchTests: XCTestCase {
         XCTAssertEqual(fixture.actions.count, 1)
     }
 
+    func testUnsentSwipeRetainsRunnerCode() async {
+        let fixture = Fixture([screen("initial", [container("list")])])
+        fixture.receipts = [.unsent(.init(.runner, "拒绝", statusCode: 409, runnerCode: "foreground_app_changed",
+                                          wasDroppedBeforeExecution: true))]
+        let result = await fixture.search().run(request())
+        XCTAssertEqual(result.actionProblem?.runnerCode, "foreground_app_changed")
+        XCTAssertEqual(result.swipeCount, 0)
+        XCTAssertEqual(result.status, .handback)
+    }
+
     func testUnknownSwipePreservesTypedProblemAndNeverObservesAgain() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ScrollSearchFailureProtocol.self]
@@ -109,7 +119,7 @@ final class IOSPhoneScrollSearchTests: XCTestCase {
         fixture.receipts = [receipt]
         let result = await fixture.search().run(request())
         XCTAssertEqual(result.status, .unknown)
-        XCTAssertEqual(result.unknownProblem, problem)
+        XCTAssertEqual(result.actionProblem, problem)
         XCTAssertEqual(result.swipeCount, 1)
         XCTAssertNil(result.observation)
         XCTAssertEqual(fixture.observeCount, 1)

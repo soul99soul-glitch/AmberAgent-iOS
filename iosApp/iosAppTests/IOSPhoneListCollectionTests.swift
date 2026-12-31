@@ -304,7 +304,7 @@ final class IOSPhoneListCollectionTests: XCTestCase {
         fixture.receipts = [.unknown(problem)]
         let result = await fixture.collect().run(request())
         XCTAssertEqual(result.status, .unknown)
-        XCTAssertEqual(result.unknownProblem, problem)
+        XCTAssertEqual(result.actionProblem, problem)
         XCTAssertEqual(result.swipeCount, 1)
         XCTAssertNil(result.observation)
         XCTAssertEqual(result.items.map(\.text), ["A"])
@@ -316,6 +316,7 @@ final class IOSPhoneListCollectionTests: XCTestCase {
         let fixture = Fixture([page("before", [row("A")])])
         fixture.receipts = [.unsent(.init(.staleObservation, "snapshot expired"))]
         let result = await fixture.collect().run(request())
+        XCTAssertEqual(result.actionProblem?.kind, .staleObservation)
         XCTAssertEqual(result.status, .handback)
         XCTAssertEqual(result.swipeCount, 0)
         XCTAssertNil(result.observation)

@@ -476,6 +476,12 @@ final class RunnerTests: XCTestCase {
     let extensionCalls = request.query["extension_calls"].flatMap { Int($0) }
       ?? (explicitDepth == nil && !isLightweight ? Self.defaultExtensionCalls : 0)
     let forceXCUI = request.query["backend"] == "xcui"
+    // Some XCTest runtimes cannot decode the complete attribute set. Only an explicitly
+    // started comparison runner may request it, never a normal phone-control session.
+    let fullAttributes = request.query["attributes"] == "full"
+    if fullAttributes && ProcessInfo.processInfo.environment["IPU_RUNNER_AX_COMPARE"] != "1" {
+      throw RunnerError.invalidArgument("Full attributes require an AX comparison session.")
+    }
     let target = foreground()
 
     var privateError: String?
@@ -485,7 +491,8 @@ final class RunnerTests: XCTestCase {
         maxDepth: maxDepth,
         maxNodes: maxNodes,
         extensionCallLimit: extensionCalls,
-        rememberKey: target.pid > 0 ? String(target.pid) : nil
+        rememberKey: !fullAttributes && target.pid > 0 ? String(target.pid) : nil,
+        includeElements: false, fullAttributes: fullAttributes
       )
       if (tree[IPURTreeOkKey] as? Bool) == true, var root = tree[IPURTreeRootKey] {
         var headers = treeHeaders(tree, backend: "private-ax", pid: target.pid)
@@ -618,7 +625,7 @@ final class RunnerTests: XCTestCase {
 
   func treeHeaders(_ tree: [String: Any], backend: String, pid: Int32) -> [String: String] {
     let size = windowSizePoints()
-    return [
+    var headers = [
       "X-IPU-Amber-Act": "1",
       "X-IPU-Visual-Guard": "1",
       "X-IPU-Optional-Dismiss": "1",
@@ -631,6 +638,10 @@ final class RunnerTests: XCTestCase {
       "X-IPU-Pid": "\(pid)",
       "X-IPU-Alert-Guard": "context-v1",
     ]
+    for (key, value) in tree["metrics"] as? [String: Any] ?? [:] {
+      headers["X-IPU-AX-\(key)"] = String(describing: value)
+    }
+    return headers
   }
 
   // MARK: - Gestures
@@ -713,20 +724,8 @@ final class RunnerTests: XCTestCase {
     }
     if text.isEmpty { return .value(NSNull()) }
     let frequency = UInt(max(1, min(1000, number(body, "frequency") ?? 60)))
-    if let error = IPURBridge.synthesizeText(text, charactersPerSecond: frequency, pid: 0) {
-      NSLog("ipu-runner: text synthesis failed, using XCUIApplication.typeText: %@", error)
-      let application = foreground().application
-      let issuesBefore = recordedIssues.count
-      var exception: String?
-      IPURBridge.performWithoutQuiescence(application) {
-        exception = IPURBridge.catchException { application.typeText(text) }
-      }
-      if let failure = exception ?? (recordedIssues.count > issuesBefore ? recordedIssues.last : nil) {
-        throw RunnerError.failed("type failed (synthesis: \(error); typeText: \(failure))")
-      }
-      return .value(NSNull(), headers: ["X-IPU-Gesture": "xcui-typetext"])
-    }
-    return .value(NSNull(), headers: ["X-IPU-Gesture": "synthesized"])
+    let path = try sendText(text, frequency: frequency)
+    return .value(NSNull(), headers: ["X-IPU-Gesture": path])
   }
 
   func home() throws -> HTTPResponse {

@@ -76,7 +76,7 @@ final class IOSPhoneFlow {
         let steps: [StepReceipt]
         let observation: PhoneObservation?
         let needsScreenshot: Bool
-        let unknownProblem: PhoneControlProblem?
+        let actionProblem: PhoneControlProblem?
         let metrics: Metrics
         let verification: IOSPhoneGoalVerificationResult?
     }
@@ -100,10 +100,10 @@ final class IOSPhoneFlow {
         var verification: IOSPhoneGoalVerificationResult?
 
         func result(_ status: Result.Status, _ reason: String, screenshot: Bool = false,
-                    unknown: PhoneControlProblem? = nil) -> Result {
+                    problem: PhoneControlProblem? = nil) -> Result {
             metrics.totalMs = max(0, (deps.now() - started) * 1_000)
             return .init(status: status, reason: reason, steps: receipts, observation: current,
-                         needsScreenshot: screenshot, unknownProblem: unknown, metrics: metrics,
+                         needsScreenshot: screenshot, actionProblem: problem, metrics: metrics,
                          verification: verification)
         }
         func stopReason() -> String? {
@@ -181,10 +181,10 @@ final class IOSPhoneFlow {
                 switch await act(candidate.action) {
                 case .unknown(let problem):
                     receipts.append(.init(index: index, outcome: "unknown"))
-                    return result(.unknown, problem.message, unknown: problem)
+                    return result(.unknown, problem.message, problem: problem)
                 case .unsent(let problem):
                     receipts.append(.init(index: index, outcome: "unsent"))
-                    return result(.handback, "action_not_sent: \(problem.message)")
+                    return result(.handback, "action_not_sent: \(problem.message)", problem: problem)
                 case .completed:
                     receipts.append(.init(index: index, outcome: "completed"))
                 }

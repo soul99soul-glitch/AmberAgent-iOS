@@ -73,7 +73,7 @@ final class IOSPhoneListCollection {
         let coverage: Coverage
         let deduplication: Deduplication
         let reachedItemLimit: Bool
-        let unknownProblem: PhoneControlProblem?
+        let actionProblem: PhoneControlProblem?
     }
 
     private struct Page {
@@ -95,11 +95,11 @@ final class IOSPhoneListCollection {
         var swipes = 0
 
         func result(_ status: Result.Status, _ reason: String,
-                    unknown: PhoneControlProblem? = nil) -> Result {
+                    problem: PhoneControlProblem? = nil) -> Result {
             .init(status: status, reason: reason, items: items, observation: current,
                   screenCount: screens, swipeCount: swipes, coverage: .observedScreensOnly,
                   deduplication: .stableIdentityOnly,
-                  reachedItemLimit: items.count >= request.maxItems, unknownProblem: unknown)
+                  reachedItemLimit: items.count >= request.maxItems, actionProblem: problem)
         }
         func stopReason() -> String? {
             guard !Task.isCancelled, deps.isCurrent() else { return "task_stopped" }
@@ -185,9 +185,9 @@ final class IOSPhoneListCollection {
                 switch await deps.act(.swipe(ref: ref, direction: direction)) {
                 case .unknown(let problem):
                     swipes += 1
-                    return result(.unknown, problem.message, unknown: problem)
+                    return result(.unknown, problem.message, problem: problem)
                 case .unsent(let problem):
-                    return result(.handback, "swipe_not_sent: \(problem.message)")
+                    return result(.handback, "swipe_not_sent: \(problem.message)", problem: problem)
                 case .completed:
                     swipes += 1
                     previous = observation

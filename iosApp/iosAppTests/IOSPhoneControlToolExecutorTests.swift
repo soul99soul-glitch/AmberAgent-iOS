@@ -412,6 +412,22 @@ final class IOSPhoneControlToolExecutorTests: XCTestCase {
         }
     }
 
+    func testStepRefusalPreservesCompletedActionsAndAllVisualReasonCodes() {
+        for code in ["foreground_app_changed", "system_alert_present", "alert_state_unverifiable",
+                     "hit_test_unavailable", "target_obscured_by_other_app", "secure_input_detected",
+                     "accessibility_tree_unavailable"] {
+            var fields: [String: Any] = ["outcome": "completed", "retry_safe": false, "steps": ["open"]]
+            IOSPhoneControlToolExecutor.addProblem(.init(.runner, "拒绝", statusCode: 409, runnerCode: code,
+                wasDroppedBeforeExecution: true), to: &fields)
+            XCTAssertEqual(fields["runner_code"] as? String, code)
+            XCTAssertEqual(fields["http_status"] as? Int, 409)
+            XCTAssertEqual(fields["dropped_before_execution"] as? Bool, true)
+            XCTAssertEqual(fields["outcome"] as? String, "completed")
+            XCTAssertEqual(fields["retry_safe"] as? Bool, false)
+            XCTAssertEqual(fields["steps"] as? [String], ["open"])
+        }
+    }
+
     func testVisualRefusalKeepsRunnerReasonAndNonDispatchReceipt() throws {
         let problem = PhoneControlProblem(.runner, "无法核实坐标命中目标，请重新观察。",
             statusCode: 409, runnerCode: "hit_test_unavailable", wasDroppedBeforeExecution: true)

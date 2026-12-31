@@ -55,7 +55,7 @@ final class IOSPhoneScrollSearch {
         var reason: String
         var observation: PhoneObservation?
         var swipeCount: Int
-        var unknownProblem: PhoneControlProblem?
+        var actionProblem: PhoneControlProblem?
     }
 
     private let deps: Dependencies
@@ -69,9 +69,9 @@ final class IOSPhoneScrollSearch {
         var swipeCount = 0
 
         func result(_ status: Result.Status, _ reason: String,
-                    unknown: PhoneControlProblem? = nil) -> Result {
+                    problem: PhoneControlProblem? = nil) -> Result {
             .init(status: status, reason: reason, observation: current,
-                  swipeCount: swipeCount, unknownProblem: unknown)
+                  swipeCount: swipeCount, actionProblem: problem)
         }
         func stopReason() -> String? {
             guard !Task.isCancelled, deps.isCurrent() else { return "task_stopped" }
@@ -120,9 +120,9 @@ final class IOSPhoneScrollSearch {
                 case .unknown(let problem):
                     swipeCount += 1
                     // Preserve uncertainty for the caller's ledger; never observe or replay.
-                    return result(.unknown, problem.message, unknown: problem)
+                    return result(.unknown, problem.message, problem: problem)
                 case .unsent(let problem):
-                    return result(.handback, "swipe_not_sent: \(problem.message)")
+                    return result(.handback, "swipe_not_sent: \(problem.message)", problem: problem)
                 case .completed:
                     swipeCount += 1
                     previous = observation

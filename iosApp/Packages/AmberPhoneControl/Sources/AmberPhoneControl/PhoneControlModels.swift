@@ -75,6 +75,8 @@ public struct PhoneOperationDiagnostics: Sendable, Encodable, Equatable {
     public let durationMs: Double
     public let requests: [PhoneRunnerRequestTiming]
     public var httpRequestCount: Int { requests.count }
+    public internal(set) var treeCounts: [String: Int]?
+    public internal(set) var attributeMode: String?
 
     public init(operation: Operation, durationMs: Double, requests: [PhoneRunnerRequestTiming]) {
         self.operation = operation
@@ -82,7 +84,7 @@ public struct PhoneOperationDiagnostics: Sendable, Encodable, Equatable {
         self.requests = requests
     }
 
-    private enum CodingKeys: CodingKey { case operation, durationMs, httpRequestCount, requests }
+    private enum CodingKeys: CodingKey { case operation, durationMs, httpRequestCount, requests, treeCounts, attributeMode }
 
     public func encode(to encoder: Encoder) throws {
         var value = encoder.container(keyedBy: CodingKeys.self)
@@ -90,6 +92,8 @@ public struct PhoneOperationDiagnostics: Sendable, Encodable, Equatable {
         try value.encode(durationMs, forKey: .durationMs)
         try value.encode(httpRequestCount, forKey: .httpRequestCount)
         try value.encode(requests, forKey: .requests)
+        try value.encodeIfPresent(treeCounts, forKey: .treeCounts)
+        try value.encodeIfPresent(attributeMode, forKey: .attributeMode)
     }
 }
 

@@ -44,6 +44,17 @@ extension PhoneRunnerClientTests {
         XCTAssertEqual(fixture.requests.count, 2)
     }
 
+    func testSourceDiagnosticsCompareWireCountWithFlattenedNodesWithoutUIContent() async throws {
+        let fixture = Fixture([Fixture.active, .json("GET", "/source", Fixture.tree, headers: [
+            "X-IPU-Pid": "42", "X-IPU-AX-Attributes": "reduced", "X-IPU-Node-Count": "3",
+            "X-IPU-AX-Root-Children": "1", "X-IPU-AX-Child-Errors": "0", "X-IPU-AX-Windows": "bad"
+        ]), Fixture.active])
+        let observation = try await makeClient(fixture).observe()
+        XCTAssertEqual(observation.diagnostics?.attributeMode, "reduced")
+        XCTAssertEqual(observation.diagnostics?.treeCounts, ["runner_nodes": 3, "client_nodes": 2,
+            "root_children": 1, "child_errors": 0])
+    }
+
     func testOutOfScopeObservationDoesNotReadTree() async throws {
         let fixture = Fixture([.json("GET", "/wda/activeAppInfo", #"{"value":{"bundleId":"personal.app","pid":77}}"#)])
         let client = try makeClient(fixture)

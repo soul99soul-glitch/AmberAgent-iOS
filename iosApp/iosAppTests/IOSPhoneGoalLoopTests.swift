@@ -252,7 +252,7 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
         XCTAssertTrue(result.candidateDiagnostics.isEmpty)
         XCTAssertEqual(result.metrics.selectionCalls, 0)
         XCTAssertEqual(result.metrics.reviewCalls, 0)
-        XCTAssertEqual(result.unknownProblem, problem)
+        XCTAssertEqual(result.actionProblem, problem)
         XCTAssertNil(result.observation)
         XCTAssertEqual(result.steps, ["a0: unknown"])
         XCTAssertEqual(fixture.actions, [.tap(ref: "ref")])
@@ -1385,6 +1385,46 @@ final class IOSPhoneGoalLoopTests: XCTestCase {
             if step == 3 { nodes.append(node("q3:done", id: "done")) }
             return observation("q\(step)", nodes)
         }
+    }
+
+    func testRepeatedLayoutOnlyTreeHandsBackWithoutThirdRead() async {
+        let wrappers = [node(nil, id: "app", type: "XCUIElementTypeApplication", depth: 0)]
+            + (0..<6).map { node("box-\($0)", id: "", type: "XCUIElementTypeOther") }
+        let page = observation("first", wrappers)
+        XCTAssertEqual(IOSPhoneTreeQuality(page).quality, "sparse")
+        XCTAssertEqual(IOSPhoneTreeQuality(page).actionable, 0)
+        let fixture = Fixture([page, observation("second", wrappers)])
+        let result = await fixture.loop().run(request())
+        XCTAssertEqual(result.reasonCode, .screenshotRequired)
+        XCTAssertTrue(result.needsScreenshot)
+        XCTAssertEqual(result.observation?.observationID, "second")
+        XCTAssertEqual(fixture.observeCount, 2)
+        XCTAssertTrue(fixture.actions.isEmpty)
+        XCTAssertEqual(fixture.chooseCount, 0)
+    }
+
+    func testTreeQualityUsesControlsInsteadOfSizeAndRejectsOTPTyping() {
+        XCTAssertEqual(IOSPhoneTreeQuality(observation("a", [])).quality, "empty")
+        XCTAssertEqual(IOSPhoneTreeQuality(observation("b", [node("ref", id: "ok")])).quality, "normal")
+        let field = node("field", id: "verificationCode", type: "XCUIElementTypeTextField", value: "")
+        let screen = observation("c", [field, node("list", id: "", type: "XCUIElementTypeTable")])
+        let quality = IOSPhoneTreeQuality(screen)
+        XCTAssertEqual(quality.editable, 1)
+        XCTAssertEqual(quality.scrollable, 1)
+        XCTAssertTrue(IOSPhoneActionRisk.requiresUser(.type(ref: "field", text: "text"), on: screen))
+        XCTAssertEqual(IOSPhoneTreeQuality(observation("d", [], bounds: nil)).quality, "unavailable")
+    }
+
+    func testGoalRefusalPreservesReasonWithoutReportingUnknown() async {
+        let fixture = Fixture([observation("screen", [node("ref", id: "search")])])
+        let error = PhoneControlProblem(.runner, "拒绝", statusCode: 409, runnerCode: "system_alert_present",
+                                        wasDroppedBeforeExecution: true)
+        fixture.receipts = [.unsent(error)]
+        let result = await fixture.loop().run(request())
+        XCTAssertEqual(result.status, .handback)
+        XCTAssertEqual(result.reasonCode, .actionNotSent)
+        XCTAssertEqual(result.actionProblem, error)
+        XCTAssertTrue(result.steps.isEmpty)
     }
 
     private func request(maxSteps: Int = 6) -> IOSPhoneGoalRequest {

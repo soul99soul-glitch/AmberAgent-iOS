@@ -147,7 +147,7 @@ final class IOSPhoneGoalLoop {
         var observation: PhoneObservation?
         var verification: IOSPhoneGoalVerificationResult?
         var needsScreenshot = false
-        var unknownProblem: PhoneControlProblem?
+        var actionProblem: PhoneControlProblem?
         var activeSubgoalIndex: Int?
         var completedSubgoals: [String] = []
         var verifiedStepCount = 0
@@ -249,6 +249,7 @@ final class IOSPhoneGoalLoop {
         var metrics = carry?.metrics ?? Metrics()
         var actionCount = carry?.actionCount ?? 0
         var noProgress = 0
+        var sparseFingerprint: String?
         var ineffective = carry?.ineffective ?? []
         var withheld: [String] = []
         var initialized = false
@@ -276,7 +277,7 @@ final class IOSPhoneGoalLoop {
         }
 
         func result(_ status: Result.Status, _ reason: String, code: ReasonCode, screenshot: Bool = false,
-                    unknown: PhoneControlProblem? = nil) -> Result {
+                    problem: PhoneControlProblem? = nil) -> Result {
             metrics.totalMs = max(0, deps.now().timeIntervalSince(started) * 1_000)
             let diagnostics = current.map { observation -> [CandidateDiagnostic] in
                 guard listed, !Self.hasAlert(observation) else { return [] }
@@ -284,7 +285,7 @@ final class IOSPhoneGoalLoop {
             } ?? []
             var value = Result(status: status, reason: code == .userRedirected ? "用户已调整要求，剩余动作交回主模型。" : reason, reasonCode: code,
                                candidateDiagnostics: diagnostics, metrics: metrics, steps: steps, observation: current,
-                               verification: verification, needsScreenshot: screenshot, unknownProblem: unknown)
+                               verification: verification, needsScreenshot: screenshot, actionProblem: problem)
             value.completedSubgoals = completedSubgoals
             value.activeSubgoalIndex = activeSubgoal == nil ? nil : completedSubgoals.count
             value.guiReason = guiReason
@@ -466,6 +467,15 @@ final class IOSPhoneGoalLoop {
                 }
 
                 candidates.removeAll { progress.exclude($0, on: screen) }
+                if candidates.isEmpty, !hasAlert, !observation.truncated, deps.mode() == .active,
+                   IOSPhoneTreeQuality(observation).needsVisual {
+                    if sparseFingerprint == screen.fingerprint {
+                        return result(.handback, IOSPhoneTreeQuality.visualHint, code: .screenshotRequired, screenshot: true)
+                    }
+                    sparseFingerprint = screen.fingerprint
+                } else {
+                    sparseFingerprint = nil
+                }
                 if candidates.isEmpty, activeSubgoal != nil {
                     return result(.handback, "当前子目标没有符合约束的候选，未跳至后续步骤。", code: .noExecutableCandidates)
                 }
@@ -607,7 +617,7 @@ final class IOSPhoneGoalLoop {
                         // outcomeUnknown all the way into the durable engine ledger.
                         steps.append("\(receiptText): unknown")
                         current = nil
-                        return result(.unknown, problem.message, code: .actionOutcomeUnknown, unknown: problem)
+                        return result(.unknown, problem.message, code: .actionOutcomeUnknown, problem: problem)
                     case .unsent(let problem):
                         current = nil // act consumes the snapshot even when refused.
                         // Nothing was dispatched; a stale or busy screen is re-read, never replayed blindly.
@@ -617,7 +627,7 @@ final class IOSPhoneGoalLoop {
                             current = try await observe()
                             continue
                         }
-                        return result(.handback, "动作未发送：\(problem.message)", code: .actionNotSent)
+                        return result(.handback, "动作未发送：\(problem.message)", code: .actionNotSent, problem: problem)
                     case .completed:
                         actionCount += 1
                         if selectLocally { metrics.localActions += 1 }
@@ -727,12 +737,12 @@ final class IOSPhoneGoalLoop {
             return deps.now().timeIntervalSince(started) >= Self.timeBudgetSeconds ? .timeBudgetExhausted : nil
         }
         func result(_ code: ReasonCode, _ message: String, screenshot: Bool = false,
-                    unknown: PhoneControlProblem? = nil) -> Result {
+                    problem: PhoneControlProblem? = nil) -> Result {
             metrics.totalMs = max(0, deps.now().timeIntervalSince(started) * 1_000)
-            return Result(status: unknown != nil ? .unknown : (code == .completed ? .completed : .handback),
+            return Result(status: code == .actionOutcomeUnknown ? .unknown : (code == .completed ? .completed : .handback),
                 reason: code == .userRedirected ? "用户已调整要求，剩余动作交回主模型。" : message, reasonCode: code, candidateDiagnostics: current == nil ? [] : diagnostics,
                 metrics: metrics, steps: receipts, observation: current, verification: goalVerification,
-                needsScreenshot: screenshot, unknownProblem: unknown,
+                needsScreenshot: screenshot, actionProblem: problem,
                 verifiedStepCount: verifiedSteps, stepVerification: stepVerification)
         }
         func observe() async throws -> PhoneObservation {
@@ -930,10 +940,10 @@ final class IOSPhoneGoalLoop {
                     switch receipt {
                     case .unknown(let problem):
                         receipts.append("\(receiptID): unknown")
-                        return result(.actionOutcomeUnknown, problem.message, unknown: problem)
+                        return result(.actionOutcomeUnknown, problem.message, problem: problem)
                     case .unsent(let problem):
                         guard Self.isRecoverable(problem), !unsentRetried, stopCode() == nil else {
-                            return result(.actionNotSent, "动作未发送：\(problem.message)")
+                            return result(.actionNotSent, "动作未发送：\(problem.message)", problem: problem)
                         }
                         // Nothing was dispatched: re-read and resolve this step again.
                         unsentRetried = true

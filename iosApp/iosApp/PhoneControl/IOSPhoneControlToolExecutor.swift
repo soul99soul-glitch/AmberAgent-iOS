@@ -533,6 +533,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     if fields["outcome"] as? String == "completed" {
                         fields["fresh_observation_available"] = false
                         fields["observation_error"] = error.localizedDescription
+            fields["tree_quality"] = (error as? PhoneControlProblem)?.kind == .appChanged ? "stale" : "unavailable"
                         fields["verification"] = ["status": "insufficient", "reason": error.localizedDescription]
                         return .filled(Self.json(fields))
                     }
@@ -633,9 +634,14 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     if let diagnostics = observation.diagnostics {
                         parts.append(UIMessagePart.Text(text: Self.json(["observation_metrics": Self.object(diagnostics)]), metadata: nil))
                     }
-                    parts.append(UIMessagePart.Text(text: Self.json([
-                        "alerts": Self.object(observation.alerts), "alert_actions_supported": observation.alertActionsSupported,
-                    ]), metadata: nil))
+                    let quality = IOSPhoneTreeQuality(observation)
+                    var details = quality.fields
+                    if quality.needsVisual {
+                        details["next_step_hint"] = IOSPhoneTreeQuality.visualHint
+                    }
+                    details["alerts"] = Self.object(observation.alerts)
+                    details["alert_actions_supported"] = observation.alertActionsSupported
+                    parts.append(UIMessagePart.Text(text: Self.json(details), metadata: nil))
                     if let preCapturedScreenshot {
                         parts += try await formatScreenshotEvidence(
                             preCapturedScreenshot,
@@ -686,7 +692,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     "target_visible": result.status == .completed, "swipe_count": result.swipeCount,
                     "retry_safe": result.swipeCount == 0 && result.status != .unknown,
                 ]
-                if let problem = result.unknownProblem { fields["code"] = problem.kind.rawValue }
+                Self.addProblem(result.actionProblem, to: &fields)
                 if result.status == .unknown {
                     return .outcomeUnknown([UIMessagePart.Text(text: Self.json(fields), metadata: nil)])
                 }
@@ -719,7 +725,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     "outcome": result.status == .unknown ? "unknown" : (result.swipeCount == 0 ? "not_sent" : "completed"),
                     "retry_safe": result.swipeCount == 0 && result.status != .unknown,
                 ]
-                if let problem = result.unknownProblem { fields["code"] = problem.kind.rawValue }
+                Self.addProblem(result.actionProblem, to: &fields)
                 if result.status == .unknown {
                     return .outcomeUnknown([UIMessagePart.Text(text: Self.json(fields), metadata: nil)])
                 }
@@ -754,7 +760,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     "retry_safe": !acknowledged && result.status != .unknown,
                 ]
                 if let verification = result.verification { fields["verification"] = Self.object(verification) }
-                if let problem = result.unknownProblem { fields["code"] = problem.kind.rawValue }
+                Self.addProblem(result.actionProblem, to: &fields)
                 if result.status == .unknown {
                     return .outcomeUnknown([UIMessagePart.Text(text: Self.json(fields), metadata: nil)])
                 }
@@ -864,7 +870,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
                     fields["verified_step_count"] = result.verifiedStepCount
                     if let checked = result.stepVerification { fields["step_verification"] = Self.object(checked) }
                 }
-                if let problem = result.unknownProblem { fields["code"] = problem.kind.rawValue }
+                Self.addProblem(result.actionProblem, to: &fields)
                 if result.status == .unknown {
                     return .outcomeUnknown([UIMessagePart.Text(text: Self.json(fields), metadata: nil)])
                 }
@@ -879,7 +885,7 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
         var fields: [String: Any] = [
             "outcome": "completed", "retry_safe": false,
             "visual_actions_available": false,
-            "message": "动作已有执行回执；附带的新树可直接用 ref 核验和定位。原截图已失效，下一次坐标动作先重新截图；不能据此宣称业务完成或重放动作。",
+            "message": "动作已有执行回执；请用新观察核验效果。原截图已失效，下一次坐标动作先重新截图；不能据此宣称业务完成或重放动作。",
         ]
         if let diagnostics = await runner.latestOperationDiagnostics {
             fields["action_metrics"] = Self.object(diagnostics)
@@ -1004,9 +1010,17 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             fields["observation_id"] = observation.observationID
             fields["bundle_id"] = observation.bundleID
             fields["fresh_observation_available"] = reusable
-            fields["next_step_hint"] = reusable
-                ? "已返回最新界面及可用 ref；若无需新的截图，不必重复 phone_observe。固定小流程用 phone_run_flow。只规划未完成内容，禁止整体重放。"
-                : "该观察已不可用于后续动作；任务仍获授权时重新 phone_observe，禁止重放已派发步骤。"
+            let quality = IOSPhoneTreeQuality(observation)
+            fields.merge(quality.fields) { _, new in new }
+            if !reusable {
+                fields["tree_quality"] = "stale"
+                fields["visual_fallback_recommended"] = false
+                fields["next_step_hint"] = "该观察已不可用于后续动作；任务仍获授权时重新 phone_observe，禁止重放已派发步骤。"
+            } else if quality.needsVisual {
+                fields["next_step_hint"] = IOSPhoneTreeQuality.visualHint
+            } else {
+                fields["next_step_hint"] = "已返回最新界面；若已有所需 ref，不必重复 phone_observe。固定小流程用 phone_run_flow。只规划未完成内容，禁止整体重放。"
+            }
             parts[0] = UIMessagePart.Text(text: Self.json(fields), metadata: nil)
         }
         return requiresReplan ? .replanRequired(parts) : .filledParts(parts)
@@ -1560,12 +1574,14 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
 
     private static func readFailure(_ error: Error) -> IOSAgentToolOutcome {
         if let problem = error as? PhoneControlProblem {
-            let text = json(problemFields(problem, outcome: "not_sent", retrySafe: true))
+            var fields = problemFields(problem, outcome: "not_sent", retrySafe: true)
+            if fields["tree_quality"] == nil { fields["tree_quality"] = "unavailable" }
+            let text = json(fields)
             return isDenied(problem) ? .denied(text) : .failed(text)
         }
         return .failed(json([
             "outcome": "not_sent", "retry_safe": true,
-            "code": "observation_failed", "message": error.localizedDescription,
+            "code": "observation_failed", "tree_quality": "unavailable", "message": error.localizedDescription,
         ]))
     }
 
@@ -1589,14 +1605,22 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
     }
 
     private static func problemFields(_ problem: PhoneControlProblem, outcome: String, retrySafe: Bool) -> [String: Any] {
-        var fields: [String: Any] = [
-            "outcome": outcome, "retry_safe": retrySafe,
-            "code": problem.kind.rawValue, "message": problem.message,
-            "dropped_before_execution": problem.wasDroppedBeforeExecution,
-        ]
+        var fields: [String: Any] = ["outcome": outcome, "retry_safe": retrySafe]
+        addProblem(problem, to: &fields)
+        return fields
+    }
+
+    // These describe the failed step. The enclosing tool owns its aggregate outcome and retry policy.
+    static func addProblem(_ problem: PhoneControlProblem?, to fields: inout [String: Any]) {
+        guard let problem else { return }
+        fields["code"] = problem.kind.rawValue
+        fields["message"] = problem.message
+        fields["dropped_before_execution"] = problem.wasDroppedBeforeExecution
+        if [.staleObservation, .appChanged].contains(problem.kind) {
+            fields["tree_quality"] = "stale"
+        }
         if let status = problem.statusCode { fields["http_status"] = status }
         if let code = problem.runnerCode { fields["runner_code"] = code }
-        return fields
     }
 
     private static func denial(_ error: Error) -> String {

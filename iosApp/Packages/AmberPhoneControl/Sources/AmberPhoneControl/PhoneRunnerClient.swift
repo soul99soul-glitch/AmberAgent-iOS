@@ -558,12 +558,27 @@ public actor PhoneRunnerClient {
             for child in node.children { flatten(child, depth: depth + 1) }
         }
         flatten(tree, depth: 0)
+        var diagnostics = currentDiagnostics()
+        if let mode = response.header("X-IPU-AX-Attributes"), ["keypaths", "mapped", "reduced", "xcui"].contains(mode) {
+            diagnostics?.attributeMode = mode
+            var counts = ["client_nodes": nodes.count]
+            for (key, header) in [
+                "runner_nodes": "Node-Count", "accepted_depth": "Depth", "extension_calls": "Extension-Calls",
+                "requested_depth": "AX-Requested-Depth", "max_depth_reached": "AX-Reached-Depth",
+                "root_children": "AX-Root-Children", "child_errors": "AX-Child-Errors", "windows": "AX-Windows",
+                "nonarray_children": "AX-Nonarray-Children", "missing_children": "AX-Missing-Children",
+                "boundary_leaves": "AX-Boundary-Leaves"
+            ] {
+                if let value = response.header("X-IPU-" + header).flatMap(Int.init), value >= 0 { counts[key] = value }
+            }
+            diagnostics?.treeCounts = counts
+        }
         let alerts = observedAlerts(in: nodes, sources: sourceNodes, app: before)
         let observation = PhoneObservation(observationID: id, bundleID: before.bundleID, processID: before.pid,
                                            backend: response.header("X-IPU-Backend") ?? "unknown",
                                            truncated: response.header("X-IPU-Truncated") == "1", nodes: nodes,
                                            screenBounds: bounds, screenStability: stability,
-                                           diagnostics: currentDiagnostics(), alerts: alerts,
+                                           diagnostics: diagnostics, alerts: alerts,
                                            alertActionsSupported: response.header("X-IPU-Alert-Guard") == "context-v1")
         snapshot = Snapshot(id: id, app: before, references: references, tree: tree,
                             sourceMaxNodes: sourceMaxNodes, observation: observation,
