@@ -722,7 +722,8 @@ extension DesktopModelSettingsTests {
             provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
         let dash = ["workspaceID": "my-workspace", "model": DashScopeVoiceOptions.liveModel,
                     "voice": "zhixia", "region": "ap-southeast-1", "vad": "server_vad"]
-        let patch: [String: Any] = ["geminiLiveModel": GeminiLiveModel.duplex.rawValue, "geminiLiveVoice": "Kore", "dashScopeVoice": dash]
+        let patch: [String: Any] = ["geminiLiveModel": GeminiLiveModel.duplex.rawValue, "geminiLiveVoice": "Kore", "dashScopeVoice": dash,
+                                    "asrMode": "qwen_audio_4_asr"]
         let result = try await workspace.manageAppConfig(domain: "voice_tts", action: "set", arguments: ["values": patch])
         XCTAssertEqual(result["ok"] as? Bool, true)
         XCTAssertEqual(result["effective"] as? String, "next_call")
@@ -735,6 +736,9 @@ extension DesktopModelSettingsTests {
             XCTAssertEqual(rejected["ok"] as? Bool, false)
         }
         let loaded = DesktopSettings(defaults: defaults, credentials: credentials).voiceSettings
+        let read = try await workspace.manageAppConfig(domain: "voice_tts", action: "get", arguments: ["key": "asrMode"])
+        XCTAssertEqual(read["value"] as? String, "qwen_audio_4_asr")
+        XCTAssertEqual(loaded.asrMode, .qwenAudio4ASR)
         XCTAssertEqual(loaded.geminiLiveModel, .duplex)
         XCTAssertEqual(loaded.geminiLiveVoice, .kore)
         XCTAssertEqual(loaded.dashScopeVoice.vad, .server)

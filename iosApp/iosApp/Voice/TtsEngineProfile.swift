@@ -171,6 +171,7 @@ enum IOSVoiceCallInterruptMode: String, Codable, CaseIterable, Identifiable, Sen
 enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case onDevicePreferred = "on_device_preferred"
     case geminiTranscribeLive = "gemini_transcribe_live"
+    case qwenAudio4ASR = "qwen_audio_4_asr"
     case cloudOpenAI = "cloud_openai"
 
     var id: String { rawValue }
@@ -182,7 +183,7 @@ enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 
     static func selectableCases(current: IOSVoiceASRMode) -> [IOSVoiceASRMode] {
-        var cases: [IOSVoiceASRMode] = [.onDevicePreferred, .geminiTranscribeLive]
+        var cases: [IOSVoiceASRMode] = [.onDevicePreferred, .geminiTranscribeLive, .qwenAudio4ASR]
         if current == .cloudOpenAI {
             cases.append(.cloudOpenAI)
         }
@@ -193,6 +194,7 @@ enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .onDevicePreferred: "系统识别"
         case .geminiTranscribeLive: "Gemini Transcribe Live 1"
+        case .qwenAudio4ASR: "Qwen-Audio-4-ASR"
         case .cloudOpenAI: "云端高精度转写（Whisper）"
         }
     }
@@ -201,6 +203,7 @@ enum IOSVoiceASRMode: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .onDevicePreferred: "本机实时识别，默认"
         case .geminiTranscribeLive: "高精度多语种流式识别"
+        case .qwenAudio4ASR: "百炼流式高精度识别（153 语种）"
         case .cloudOpenAI: "停顿切段后上传 /v1/audio/transcriptions，中英混读更准"
         }
     }

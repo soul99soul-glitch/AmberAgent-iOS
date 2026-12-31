@@ -429,6 +429,12 @@ struct DesktopVoiceSettingsView: View {
                 if voiceSettings.callEngineMode != .geminiLive {
                     DesktopRealtimeKeyFields(settings: settings, dashScope: false)
                 }
+            } else if voiceSettings.asrMode == .qwenAudio4ASR {
+                Text(QwenAudio4ASRWireProtocol.credentialHint(settings.resolvedDashScopeRealtime(), options: voiceSettings.dashScopeVoice))
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .lineLimit(1)
+                    .help(IOSVoiceASRMode.qwenAudio4ASR.detail)
             } else if voiceSettings.asrMode == .onDevicePreferred {
                 Text("本机实时识别，默认")
                     .font(.system(size: 12))
@@ -916,7 +922,7 @@ private extension IOSVoiceASRMode {
     var desktopShortLabel: String {
         switch self {
         case .onDevicePreferred: "系统识别"
-        case .geminiTranscribeLive: "Gemini Transcribe Live 1"
+        case .geminiTranscribeLive, .qwenAudio4ASR: title
         case .cloudOpenAI: "云端识别"
         }
     }

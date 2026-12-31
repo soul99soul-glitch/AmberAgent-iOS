@@ -647,8 +647,8 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         prefs.asrMode = .geminiTranscribeLive
         store.voiceSettings = prefs
         XCTAssertEqual(store.voiceSettings.asrMode, .geminiTranscribeLive)
-        XCTAssertEqual(IOSVoiceASRMode.selectableCases(current: .onDevicePreferred), [.onDevicePreferred, .geminiTranscribeLive])
-        XCTAssertEqual(IOSVoiceASRMode.selectableCases(current: .cloudOpenAI), [.onDevicePreferred, .geminiTranscribeLive, .cloudOpenAI])
+        XCTAssertEqual(IOSVoiceASRMode.selectableCases(current: .onDevicePreferred), [.onDevicePreferred, .geminiTranscribeLive, .qwenAudio4ASR])
+        XCTAssertEqual(IOSVoiceASRMode.selectableCases(current: .cloudOpenAI), [.onDevicePreferred, .geminiTranscribeLive, .qwenAudio4ASR, .cloudOpenAI])
 
         // 3. No key -> nil
         XCTAssertNil(store.resolvedGeminiLiveConfiguration())
@@ -744,10 +744,20 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
     }
 
     func testVoiceCallSessionSkipsSpeechPermissionWithValidKeyAndFallsBackGracefullyOnMissingKeyOr401() async throws {
+        try await checkStreamingPermissionFallback(.geminiTranscribeLive)
+    }
+
+    func testQwenAudio4ASRPermissionAndFallback() async throws {
+        try await checkStreamingPermissionFallback(.qwenAudio4ASR)
+    }
+
+    private func checkStreamingPermissionFallback(_ selection: IOSVoiceASRMode) async throws {
+        let missingNotice = selection == .qwenAudio4ASR ? QwenAudio4ASRWireProtocol.Failure.missingKey.notice : GeminiTranscribeWireProtocol.missingKeyNotice
+        let invalidNotice = selection == .qwenAudio4ASR ? QwenAudio4ASRWireProtocol.Failure.invalidKey.notice : GeminiTranscribeWireProtocol.invalidKeyNotice
         let store = makeIsolatedSettingsStore()
         var prefs = store.voiceSettings
         prefs.callEngineMode = .cascaded
-        prefs.asrMode = .geminiTranscribeLive
+        prefs.asrMode = selection
         store.voiceSettings = prefs
 
         let vm = ChatViewModel(
@@ -771,12 +781,16 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         await missingKeySession.startCall(viewModel: vm, sharedSettings: store)
         XCTAssertEqual(missingKeySession.phase, .listening)
         XCTAssertEqual(missingKeyPerm.requestedRequireSpeechRecognition, [true])
-        XCTAssertEqual(missingKeySession.fallbackNotice, GeminiTranscribeWireProtocol.missingKeyNotice)
-        XCTAssertEqual(store.voiceSettings.asrMode, .geminiTranscribeLive, "Fallback must not mutate saved user preference")
+        XCTAssertEqual(missingKeySession.fallbackNotice, missingNotice)
+        XCTAssertEqual(store.voiceSettings.asrMode, selection, "Fallback must not mutate saved user preference")
         missingKeySession.endCall()
 
         // Case B: Valid Key -> does NOT request SFSpeechRecognizer permission (requireSpeechRecognition == false)
-        try store.saveGeminiLiveConfiguration(apiKey: "valid-gemini-key", baseUrl: GeminiLiveWireProtocol.defaultApiKeyBaseUrl)
+        if selection == .qwenAudio4ASR {
+            try store.saveDashScopeRealtime(apiKey: "fixture-key", baseUrl: "https://dashscope.aliyuncs.com")
+        } else {
+            try store.saveGeminiLiveConfiguration(apiKey: "valid-gemini-key", baseUrl: GeminiLiveWireProtocol.defaultApiKeyBaseUrl)
+        }
         let validKeyPerm = RecordingPermissionChecker()
         var capturedModes: [IOSVoiceASRMode] = []
         var firstASR: StubFallbackCapableASR?
@@ -796,15 +810,15 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         await validKeySession.startCall(viewModel: vm, sharedSettings: store)
         XCTAssertEqual(validKeySession.phase, .listening)
         XCTAssertEqual(validKeyPerm.requestedRequireSpeechRecognition, [false])
-        XCTAssertEqual(capturedModes, [.geminiTranscribeLive])
+        XCTAssertEqual(capturedModes, [selection])
 
         // Case C: Runtime 401 triggers onFallbackToSystemRequested -> tears down old ASR, requests speech permission, swaps to system ASR
-        firstASR?.onFallbackToSystemRequested?(GeminiTranscribeWireProtocol.invalidKeyNotice)
+        firstASR?.onFallbackToSystemRequested?(invalidNotice)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(firstASR?.teardownCount, 1)
         XCTAssertEqual(validKeyPerm.requestedRequireSpeechRecognition, [false, true])
-        XCTAssertEqual(capturedModes, [.geminiTranscribeLive, .onDevicePreferred])
-        XCTAssertEqual(validKeySession.fallbackNotice, GeminiTranscribeWireProtocol.invalidKeyNotice)
+        XCTAssertEqual(capturedModes, [selection, .onDevicePreferred])
+        XCTAssertEqual(validKeySession.fallbackNotice, invalidNotice)
         validKeySession.endCall()
 
         firstASR = nil
@@ -816,7 +830,11 @@ final class IOSGeminiTranscribeLiveTests: XCTestCase {
         XCTAssertEqual(validKeySession.errorMessage, GeminiTranscribeWireProtocol.systemUnavailableNotice)
         XCTAssertTrue(validKeySession.requiresSettingsRedirect)
         validKeySession.endCall()
+    }
 
+    func testGeminiServiceAuthAndNetworkFallback() async throws {
+        let store = makeIsolatedSettingsStore()
+        try store.saveGeminiLiveConfiguration(apiKey: "valid-gemini-key", baseUrl: GeminiLiveWireProtocol.defaultApiKeyBaseUrl)
         // Case D: Direct service 401 & 3x network drop error classification
         var fallbackNotices: [String] = []
         var sockets: [MockTranscribeWebSocket] = []

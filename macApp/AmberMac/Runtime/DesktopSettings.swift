@@ -900,9 +900,11 @@ final class DesktopSettings {
             f.bind("customVocabulary", s.voiceSettings.customVocabulary.map(DesktopHistoryRedaction.redact), valid: {
                 $0.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && DesktopHistoryRedaction.redact($0) == $0 }
             }) { s.voiceSettings.customVocabulary = $0 }
-            f.bind("asrMode", s, \.voiceSettings.asrMode, valid: {
-                IOSVoiceASRMode.selectableCases(current: s.voiceSettings.asrMode).contains($0)
-            })
+            let asrModes = IOSVoiceASRMode.selectableCases(current: s.voiceSettings.asrMode).map(\.rawValue)
+            f.values["asrModes"] = asrModes
+            f.bind("asrMode", s.voiceSettings.asrMode.rawValue, valid: asrModes.contains) { raw in
+                if let mode = IOSVoiceASRMode(rawValue: raw) { s.voiceSettings.asrMode = mode }
+            }
             let profiles = [TtsEngineProfile.systemProfileId] + s.voiceSettings.profiles.map(\.id)
             f.values["profileIds"] = profiles
             f.bind("activeTtsProfileId", s.voiceSettings.activeTtsProfileId, valid: profiles.contains) { s.selectActiveTtsProfile(id: $0) }

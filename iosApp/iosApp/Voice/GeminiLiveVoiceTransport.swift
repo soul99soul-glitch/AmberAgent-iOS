@@ -488,7 +488,12 @@ extension GeminiLiveWebSocketTransporting {
 }
 
 @MainActor
-final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTransporting {
+protocol BinaryVoiceWebSocket: GeminiLiveWebSocketTransporting {
+    func send(binary: Data) async throws
+}
+
+@MainActor
+final class URLSessionGeminiLiveWebSocketClient: NSObject, BinaryVoiceWebSocket {
     var onMessage: ((Data) -> Void)?
     var onClosed: ((String, Bool) -> Void)?
 
@@ -529,15 +534,23 @@ final class URLSessionGeminiLiveWebSocketClient: NSObject, GeminiLiveWebSocketTr
     }
 
     func send(jsonObject: [String: Any]) async throws {
-        guard !isClosed, let task else {
-            throw GeminiLiveError.connectionClosed("连接尚未建立", recoverable: true)
-        }
         let data = try JSONSerialization.data(withJSONObject: jsonObject)
         guard let text = String(data: data, encoding: .utf8) else {
             throw GeminiLiveError.setupFailed("无法编码 Gemini Live 请求")
         }
+        try await sendFrame(.string(text))
+    }
+
+    func send(binary: Data) async throws {
+        try await sendFrame(.data(binary))
+    }
+
+    private func sendFrame(_ frame: URLSessionWebSocketTask.Message) async throws {
+        guard !isClosed, let task else {
+            throw GeminiLiveError.connectionClosed("连接尚未建立", recoverable: true)
+        }
         do {
-            try await task.send(.string(text))
+            try await task.send(frame)
         } catch {
             // The setup send can fail before the receive loop reports the failed upgrade.
             throw socketFailure(error, task: task)

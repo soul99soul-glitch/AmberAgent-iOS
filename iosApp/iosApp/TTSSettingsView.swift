@@ -18,6 +18,7 @@ struct TTSSettingsView: View {
     @State private var customVoiceError: String?
     @State private var dashModelDraft: String?
     @FocusState private var editingDashModel: Bool
+    @State private var qwenCredentialHint = ""
     @State private var isEditingInlineGeminiASRKey = false
 
     private var selectedLanguage: IOSAppLanguage {
@@ -721,7 +722,19 @@ struct TTSSettingsView: View {
                     }
                 }
 
-                if showsInlineGeminiASRKey {
+                if voiceSettings.asrMode == .qwenAudio4ASR {
+                    Text(qwenCredentialHint)
+                        .font(.caption)
+                        .foregroundStyle(AmberTheme.muted)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                        .task(id: sharedSettings.revision) {
+                            qwenCredentialHint = QwenAudio4ASRWireProtocol.credentialHint(
+                                sharedSettings.resolvedDashScopeRealtime(), options: voiceSettings.dashScopeVoice)
+                        }
+                } else if showsInlineGeminiASRKey {
                     TTSSettingsDivider()
                     GeminiLiveConnectionFields(
                         sharedSettings: sharedSettings,
@@ -1369,7 +1382,7 @@ private extension IOSVoiceASRMode {
     var shortLabel: String {
         switch self {
         case .onDevicePreferred: "系统识别"
-        case .geminiTranscribeLive: "Gemini Transcribe Live 1"
+        case .geminiTranscribeLive, .qwenAudio4ASR: title
         case .cloudOpenAI: "云端识别"
         }
     }

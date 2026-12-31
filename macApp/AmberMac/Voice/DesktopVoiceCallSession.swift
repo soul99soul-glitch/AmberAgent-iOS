@@ -826,7 +826,16 @@ final class DesktopVoiceCallSession {
         }
 
         var effectiveASRMode = asrMode
-        var startupASRFallbackNotice: String? = nil
+        var startupASRFallbackNotice: String?
+        var qwenEndpoint: QwenAudio4ASRWireProtocol.Endpoint?
+        if !resolvedTransport.handlesFullDuplexAudio, effectiveASRMode == .qwenAudio4ASR {
+            switch QwenAudio4ASRWireProtocol.endpoint(workspace.settings.resolvedDashScopeRealtime(), options: voicePrefs.dashScopeVoice) {
+            case .success(let endpoint): qwenEndpoint = endpoint
+            case .failure(let failure):
+                startupASRFallbackNotice = failure.notice
+                effectiveASRMode = .onDevicePreferred
+            }
+        }
         if !resolvedTransport.handlesFullDuplexAudio, effectiveASRMode == .geminiTranscribeLive {
             if let config = workspace.settings.resolvedGeminiLiveConfiguration() {
                 if GeminiTranscribeWireProtocol.webSocketURL(baseUrl: config.baseUrl, apiKey: config.apiKey) == nil {
@@ -1002,8 +1011,8 @@ final class DesktopVoiceCallSession {
 
         // Cascaded mode: start local CoreAudio pipeline + ASR track.
         asrService = startupASRFallbackNotice == nil
-            ? makeASRService(mode: effectiveASRMode, workspace: workspace)
-            : makeSystemASRAfterGeminiFailure()
+            ? makeASRService(mode: effectiveASRMode, workspace: workspace, qwenEndpoint: qwenEndpoint)
+            : makeSystemASRAfterCloudFailure()
         wireASRCallbacks()
 
         do {
@@ -1817,7 +1826,8 @@ final class DesktopVoiceCallSession {
             VoiceBargeInPolicy.shouldTriggerAutomaticBargeIn(mode: interruptMode, route: audioRoute)
     }
 
-    private func makeASRService(mode: IOSVoiceASRMode, workspace: DesktopWorkspace) -> any VoiceASRServiceProtocol {
+    private func makeASRService(mode: IOSVoiceASRMode, workspace: DesktopWorkspace,
+                                qwenEndpoint: QwenAudio4ASRWireProtocol.Endpoint?) -> any VoiceASRServiceProtocol {
         if let custom = customASRFactory {
             return custom(mode)
         }
@@ -1825,6 +1835,9 @@ final class DesktopVoiceCallSession {
         switch mode {
         case .onDevicePreferred:
             return AppleStreamingASRService()
+        case .qwenAudio4ASR:
+            guard let qwenEndpoint else { return makeSystemASRAfterCloudFailure() }
+            return QwenAudio4StreamingASRService(endpoint: qwenEndpoint)
         case .geminiTranscribeLive:
             let soulAddressing = workspace.agentSoul.userAddressing.trimmingCharacters(in: .whitespacesAndNewlines)
             let nickname = settings.userNickname.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1963,11 +1976,11 @@ final class DesktopVoiceCallSession {
             let perm = await self.permissionChecker.ensurePermissions(requireSpeechRecognition: true)
             guard self.callGeneration == generation, self.isActive else { return }
             guard perm.granted else {
-                self.failSystemASRAfterGeminiFailure(requiresSettings: perm.needsSettings)
+                self.failSystemASRAfterCloudFailure(requiresSettings: perm.needsSettings)
                 return
             }
 
-            let fallbackASR = self.makeSystemASRAfterGeminiFailure()
+            let fallbackASR = self.makeSystemASRAfterCloudFailure()
             self.asrService = fallbackASR
             self.wireASRCallbacks()
             self.showTransientFallbackNotice(notice)
@@ -1984,16 +1997,16 @@ final class DesktopVoiceCallSession {
         }
     }
 
-    private func makeSystemASRAfterGeminiFailure() -> any VoiceASRServiceProtocol {
+    private func makeSystemASRAfterCloudFailure() -> any VoiceASRServiceProtocol {
         if let customASRFactory { return customASRFactory(.onDevicePreferred) }
         let systemASR = AppleStreamingASRService()
         systemASR.onUnavailable = { [weak self] in
-            self?.failSystemASRAfterGeminiFailure(requiresSettings: false)
+            self?.failSystemASRAfterCloudFailure(requiresSettings: false)
         }
         return systemASR
     }
 
-    private func failSystemASRAfterGeminiFailure(requiresSettings: Bool) {
+    private func failSystemASRAfterCloudFailure(requiresSettings: Bool) {
         cleanupRuntimeState(appendTimelineSummary: turnCount > 0, durationSeconds: elapsedSeconds, turns: turnCount)
         failInline(message: GeminiTranscribeWireProtocol.systemUnavailableNotice, requiresSettings: requiresSettings)
     }

@@ -2142,6 +2142,16 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
     }
 
     func testDesktopVoiceCallSessionGeminiTranscribeFallbackAndPermissionGating() async throws {
+        try await checkStreamingPermissionFallback(.geminiTranscribeLive)
+    }
+
+    func testQwenAudio4ASRPermissionAndFallback() async throws {
+        try await checkStreamingPermissionFallback(.qwenAudio4ASR)
+    }
+
+    private func checkStreamingPermissionFallback(_ selection: IOSVoiceASRMode) async throws {
+        let missingNotice = selection == .qwenAudio4ASR ? QwenAudio4ASRWireProtocol.Failure.missingKey.notice : GeminiTranscribeWireProtocol.missingKeyNotice
+        let invalidNotice = selection == .qwenAudio4ASR ? QwenAudio4ASRWireProtocol.Failure.invalidKey.notice : GeminiTranscribeWireProtocol.invalidKeyNotice
         @MainActor
         final class RecordingDesktopPermissionChecker: DesktopVoiceCallPermissionChecking {
             var requestedSpeechRecognition: [Bool] = []
@@ -2172,7 +2182,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         let settings = makeSettings()
         var voicePrefs = settings.voiceSettings
         voicePrefs.callEngineMode = .cascaded
-        voicePrefs.asrMode = .geminiTranscribeLive
+        voicePrefs.asrMode = selection
         settings.voiceSettings = voicePrefs
 
         let conversation = DesktopConversation(title: "Gemini Transcribe 测试")
@@ -2199,12 +2209,16 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         await missingSession.startCall(workspace: workspace)
         XCTAssertEqual(missingSession.phase, .listening)
         XCTAssertEqual(missingPerm.requestedSpeechRecognition, [true])
-        XCTAssertEqual(missingSession.fallbackNotice, GeminiTranscribeWireProtocol.missingKeyNotice)
-        XCTAssertEqual(settings.voiceSettings.asrMode, .geminiTranscribeLive)
+        XCTAssertEqual(missingSession.fallbackNotice, missingNotice)
+        XCTAssertEqual(settings.voiceSettings.asrMode, selection)
         missingSession.endCall()
 
         // Case 2: Valid Key -> skips SFSpeechRecognizer permission, and handles runtime fallback seamlessly
-        try settings.saveGeminiLiveConfiguration(apiKey: "valid-mac-gemini-key")
+        if selection == .qwenAudio4ASR {
+            try settings.saveDashScopeRealtime(apiKey: "fixture-key", baseUrl: "https://dashscope.aliyuncs.com")
+        } else {
+            try settings.saveGeminiLiveConfiguration(apiKey: "valid-mac-gemini-key")
+        }
         let validPerm = RecordingDesktopPermissionChecker()
         var createdModes: [IOSVoiceASRMode] = []
         var createdASRs: [FallbackSpyASR] = []
@@ -2225,15 +2239,15 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
         await validSession.startCall(workspace: workspace)
         XCTAssertEqual(validSession.phase, .listening)
         XCTAssertEqual(validPerm.requestedSpeechRecognition, [false])
-        XCTAssertEqual(createdModes, [.geminiTranscribeLive])
+        XCTAssertEqual(createdModes, [selection])
 
-        // Trigger runtime 401 fallback -> tears down Gemini ASR, swaps to system ASR, and processes next turn cleanly
-        createdASRs[0].onFallbackToSystemRequested?(GeminiTranscribeWireProtocol.invalidKeyNotice)
+        // Trigger runtime 401 fallback -> tears down streaming ASR, swaps to system ASR, and processes next turn cleanly
+        createdASRs[0].onFallbackToSystemRequested?(invalidNotice)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(createdASRs[0].teardownCount, 1)
         XCTAssertEqual(validPerm.requestedSpeechRecognition, [false, true])
-        XCTAssertEqual(createdModes, [.geminiTranscribeLive, .onDevicePreferred])
-        XCTAssertEqual(validSession.fallbackNotice, GeminiTranscribeWireProtocol.invalidKeyNotice)
+        XCTAssertEqual(createdModes, [selection, .onDevicePreferred])
+        XCTAssertEqual(validSession.fallbackNotice, invalidNotice)
         XCTAssertEqual(createdASRs.count, 2)
         XCTAssertEqual(createdASRs[1].startCount, 1)
 

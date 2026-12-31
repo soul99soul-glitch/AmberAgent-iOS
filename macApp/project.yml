@@ -118,6 +118,7 @@ targets:
       - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/DashScopeRealtimeVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift
+      - path: ../iosApp/iosApp/Voice/QwenAudio4StreamingASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
       - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
       - path: ../iosApp/iosApp/Voice/CodexRealtimeSignalingClient.swift
@@ -293,6 +294,7 @@ targets:
       - path: ../iosApp/iosApp/Voice/GeminiLiveVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/DashScopeRealtimeVoiceTransport.swift
       - path: ../iosApp/iosApp/Voice/GeminiTranscribeLiveASRService.swift
+      - path: ../iosApp/iosApp/Voice/QwenAudio4StreamingASRService.swift
       - path: ../iosApp/iosApp/Voice/TtsEngineProfile.swift
       - path: ../iosApp/iosApp/Voice/VoiceAudioPipeline.swift
       - path: ../iosApp/iosApp/Voice/CodexRealtimeSignalingClient.swift
@@ -324,6 +326,7 @@ targets:
       - AmberMacTests
       - path: ../iosApp/iosAppTests/Fixtures/Jev/JevTestSupport.swift
       - path: ../iosApp/iosAppTests/IOSJevClientTests.swift
+      - path: ../iosApp/iosAppTests/QwenAudio4ASRTests.swift
       - path: ../iosApp/iosAppTests/IOSJevSettingsTests.swift
       - path: ../iosApp/iosAppTests/SharedGUIDecisionLoopCoreTests.swift
     dependencies:

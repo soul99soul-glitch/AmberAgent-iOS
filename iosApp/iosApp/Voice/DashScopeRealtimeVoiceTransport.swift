@@ -11,6 +11,14 @@ enum DashScopeRealtimeWire {
     }
 
     static func socketURL(base: String, options: DashScopeVoiceOptions) -> URL? {
+        guard var parts = socketComponents(base: base, options: options, inference: false) else { return nil }
+        parts.path = options.isLive ? "/api-ws/v1/live" : "/api-ws/v1/realtime"
+        parts.fragment = nil
+        parts.queryItems = [URLQueryItem(name: "model", value: options.isLive ? DashScopeVoiceOptions.liveService : options.modelID)]
+        return parts.url
+    }
+
+    static func socketComponents(base: String, options: DashScopeVoiceOptions, inference: Bool) -> URLComponents? {
         let address = base.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var parts = URLComponents(string: address.isEmpty ? defaultBase : address),
               let host = parts.host?.lowercased(), !host.isEmpty, parts.user == nil, parts.password == nil else { return nil }
@@ -21,15 +29,12 @@ enum DashScopeRealtimeWire {
         }
         let workspace = options.workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let sharedHost = ["dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com"].contains(host)
-        if sharedHost && !workspace.isEmpty && (options.isLive || options.isOmni38) {
+        if sharedHost && !workspace.isEmpty && (inference || options.isLive || options.isOmni38) {
             guard let domain = workspaceHost(options) else { return nil }
             parts.host = domain
             parts.scheme = "wss"
-        } else if options.isLive && sharedHost { return nil }
-        parts.path = options.isLive ? "/api-ws/v1/live" : "/api-ws/v1/realtime"
-        parts.fragment = nil
-        parts.queryItems = [URLQueryItem(name: "model", value: options.isLive ? DashScopeVoiceOptions.liveService : options.modelID)]
-        return parts.url
+        } else if !inference && options.isLive && sharedHost { return nil }
+        return parts
     }
 
     static func workspaceHost(_ options: DashScopeVoiceOptions) -> String? {
