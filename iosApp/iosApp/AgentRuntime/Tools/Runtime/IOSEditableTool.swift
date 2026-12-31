@@ -32,7 +32,7 @@ enum IOSEditableTool {
                 conversation: rename(title)/pin/unpin/export(format=markdown|pdf)/delete
                 inbox: source=intent 当前会话意图候选 list/read/archive（忽略），不能批准或代发
                 storyline: update(known_fact/mode/next_milestone_ms)/unmute(topic_key 作 id)/resume
-                schedule: update(title/prompt/fire_at/interval_minutes/watch_condition/stop_when_triggered/requires_foreground)/enable/disable/run_now/delete
+                schedule: read/get(id,含 ui_template)/update(ui_template 或 reset_ui_template:true 或 ui_template_disabled 布尔值；title/prompt/fire_at/interval_minutes/watch_condition/stop_when_triggered/requires_foreground)/enable/disable/run_now/delete
                 recipe: read/update/enable/disable/rollback，写入传 values.expected_hash，更新另传 workspace_path 和 candidate_hash，回滚另传 rollback_hash
                 artifact: list/read/rename(name)/export/delete。miniapp: list/read/rename(name)/export/delete/update/data_write/bind/rollback，原 appId 作 id，回滚传 version 和 expectedBaseVersion。
                 括号中的字段放在 values。unsupported 表示本机没有对应能力。

@@ -29,6 +29,22 @@ enum IOSWakeTaskOutput {
         return String(cleaned.prefix(prefixLength)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
+    static func card(in messages: [UIMessage], taskID: String, runID: String) -> ScheduledCardReceipt? {
+        for message in messages.reversed() where message.role == .assistant {
+            for case let tool as UIMessagePart.Tool in message.parts
+                where tool.toolName == GenUINativeSurface.renderNativeToolName {
+                for case let output as UIMessagePart.Text in tool.output {
+                    if IosToolOutputJsonBridge.shared.metadataString(part: output, key: ScheduledCardReceipt.terminalKey) == runID,
+                       let raw = IosToolOutputJsonBridge.shared.metadataRawJson(part: output, key: ScheduledCardReceipt.key),
+                       let receipt = ScheduledCardReceipt.read(raw, taskID: taskID, runID: runID, callID: tool.toolCallId) {
+                        return receipt
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     /// Only newly produced assistant text belongs to this execution.
     static func text(in finalMessages: [UIMessage], baseline: [UIMessage]) -> String? {
         let existingIDs = Set(baseline.map(\.id))

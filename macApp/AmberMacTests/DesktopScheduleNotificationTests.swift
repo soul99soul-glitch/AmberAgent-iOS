@@ -42,9 +42,14 @@ import XCTest
         let note = try XCTUnwrap(delivery.sent.first)
         XCTAssertEqual(note.category, DesktopNotificationAction.approvalCategory)
         XCTAssertEqual(note.title, "⏱ 每日汇总 等待批准")
-        XCTAssertTrue(note.body.hasPrefix("工具：workspace_file_write\n参数：{\"path\": \"a.txt\", \"content\""), note.body)
-        let excerpt = try XCTUnwrap(note.body.components(separatedBy: "参数：").last)
-        XCTAssertLessThanOrEqual(excerpt.count, 120)
+        XCTAssertEqual(note.body, "写入文件\n文件：a.txt · 写入大小：\(long.count) 字")
+        XCTAssertFalse(note.body.contains("workspace_file_write") || note.body.contains("{") || note.body.contains("长参数"))
+        // The excerpt is derived from visible details, never the raw file contents.
+        let longPath = String(repeating: "目录/", count: 50) + "a.txt"
+        let body = DesktopNotificationAction.approvalBody(DesktopToolApproval(id: "long-path", name: "workspace_file_write",
+            arguments: #"{"path":"\#(longPath)","content":"正文"}"#, reason: "写入"))
+        let excerpt = try XCTUnwrap(body.split(separator: "\n").dropFirst().first)
+        XCTAssertEqual(excerpt.count, 120)
         XCTAssertTrue(excerpt.hasSuffix("…"))
         XCTAssertEqual(note.userInfo["toolID"], "call-1")
         XCTAssertEqual(note.userInfo["runID"], runID.uuidString.lowercased())

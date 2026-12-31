@@ -30,6 +30,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -431,7 +432,20 @@ fun Application.configureCloudGateway(
             } catch (_: SerializationException) {
                 return@post call.respondError(400, "日历任务时间或星期格式无效")
             }
+            val template = body["ui_template"]?.let {
+                it as? JsonObject ?: return@post call.respondError(400, "ui_template 必须为对象")
+            }
+            val disabled = body["ui_template_disabled"]?.let {
+                (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.booleanOrNull
+                    ?: return@post call.respondError(400, "ui_template_disabled 必须为布尔值")
+            }
+            if (body.keys.any { key ->
+                    key == "reset_ui_template" || key.startsWith("uiTemplate") ||
+                        (key.startsWith("ui_") && key !in setOf("ui_template", "ui_template_disabled"))
+                }) return@post call.respondError(400, "无效的模板字段")
             val (status, result) = state.createSchedule(
+                uiTemplate = template,
+                uiTemplateDisabled = disabled,
                 hour = calendar.hour,
                 minute = calendar.minute,
                 weekdays = calendar.weekdays,
@@ -446,7 +460,7 @@ fun Application.configureCloudGateway(
             } else {
                 val dto = result as ScheduleSummaryDto
                 val wrapper = buildJsonObject {
-                    put("schedule", gatewayJson.encodeToJsonElement(ScheduleSummaryDto.serializer(), dto))
+                    put("schedule", gatewayJson.encodeToJsonElement(ScheduleSummaryDto.serializer(), dto.summary()))
                 }
                 call.respondJson(200, gatewayJson.encodeToString(JsonObject.serializer(), wrapper))
             }
@@ -476,7 +490,7 @@ fun Application.configureCloudGateway(
             } else {
                 val dto = result as ScheduleSummaryDto
                 val wrapper = buildJsonObject {
-                    put("schedule", gatewayJson.encodeToJsonElement(ScheduleSummaryDto.serializer(), dto))
+                    put("schedule", gatewayJson.encodeToJsonElement(ScheduleSummaryDto.serializer(), dto.summary()))
                 }
                 call.respondJson(200, gatewayJson.encodeToString(JsonObject.serializer(), wrapper))
             }
@@ -503,7 +517,7 @@ fun Application.configureCloudGateway(
             } else {
                 val dto = result as ScheduleSummaryDto
                 val wrapper = buildJsonObject {
-                    put("schedule", gatewayJson.encodeToJsonElement(ScheduleSummaryDto.serializer(), dto))
+                    put("schedule", gatewayJson.encodeToJsonElement(ScheduleSummaryDto.serializer(), dto.summary()))
                 }
                 call.respondJson(200, gatewayJson.encodeToString(JsonObject.serializer(), wrapper))
             }

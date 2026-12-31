@@ -129,6 +129,7 @@ struct DesktopScheduleRunRecord: Identifiable, Codable, Equatable, Sendable {
     var status: DesktopScheduleRunStatus
     var conversationID: UUID?
     var agentRunID: UUID?
+    var resultMessageID: UUID?
     var error: String?
     /// Tool calls that ran without a human approving them, for after-the-fact review.
     var autoApprovedTools: [String] = []
@@ -140,7 +141,7 @@ struct DesktopScheduleRunRecord: Identifiable, Codable, Equatable, Sendable {
     var triggerContext: String?
 }
 
-struct DesktopScheduledTask: Identifiable, Codable, Equatable, Sendable {
+struct DesktopScheduledTask: ScheduledCardOwner, Identifiable, Codable, Equatable, Sendable {
     static let currentSchema = "amber.schedule.v1"
 
     var schema = Self.currentSchema
@@ -164,6 +165,33 @@ struct DesktopScheduledTask: Identifiable, Codable, Equatable, Sendable {
     /// Newest first, capped at `historyLimit`; includes skipped slots.
     var recentRuns: [DesktopScheduleRunRecord] = []
     var nextRunAt: Date?
+    var uiTemplate: ScheduledCardTemplate?
+    var uiTemplateRevision = 0
+    var uiTemplateDisabled = false
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try c.decode(String.self, forKey: .schema)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        prompt = try c.decode(String.self, forKey: .prompt)
+        schedule = try c.decode(DesktopSchedule.self, forKey: .schedule)
+        trigger = try c.decodeIfPresent(DesktopScheduleTrigger.self, forKey: .trigger)
+        modelID = try c.decodeIfPresent(UUID.self, forKey: .modelID)
+        toolsEnabled = try c.decode(Bool.self, forKey: .toolsEnabled)
+        subagentsEnabled = try c.decode(Bool.self, forKey: .subagentsEnabled)
+        approval = try c.decode(DesktopUnattendedApproval.self, forKey: .approval)
+        output = try c.decode(DesktopScheduleOutput.self, forKey: .output)
+        missedRun = try c.decode(DesktopMissedRunPolicy.self, forKey: .missedRun)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        lastRun = try c.decodeIfPresent(DesktopScheduleRunRecord.self, forKey: .lastRun)
+        recentRuns = try c.decode([DesktopScheduleRunRecord].self, forKey: .recentRuns)
+        nextRunAt = try c.decodeIfPresent(Date.self, forKey: .nextRunAt)
+        uiTemplate = try c.decodeIfPresent(ScheduledCardTemplate.self, forKey: .uiTemplate)
+        uiTemplateRevision = try c.decodeIfPresent(Int.self, forKey: .uiTemplateRevision) ?? 0
+        uiTemplateDisabled = try c.decodeIfPresent(Bool.self, forKey: .uiTemplateDisabled) ?? false
+    }
 
     static let historyLimit = 20
 

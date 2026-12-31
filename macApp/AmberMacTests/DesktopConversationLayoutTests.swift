@@ -609,3 +609,133 @@ final class DesktopConversationLayoutTests: XCTestCase {
     }
 
 }
+
+extension DesktopConversationLayoutTests {
+    @MainActor @Observable fileprivate final class ModelDisclosure {
+        var expanded = false
+    }
+
+    @MainActor func testDefaultModelsHeaderTogglesAcrossTheRowAfterSettingsRefresh() throws {
+        try exerciseModelDisclosure(longNames: false)
+    }
+
+    @MainActor func testAuxiliaryModelsCollapseAfterSelectingLongProviderAndModel() throws {
+        try exerciseModelDisclosure(longNames: true)
+    }
+
+    @MainActor private func exerciseModelDisclosure(longNames: Bool) throws {
+        let suite = "amber.model.controls.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let chat = DesktopModelConfiguration(modelID: "gpt-6.3-astra", name: "GPT-6.3-Astra",
+            supportedReasoningLevels: [.low, .medium, .high, .xhigh])
+        let long = DesktopModelConfiguration(modelID: "long-model", name: "Extended Context Reasoning Model for Research and Planning",
+            supportedReasoningLevels: [.low, .medium, .high, .xhigh])
+        let config = DesktopProviderConfiguration(name: longNames ? "企业服务商 · International Research Provider" : "OpenAI",
+            kind: .openAI, baseURL: "https://example.invalid/v1",
+            models: [chat, long], selectedModelID: chat.id)
+        try settings.saveProvider(config, apiKey: "")
+        settings.selectModel(chat.id)
+        settings.setAuxiliaryLevel(.low, for: .compaction)
+
+        @Bindable var disclosure = ModelDisclosure()
+        var bounds = CGRect.zero
+        let root = Form {
+            Section("默认模型") {
+                DesktopDefaultModelRows(settings: settings, isExpanded: $disclosure.expanded)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { bounds = $0 }
+            }
+        }.formStyle(.grouped).scrollContentBackground(.hidden).background(DesktopTheme.paper)
+        let host = NSHostingView(rootView: root)
+        let window = NSPanel(contentRect: NSRect(x: -20000, y: -20000, width: 625, height: 560),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        func settle() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            host.layoutSubtreeIfNeeded()
+        }
+        func capture(_ name: String) throws {
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        settle()
+        let collapsed = bounds
+        XCTAssertGreaterThan(collapsed.width, 500)
+        try capture("Models-collapsed")
+        // The header is the third row. Hit the title, trailing count, chevron and open space.
+        let y = window.contentLayoutRect.height - (collapsed.maxY - 22)
+        let locations = [collapsed.minX + 42, collapsed.maxX - 12, collapsed.minX + 5, collapsed.midX]
+        for (index, x) in (locations + locations.reversed()).enumerated() {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: index, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+                window.sendEvent(event)
+            }
+            settle()
+            let expected = index.isMultiple(of: 2)
+            XCTAssertEqual(disclosure.expanded, expected, "Click \(index) at \(x), \(y)")
+            if expected {
+                XCTAssertGreaterThan(bounds.height - collapsed.height, 7 * 40)
+                if longNames && index == 0 {
+                    let rows = DesktopDefaultModelRows(settings: settings, isExpanded: $disclosure.expanded)
+                    rows.selection(for: .compaction).wrappedValue = long.id
+                    settle()
+                    XCTAssertEqual(rows.selection(for: .compaction).wrappedValue, long.id)
+                    try capture("Models-long-selection")
+                } else if index == 0 { try capture("Models-expanded") }
+                settings.setAuxiliaryLevel(index == 0 ? .high : .low, for: .compaction)
+                settle()
+                XCTAssertTrue(disclosure.expanded)
+            } else {
+                XCTAssertEqual(bounds.height, collapsed.height, accuracy: 1)
+            }
+        }
+    }
+
+    @MainActor func testDefaultModelBindingsKeepAllSlotsAndIndependentEffort() throws {
+        let suite = "amber.model.bindings.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let models = (0..<9).map { DesktopModelConfiguration(modelID: "model-\($0)",
+            supportedReasoningLevels: [.low, .high], supportsToolCall: true) }
+        try settings.saveProvider(DesktopProviderConfiguration(name: "Models", kind: .openAI,
+            baseURL: "https://example.invalid/v1", models: models, selectedModelID: models.last?.id), apiKey: "")
+        let rows = DesktopDefaultModelRows(settings: settings, isExpanded: .constant(true))
+        XCTAssertEqual(DesktopDefaultModelRows.auxiliaryTasks, [.recap, .suggestions, .compaction, .vision, .automation, .title, .imageGeneration])
+        rows.selection(for: nil).wrappedValue = models[0].id
+        for (task, model) in zip(DesktopAuxiliaryModelTask.allCases, models.dropFirst()) {
+            rows.selection(for: task).wrappedValue = model.id
+        }
+        rows.effort(for: .voice).wrappedValue = .high
+        rows.effort(for: .compaction).wrappedValue = .low
+        rows.effort(for: .automation).wrappedValue = .high
+        rows.effort(for: .vision).wrappedValue = nil
+
+        let restored = DesktopSettings(defaults: defaults, credentials: credentials)
+        let reopened = DesktopDefaultModelRows(settings: restored, isExpanded: .constant(false))
+        XCTAssertEqual(reopened.selection(for: nil).wrappedValue, models[0].id)
+        for (task, model) in zip(DesktopAuxiliaryModelTask.allCases, models.dropFirst()) {
+            XCTAssertEqual(reopened.selection(for: task).wrappedValue, model.id)
+        }
+        XCTAssertEqual(reopened.effort(for: .voice).wrappedValue, .high)
+        XCTAssertEqual(reopened.effort(for: .compaction).wrappedValue, .low)
+        XCTAssertEqual(reopened.effort(for: .automation).wrappedValue, .high)
+        XCTAssertNil(reopened.effort(for: .vision).wrappedValue)
+        reopened.selection(for: .automation).wrappedValue = nil
+        XCTAssertNil(restored.configuredAuxiliaryModel(for: .automation))
+        XCTAssertNil(restored.auxiliaryLevel(for: .automation))
+        XCTAssertEqual(restored.selectedModelID, models[0].id)
+    }
+}

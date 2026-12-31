@@ -1,6 +1,7 @@
 package app.amber.cloud.gateway
 
 import app.amber.cloud.orchestration.CloudWorkItemRecord
+import app.amber.cloud.orchestration.ScheduledUiRun
 import app.amber.cloud.orchestration.WorkItemState
 import app.amber.cloud.orchestration.WorkerSettlementReport
 import app.amber.cloud.runtime.CloudAgentKernel
@@ -41,7 +42,7 @@ class CloudScheduleRunner(
 
     suspend fun onWorkItemSettled(item: CloudWorkItemRecord, report: WorkerSettlementReport) {
         settleAndNotify(
-            workItemId = item.workItemId,
+            item = item,
             outcome = report.outcome,
             errorDetail = if (item.state == WorkItemState.COMPLETED) null else (item.failureReason ?: report.summary),
         )
@@ -85,7 +86,10 @@ class CloudScheduleRunner(
             title = claim.schedule.name,
         )
         try {
-            val receipt = nativeTaskApi.submit(claim.ownerDevice, request)
+            val frozen = live.run {
+                if (uiTemplateDisabled) null else ScheduledUiRun(id, claim.slotEpochSec, uiTemplateRevision, uiTemplate)
+            }
+            val receipt = nativeTaskApi.submit(claim.ownerDevice, request, frozen)
             val attached = kernel.gatewayState.attachScheduleWorkItem(
                 id = claim.schedule.id,
                 workItemId = receipt.workItem.id,
@@ -94,7 +98,7 @@ class CloudScheduleRunner(
             val currentItem = kernel.orchestrationStore.getWorkItem(receipt.workItem.id)
             if (currentItem != null && currentItem.state.isTerminal) {
                 settleAndNotify(
-                    workItemId = currentItem.workItemId,
+                    item = currentItem,
                     outcome = currentItem.settlementOutcome
                         ?: if (currentItem.state == WorkItemState.COMPLETED) "completed" else "failed",
                     errorDetail = currentItem.failureReason,
@@ -121,7 +125,7 @@ class CloudScheduleRunner(
                 item.state.isTerminal -> {
                     val outcome = item.settlementOutcome
                         ?: if (item.state == WorkItemState.COMPLETED) "completed" else "failed"
-                    settleAndNotify(workId, outcome, item.failureReason)
+                    settleAndNotify(item, outcome, item.failureReason)
                 }
                 item.state == WorkItemState.WAITING || item.needsYouEscalated -> {
                     onWorkItemNeedsYou(item)
@@ -131,18 +135,20 @@ class CloudScheduleRunner(
     }
 
     private suspend fun settleAndNotify(
-        workItemId: String,
+        item: CloudWorkItemRecord,
         outcome: String,
         errorDetail: String?,
     ): ScheduleSummaryDto? {
+        val workItemId = item.workItemId
         val settled = kernel.gatewayState.settleScheduleForWorkItem(
             workItemId = workItemId,
+            settledItem = item,
             outcome = outcome,
             errorDetail = errorDetail,
         ) ?: return null
         val (updatedSchedule, ownerDevice) = settled
         needsYouNotifications.remove(workItemId)
-        if (ownerDevice != null && kernel.gatewayState.pushConfigured) {
+        if (!item.watchSilent && ownerDevice != null && kernel.gatewayState.pushConfigured) {
             val pushOutcome = updatedSchedule.lastStatus ?: outcome
             kernel.gatewayState.buildSchedulePushPayload(
                 device = ownerDevice,

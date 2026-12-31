@@ -285,8 +285,8 @@ final class DesktopConversationInsights {
     }
 
     // The caller already sliced the history. Never apply date fallback to an anchor-free suffix.
-    func projectTopic(_ messages: [DesktopMessage], conversationID: UUID) -> (messages: [DesktopMessage], checkpointID: UUID?) {
-        guard let checkpoint = checkpoint(for: conversationID, topic: messages) else { return (messages, nil) }
+    func projectTopic(_ messages: [DesktopMessage], conversationID: UUID, includeCheckpoint: Bool = true) -> (messages: [DesktopMessage], checkpointID: UUID?) {
+        guard includeCheckpoint, let checkpoint = checkpoint(for: conversationID, topic: messages) else { return (messages, nil) }
         let covered = Set(checkpoint.coveredMessageIDs)
         return ([DesktopCompactChain.injection(checkpoint)] + messages.filter { !covered.contains($0.id) }, checkpoint.id)
     }

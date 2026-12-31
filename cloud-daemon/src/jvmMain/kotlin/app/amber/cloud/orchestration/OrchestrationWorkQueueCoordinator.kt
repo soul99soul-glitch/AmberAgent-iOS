@@ -353,6 +353,7 @@ internal class OrchestrationWorkQueueCoordinator(
                 brief = CredentialRedactor.redact(spec.brief),
                 targetNode = spec.targetNode,
                 expectedOutputSchemaHint = spec.expectedOutputSchemaHint,
+                scheduledUi = spec.scheduledUi,
                 workerSessionId = workerSessionId,
                 state = WorkItemState.QUEUED,
                 slotHeld = false,

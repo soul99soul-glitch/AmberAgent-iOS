@@ -100,6 +100,7 @@ targets:
       - path: ../iosApp/iosApp/GenerativeUI/IOSVChartSpecValidator.swift
       - path: ../iosApp/iosApp/GenerativeUI/IOSGuizangHtmlDeckValidator.swift
       - path: ../iosApp/iosApp/GenerativeUI/GenUIMCPAppsBridge.swift
+      - path: ../iosApp/iosApp/GenerativeUI/ScheduledCard.swift
       - path: ../iosApp/iosApp/generative-libs
         type: folder
         buildPhase: resources
@@ -276,6 +277,7 @@ targets:
       - path: ../iosApp/iosApp/GenerativeUI/IOSVChartSpecValidator.swift
       - path: ../iosApp/iosApp/GenerativeUI/IOSGuizangHtmlDeckValidator.swift
       - path: ../iosApp/iosApp/GenerativeUI/GenUIMCPAppsBridge.swift
+      - path: ../iosApp/iosApp/GenerativeUI/ScheduledCard.swift
       - path: ../iosApp/iosApp/generative-libs
         type: folder
         buildPhase: resources

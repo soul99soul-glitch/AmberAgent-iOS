@@ -31,6 +31,32 @@ final class IOSWakeSchedulerTests: XCTestCase {
         )
     }
 
+    func testOneShotSilentCompletionKeepsResultWithoutPublishingNote() async throws {
+        let (store, url) = try makeStore()
+        let task = try plan(store, fireAt: date)
+        let scheduler = IOSWakeScheduler(store: store, now: { self.date })
+        let runID = UUID().uuidString
+        _ = try store.claim(id: task.id, runID: runID)
+        await scheduler.recordRunTerminal(runID: runID, status: "completed", result: "[watch_Silent] 未变化")
+        let saved = try XCTUnwrap(IOSWakeTaskStore(fileURL: url).task(id: task.id))
+        XCTAssertEqual(saved.status, .completed)
+        XCTAssertEqual(saved.resultText, "[watch_Silent] 未变化")
+        XCTAssertNil(AgentNotesStore.shared.findById("wake:\(task.id):\(runID)"))
+    }
+
+    func testParentWriteOwnsTerminalUntilQueueCommit() throws {
+        let (store, _) = try makeStore()
+        let task = try plan(store, fireAt: date)
+        _ = try store.claim(id: task.id, runID: "r")
+        XCTAssertTrue(store.beginSettlement(runID: "r", status: .completed))
+        XCTAssertThrowsError(try store.cancel(id: task.id))
+        XCTAssertFalse(store.beginSettlement(runID: "r", status: .interrupted))
+        XCTAssertNil(try store.finish(runID: "r", status: .interrupted, message: nil))
+        XCTAssertEqual(try store.finish(runID: "r", status: .completed, message: nil)?.status, .completed)
+        store.endSettlement(runID: "r")
+        XCTAssertFalse(store.beginSettlement(runID: "r", status: .interrupted))
+    }
+
     func testDiskRoundTripKeepsMultiplePlansAndIdempotentReceipt() throws {
         let (store, url) = try makeStore()
         let first = try plan(store, request: "call-1", fireAt: date)

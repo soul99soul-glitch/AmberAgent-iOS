@@ -144,7 +144,7 @@ enum DesktopToolRegistry {
             parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"value":{},"values":{"type":"object"}},"required":["action"],"additionalProperties":false}"#,
             needsApproval: false),
         DesktopToolDeclaration(name: "data_manage",
-            description: "按明确编号管理本机数据。先 list/read 再按 id 操作，改动字段放 values。待办、便签、Bot、会话可归档恢复。todo.clear_completed 和 note.clear 需 ids（1–50 条）。device 可改名、同步、unpair 本机云连接，source=gateway 可 list/revoke 本机配对设备。storyline 恢复需 values.questionSummary 和 searchQuery。收件箱处理不能代替审批。",
+            description: "按明确编号管理本机数据。先 list/read 再按 id 操作，改动字段放 values。schedule 用 read/get 读布局，update 仅选 ui_template、reset_ui_template:true、ui_template_disabled 之一改样式。待办、便签、Bot、会话可归档恢复。todo.clear_completed 和 note.clear 需 ids（1–50 条）。device 可改名、同步、unpair 本机云连接，source=gateway 可 list/revoke 本机配对设备。storyline 恢复需 values.questionSummary 和 searchQuery。收件箱处理不能代替审批。",
             parametersJSON: #"{"type":"object","properties":{"domain":{"type":"string","enum":["todo","note","bot","device","conversation","inbox","storyline","schedule","artifact","recipe"]},"action":{"type":"string"},"id":{"type":"string"},"values":{"type":"object"},"state":{"type":"string","enum":["active","archived","all"]},"source":{"type":"string"},"ids":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string"}},"revision":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["domain","action"],"additionalProperties":false}"#,
             needsApproval: false),
         DesktopPersonalTodoTools.addDeclaration,
@@ -723,7 +723,7 @@ extension DesktopToolRegistry {
 
     /// Fields shared by create and update. Approval policy is deliberately not offered: tasks made in chat start
     /// with nothing auto-approved, and only the Mac UI changes that.
-    private static let scheduleFields = #""name":{"type":"string"},"prompt":{"type":"string","description":"到点后发给模型的完整提示词"},"rule":{"type":"string","enum":["once","daily","weekdays","weekly","interval"]},"hour":{"type":"integer","minimum":0,"maximum":23},"minute":{"type":"integer","minimum":0,"maximum":59},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"description":"每周规则的星期，1=周日…7=周六"},"interval_minutes":{"type":"integer","minimum":15,"maximum":10080},"at":{"type":"string","description":"仅一次规则的本地时间 yyyy-MM-dd HH:mm"},"use_tools":{"type":"boolean"}"#
+    private static let scheduleFields = #""name":{"type":"string"},"prompt":{"type":"string","description":"到点后发给模型的完整提示词"},"rule":{"type":"string","enum":["once","daily","weekdays","weekly","interval"]},"hour":{"type":"integer","minimum":0,"maximum":23},"minute":{"type":"integer","minimum":0,"maximum":59},"weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"description":"每周规则的星期，1=周日…7=周六"},"interval_minutes":{"type":"integer","minimum":15,"maximum":10080},"at":{"type":"string","description":"仅一次规则的本地时间 yyyy-MM-dd HH:mm"},"use_tools":{"type":"boolean"},"ui_template":{"type":"object","description":"只读布局 {nodes,fields?}，根 root，内容用 bind=/data/<key>，不含数据"},"ui_template_disabled":{"type":"boolean"}"#
 
     static var scheduleDeclarations: [DesktopToolDeclaration] {
         [declaration("schedule_list", "列出 Amber 的定时任务（名称、规则、是否启用、下次运行、上次结果）。", properties: [:]),
@@ -732,7 +732,7 @@ extension DesktopToolRegistry {
             parametersJSON: #"{"type":"object","properties":{"# + scheduleFields + #"},"required":["name","prompt","rule"],"additionalProperties":false}"#, needsApproval: true),
          DesktopToolDeclaration(name: "schedule_update",
             description: "修改已有定时任务的名称、提示词、时间规则或启用状态（id 来自 schedule_list）。永远需要用户批准；不能修改审批设置。",
-            parametersJSON: #"{"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"},"# + scheduleFields + #"},"required":["id"],"additionalProperties":false}"#, needsApproval: true)]
+            parametersJSON: #"{"type":"object","properties":{"id":{"type":"string"},"reset_ui_template":{"type":"boolean"},"enabled":{"type":"boolean"},"# + scheduleFields + #"},"required":["id"],"additionalProperties":false}"#, needsApproval: true)]
     }
 
     static var knowledgeDeclarations: [DesktopToolDeclaration] {

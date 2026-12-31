@@ -141,8 +141,12 @@ extension ChatViewModel {
         if isCurrentConversation(executionConversationID) {
             bumpMessageRevision(reason: .userAppend)
         }
+        let setting = sharedSettings.snapshot.agentRuntime.generativeUi
+        let cardRun = ScheduledCardRun(taskID: task.id, runID: runID, owner: task,
+                                       enabled: setting.enabled && setting.enableSemanticGeneration)
+        wakeScheduler.cardRun = cardRun
         let params = makeTextGenerationParams(
-            includePhoneControlTools: task.requiresForeground, state: state
+            includePhoneControlTools: task.requiresForeground, state: state, scheduledCard: cardRun
         )
         let dynamicSnapshot = lastAssembledDynamicToolSnapshot
         state.generationConfiguration = (provider, params, dynamicSnapshot)
@@ -214,7 +218,8 @@ extension ChatViewModel {
         terminalStatus: IOSWakeTask.Status,
         rawResult: String?,
         attemptNumber: Int,
-        sourceMessages: [UIMessage]? = nil
+        sourceMessages: [UIMessage]? = nil, card: ScheduledCardReceipt? = nil,
+        isClaimCurrent: () -> Bool
     ) async -> Bool {
         guard let executionConversationID = task.executionConversationID,
               !executionConversationID.isEmpty,
@@ -231,7 +236,17 @@ extension ChatViewModel {
             return true
         }
 
-        var conclusion = IOSWakeTaskOutput.truncatedConclusion(rawResult)
+        let snapshot = terminalStatus == .completed && card?.runID == runID && card?.taskID == task.id
+            ? card?.snapshotJSON(messageID: cardIDHex) : nil
+        let attempted = sourceMessages?.contains { message in
+            message.getTools().contains { tool in
+                tool.toolName == GenUINativeSurface.renderNativeToolName && tool.output.contains {
+                    IosToolOutputJsonBridge.shared.metadataString(part: $0, key: ScheduledCardReceipt.terminalKey) == runID
+                }
+            }
+        } == true
+        var conclusion = snapshot == nil ? IOSWakeTaskOutput.truncatedConclusion(rawResult,
+            limit: attempted ? Int.max : IOSWakeTaskOutput.conclusionCharacterLimit) : card?.surface.fallback
         if conclusion == nil, terminalStatus == .completed {
             let coldText = await IOSWakeTaskOutput.text(
                 for: task,
@@ -240,7 +255,7 @@ extension ChatViewModel {
             )
             conclusion = IOSWakeTaskOutput.truncatedConclusion(coldText)
         }
-        if conclusion == nil {
+        if conclusion == nil, terminalStatus == .completed, task.uiTemplate == nil {
             conclusion = IOSWakeTaskOutput.truncatedConclusion(task.lastCheckSummary)
         }
         let bodyText = conclusion ?? {
@@ -271,13 +286,13 @@ extension ChatViewModel {
             title: task.title,
             pixelHelperName: task.resolvedPixelHelperName,
             containsHealthData: sourceMessages?.contains { message in
-                message.parts.contains { ($0 as? UIMessagePart.Tool)?.toolName == IOSHealthAgentToolCatalog.toolName }
+                message.parts.contains { IOSHealthAgentToolCatalog.toolNames.contains(($0 as? UIMessagePart.Tool)?.toolName ?? "") }
             }
         )
         let cardMessage = ChatExecutionCardMetadata.makeMessage(
             id: cardID,
             payload: payload,
-            conclusionText: bodyText
+            conclusionText: bodyText, snapshot: snapshot
         )
 
         for _ in 0..<3 {
@@ -285,6 +300,7 @@ extension ChatViewModel {
             if existing.contains(where: { $0.id == cardID }) {
                 return true
             }
+            guard isClaimCurrent() else { return false }
             let updated = existing + [cardMessage]
             let saved = await store.save(
                 messages: updated,
@@ -379,7 +395,7 @@ extension ChatViewModel {
             if let watchCondition = task.watchCondition, !watchCondition.isEmpty {
                 watchSection += "\n触发提醒条件：\(watchCondition)"
             }
-            if let lastCheckSummary = task.lastCheckSummary, !lastCheckSummary.isEmpty {
+            if task.uiTemplate == nil, let lastCheckSummary = task.lastCheckSummary, !lastCheckSummary.isEmpty {
                 watchSection += "\n上次巡检摘要：\(lastCheckSummary)"
             }
             if task.isRecurringWatch {

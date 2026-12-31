@@ -12,6 +12,7 @@ struct DesktopScheduledTasksView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedID: UUID?
+    @State private var selectedResult: DesktopScheduleRunRecord?
     @State private var draft: DesktopScheduledTask?
     @State private var error: String?
     @State private var deleting: DesktopScheduledTask?
@@ -222,7 +223,13 @@ struct DesktopScheduledTasksView: View {
                     .buttonStyle(.desktopProminent)
                     .disabled(draft.map(stripped) == saved.map(stripped))
             }
-            if let saved, !saved.recentRuns.isEmpty { history(saved) }
+            if let saved, !saved.recentRuns.isEmpty {
+                history(saved).sheet(item: $selectedResult) { run in
+                    if let record = workspace.summaries.first(where: { $0.id == run.conversationID }) {
+                        DesktopRecordDetail(workspace: workspace, record: record, resultMessageID: run.resultMessageID)
+                    }
+                }
+            }
         }
     }
 
@@ -250,7 +257,9 @@ struct DesktopScheduledTasksView: View {
                     }
                     Spacer()
                     if let id = run.conversationID, workspace.summaries.contains(where: { $0.id == id }) {
-                        Button("查看记录") { open(id) }.controlSize(.small)
+                        Button("查看记录") {
+                            if run.resultMessageID != nil { selectedResult = run } else { open(id) }
+                        }.controlSize(.small)
                     }
                 }
             }
@@ -304,6 +313,7 @@ struct DesktopScheduledTasksView: View {
     private func stripped(_ task: DesktopScheduledTask) -> DesktopScheduledTask {
         var value = task
         value.lastRun = nil; value.recentRuns = []; value.nextRunAt = nil
+        value.uiTemplate = nil; value.uiTemplateRevision = 0; value.uiTemplateDisabled = false
         return value
     }
 

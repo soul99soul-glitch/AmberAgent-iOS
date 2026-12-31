@@ -65,6 +65,43 @@ final class IOSEditableToolTests: XCTestCase {
         XCTAssertEqual(held.count, 0)
     }
 
+    func testScheduleStyleOnlyKeepsExistingReminderAndReturnsLayoutByID() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let scheduler = IOSWakeScheduler(store: IOSWakeTaskStore(fileURL: file))
+        let runtime = try runtime(wake: scheduler)
+        let source = pending("data_manage", [:])
+        let conversation = KotlinUuid.companion.random()
+        let request = ChatPendingToolApproval(toolCall: source.toolCall, providerSetting: source.providerSetting,
+            params: source.params, runId: "r", startedAt: 1, inputDigest: "", conversationId: conversation,
+            baseMessages: [IOSChatForegroundFixtures.userMessage("提醒我")])
+        let plan = try scheduler.store.schedule(conversationID: conversation.toHexDashString(), sourceRunID: "src",
+            origin: .init(userMessageID: "u", userText: "提醒我"), title: "提醒", prompt: "提醒我",
+            fireAt: Date().addingTimeInterval(3600), event: nil, requiresForeground: false, requestID: "req")
+        try scheduler.store.markReminderRequested(id: plan.id)
+        let reminder = scheduler.store.task(id: plan.id)?.reminderRequestedAt
+        XCTAssertNotNil(reminder)
+        let template = ["nodes":[["type":"Text","id":"root","bind":"/data/body"]]]
+        func invoke(_ action: String, _ values: [String:Any] = [:]) async -> [String:Any]? {
+            let json = IOSWorkspaceStore.json(["domain":"schedule", "id":plan.id, "action":action, "values":values])
+            let output = await runtime.executeEditable(request, input: json, confirmed: true)
+            return ChatToolCallParsing.jsonObject(output)
+        }
+        let result = await invoke("update", ["ui_template":template])
+        XCTAssertEqual(result?["ok"] as? Bool, true)
+        XCTAssertNil(result?["previous_cloud_reminder"])
+        XCTAssertEqual(scheduler.store.task(id: plan.id)?.fireAt, plan.fireAt)
+        XCTAssertEqual(scheduler.store.task(id: plan.id)?.reminderRequestedAt, reminder)
+        let detail = await invoke("get")
+        XCTAssertNotNil((detail?["ui_template"] as? [String:Any])?["nodes"])
+        XCTAssertEqual(detail?["ui_template_revision"] as? Int, 1)
+        let malformed = await invoke("update", ["ui_template":template,"reset_ui_template":true])
+        XCTAssertEqual(malformed?["ok"] as? Bool, false)
+        let unknown = await invoke("update", ["typo":true])
+        XCTAssertEqual(unknown?["ok"] as? Bool, false)
+        XCTAssertEqual(scheduler.store.task(id: plan.id)?.uiTemplateRevision, 1)
+    }
+
     func testWakeDatesAndRequestIdentity() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

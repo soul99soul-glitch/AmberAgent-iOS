@@ -410,6 +410,10 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
     suspend fun settlement(item:CloudWorkItemRecord,report:WorkerSettlementReport): Unit = feedbackMutex.withLock {
         if(report.outcome=="cancelled")events.abandonPending(item.workItemId)
         if(item.subscribedThreadKeys.none {it.startsWith("native:")})return
+        if (item.state == WorkItemState.COMPLETED && (item.watchSilent || ScheduledUi.isSilent(report.summary))) {
+            removeSettledFeedback()
+            return
+        }
         val text=OutwardTextSanitizer.sanitize(report.summary,kernel.router.forbiddenToolNames).ifBlank {
             if (report.outcome == "completed") "任务已完成。" else if (report.outcome == "cancelled") "任务已停止。" else "任务未完成。"
         }
@@ -420,6 +424,7 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
             DialogueEvent(
                 id = "result:${item.workItemId}",
                 kind = DialogueEventKinds.TASK_RESULT,
+                uiSnapshot = item.validatedUiSnapshot(),
                 role = "assistant",
                 text = text,
                 topicId = topic(item),
@@ -439,6 +444,9 @@ class NativeDialogueService(private val kernel: CloudAgentKernel, private val in
                 sourcePaths = mergedSourcePaths.takeIf { it.isNotEmpty() },
             )
         )
+        removeSettledFeedback()
+    }
+    private fun removeSettledFeedback() {
         feedback.filterValues { state -> workFor(state.input).let { work -> work.isNotEmpty() && work.all { it.state.isTerminal } } }
             .keys.toList().forEach(::removeFeedback)
     }

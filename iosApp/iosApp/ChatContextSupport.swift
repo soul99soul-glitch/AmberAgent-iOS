@@ -497,6 +497,11 @@ struct ChatRuntimeContextBuilder {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    nonisolated static func wakeRequestMessages(_ messages: [UIMessage]) -> [UIMessage] {
+        guard let marker = messages.lastIndex(where: { $0.role == .user }) else { return messages }
+        return Array(messages[marker...])
+    }
+
     nonisolated static func isScheduledWakeConversation(_ messages: [UIMessage]) -> Bool {
         guard let latestUser = messages.last(where: { $0.role == .user }) else { return false }
         return latestUser.parts.contains { part in
@@ -629,7 +634,9 @@ struct ChatRuntimeContextBuilder {
         prepared = messagesByInjectingMcpContext(prepared)
         prepared = messagesByInjectingMemoryContext(prepared, memoryRecallOverride: memoryRecallOverride)
         prepared = messagesByInjectingPairedCloudDigest(prepared)
-        prepared = messagesByInjectingRecentEpisodesContext(prepared)
+        if !isScheduledWakeTurn && !Self.isScheduledWakeConversation(messages) {
+            prepared = messagesByInjectingRecentEpisodesContext(prepared)
+        }
         prepared = messagesByInjectingSkillContext(prepared)
         prepared = messagesByInjectingWorkspaceToolPolicy(prepared)
         prepared = messagesByInjectingVoiceCallPrompt(prepared)
@@ -864,7 +871,8 @@ struct ChatRuntimeContextBuilder {
             if let context = CloudProactiveStore.shared.feed?.context {
                 dynamicSections.append(context)
             }
-            let recentEpisodes = ChatEpisodeContextSupport.recentEpisodesPrompt(
+            let recentEpisodes = isScheduledWakeTurn || Self.isScheduledWakeConversation(conversationMessages)
+                ? "" : ChatEpisodeContextSupport.recentEpisodesPrompt(
                 conversationId: conversationId,
                 isOrchestratedChild: isOrchestratedChild
             )

@@ -1903,7 +1903,8 @@ final class DesktopWorkspace {
         let model = configuration.selectedModel
         let knowledgeEnabled = plugins.isCoreEnabled(.knowledge) && specialistBots.loadFailure == nil
         let nowMs = Int64((now.timeIntervalSince1970 * 1_000).rounded())
-        let projection = insights.projectTopic(history, conversationID: conversationID)
+        let projection = insights.projectTopic(history, conversationID: conversationID,
+            includeCheckpoint: genUIPolicy.scheduledCard?.template == nil)
         let preparedHistory = projection.messages.filter { !$0.isVoiceCallSummary }
         let triggeringIndex = eventPrompt.isEmpty ? preparedHistory.lastIndex(where: { $0.role == .user }) : nil
         let triggeringUser = triggeringIndex.map { preparedHistory[$0] }
@@ -1971,7 +1972,7 @@ final class DesktopWorkspace {
             }
             let hasNativeUiTool = genUIPolicy.semanticGeneration
             var prefersNativeUI = false
-            if settings.intelligentUIEnabled, !hasNativeUiTool, let triggeringIndex, let triggeringUser {
+            if genUIPolicy.scheduledCard == nil, settings.intelligentUIEnabled, !hasNativeUiTool, let triggeringIndex, let triggeringUser {
                 let previousAssistant = preparedHistory[..<triggeringIndex].last(where: { $0.role == .assistant })
                 if DesktopIntelligentUIRequestPolicy.needsCapabilityPrompt(user: triggeringUser, previousAssistant: previousAssistant) {
                     prefersNativeUI = true
@@ -1988,7 +1989,7 @@ final class DesktopWorkspace {
                 hasLiveWidgetTool: genUIPolicy.liveWidgets,
                 enableLiveWidgets: settings.genUILiveWidgetsEnabled
             )
-            if !generativePlan.basePrompt.isEmpty {
+            if genUIPolicy.scheduledCard == nil, !generativePlan.basePrompt.isEmpty {
                 layer4BModules.append(generativePlan.basePrompt)
             }
             let boostSuffix = DesktopDeepSeekBoost.systemSuffix(
@@ -2013,7 +2014,7 @@ final class DesktopWorkspace {
         ) ? VoiceCallPromptPolicy.spokenStylePrompt : ""
         let roundtripPart = roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let generativeRoutePart: String
-        if specialistBots.find(conversationID: conversationID) == nil, settings.intelligentUIEnabled {
+        if genUIPolicy.scheduledCard == nil, specialistBots.find(conversationID: conversationID) == nil, settings.intelligentUIEnabled {
             let hasNativeUiTool = genUIPolicy.semanticGeneration
             let prefersNativeUI: Bool = {
                 guard !hasNativeUiTool, let triggeringIndex, let triggeringUser else { return false }
@@ -2147,9 +2148,9 @@ final class DesktopWorkspace {
             mainSessionPrompts = [
                 mainToolGuidance,
                 DesktopIntelligentUIRequestPolicy.systemPrompt(
-                    enabled: settings.intelligentUIEnabled && !genUIPolicy.semanticGeneration
+                    enabled: genUIPolicy.scheduledCard == nil && settings.intelligentUIEnabled && !genUIPolicy.semanticGeneration
                 ),
-                generativePlan.systemPrompt,
+                genUIPolicy.scheduledCard == nil ? generativePlan.systemPrompt : "",
                 DESKTOP_CONVERSATIONAL_PROGRESS_PROMPT,
                 ASSISTANT_BUBBLE_SPLIT_PROMPT
             ]
@@ -2171,7 +2172,8 @@ final class DesktopWorkspace {
         let retryPrompt = generativeUiRetryPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let overhead = [stableSystem, memoryContext, continuityContext, timePrefix, retryPrompt]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let projection = insights.projectTopic(history, conversationID: conversationID)
+        let projection = insights.projectTopic(history, conversationID: conversationID,
+            includeCheckpoint: genUIPolicy.scheduledCard?.template == nil)
         let fit = DesktopContextBudget.fitting(projection.messages.filter { !$0.isVoiceCallSummary },
             model: model, extraText: overhead, checkpointID: projection.checkpointID)
         var messages = fit.messages

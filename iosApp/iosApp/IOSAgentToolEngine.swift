@@ -440,6 +440,22 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         // real waste and a correctness hazard. Pre-execution does not consume
         // the `steps` budget: it is finishing work the prior (foreground) run
         // already started, not a fresh reasoning round.
+        func scheduledTerminal(steps: Int) -> IOSAgentToolEngineResult? {
+            guard !Task.isCancelled, let last = working.last,
+                  let turn = ScheduledCardReceipt.terminalTurn(last) else { return nil }
+            working[working.count - 1] = turn.message
+            let body = last.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }
+                .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !turn.reply.isEmpty, turn.reply != body {
+                let reply = UIMessage.companion.assistant(prompt: turn.reply)
+                working.append(reply)
+                onAssistantMessageSnapshot?(reply)
+            }
+            onMessagesUpdated?(working)
+            return IOSAgentToolEngineResult(messages: working, stepsExecuted: steps, pendingApproval: nil,
+                hitStepLimit: false, providerFailureMessage: turn.reply.isEmpty && body.isEmpty ? "定时任务缺少可读的 Markdown 结论。" : nil)
+        }
+        let entryRevision = interjections?.revision
         let entryToolInterruptRevision = interjections?.toolInterruptRevision ?? 0
         let hasPendingTools = interjections != nil && working.contains { message in
             message.role == .assistant && message.getTools().contains { $0.output.isEmpty }
@@ -508,6 +524,10 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 hitStepLimit: false
             )
         }
+
+        if !hadPendingInput, entryRevision == interjections?.revision,
+           messages.last?.getTools().first?.output.isEmpty == true,
+           let terminal = scheduledTerminal(steps: 0) { return terminal }
 
         while steps < configuration.maxSteps {
             let revision = interjections?.revision ?? 0
@@ -927,6 +947,12 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                     yielded: true
                 )
             }
+
+            // A sole scheduled render already supplied the complete Markdown answer. Only the
+            // host's private tool receipt can end the turn; normal chat and mixed batches continue.
+            if !batchResult.guardStopped, emittedTools.count == 1, batchResult.outputs.count == 1,
+               interjections.map({ $0.revision == revision }) != false,
+               let terminal = scheduledTerminal(steps: steps + 1) { return terminal }
 
             #if os(iOS)
             if !batchResult.guardStopped, !Task.isCancelled, !batchResult.outputs.isEmpty,

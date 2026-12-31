@@ -111,6 +111,15 @@ final class IOSP1BackupTests: XCTestCase {
     }
 
     func testWakeHealthConclusionProtectsParentAndLegacyCardsResolveTheirSource() async throws {
+        try await checkWakeHealthBackup(toolName: IOSHealthAgentToolCatalog.toolName)
+    }
+
+    func testWakeDetailReadExcludedFromParentAndLegacyBackup() async throws {
+        try await checkWakeHealthBackup(toolName: "health_detail_read")
+    }
+
+    @MainActor
+    private func checkWakeHealthBackup(toolName: String) async throws {
         let dir = try makeTempDir("WakeHealth")
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = IOSConversationStore(baseDirectory: dir)
@@ -121,7 +130,7 @@ final class IOSP1BackupTests: XCTestCase {
         let line = await store.createExecutionLine(parent: parentID, title: "核对进展")
         let lineID = try XCTUnwrap(line)
         let tool = UIMessagePart.Tool(
-            toolCallId: "test-health", toolName: IOSHealthAgentToolCatalog.toolName, input: "{}",
+            toolCallId: "test-health", toolName: toolName, input: "{}",
             output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil
         )
         let source = [IOSChatForegroundFixtures.assistantMessage(parts: [tool])]
@@ -136,9 +145,12 @@ final class IOSP1BackupTests: XCTestCase {
             title: "核对进展", prompt: "核对进展", createdAt: Date(), fireAt: Date(), event: nil,
             requiresForeground: true
         )
+        let scope = ScheduledCardRun(taskID: task.id, runID: "run", owner: task, enabled: true)
+        let input = #"{"nodes":[{"id":"root","type":"Text","bind":"/data/steps"}],"data":{"steps":"今日 8421 步"},"fallback":"今日 8421 步"}"#
+        let receipt = ScheduledCardReceipt(run: scope, surface: try XCTUnwrap(scope.seal(input, messageID: "run", callID: "call")))
         let committed = await vm.ensureWakeConclusionCard(
             for: task, runID: "run", terminalStatus: .completed, rawResult: "今日 8421 步",
-            attemptNumber: 0, sourceMessages: source
+            attemptNumber: 0, sourceMessages: source, card: receipt, isClaimCurrent: { true }
         )
         XCTAssertTrue(committed)
         let stored = await store.messages(for: parentID)
@@ -173,7 +185,7 @@ final class IOSP1BackupTests: XCTestCase {
         XCTAssertTrue(documents.contains { $0.contains("普通结论") })
         XCTAssertTrue(documents.contains { $0.contains("普通任务") })
         XCTAssertFalse(documents.contains {
-            $0.contains("今日 8421 步") || $0.contains("旧卡 8421") || $0.contains("health_summary_read")
+            $0.contains("今日 8421 步") || $0.contains("旧卡 8421") || $0.contains(toolName)
         })
     }
 

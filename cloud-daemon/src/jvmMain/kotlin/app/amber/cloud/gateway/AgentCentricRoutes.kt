@@ -82,7 +82,7 @@ internal fun Application.configureAgentCentricRoutes(state: CloudGatewayState, a
             val id = call.parameters["id"].orEmpty()
             if (api.kernel.orchestrationStore.getWorkItem(id) == null) return@post call.error(404, "work item 不存在")
             api.kernel.orchestrationKernel.cancelWorkItem(CloudPrincipal.OwnerUser(device.id, "c3"), id)
-            call.respondText(json.encodeToString(api.workItem(id)!!), ContentType.Application.Json)
+            call.respondText(json.encodeToString(api.workItem(id)!!.copy(uiSnapshot = null)), ContentType.Application.Json)
         }
         post("/v2/agents") {
             val device = call.authenticate() ?: return@post

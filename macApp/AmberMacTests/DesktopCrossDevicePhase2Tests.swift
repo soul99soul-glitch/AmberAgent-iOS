@@ -626,12 +626,23 @@ final class DesktopCrossDevicePhase2Tests: XCTestCase {
         ])
         XCTAssertTrue(createOutcome.ok)
         let createdId = try XCTUnwrap(createOutcome.result["scheduleId"] as? String)
+        let created = try XCTUnwrap(scheduler.tasks.first)
+        let layout = try XCTUnwrap(ScheduledCardTemplate.validate(["nodes": .array([
+            .object(["id":.string("root"), "type":.string("Text"), "bind":.string("/data/focus")])
+        ])]))
+        await scheduler.save(task: created, style: .replace(layout), styleOnly: true)
+        await scheduler.save(task: created, style: .disabled(true), styleOnly: true)
         let pushed = await bridge.pushTasksSnapshotNow()
         XCTAssertTrue(pushed)
         let lastSnap = await transport.lastTasksSnapshot
         let snap = try XCTUnwrap(lastSnap)
         XCTAssertEqual(snap.schedules.first?.id, createdId)
         XCTAssertEqual(snap.schedules.first?.executionHost, "mac")
+        XCTAssertEqual(snap.schedules.first?.hasUiTemplate, true)
+        XCTAssertEqual(snap.schedules.first?.uiTemplateRevision, 2)
+        XCTAssertEqual(snap.schedules.first?.uiTemplateDisabled, true)
+        let wire = String(decoding: try JSONEncoder().encode(snap.schedules), as: UTF8.self)
+        XCTAssertFalse(wire.contains("nodes") || wire.contains("汇总今日日程"))
 
         // 4) Legacy rows still decode, but neither snapshot channel may publish them.
         XCTAssertEqual(snap.runs.map(\.id), [run.id])

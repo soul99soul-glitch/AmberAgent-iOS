@@ -612,7 +612,8 @@ extension ChatViewModel {
         specialistBotStore: SpecialistBotStore = .shared,
         reasoningAnchor: String? = nil,
         adaptReasoning: Bool = true,
-        voiceTarget: VoiceChatTarget? = nil
+        voiceTarget: VoiceChatTarget? = nil,
+        scheduledCard: ScheduledCardRun? = nil
     ) -> TextGenerationParams {
         let state = state ?? currentRun.state
         let conversationIdHex = state.conversationId?.toHexDashString()
@@ -622,7 +623,7 @@ extension ChatViewModel {
             isOrchestratedChild: state.isOrchestratedChild,
             specialistBotStore: specialistBotStore
         )
-        let messages = state.messages
+        let messages = scheduledCard == nil ? state.messages : ChatRuntimeContextBuilder.wakeRequestMessages(state.messages)
         let includesPhoneTools = includePhoneControlTools
             && phoneControl.enabled
             && !phoneControl.isOccupied
@@ -914,10 +915,22 @@ extension ChatViewModel {
             )
         let nativeTool = GenUiNativeContract.shared.RENDER_NATIVE_UI_TOOL_NAME
         let liveTool = GenUiNativeContract.shared.RENDER_LIVE_WIDGET_TOOL_NAME
-        let declaresNativeUI = offersNativeUI && !excludedToolNames.contains(nativeTool)
-        let declaresLiveWidget = offersLiveWidget && !excludedToolNames.contains(liveTool)
+        let declaresNativeUI = (scheduledCard?.enabled ?? offersNativeUI) && !excludedToolNames.contains(nativeTool)
+        let declaresLiveWidget = scheduledCard == nil && offersLiveWidget && !excludedToolNames.contains(liveTool)
         var extraGenUiTools: [Tool] = []
-        if declaresNativeUI { extraGenUiTools.append(GenUICatalog.upgrade(GenUiCatalog.shared.renderNativeUiToolDeclaration())) }
+        if declaresNativeUI {
+            let native = GenUiCatalog.shared.renderNativeUiToolDeclaration()
+            if let scheduledCard {
+                let declaration = IosToolExposureBridgeKt.createDynamicWorkflowToolDeclaration(
+                    toolId: native.name, version: "2", description: scheduledCard.guidance,
+                    inputsJson: scheduledCard.schema, effectClass: "pure")
+                extraGenUiTools.append(native.doCopy(name: native.name, description: scheduledCard.guidance,
+                    parameters: declaration.parameters, systemPrompt: native.systemPrompt, needsApproval: native.needsApproval,
+                    allowsAutoApproval: native.allowsAutoApproval, mandatoryApproval: native.mandatoryApproval, execute: native.execute))
+            } else {
+                extraGenUiTools.append(GenUICatalog.upgrade(native))
+            }
+        }
         if declaresLiveWidget { extraGenUiTools.append(GenUICatalog.upgrade(GenUiCatalog.shared.renderLiveWidgetToolDeclaration())) }
         let activeConversationHex = state.conversationId?.toHexDashString()
         let inActiveVoiceCall = !state.isOrchestratedChild && (

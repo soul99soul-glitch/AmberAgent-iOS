@@ -526,7 +526,8 @@ extension DesktopWorkspace {
         clock: @escaping @MainActor () -> Date = Date.init,
         approvalPollInterval: Duration = .seconds(30)) async -> DesktopScheduleRunRecord {
         let startedAt = clock()
-        var record = DesktopScheduleRunRecord(scheduledFor: scheduledFor, startedAt: startedAt, status: .running)
+        var record = task.lastRun.flatMap { $0.status == .running ? $0 : nil }
+            ?? DesktopScheduleRunRecord(scheduledFor: scheduledFor, startedAt: startedAt, status: .running)
         func failed(_ message: String) -> DesktopScheduleRunRecord {
             record.status = .failed; record.error = message; record.finishedAt = clock(); return record
         }
@@ -577,7 +578,7 @@ extension DesktopWorkspace {
         let request: (DesktopProviderConfiguration, String)
         let user: DesktopMessage
         do {
-            let hasImages = insights.currentTopic(conversations[index].messages, owner: conversationID).contains { !$0.images.isEmpty }
+            let hasImages = task.uiTemplate == nil && insights.currentTopic(conversations[index].messages, owner: conversationID).contains { !$0.images.isEmpty }
             let configuration: DesktopProviderConfiguration?
             if let modelID = task.modelID {
                 configuration = settings.configuration(forModelID: modelID)
@@ -599,14 +600,21 @@ extension DesktopWorkspace {
         persist(conversations[index])
         if isNew { persistMetadata(conversations[index]) }
 
+        let cardRun = ScheduledCardRun(taskID: task.id.uuidString, runID: record.id.uuidString, owner: task,
+            enabled: task.toolsEnabled && !task.approval.policy.denies(GenUINativeSurface.renderNativeToolName) &&
+                settings.intelligentUIEnabled && settings.genUISemanticGenerationEnabled &&
+                request.0.selectedModel?.supportsToolCall != false)
+        var policy = DesktopGenUIRunPolicy(semanticGeneration: cardRun.enabled, toolDirectBinding: false, liveWidgets: false)
+        policy.scheduledCard = cardRun
         let run: DesktopGeneration
         do {
-            let messages = try requestMessages(history, conversationID: conversationID,
+            let input = cardRun.template == nil ? history : [user]
+            let messages = try requestMessages(input, conversationID: conversationID, historyIsCurrentTopic: cardRun.template != nil,
                 configuration: request.0, toolsEnabled: task.toolsEnabled, subagentsEnabled: task.subagentsEnabled,
-                schedulingAllowed: false, interactiveToolsAllowed: false)
+                schedulingAllowed: false, interactiveToolsAllowed: false, genUIPolicy: policy)
             run = try provider.start(configuration: request.0, apiKey: request.1, messages: messages, responseID: reply.id,
                 context: DesktopRunContext(conversationID: conversationID, toolsEnabled: task.toolsEnabled,
-                    subagentsEnabled: task.subagentsEnabled, approvalPolicy: task.approval.policy,
+                    subagentsEnabled: task.subagentsEnabled, approvalPolicy: task.approval.policy, genUIPolicy: policy,
                     isSpecialistBot: specialistBots.find(conversationID: conversationID) != nil,
                     taskTitle: task.name,
                     persistTurns: { [weak self] turns in
@@ -644,7 +652,7 @@ extension DesktopWorkspace {
             return false
         }
         let outcome = await withTaskCancellationHandler {
-            await consumeScheduled(run, owner: conversationID, prefixIDs: prefixIDs, replyID: reply.id)
+            await consumeScheduled(run, owner: conversationID, prefixIDs: prefixIDs, replyID: reply.id, runID: cardRun.runID)
         } onCancel: { run.cancel() }
         watchdog.cancel()
         let timedOut = await watchdog.value
@@ -658,6 +666,9 @@ extension DesktopWorkspace {
         if timedOut {
             record.status = .failed
             record.error = "审批等待超过 \(task.approval.approvalTimeoutHours) 小时未处理，本次运行记为失败。"
+        } else if Task.isCancelled {
+            record.status = .failed
+            record.error = "运行已取消。"
         } else if outcome.state == .complete {
             record.status = .completed
         } else {
@@ -668,6 +679,43 @@ extension DesktopWorkspace {
             record.status = .failed
             record.error = record.error ?? "运行结果未能保存，请检查磁盘空间或文件权限。"
         }
+        // Only the new suffix belongs to this invocation. Save the result before handing the conversation back.
+        var completedReply: String?
+        var deliveredCard: ScheduledCardReceipt?
+        if let owner = conversations.firstIndex(where: { $0.id == conversationID }),
+           conversations[owner].messages.prefix(prefixIDs.count).map(\.id) == prefixIDs {
+            let turns = conversations[owner].messages.dropFirst(prefixIDs.count)
+            if let last = turns.lastIndex(where: { $0.role == .assistant }) {
+                let final = turns[last]
+                record.resultMessageID = final.id
+                completedReply = final.text
+                if record.status == .completed {
+                    if final.text.localizedCaseInsensitiveContains("[WATCH_SILENT]") {
+                        record.noteworthy = false
+                    } else if let quiet = DesktopWatchtower.quietVerdict(tools: turns.flatMap(\.tools)) {
+                        record.noteworthy = !quiet
+                        if quiet { record.summary = "网页无变化" }
+                    }
+                    if record.noteworthy != false, cardRun.enabled, settings.intelligentUIEnabled,
+                       let receipt = turns.reversed().lazy.compactMap({ $0.scheduledReceipt(for: cardRun) }).first,
+                       conversations[owner].messages[last].attachScheduledCard(receipt) {
+                        completedReply = conversations[owner].messages[last].text
+                        persist(conversations[owner])
+                        await persistence?.value
+                        if unsavedConversationIDs.contains(conversationID) {
+                            if let index = conversations.firstIndex(where: { $0.id == conversationID }),
+                               let message = conversations[index].messages.firstIndex(where: { $0.id == final.id }) {
+                                conversations[index].messages[message] = final
+                            }
+                            record.status = .failed
+                            record.error = "运行卡片未能保存，请检查磁盘空间或文件权限。"
+                        } else if !Task.isCancelled {
+                            deliveredCard = receipt
+                        }
+                    }
+                }
+            }
+        }
         // The conversation is done: hand it back to the user before the (slow) summary call. The board keeps showing
         // the run until it returns.
         scheduledRunConversationIDs.remove(conversationID); scheduledGenerations[conversationID] = nil
@@ -676,16 +724,6 @@ extension DesktopWorkspace {
         if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
             dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
         }
-        // A watchtower run that found nothing new stays quiet on the board and in Notification Center: that is the
-        // whole point of a page watcher, and it overrides the title model's judgement because it is factual.
-        if record.status == .completed,
-           let reply = conversations.first(where: { $0.id == conversationID })?.messages.last(where: { $0.role == .assistant }),
-           let quiet = DesktopWatchtower.quietVerdict(tools: reply.tools) {
-            record.noteworthy = !quiet
-            if quiet { record.summary = record.summary ?? "网页无变化" }
-        }
-        // Failed runs notify anyway; a completed one gets a line and a noteworthy flag (B6 reads it).
-        let completedReply = conversations.first(where: { $0.id == conversationID })?.messages.last(where: { $0.role == .assistant })?.text
         drainNextBotDispatch(for: conversationID)
         if conversationID == resolvedMainConversationID {
             plugins.dispatchHook("after_turn", turn: .init(turnId: record.id.uuidString,
@@ -696,6 +734,9 @@ extension DesktopWorkspace {
             record.summary = result.summary
             // The watcher's own verdict wins: a quiet page must not be turned into noise by the summary model.
             record.noteworthy = record.noteworthy ?? result.noteworthy
+        }
+        if record.status == .completed, record.noteworthy != false, !Task.isCancelled, let deliveredCard {
+            scheduler?.adoptCard(deliveredCard, startedTask: task)
         }
         // Project noteworthy completed scheduled runs onto the "动态" sticky-note wall (idempotent by run ID).
         if record.status == .completed, record.noteworthy != false {
@@ -728,7 +769,7 @@ extension DesktopWorkspace {
     }
 
     func consumeScheduled(_ run: DesktopGeneration, owner: UUID, prefixIDs: [UUID],
-        replyID: UUID) async -> (state: DesktopMessageState, error: String?) {
+        replyID: UUID, runID: String) async -> (state: DesktopMessageState, error: String?) {
         var assistantID: UUID? = replyID
         var lastCheckpoint = Date()
         var result: (state: DesktopMessageState, error: String?)?
@@ -744,8 +785,9 @@ extension DesktopWorkspace {
                     conversations[index].messages[messageIndex].canonicalJSON = canonicalJSON
                     conversations[index].messages[messageIndex].unsupportedPartCount = unsupportedPartCount
                     conversations[index].messages[messageIndex].tools = tools
-                if conversations[index].messages[messageIndex].tools != tools { conversations[index].messages[messageIndex].tools = tools }
-                case .transcript(let turns):
+                    conversations[index].messages[messageIndex].markScheduledMarkdown(runID: runID)
+                case .transcript(var turns):
+                    for index in turns.indices { turns[index].markScheduledMarkdown(runID: runID) }
                     guard !turns.isEmpty, replaceScheduledSuffix(turns, owner: owner, prefixIDs: prefixIDs) else { continue }
                     assistantID = turns.last?.role == .assistant ? turns.last?.id : nil
                 case .complete: result = (.complete, nil)

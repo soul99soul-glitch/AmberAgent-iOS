@@ -18,6 +18,7 @@ struct DesktopSettingsView: View {
     @State private var promptDraft = ""
     @State private var editingPrompt = false
     @State private var showingProvider = false
+    @State private var showsAuxiliaryModels = false
     @State private var pluginDestination: Int?
     @State private var login: DesktopCodexLogin
     @State private var siwcLogin: DesktopSIWCLogin
@@ -313,18 +314,7 @@ struct DesktopSettingsView: View {
         if !showingProvider {
             Form {
                 Section("默认模型") {
-                    Picker("对话模型", selection: Binding(get: { settings.selectedModelID }, set: { id in
-                        if let id { settings.selectModel(id) }
-                    })) {
-                        if settings.selectedModelID == nil { Text("未配置").tag(nil as UUID?) }
-                        ForEach(settings.modelSelections(including: settings.selectedModelID)) { model in
-                            Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
-                        }
-                    }
-                    auxiliaryModelRow(.voice)
-                    DisclosureGroup("辅助模型") {
-                        ForEach(DesktopAuxiliaryModelTask.allCases.filter { $0 != .voice }) { auxiliaryModelRow($0) }
-                    }
+                    DesktopDefaultModelRows(settings: settings, isExpanded: $showsAuxiliaryModels)
                 }
                 #if !AMBER_MAC_PREVIEW
                 DesktopMacUIDecisionSection(decision: settings.macDecision)
@@ -813,31 +803,6 @@ struct DesktopSettingsView: View {
         Button(draft.selectedModelID == id ? "当前模型" : "保存并使用此模型") {
             save(using: id)
         }.disabled(!model.enabled || !canSave)
-    }
-
-    private func auxiliaryModelRow(_ task: DesktopAuxiliaryModelTask) -> some View {
-        let levels = settings.thinkingLevels(for: task)
-        let selected = settings.auxiliaryModelIDs[task.rawValue]
-        let placeholder = task == .vision ? "不自动回退" : task == .imageGeneration ? "未配置" : "跟随聊天模型"
-        return LabeledContent(task.title) {
-            Picker(task.title, selection: Binding(get: { selected }, set: { settings.setAuxiliaryModel($0, for: task) })) {
-                Text(placeholder).tag(nil as UUID?)
-                ForEach(settings.modelSelections(including: selected, requiringTools: task == .automation)) { model in
-                    Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
-                }
-            }.labelsHidden().lineLimit(1)
-            if !levels.isEmpty {
-                Picker("思考等级", selection: Binding(
-                    get: { settings.auxiliaryLevel(for: task) },
-                    set: { settings.setAuxiliaryLevel($0, for: task) }
-                )) {
-                    Text("跟随聊天").tag(nil as DesktopReasoningLevel?)
-                    ForEach(levels) { Text($0.title).tag(Optional($0)) }
-                }
-                .labelsHidden().controlSize(.small).fixedSize()
-                .help("\(task.title)思考等级")
-            }
-        }
     }
 
     private var catalogPicker: some View {
@@ -1426,6 +1391,140 @@ private func routingGroupBadge(custom: Bool) -> some View {
         .background(DesktopTheme.honeySoft, in: Capsule())
         .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.5))
         .fixedSize()
+}
+
+struct DesktopDefaultModelRows: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let settings: DesktopSettings
+    @Binding var isExpanded: Bool
+
+    static let auxiliaryTasks = DesktopAuxiliaryModelTask.allCases.filter { $0 != .voice }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            modelRow(nil)
+            Divider()
+            modelRow(.voice)
+            Divider()
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .frame(width: 10)
+                    Text("辅助模型").fontWeight(.medium)
+                    Spacer()
+                    if !isExpanded {
+                        Text("\(Self.auxiliaryTasks.count) 项").font(.caption).foregroundStyle(DesktopTheme.inkTertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("辅助模型")
+            .accessibilityValue(isExpanded ? "已展开" : "已收起，\(Self.auxiliaryTasks.count) 项")
+            .accessibilityIdentifier("settings.auxiliaryModels")
+            if isExpanded {
+                ForEach(Self.auxiliaryTasks) { task in
+                    Divider()
+                    modelRow(task)
+                }
+            }
+        }
+    }
+
+    func selection(for task: DesktopAuxiliaryModelTask?) -> Binding<UUID?> {
+        Binding {
+            if let task { settings.auxiliaryModelIDs[task.rawValue] } else { settings.selectedModelID }
+        } set: { id in
+            if let task { settings.setAuxiliaryModel(id, for: task) }
+            else if let id { settings.selectModel(id) }
+        }
+    }
+
+    func effort(for task: DesktopAuxiliaryModelTask) -> Binding<DesktopReasoningLevel?> {
+        Binding(get: { settings.auxiliaryLevel(for: task) }, set: { settings.setAuxiliaryLevel($0, for: task) })
+    }
+
+    private func modelRow(_ task: DesktopAuxiliaryModelTask?) -> some View {
+        let title = task?.title ?? "对话模型"
+        let binding = selection(for: task)
+        let id = binding.wrappedValue
+        let choices = settings.modelSelections(including: id, requiringTools: task == .automation)
+        let placeholder = task == nil || task == .imageGeneration ? "未配置" : task == .vision ? "不自动回退" : "跟随聊天模型"
+        let levels = task.map { settings.thinkingLevels(for: $0) } ?? []
+        let current = choices.first { $0.id == id }
+        let value = current.map { "\($0.providerName) · \($0.modelName)" } ?? placeholder
+        return HStack(spacing: 14) {
+            Text(title)
+                .padding(.leading, task == nil || task == .voice ? 0 : 17)
+                .frame(width: 122, alignment: .leading)
+            Menu {
+                Picker(title, selection: binding) {
+                    if task != nil || id == nil { Text(placeholder).tag(nil as UUID?) }
+                    ForEach(choices) { model in
+                        Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
+                    }
+                }.pickerStyle(.inline)
+            } label: {
+                HStack(spacing: 8) {
+                    Text(verbatim: value)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(current == nil ? DesktopTheme.inkSecondary : DesktopTheme.accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(DesktopTheme.field.opacity(0.7), in: RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    if colorScheme == .light {
+                        RoundedRectangle(cornerRadius: 7).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            .accessibilityLabel(title).accessibilityValue(value)
+            .help(value)
+            if let task, !levels.isEmpty {
+                thinkingMenu(task, levels: levels).frame(width: 124)
+            } else {
+                Color.clear.frame(width: 124, height: 0)
+            }
+        }
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: 44)
+    }
+
+    private func thinkingMenu(_ task: DesktopAuxiliaryModelTask, levels: [DesktopReasoningLevel]) -> some View {
+        let binding = effort(for: task)
+        let value = binding.wrappedValue?.title ?? "跟随聊天"
+        return Menu {
+            Picker("思考等级", selection: binding) {
+                Text("跟随聊天").tag(nil as DesktopReasoningLevel?)
+                ForEach(levels) { Text($0.title).tag(Optional($0)) }
+            }.pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 6) {
+                Text("思考").font(.system(size: 11)).foregroundStyle(DesktopTheme.inkTertiary)
+                Text(value).font(.system(size: 12, weight: .medium)).foregroundStyle(DesktopTheme.accentInk)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .medium)).foregroundStyle(DesktopTheme.accentInk)
+            }
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(DesktopTheme.honeySoft, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .accessibilityLabel("\(task.title)思考等级").accessibilityValue(value)
+        .help("\(task.title)思考等级")
+    }
 }
 
 struct DesktopSettingsRow: View {

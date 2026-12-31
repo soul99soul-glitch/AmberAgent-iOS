@@ -53,6 +53,7 @@ struct DesktopGenUIRunPolicy: Equatable, Sendable {
     let semanticGeneration: Bool
     let toolDirectBinding: Bool
     let liveWidgets: Bool
+    var scheduledCard: ScheduledCardRun?
 
     init(semanticGeneration: Bool, toolDirectBinding: Bool, liveWidgets: Bool? = nil) {
         self.semanticGeneration = semanticGeneration
@@ -590,8 +591,9 @@ enum DesktopGenUIWave2Runtime {
         toolCallID: String,
         sourceMessageID: String,
         enabled: Bool,
-        arbiter: GenUiTurnArbiter?
+        arbiter: GenUiTurnArbiter?, scheduled: ScheduledCardRun? = nil
     ) -> IOSAgentToolOutcome {
+        if let scheduled { return scheduled.render(arguments, callID: toolCallID, allowSnapshot: enabled) }
         guard enabled else {
             return .failed("disabled: Native UI generation is disabled in settings.")
         }

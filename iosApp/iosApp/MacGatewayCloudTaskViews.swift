@@ -205,6 +205,7 @@ struct MacGatewayCloudTaskComposeSheet: View {
 }
 
 struct MacGatewayCloudTaskDetailSheet: View {
+    @Environment(ChatViewModel.self) private var chatViewModel: ChatViewModel?
     let store: MacGatewayStore
     let requestId: String
     var workItemId: String? = nil
@@ -365,7 +366,7 @@ struct MacGatewayCloudTaskDetailSheet: View {
                     HStack {
                         Spacer()
                         Button {
-                            UIPasteboard.general.string = markdown
+                            UIPasteboard.general.string = record.detail?.resultMarkdown ?? markdown
                             copiedResult = true
                         } label: {
                             Label(
@@ -376,11 +377,16 @@ struct MacGatewayCloudTaskDetailSheet: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    Text(verbatim: markdown)
-                        .font(.system(.footnote, design: .monospaced))
-                        .foregroundStyle(AmberTheme.foreground)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    if record.state == .completed, record.detail?.failure == nil,
+                       chatViewModel?.sharedSettings.snapshot.agentRuntime.generativeUi.enabled != false,
+                       let surface = record.detail?.uiSnapshot?.surface, surface.sourceMessageId == record.detail?.workItem.id {
+                        GenUINativeSurfaceView(surface: surface)
+                            .environment(\.genUINativeActionsEnabled, false)
+                    } else {
+                        AmberMarkdownView(markdown: markdown, displaySetting: chatViewModel?.sharedSettings.displaySetting)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
                 }
                 .padding(.vertical, 4)
             } else if record.isTerminal {

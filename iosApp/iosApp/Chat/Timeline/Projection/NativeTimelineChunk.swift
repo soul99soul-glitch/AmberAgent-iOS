@@ -135,6 +135,8 @@ struct NativeTimelineChunk: Identifiable {
                 layoutHash.combine(entry.renderState?.liveRenderingEnabled)
                 layoutHash.combine(entry.renderState?.hasEverStreamed)
                 if let card = entry.executionCard {
+                    hash.combine(entry.executionSnapshot?.digest)
+                    layoutHash.combine(entry.executionSnapshot?.digest)
                     hash.combine(card.taskId); hash.combine(card.runId); hash.combine(card.status); hash.combine(card.title)
                     layoutHash.combine(card.taskId); layoutHash.combine(card.runId); layoutHash.combine(card.status); layoutHash.combine(card.title)
                 }
@@ -190,7 +192,7 @@ struct NativeTimelineChunk: Identifiable {
                 a.automationScreenshotGroup != b.automationScreenshotGroup ||
                 a.renderState != b.renderState ||
                 a.compactState != b.compactState ||
-                a.executionCard != b.executionCard ||
+                a.executionCard != b.executionCard || a.executionSnapshot != b.executionSnapshot ||
                 a.botRelayCard != b.botRelayCard ||
                 a.message !== b.message ||
                 a.observesGenerationState != b.observesGenerationState {

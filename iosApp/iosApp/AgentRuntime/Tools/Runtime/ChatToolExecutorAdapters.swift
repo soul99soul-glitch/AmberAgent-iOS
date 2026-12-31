@@ -357,7 +357,8 @@ extension ChatToolRuntime {
                     toolCallID: call.toolCallId,
                     sourceMessageID: "",
                     setting: setting,
-                    arbiter: arbiter
+                    arbiter: arbiter,
+                    scheduled: self.wakeScheduler.cardRun(for: runId)
                 )
             }
         }
@@ -964,7 +965,8 @@ extension ChatToolRuntime {
                         toolCallID: call.toolCallId,
                         sourceMessageID: sourceMsgID,
                         setting: setting,
-                        arbiter: arbiter
+                        arbiter: arbiter,
+                        scheduled: self.wakeScheduler.cardRun(for: runId)
                     )
                 }
                 continue

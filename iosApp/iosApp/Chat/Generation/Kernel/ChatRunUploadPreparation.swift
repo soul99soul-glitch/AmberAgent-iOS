@@ -128,10 +128,11 @@ final class ChatRunUploadPreparation {
         let expandedMessages = await bindings.expandColdStartContextMessages(messages)
         try Task.checkCancellation()
         guard isCurrentRun() else { return messages }
-        let messages = ChatEpisodeContextSupport.activeEpisodeMessages(
-            from: expandedMessages,
-            conversationId: conversationId?.toHexDashString()
-        )
+        // A wake marker identifies the request even when UI or the entire tool list is disabled.
+        let scheduled = ChatRuntimeContextBuilder.isScheduledWakeConversation(expandedMessages)
+        let messages = scheduled ? ChatRuntimeContextBuilder.wakeRequestMessages(expandedMessages)
+            : ChatEpisodeContextSupport.activeEpisodeMessages(
+                from: expandedMessages, conversationId: conversationId?.toHexDashString())
         let isFastFirstUpload = fastFirstRound && uploadRoundIndex == 0
         uploadRoundIndex += 1
         let visibleTools: [Tool]
@@ -147,7 +148,7 @@ final class ChatRunUploadPreparation {
             setting: settings.agentRuntime.generativeUi,
             messages: messages,
             params: effectiveParams,
-            suppressForMiniApp: suppressTools
+            suppressForMiniApp: scheduled || suppressTools
                 || (settings.agentRuntime.miniApp.enabled
                     && ChatRuntimeContextBuilder.miniAppTurnContext(in: messages) != nil)
         )
@@ -255,7 +256,7 @@ final class ChatRunUploadPreparation {
         do {
             preparedUploadMessages = try await IOSContextCompactionCoordinator.shared.prepareMessagesForRequest(
                 uploadMessages: requestMessages,
-                conversationId: conversationId,
+                conversationId: scheduled ? nil : conversationId,
                 settings: settings,
                 params: effectiveParams,
                 fallbackProvider: provider,

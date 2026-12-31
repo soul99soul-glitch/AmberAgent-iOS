@@ -528,10 +528,16 @@ final class ChatMessageProjectionTests: ChatMessageProjectionTestCase {
             translation: nil
         )
         let answer = UIMessage.companion.assistant(prompt: "根据检索结果回答")
-        let messages = [user, toolRound, answer]
+        // A hidden tool-only row has no header to continue. Once a visible answer owns the
+        // header, intervening hidden tools must preserve that ownership.
+        let hidden = NativeTimelineProjector.build(messages: [user, toolRound, answer], event: .conversationLoaded)
+        XCTAssertTrue(try XCTUnwrap(hidden.messageEntry(for: toolRound.id.toHexDashString())).isGlobalStatusOnly)
+        XCTAssertFalse(try XCTUnwrap(hidden.messageEntry(for: answer.id.toHexDashString())).isAssistantContinuation)
+        let first = UIMessage.companion.assistant(prompt: "先确认一下来源。")
+        let messages = [user, first, toolRound, answer]
         let loaded = NativeTimelineProjector.build(messages: messages, event: .conversationLoaded)
         XCTAssertEqual(loaded.entries.filter { $0.kind == .message }.map(\.isAssistantContinuation),
-                       [false, false, true])
+                       [false, false, true, true])
         XCTAssertEqual(loaded.entries.compactMap(\.messageId), messages.map(ChatMessageProjector.messageId(for:)))
 
         let streaming = try XCTUnwrap(NativeTimelineProjector.replacingStreamingTail(
@@ -549,7 +555,7 @@ final class ChatMessageProjectionTests: ChatMessageProjectionTestCase {
         XCTAssertEqual(plan.entries.compactMap { entry -> Bool? in
             guard case let .message(message) = entry else { return nil }
             return message.rowModel.isAssistantContinuation
-        }, [false, false, true, false, false])
+        }, [false, false, true, true, false, false])
 
         let afterDeletion = NativeTimelineProjector.build(messages: [user, answer], event: .branchChanged)
         XCTAssertFalse(try XCTUnwrap(afterDeletion.entries.last { $0.kind == .message }).isAssistantContinuation)

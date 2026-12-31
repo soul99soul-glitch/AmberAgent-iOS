@@ -47,7 +47,15 @@ final class IOSWakeScheduler {
     private var preparingRunID: String?
     private var systemExecutionCount = 0
     private var schedulingRevision = 0
-    private var settlingRunIDs: Set<String> = []
+    // Wake execution is serialized. A late callback must never acquire another run's layout.
+    var cardRun: ScheduledCardRun?
+
+    func cardRun(for runID: String) -> ScheduledCardRun? {
+        if cardRun?.runID == runID { return cardRun }
+        guard let task = task(forRunID: runID) else { return nil }
+        // A resumed process has no frozen layout. Only replay already sealed receipts.
+        return ScheduledCardRun(taskID: task.id, runID: runID, owner: task, enabled: false)
+    }
 
     init(
         store: IOSWakeTaskStore,
@@ -109,14 +117,14 @@ final class IOSWakeScheduler {
         intervalMinutes: Int? = nil,
         watchCondition: String? = nil,
         stopWhenTriggered: Bool = true,
-        pixelHelperName: String? = nil
+        pixelHelperName: String? = nil, style: ScheduledCardEdit? = nil
     ) async throws -> IOSWakeTask {
         let task = try store.schedule(
             conversationID: conversationID, sourceRunID: sourceRunID, origin: origin,
             title: title, prompt: prompt, fireAt: fireAt, event: event,
             requiresForeground: requiresForeground, requestID: requestID,
             intervalMinutes: intervalMinutes, watchCondition: watchCondition,
-            stopWhenTriggered: stopWhenTriggered, pixelHelperName: pixelHelperName
+            stopWhenTriggered: stopWhenTriggered, pixelHelperName: pixelHelperName, style: style
         )
         await refreshScheduling()
         return task
@@ -134,7 +142,8 @@ final class IOSWakeScheduler {
 
     private func cancelTask(id: String, conversationID: String?) async throws -> IOSWakeTask {
         let task = try store.cancel(id: id, conversationID: conversationID)
-        if let runID = task.executionRunID {
+        if task.status == .cancelled, let runID = task.executionRunID {
+            if cardRun?.runID == runID { cardRun = nil }
             if preparingRunID == runID { preparation?.cancel() }
             cancelOwnedRun(runID)
         }
@@ -229,8 +238,7 @@ final class IOSWakeScheduler {
                 preparation = nil
                 preparingRunID = nil
                 if Task.isCancelled {
-                    cancelOwnedRun(runID, interrupted: true)
-                    _ = try store.finish(runID: runID, status: .interrupted, message: "系统执行时间已结束，请查看原对话后重试。")
+                    try interruptIfRunning(runID)
                     break
                 }
                 // Cancellation can arrive while preparing the target history.
@@ -266,8 +274,6 @@ final class IOSWakeScheduler {
         conditionTriggered: Bool? = nil,
         failureMessage: String? = nil
     ) async {
-        guard settlingRunIDs.insert(runID).inserted else { return }
-        defer { settlingRunIDs.remove(runID) }
         let state: IOSWakeTask.Status
         switch status.lowercased() {
         case "completed": state = .completed
@@ -275,59 +281,54 @@ final class IOSWakeScheduler {
         case "interrupted", "expired": state = .interrupted
         default: state = .failed
         }
+        guard store.beginSettlement(runID: runID, status: state) else { return }
+        defer {
+            store.endSettlement(runID: runID)
+            if cardRun?.runID == runID { cardRun = nil }
+        }
         do {
-            let runningTask = store.tasks.first(where: {
-                $0.executionRunID == runID && $0.status == .running
-            })
-            if let runningTask, runningTask.executionConversationID != nil {
-                let preEvaluation = IOSWakeWatchMarkers.evaluate(
-                    result: result,
-                    message: nil,
-                    explicitTriggered: conditionTriggered
-                )
-                let preSilentRenewal = runningTask.isRecurringWatch
-                    && state == .completed
-                    && !preEvaluation.conditionTriggered
-                if !preSilentRenewal,
-                   [.completed, .failed, .interrupted].contains(state) {
-                    let cardIsDurable = await chatViewModel?.ensureWakeConclusionCard(
-                        for: runningTask,
-                        runID: runID,
-                        terminalStatus: state,
-                        rawResult: result,
-                        attemptNumber: runningTask.attemptNumber ?? 0,
-                        sourceMessages: sourceMessages
-                    ) == true
-                    if !cardIsDurable,
-                       let conversationStore = chatViewModel?.conversationStore,
-                       let parentID = IOSOrchestrationLaunchPolicy.parseKotlinUuid(runningTask.conversationID),
-                       !conversationStore.isDeletedConversation(parentID),
-                       try await conversationStore.storage.loadHotWindow(id: parentID, minTail: 1, hardCap: 1) != nil {
-                        throw IOSWakeError.invalid("未能保存任务结论，已保留运行以便恢复。")
-                    }
+            guard let runningTask = task(forRunID: runID), runningTask.status == .running else { return }
+            let evaluation = IOSWakeWatchMarkers.evaluate(result: result, message: nil, explicitTriggered: conditionTriggered)
+            let suppressDelivery = state == .completed && (
+                result?.localizedCaseInsensitiveContains(IOSWakeWatchMarkers.silent) == true
+                || (runningTask.isRecurringWatch && !evaluation.conditionTriggered)
+            )
+            var delivered: ScheduledCardReceipt?
+            if runningTask.executionConversationID != nil, !suppressDelivery,
+               [.completed, .failed, .interrupted].contains(state) {
+                let card = state == .completed ? IOSWakeTaskOutput.card(
+                    in: sourceMessages ?? [], taskID: runningTask.id, runID: runID) : nil
+                let cardIsDurable = await chatViewModel?.ensureWakeConclusionCard(
+                    for: runningTask,
+                    runID: runID,
+                    terminalStatus: state,
+                    rawResult: state == .completed ? result : (failureMessage ?? result),
+                    attemptNumber: runningTask.attemptNumber ?? 0,
+                    sourceMessages: sourceMessages, card: card,
+                    isClaimCurrent: { self.isRunClaimCurrent(taskID: runningTask.id, runID: runID) }
+                ) == true
+                if cardIsDurable { delivered = card }
+                if !cardIsDurable,
+                   let conversationStore = chatViewModel?.conversationStore,
+                   let parentID = IOSOrchestrationLaunchPolicy.parseKotlinUuid(runningTask.conversationID),
+                   !conversationStore.isDeletedConversation(parentID),
+                   try await conversationStore.storage.loadHotWindow(id: parentID, minTail: 1, hardCap: 1) != nil {
+                    throw IOSWakeError.invalid("未能保存任务结论，已保留运行以便恢复。")
                 }
             }
             if let task = try store.finish(
                 runID: runID, status: state,
                 message: state == .completed ? nil : (failureMessage ?? "请查看原对话中的执行结果。"),
                 result: result,
-                conditionTriggered: conditionTriggered
+                conditionTriggered: conditionTriggered, card: delivered
             ) {
                 notifications?.removePendingRequests(identifiers: [reminderID(task.id)])
                 notifications?.removeDeliveredRequests(identifiers: [reminderID(task.id)])
-                let silentRecurringRenewal = task.isRecurringWatch
-                    && state == .completed
-                    && task.status == .scheduled
-                    && !IOSWakeWatchMarkers.evaluate(
-                        result: result,
-                        message: nil,
-                        explicitTriggered: conditionTriggered
-                    ).conditionTriggered
                 if state == .completed,
-                   !silentRecurringRenewal,
+                   !suppressDelivery,
                    let rawResult = result, rawResult.nilIfBlank != nil {
                     let noteBody = task.isRecurringWatch
-                        ? IOSWakeWatchMarkers.evaluate(result: rawResult, message: nil, explicitTriggered: conditionTriggered).summary
+                        ? evaluation.summary
                         : rawResult
                     let author = LeaveNoteToolService.resolveAuthor(conversationId: task.conversationID)
                     _ = try? AgentNotesStore.shared.add(
@@ -342,7 +343,7 @@ final class IOSWakeScheduler {
                         id: "wake:\(task.id):\(runID)"
                     )
                 }
-                if systemSchedulingEnabled && !isForeground() && !silentRecurringRenewal {
+                if systemSchedulingEnabled && !isForeground() && !suppressDelivery {
                     _ = try await IOSLocalNotificationService.shared.scheduleTaskCompletion(conversationID: task.conversationID)
                 }
             }
@@ -548,6 +549,14 @@ final class IOSWakeScheduler {
         return chatViewModel
     }
 
+    private func interruptIfRunning(_ runID: String) throws {
+        guard store.settlements[runID] == nil, task(forRunID: runID)?.status == .running else { return }
+        if preparingRunID == runID { preparation?.cancel() }
+        defer { cancelOwnedRun(runID, interrupted: true) }
+        _ = try store.finish(runID: runID, status: .interrupted, message: "系统后台时间已结束，请查看原对话后重试。")
+        if cardRun?.runID == runID { cardRun = nil }
+    }
+
     private func cancelOwnedRun(_ runID: String, interrupted: Bool = false) {
         if let cancelOverride { cancelOverride(runID) }
         else { _ = chatViewModel?.cancelWakeRun(runID: runID, interrupted: interrupted) }
@@ -595,17 +604,14 @@ final class IOSWakeScheduler {
         }
         // Hold execution through the durable result and notification callback.
         while !Task.isCancelled && ownedRunIDs.contains(where: { runID in
-            settlingRunIDs.contains(runID)
+            store.settlements[runID] != nil
                 || store.tasks.contains { $0.executionRunID == runID && $0.status == .running }
         }) {
             do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
         }
         if Task.isCancelled {
             for runID in ownedRunIDs {
-                guard store.tasks.contains(where: { $0.executionRunID == runID && $0.status == .running }) else { continue }
-                if preparingRunID == runID { preparation?.cancel() }
-                cancelOwnedRun(runID, interrupted: true)
-                do { _ = try store.finish(runID: runID, status: .interrupted, message: "系统后台时间已结束，请查看原对话后重试。") }
+                do { try interruptIfRunning(runID) }
                 catch { lastError = error.localizedDescription }
             }
         }

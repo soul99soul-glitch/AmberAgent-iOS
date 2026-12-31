@@ -124,8 +124,9 @@ enum IOSGenUIWave2Runtime {
         toolCallID: String,
         sourceMessageID: String,
         setting: GenerativeUiSetting,
-        arbiter: GenUiTurnArbiter?
+        arbiter: GenUiTurnArbiter?, scheduled: ScheduledCardRun? = nil
     ) -> IOSAgentToolOutcome {
+        if let scheduled { return scheduled.render(arguments, callID: toolCallID, allowSnapshot: setting.enabled && setting.enableSemanticGeneration) }
         guard setting.enabled, setting.enableSemanticGeneration else {
             return .failed("disabled: Native UI generation is disabled in settings.")
         }

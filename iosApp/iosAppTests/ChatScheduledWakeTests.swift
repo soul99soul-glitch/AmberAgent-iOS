@@ -717,9 +717,13 @@ final class ChatScheduledWakeTests: XCTestCase {
         let untouched = UIMessage.companion.user(prompt: "other")
         await store.saveCurrent(messages: [untouched])
         viewModel.reloadFromStore()
+        let stale = await viewModel.ensureWakeConclusionCard(
+            for: task, runID: "cancelled", terminalStatus: .completed, rawResult: "stale",
+            attemptNumber: 0, isClaimCurrent: { false })
+        XCTAssertFalse(stale)
         for _ in 0..<2 {
             let saved = await viewModel.ensureWakeConclusionCard(
-                for: task, runID: "paged", terminalStatus: .completed, rawResult: "done", attemptNumber: 0
+                for: task, runID: "paged", terminalStatus: .completed, rawResult: "done", attemptNumber: 0, isClaimCurrent: { true }
             )
             XCTAssertTrue(saved)
         }
@@ -728,6 +732,82 @@ final class ChatScheduledWakeTests: XCTestCase {
         XCTAssertEqual(exported?.map(\.id), original.map(\.id) + [cardID])
         XCTAssertEqual(store.currentConversation?.id, other)
         XCTAssertEqual(store.currentMessages.map(\.id), [untouched.id])
+    }
+
+    private final class CardProvider: IOSAgentTextProvider, @unchecked Sendable {
+        private let lock = NSLock()
+        private var captured: [String] = []
+        var requests: [String] { lock.withLock { captured } }
+
+        func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
+            let tool = params.tools.first(where: { $0.name == "render_native_ui" })
+            let request = [tool?.description_ ?? "", tool?.parametersJsonSchema() ?? ""] + messages.map { $0.toText() }
+            let round = lock.withLock { captured.append(request.joined(separator: "\n")); return captured.count }
+            guard round <= 2, tool != nil else {
+                return IOSChatForegroundFixtures.chunk(with: IOSChatForegroundFixtures.assistantText("[WATCH_TRIGGERED] unexpected"))
+            }
+            let input = round == 1
+                ? #"{"nodes":[{"id":"root","type":"Stack","children":["headline"]},{"id":"headline","type":"Text","bind":"/data/focus"}],"data":{"focus":"first-day"},"fallback":"[WATCH_TRIGGERED] **first-day**"}"#
+                : #"{"data":{"focus":"second-day"},"fallback":"[WATCH_TRIGGERED] **second-day**"}"#
+            let call = UIMessagePart.Tool(toolCallId: "render-\(round)", toolName: "render_native_ui", input: input,
+                output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+            return IOSChatForegroundFixtures.chunk(with: IOSChatForegroundFixtures.assistantMessage(parts: [call]), finishReason: "tool_calls")
+        }
+    }
+
+    func testTwoWakeRunsPersistExactlyOneCardEachWithoutExtraProviderTurn() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = IOSConversationStore(baseDirectory: directory.appendingPathComponent("conversations"))
+        await store.bootstrap()
+        let parent = try XCTUnwrap(store.currentConversation?.id)
+        let origin = UIMessage.companion.user(prompt: "每日简报")
+        let saved = await store.save(messages: [origin], to: parent)
+        XCTAssertTrue(saved)
+        let taskStore = IOSWakeTaskStore(fileURL: directory.appendingPathComponent("wake/tasks.json"))
+        let scheduler = IOSWakeScheduler(store: taskStore, isForeground: { true })
+        let provider = CardProvider()
+        let model = makeViewModel(store: store, provider: provider, wakeScheduler: scheduler)
+        scheduler.attach(chatViewModel: model)
+        let plan = try await scheduler.schedule(conversationID: parent.toHexDashString(), sourceRunID: "source",
+            origin: .init(userMessageID: origin.id.toHexDashString(), userText: origin.toText()), title: "简报",
+            prompt: "整理日程", fireAt: Date().addingTimeInterval(-30), event: nil, requiresForeground: false,
+            requestID: "recurring", intervalMinutes: 60, watchCondition: "每日", stopWhenTriggered: false)
+        for index in 0..<2 {
+            if index == 1 { try taskStore.requestExecution(id: plan.id) }
+            let report = await scheduler.runDueTasks()
+            XCTAssertEqual(report.startedCount, 1, report.summary)
+            let deadline = Date().addingTimeInterval(8)
+            while taskStore.task(id: plan.id)?.status == .running, Date() < deadline {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(taskStore.task(id: plan.id)?.uiTemplateRevision, 1)
+            XCTAssertEqual(provider.requests.count, index + 1)
+        }
+        let second = try XCTUnwrap(provider.requests.last)
+        XCTAssertTrue(second.contains("focus"))
+        XCTAssertFalse(second.contains("headline"))
+        XCTAssertFalse(second.contains("first-day"))
+        let messages = await store.messages(for: parent) ?? []
+        let timeline = NativeTimelineProjector.build(messages: messages, event: .conversationLoaded)
+        XCTAssertEqual(timeline.entries.compactMap { $0.executionSnapshot?.surface.data["focus"] },
+                       [.string("first-day"), .string("second-day")])
+        XCTAssertEqual(timeline.entries.compactMap(\.executionCardConclusionText), ["**first-day**","**second-day**"])
+        _ = try taskStore.revise(id: plan.id, conversationID: plan.conversationID, style: .disabled(true))
+        try taskStore.requestExecution(id: plan.id)
+        let third = await scheduler.runDueTasks()
+        XCTAssertEqual(third.startedCount, 1)
+        let deadline = Date().addingTimeInterval(8)
+        while taskStore.task(id: plan.id)?.status == .running, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(provider.requests.count, 3)
+        let plain = try XCTUnwrap(provider.requests.last)
+        XCTAssertFalse(plain.contains("first-day") || plain.contains("second-day"))
+        XCTAssertFalse(plain.contains("headline"))
+        let lineID = try XCTUnwrap(taskStore.task(id: plan.id)?.executionConversationID.flatMap(IOSOrchestrationLaunchPolicy.parseKotlinUuid))
+        let history = await store.messages(for: lineID)
+        XCTAssertTrue(history?.contains { $0.toText().contains("second-day") } == true)
     }
 
     func testRecurringWatchTriggeredInsertsSingleIdempotentConclusionCardAndTruncatesOver600Chars() async throws {
@@ -797,7 +877,7 @@ final class ChatScheduledWakeTests: XCTestCase {
             runID: runID,
             terminalStatus: .completed,
             rawResult: "[WATCH_TRIGGERED] " + longBody,
-            attemptNumber: 0
+            attemptNumber: 0, isClaimCurrent: { false }
         )
         XCTAssertTrue(alreadyDurable)
         let loadedParentReplay = await store.messages(for: parentID)
@@ -1194,7 +1274,7 @@ extension ChatScheduledWakeTests {
         XCTAssertEqual(saved.tasks.last?.origin, origin)
         for _ in 0..<2 {
             let accepted = await viewModel.ensureWakeConclusionCard(
-                for: running, runID: runID, terminalStatus: .completed, rawResult: "已完成", attemptNumber: 0
+                for: running, runID: runID, terminalStatus: .completed, rawResult: "已完成", attemptNumber: 0, isClaimCurrent: { true }
             )
             XCTAssertTrue(accepted)
         }

@@ -178,6 +178,9 @@ struct DesktopMacScheduleSnapshotItem: Codable, Equatable, Sendable {
     var lastStatus: String? = nil
     var lastRunAt: Double? = nil
     var autoApprovesHighRisk: Bool
+    var hasUiTemplate: Bool = false
+    var uiTemplateRevision: Int = 0
+    var uiTemplateDisabled: Bool = false
     var executionHost: String = "mac"
 }
 

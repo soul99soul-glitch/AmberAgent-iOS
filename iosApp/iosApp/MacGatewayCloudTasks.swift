@@ -239,12 +239,28 @@ struct MacGatewayCloudTaskReceipt: Codable, Equatable, Sendable {
     }
 }
 
+/// Decode independently: even a malformed or unsupported snapshot must leave the result readable.
+struct CloudScheduledCard: Codable, Equatable, Sendable {
+    let surface: GenUINativeSurface?
+
+    init(from decoder: Decoder) throws {
+        let value = try? GenUIJSONValue(from: decoder)
+        let raw = value?.stringValue ?? value.flatMap(ScheduledCardTemplate.json)
+        surface = raw.flatMap { ScheduledCardTemplate.snapshot($0) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try surface.encode(to: encoder)
+    }
+}
+
 struct MacGatewayCloudWorkDetail: Codable, Equatable, Sendable {
     var workItem: MacGatewayCloudWorkItem
     var brief: String
     var failure: String?
     var sessionArchived: Bool
     var resultMarkdown: String?
+    var uiSnapshot: CloudScheduledCard?
     var conversationId: String? = nil
     var parentRunId: String? = nil
     var executorKind: String? = nil

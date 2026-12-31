@@ -516,6 +516,7 @@ extension DesktopWorkspace {
     }
 
     func manageExtendedData(domain: String, action: String, arguments: [String: Any]) async throws -> [String: Any] {
+        let action = domain == "schedule" && action == "get" ? "read" : action
         let id = (arguments["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let values = arguments["values"] as? [String: Any] ?? [:]
         let unsupported: [String: Any] = ["ok": false, "status": "unsupported", "domain": domain, "action": action]
@@ -658,23 +659,25 @@ extension DesktopWorkspace {
             guard let scheduler else { return unsupported }
             await scheduler.waitUntilLoaded()
             if action == "list" {
-                let items: [[String: Any]] = scheduler.tasks.map { ["id": $0.id.uuidString, "enabled": $0.enabled, "name": text($0.name)] }
+                let items: [[String: Any]] = try scheduler.tasks.map {
+                    try $0.styleInfo().merging(["id": $0.id.uuidString, "enabled": $0.enabled, "name": text($0.name)]) { _, new in new }
+                }
                 return ["ok": true, "items": Array(items.prefix(limit)), "total": items.count]
             }
             guard let target = UUID(uuidString: id), let task = scheduler.tasks.first(where: { $0.id == target }) else { return missing }
             switch action {
             case "read":
-                return ["ok": true, "id": id, "name": text(task.name), "enabled": task.enabled,
-                        "rule": DesktopScheduleText.rule(task), "prompt": text(task.prompt)]
+                return try task.styleInfo(detail: true).merging(["ok": true, "id": id, "name": text(task.name),
+                    "enabled": task.enabled, "rule": DesktopScheduleText.rule(task), "prompt": text(task.prompt)]) { _, new in new }
             case "update", "enable", "disable":
                 var update: [String: Any] = action == "update" ? values : ["enabled": action == "enable"]
-                let fields = ["name", "prompt", "rule", "hour", "minute", "weekdays", "interval_minutes", "at", "use_tools", "enabled"]
+                let fields = ScheduledCardEdit.keys.union(["name", "prompt", "rule", "hour", "minute", "weekdays", "interval_minutes", "at", "use_tools", "enabled"])
                 guard !update.isEmpty, Set(update.keys).isSubset(of: fields),
                       ["enabled", "use_tools"].allSatisfy({ update[$0] == nil || update[$0] is Bool }) else { return invalid }
                 update["id"] = id
                 _ = try await DesktopScheduleTools.perform("schedule_update", arguments: update, scheduler: scheduler)
                 guard let saved = scheduler.tasks.first(where: { $0.id == target }) else { return missing }
-                return ["ok": true, "id": id, "name": text(saved.name), "enabled": saved.enabled, "rule": DesktopScheduleText.rule(saved)]
+                return try saved.styleInfo().merging(["ok": true, "id": id, "name": text(saved.name), "enabled": saved.enabled, "rule": DesktopScheduleText.rule(saved)]) { _, new in new }
             case "run_now":
                 guard !task.approval.autoApproveHighRisk, !task.approval.autoApproveOrdinary else {
                     return ["ok": false, "status": "requires_user_action"]

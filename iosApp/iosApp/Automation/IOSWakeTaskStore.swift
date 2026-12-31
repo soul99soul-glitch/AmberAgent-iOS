@@ -6,7 +6,7 @@ struct IOSWakeOrigin: Codable, Equatable, Sendable {
     let userText: String
 }
 
-struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
+struct IOSWakeTask: ScheduledCardOwner, Codable, Equatable, Identifiable, Sendable {
     enum Status: String, Codable, Sendable {
         case scheduled, paused, running, completed, failed, cancelled, interrupted
 
@@ -51,6 +51,9 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
     var lastMessage: String?
     var resultText: String?
     var attemptNumber: Int?
+    var uiTemplate: ScheduledCardTemplate?
+    var uiTemplateRevision = 0
+    var uiTemplateDisabled = false
     /// Persistent Dragon-Quest pixel helper name bound to this scheduled/recurring
     /// proactive task so long-running check-ins keep the same familiar buddy.
     var pixelHelperName: String? = nil
@@ -132,6 +135,9 @@ struct IOSWakeTask: Codable, Equatable, Identifiable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        uiTemplate = try container.decodeIfPresent(ScheduledCardTemplate.self, forKey: .uiTemplate)
+        uiTemplateRevision = try container.decodeIfPresent(Int.self, forKey: .uiTemplateRevision) ?? 0
+        uiTemplateDisabled = try container.decodeIfPresent(Bool.self, forKey: .uiTemplateDisabled) ?? false
         id = try container.decode(String.self, forKey: .id)
         requestID = try container.decode(String.self, forKey: .requestID)
         conversationID = try container.decode(String.self, forKey: .conversationID)
@@ -237,6 +243,18 @@ final class IOSWakeTaskStore {
     }
 
     static let shared = IOSWakeTaskStore()
+    // MainActor ownership spans the parent conversation write and queue settlement.
+    @ObservationIgnored private(set) var settlements: [String: IOSWakeTask.Status] = [:]
+
+    func beginSettlement(runID: String, status: IOSWakeTask.Status) -> Bool {
+        guard settlements[runID] == nil,
+              tasks.contains(where: { $0.status == .running && $0.executionRunID == runID }) else { return false }
+        settlements[runID] = status
+        return true
+    }
+
+    func endSettlement(runID: String) { settlements[runID] = nil }
+
     private(set) var tasks: [IOSWakeTask] = []
     private(set) var loadError: String?
     private let fileURL: URL
@@ -304,7 +322,7 @@ final class IOSWakeTaskStore {
         intervalMinutes: Int? = nil,
         watchCondition: String? = nil,
         stopWhenTriggered: Bool = true,
-        pixelHelperName: String? = nil
+        pixelHelperName: String? = nil, style: ScheduledCardEdit? = nil
     ) throws -> IOSWakeTask {
         if let existing = tasks.first(where: { $0.requestID == requestID && $0.conversationID == conversationID }) {
             return existing
@@ -347,7 +365,7 @@ final class IOSWakeTaskStore {
         )
         let resolvedHelperName = (explicitHelper?.isEmpty == false ? explicitHelper! : nil)
             ?? IOSThreadOrchestrationToolService.pickRandomDQNickname(excluding: activeHelpers)
-        let task = IOSWakeTask(
+        var task = IOSWakeTask(
             id: UUID().uuidString,
             requestID: requestID,
             conversationID: conversationID,
@@ -364,6 +382,7 @@ final class IOSWakeTaskStore {
             stopWhenTriggered: stopWhenTriggered,
             pixelHelperName: resolvedHelperName
         )
+        if let style { task.applyStyle(style) }
         try commit(tasks + [task])
         return task
     }
@@ -391,9 +410,16 @@ final class IOSWakeTaskStore {
     func revise(id: String, conversationID: String, enabled: Bool? = nil,
                 title: String? = nil, prompt: String? = nil, fireAt: Date? = nil,
                 intervalMinutes: Int? = nil, watchCondition: String? = nil,
-                stopWhenTriggered: Bool? = nil, requiresForeground: Bool? = nil) throws -> IOSWakeTask {
+                stopWhenTriggered: Bool? = nil, requiresForeground: Bool? = nil,
+                style: ScheduledCardEdit? = nil) throws -> IOSWakeTask {
         try update(id: id) { task in
             guard task.conversationID.caseInsensitiveCompare(conversationID) == .orderedSame else { throw IOSWakeError.wrongConversation }
+            if let style, enabled == nil, title == nil, prompt == nil, fireAt == nil, intervalMinutes == nil,
+               watchCondition == nil, stopWhenTriggered == nil, requiresForeground == nil {
+                guard [.scheduled, .paused, .running].contains(task.status) else { throw IOSWakeError.invalid("计划已结束。") }
+                task.applyStyle(style)
+                return
+            }
             guard task.status == .scheduled || task.status == .paused else { throw IOSWakeError.invalid("仅可修改等待触发或暂停的计划。") }
             let before = task
             if let enabled {
@@ -420,6 +446,7 @@ final class IOSWakeTaskStore {
                 task.reminderRequestedAt = nil
                 task.lastMessage = nil
             }
+            if let style { task.applyStyle(style) }
         }
         guard let task = task(id: id) else { throw IOSWakeError.missingTask }
         return task
@@ -519,9 +546,11 @@ final class IOSWakeTaskStore {
         status: IOSWakeTask.Status,
         message: String?,
         result: String? = nil,
-        conditionTriggered: Bool? = nil
+        conditionTriggered: Bool? = nil,
+        card: ScheduledCardReceipt? = nil
     ) throws -> IOSWakeTask? {
         guard let task = tasks.first(where: { $0.executionRunID == runID && $0.status == .running }) else { return nil }
+        if let claimed = settlements[runID], claimed != status { return nil }
         guard [.completed, .failed, .cancelled, .interrupted].contains(status) else {
             throw IOSWakeError.invalid("无效的任务终态。")
         }
@@ -537,6 +566,10 @@ final class IOSWakeTaskStore {
                 task.checkCount += 1
                 task.lastCheckedAt = currentTime
                 if evaluation.conditionTriggered {
+                    if status == .completed, let card, card.runID == runID, card.taskID == task.id,
+                       card.firstLayout, let layout = ScheduledCardTemplate.fromSurface(card.surface) {
+                        task.adoptStyle(layout, revision: card.revision)
+                    }
                     let summary = evaluation.summary ?? result ?? message
                     task.lastCheckSummary = summary
                     task.resultText = result ?? summary
@@ -590,6 +623,9 @@ final class IOSWakeTaskStore {
                 throw IOSWakeError.wrongConversation
             }
             guard task.status != .completed, task.status != .cancelled else { return }
+            if task.status == .running, let runID = task.executionRunID, settlements[runID] != nil {
+                throw IOSWakeError.invalid("本次运行已结束，正在保存结论。")
+            }
             task.status = .cancelled
             task.finishedAt = now()
             task.lastMessage = "已取消后续执行。"

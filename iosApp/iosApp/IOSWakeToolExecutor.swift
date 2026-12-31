@@ -49,7 +49,7 @@ enum IOSWakeToolExecutor {
             case IOSWakeToolCatalog.schedule:
                 let allowedKeys: Set<String> = [
                     "title", "prompt", "fire_at", "event", "requires_foreground",
-                    "interval_minutes", "watch_condition", "stop_when_triggered"
+                    "interval_minutes", "watch_condition", "stop_when_triggered", "ui_template", "ui_template_disabled"
                 ]
                 guard Set(args.keys).isSubset(of: allowedKeys) else {
                     return failure(tool.toolName, "计划只接受任务内容与触发条件；所属会话和原始授权由 Amber 绑定。")
@@ -125,7 +125,7 @@ enum IOSWakeToolExecutor {
                     requestID: requestID,
                     intervalMinutes: intervalMinutes,
                     watchCondition: watchCondition,
-                    stopWhenTriggered: stopWhenTriggered
+                    stopWhenTriggered: stopWhenTriggered, style: try ScheduledCardEdit.parse(args)
                 )
                 let dualOutcome = await registerDualGuaranteedReminderIfNeeded(
                     task: task,
@@ -154,7 +154,7 @@ enum IOSWakeToolExecutor {
                     "status": "saved",
                     "is_recurring_watch": task.isRecurringWatch,
                     "stop_when_triggered": task.stopWhenTriggered,
-                    "task": try jsonObject(task),
+                    "task": try listItem(task),
                     "execution_guaranteed": false,
                     "scheduling_status": scheduler.schedulingStatus,
                     "cloud_wakeup_synced": dualOutcome.cloudWakeupSynced,
@@ -176,13 +176,14 @@ enum IOSWakeToolExecutor {
                 if let nextFireAt = task.fireAt {
                     response["next_check_at"] = ISO8601DateFormatter().string(from: nextFireAt)
                 }
+                response.merge(try task.styleInfo()) { _, new in new }
                 return IOSWorkspaceStore.json(response)
             case IOSWakeToolCatalog.list:
                 guard args.isEmpty else { return failure(tool.toolName, "wake_list 不接受参数，只读取当前会话。") }
                 return IOSWorkspaceStore.json([
                     "ok": true,
                     "tool": tool.toolName,
-                    "tasks": try jsonObject(scheduler.tasks(conversationID: conversationID))
+                    "tasks": try scheduler.tasks(conversationID: conversationID).map(listItem)
                 ])
             case IOSWakeToolCatalog.cancel:
                 guard Set(args.keys).isSubset(of: ["task_id"]),
@@ -361,10 +362,18 @@ enum IOSWakeToolExecutor {
         return formatter.date(from: text)
     }
 
-    private static func jsonObject<T: Encodable>(_ value: T) throws -> Any {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        return try JSONSerialization.jsonObject(with: encoder.encode(value), options: [.fragmentsAllowed])
+    static func listItem(_ task: IOSWakeTask) throws -> [String: Any] {
+        var fields = try task.styleInfo()
+        fields["id"] = task.id
+        fields["title"] = task.title
+        fields["status"] = task.status.rawValue
+        fields["fireAt"] = task.fireAt.map { ISO8601DateFormatter().string(from: $0) }
+        fields["event"] = task.event
+        fields["intervalMinutes"] = task.intervalMinutes
+        fields["checkCount"] = task.checkCount
+        fields["requiresForeground"] = task.requiresForeground
+        fields["stopWhenTriggered"] = task.stopWhenTriggered
+        return fields
     }
 
     private static func failure(_ tool: String, _ reason: String) -> String {
@@ -385,6 +394,12 @@ extension ChatToolRuntime {
         let store = wakeScheduler.store
         var result: Fields = ["id": id, "ok": true, "scope": "local"]
         switch action {
+        case "read", "get":
+            result.merge(try task.styleInfo(detail: true)) { _, new in new }
+            result["title"] = task.title
+            result["prompt"] = task.prompt
+            result["status"] = task.status.rawValue
+            return result
         case "delete":
             try store.deletePlan(id: id, conversationID: owner)
             result["status"] = "deleted"
@@ -402,8 +417,9 @@ extension ChatToolRuntime {
             }
             let fields: Set<String> = ["title","prompt","fire_at","interval_minutes","watch_condition",
                                        "requires_foreground","stop_when_triggered"]
-            guard action != "update" || (!values.isEmpty && Set(values.keys).isSubset(of: fields)
+            guard action != "update" || (!values.isEmpty && Set(values.keys).isSubset(of: fields.union(ScheduledCardEdit.keys))
                   && !values.values.contains(where: { $0 is NSNull })) else { return unsupported }
+            let style = try ScheduledCardEdit.parse(values)
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             let patch = try decoder.decode(Patch.self, from: JSONSerialization.data(withJSONObject: values))
@@ -411,8 +427,11 @@ extension ChatToolRuntime {
             guard patch.fireAt == nil || fireAt != nil else { throw InvalidEdit("fire_at 需要带时区的 ISO8601 时间") }
             let updated = try store.revise(id: id, conversationID: owner, enabled: action == "update" ? nil : action == "enable",
                 title: patch.title, prompt: patch.prompt, fireAt: fireAt, intervalMinutes: patch.intervalMinutes,
-                watchCondition: patch.watchCondition, stopWhenTriggered: patch.stopWhenTriggered, requiresForeground: patch.requiresForeground)
+                watchCondition: patch.watchCondition, stopWhenTriggered: patch.stopWhenTriggered, requiresForeground: patch.requiresForeground,
+                style: style)
             result["status"] = updated.status.rawValue
+            result.merge(try updated.styleInfo()) { _, new in new }
+            if style != nil, Set(values.keys).isSubset(of: ScheduledCardEdit.keys) { return result }
             if task == updated { return result }
         default: return unsupported
         }

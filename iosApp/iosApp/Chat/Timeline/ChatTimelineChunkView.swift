@@ -117,7 +117,7 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
            a.displayTexts == b.displayTexts,
            a.phoneToolGroup == b.phoneToolGroup,
            a.automationScreenshotGroup == b.automationScreenshotGroup,
-           a.executionCard == b.executionCard,
+           a.executionCard == b.executionCard, a.executionSnapshot == b.executionSnapshot,
            a.botRelayCard == b.botRelayCard,
            a.crossDeviceCard == b.crossDeviceCard,
            a.voiceCallCard == b.voiceCallCard,
@@ -384,7 +384,8 @@ struct ChatTimelineChunkView<EntryContent: View, DelegatedContent: View>: View, 
                                   let executionCard = entry.executionCard {
                             ChatExecutionCardView(
                                 card: executionCard,
-                                conclusionText: entry.executionCardConclusionText ?? entry.message?.plainDisplayText() ?? ""
+                                conclusionText: entry.executionCardConclusionText ?? entry.message?.plainDisplayText() ?? "",
+                                surface: entry.executionSnapshot?.surface
                             )
                             .id(entry.id)
                         } else if entry.kind == .message,

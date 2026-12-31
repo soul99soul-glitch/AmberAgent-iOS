@@ -3,6 +3,9 @@ package app.amber.cloud.gateway
 import app.amber.cloud.config.CloudDaemonConfig
 import app.amber.cloud.config.ConfigurationApiException
 import app.amber.cloud.config.PairingBootstrapSnapshot
+import app.amber.cloud.orchestration.CloudWorkItemRecord
+import app.amber.cloud.orchestration.ScheduledUi
+import app.amber.cloud.orchestration.WorkItemState
 import app.amber.cloud.orchestration.DialogueEvent
 import app.amber.cloud.orchestration.isVisibleTo
 import app.amber.cloud.proactive.ProactiveUrgency
@@ -218,7 +221,13 @@ data class ScheduleSummaryDto(
     val hour: Int? = null,
     val minute: Int? = null,
     val weekdays: List<Int>? = null,
-)
+    val uiTemplate: JsonObject? = null,
+    val uiTemplateRevision: Int = 0,
+    val uiTemplateDisabled: Boolean = false,
+    val hasUiTemplate: Boolean = uiTemplate != null,
+) {
+    fun summary() = if (uiTemplate == null) this else copy(uiTemplate = null, hasUiTemplate = true)
+}
 
 @Serializable
 data class ScheduleListResponseDto(
@@ -2630,11 +2639,11 @@ class CloudGatewayState(
     fun listSchedules(): List<ScheduleSummaryDto> {
         val out = LinkedHashMap<String, ScheduleSummaryDto>()
         for (s in schedules.values) {
-            out[s.id] = s
+            out[s.id] = s.summary()
         }
         val pairedIds = runCatching { loadDevicesStrict().mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
         for (macSched in macMergeStore.listSnapshotSchedules(pairedIds)) {
-            out.putIfAbsent(macSched.id, macSched)
+            out.putIfAbsent(macSched.id, macSched.summary())
         }
         return out.values.toList()
     }
@@ -2719,6 +2728,8 @@ class CloudGatewayState(
         hour: Int? = null,
         minute: Int? = null,
         weekdays: List<Int>? = null,
+        uiTemplate: JsonObject? = null,
+        uiTemplateDisabled: Boolean? = null,
     ): Pair<Int, Any> {
         val cleanName = name?.trim().orEmpty()
         val cleanPrompt = CredentialRedactor.redact(prompt?.trim().orEmpty())
@@ -2736,6 +2747,10 @@ class CloudGatewayState(
             if (cleanRule == "weekly") {
                 if (weekdays.isNullOrEmpty() || weekdays.any { it !in 1..7 }) return 400 to "请选择有效的星期"
             } else if (weekdays != null) return 400 to "只有每周任务可以指定星期"
+        }
+        if (uiTemplate != null && uiTemplateDisabled != null) return 400 to "ui_template 与 ui_template_disabled 互斥"
+        val template = uiTemplate?.let {
+            runCatching { ScheduledUi.template(it) }.getOrNull() ?: return 400 to "无效的只读 ui_template"
         }
         val resolvedInterval = when (cleanRule) {
             "interval" -> intervalMinutes ?: 60
@@ -2761,6 +2776,9 @@ class CloudGatewayState(
             autoApprovesHighRisk = false,
             ownerDeviceId = boundOwnerDeviceId,
             intervalMinutes = resolvedInterval,
+            uiTemplate = template,
+            uiTemplateRevision = if (template != null || uiTemplateDisabled == true) 1 else 0,
+            uiTemplateDisabled = uiTemplateDisabled == true,
         )
         val schedule = draft.copy(nextRunAt = draft.nextCalendarRun(now) ?: (now + resolvedInterval * 60.0))
         persistSchedules(mapOf(schedule.id to schedule))
@@ -2769,16 +2787,34 @@ class CloudGatewayState(
     }
 
     @Synchronized
-    internal fun editOwnedSchedule(actorId: String, id: String, name: String?, prompt: String?, delete: Boolean = false) {
+    internal fun editOwnedSchedule(
+        actorId: String, id: String, name: String?, prompt: String?, delete: Boolean = false,
+        uiTemplate: JsonObject? = null, resetUiTemplate: Boolean = false, uiTemplateDisabled: Boolean? = null,
+    ) {
         val old = schedules[id]
-        require(old != null && old.ownerDeviceId == actorId && !old.running)
+        require(old != null && old.ownerDeviceId == actorId)
+        val edits = listOf(uiTemplate != null, resetUiTemplate, uiTemplateDisabled != null).count { it }
+        require(!old.running || (!delete && name == null && prompt == null && edits == 1))
         if (delete) {
             atomicWrite(schedulesFile, json.encodeToString(schedules.values.filterNot { it.id == id }))
             schedules.remove(id)
         } else {
             require(name == null || NativeTaskRequest.validTitle(name))
             require(prompt == null || NativeTaskRequest.validText(prompt))
-            persistSchedules(mapOf(id to old.copy(name = name ?: old.name, prompt = prompt ?: old.prompt)))
+            require(edits <= 1)
+            val layout = when {
+                resetUiTemplate -> null
+                uiTemplate != null -> requireNotNull(runCatching { ScheduledUi.template(uiTemplate) }.getOrNull())
+                else -> old.uiTemplate
+            }
+            persistSchedules(mapOf(id to old.copy(
+                name = name ?: old.name,
+                prompt = prompt ?: old.prompt,
+                uiTemplate = layout,
+                hasUiTemplate = layout != null,
+                uiTemplateDisabled = if (edits == 0) old.uiTemplateDisabled else uiTemplateDisabled == true,
+                uiTemplateRevision = old.uiTemplateRevision + edits,
+            )))
         }
         recordAudit(if (delete) "amber-schedule-delete" else "amber-schedule-edit", mapOf("device" to actorId, "schedule" to id))
     }
@@ -2940,12 +2976,27 @@ class CloudGatewayState(
         outcome: String,
         errorDetail: String?,
         nowSeconds: Double = clockEpochSeconds(),
+        settledItem: CloudWorkItemRecord? = null,
     ): Pair<ScheduleSummaryDto, PairedDevice?>? {
         val entry = schedules.entries.firstOrNull { it.value.running && it.value.lastWorkItemId == workItemId } ?: return null
         val normalized = outcome.trim().lowercase()
         val isCompleted = normalized == "completed"
         val isBlocked = normalized == "blocked"
-        val updated = entry.value.copy(
+        // Claim and adoption share the schedule lock. A late callback can never replace an edit.
+        val schedule = entry.value
+        val run = settledItem?.scheduledUi
+        val snapshot = settledItem?.uiSnapshot as? JsonObject
+        val firstLayout = if (isCompleted && settledItem?.state == WorkItemState.COMPLETED &&
+            settledItem.workItemId == workItemId && snapshot != null && run != null &&
+            run.scheduleId == schedule.id && run.slotEpochSec == schedule.lastSlotEpochSec &&
+            schedule.rule != "once" && schedule.uiTemplate == null && !schedule.uiTemplateDisabled &&
+            run.revision == schedule.uiTemplateRevision && run.firstLayout && !settledItem.watchSilent) {
+            runCatching { ScheduledUi.layoutFrom(snapshot, workItemId).takeIf(ScheduledUi::reusable) }.getOrNull()
+        } else null
+        val updated = schedule.copy(
+            uiTemplate = firstLayout ?: schedule.uiTemplate,
+            hasUiTemplate = firstLayout != null || schedule.uiTemplate != null,
+            uiTemplateRevision = schedule.uiTemplateRevision + if (firstLayout == null) 0 else 1,
             running = false,
             paused = isBlocked || entry.value.paused,
             lastStatus = when {
@@ -2956,8 +3007,7 @@ class CloudGatewayState(
             lastRunAt = nowSeconds,
             lastError = if (isCompleted) null else errorDetail?.let(CredentialRedactor::redact)?.take(200),
         )
-        schedules[entry.key] = updated
-        persistSchedules()
+        persistSchedules(mapOf(entry.key to updated))
         val owner = updated.ownerDeviceId?.let { ownerId ->
             runCatching { loadDevicesStrict().firstOrNull { it.id == ownerId } }.getOrNull()
         }
@@ -2984,6 +3034,7 @@ class CloudGatewayState(
                     item.settlementOutcome ?: if (item.state == app.amber.cloud.orchestration.WorkItemState.COMPLETED) "completed" else "failed",
                     item.failureReason,
                     nowSeconds,
+                    settledItem = item,
                 )
             }
         }

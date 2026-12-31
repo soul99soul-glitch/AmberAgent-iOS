@@ -5,6 +5,66 @@ import XCTest
 
 /// Multi-turn execution, approval, request snapshots, and tool exposure.
 final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
+    func testScheduledRenderDoesNotAskModelAgainEvenOnInvalidLayout() async {
+        let name = "render_native_ui"
+        for kind in ["Text","Button"] {
+            let input = #"{"nodes":[{"id":"root","type":"\#(kind)","bind":"/data/value"}],"data":{"value":"晴"},"fallback":"**晴**"}"#
+            let task = IOSWakeTask(id: "a", requestID: "request", conversationID: "parent", sourceRunID: "source",
+                origin: IOSWakeOrigin(userMessageID: "id", userText: "天气"), title: "天气", prompt: "查天气",
+                createdAt: Date(), fireAt: Date(), event: nil, requiresForeground: false)
+            let scope = ScheduledCardRun(taskID: task.id, runID: "r", owner: task, enabled: true)
+            let provider = ParamsRecordingProvider([toolCallMessage(toolCallId: "c", toolName: name, input: input), assistantText("unexpected")])
+            let executor = RecordingExecutor(scope.render(input, callID: "c"))
+            let engine = IOSAgentToolEngine(provider: provider, executors: [name: executor])
+            let result = await engine.run(providerSetting: makeProviderSetting(), messages: [userMessage("天气")],
+                params: makeParams(tools: []).replacingTools([GenUiCatalog.shared.renderNativeUiToolDeclaration()]))
+            XCTAssertEqual(provider.recordedParams.count, 1)
+            XCTAssertEqual(result.messages.last?.toText(), "**晴**")
+            XCTAssertEqual(IOSWakeTaskOutput.card(in: result.messages, taskID: task.id, runID: "r") != nil, kind == "Text")
+        }
+    }
+
+    func testScheduledRenderResumesOnceAndMixedBatchCannotPublish() async {
+        let name = "render_native_ui"
+        let task = IOSWakeTask(id: "a", requestID: "req", conversationID: "p", sourceRunID: "s",
+            origin: IOSWakeOrigin(userMessageID: "id", userText: "天气"), title: "天气", prompt: "查天气",
+            createdAt: Date(), fireAt: Date(), event: nil, requiresForeground: false)
+        let run = ScheduledCardRun(taskID: task.id, runID: "r", owner: task, enabled: true)
+        let valid = #"{"nodes":[{"id":"root","type":"Text","bind":"/data/value"}],"data":{"value":"晴"},"fallback":"晴"}"#
+        let params = makeParams(tools: []).replacingTools([GenUiCatalog.shared.renderNativeUiToolDeclaration()])
+        for input in [valid, "{}", #"{"fallback":"   "}"#] {
+            let call = toolCallMessage(toolCallId: "c", toolName: name, input: input)
+            for resume in [true, false] {
+                let provider = ParamsRecordingProvider([call, assistantText("unexpected")])
+                let engine = IOSAgentToolEngine(provider: provider, executors: [name: RecordingExecutor(run.render(input, callID: "c"))])
+                let result = await engine.run(providerSetting: makeProviderSetting(),
+                    messages: [userMessage("问")] + (resume ? [call] : []), params: params)
+                XCTAssertEqual(provider.recordedParams.count, resume ? 0 : 1)
+                XCTAssertEqual(result.providerFailureMessage == nil, input == valid)
+                XCTAssertEqual(IOSWakeTaskOutput.card(in: result.messages, taskID: "a", runID: "r") != nil, input == valid)
+            }
+        }
+        let pending = makeMessage(role: .assistant, parts: assistantText("可读正文").parts +
+            toolCallMessage(toolCallId: "p", toolName: name, input: "{}").parts)
+        let recoveryProvider = ParamsRecordingProvider([assistantText("unexpected")])
+        let recovery = IOSAgentToolEngine(provider: recoveryProvider, executors: [
+            name: RecordingExecutor(run.render("{}", callID: "p"))])
+        let resumed = await recovery.run(providerSetting: makeProviderSetting(), messages: [userMessage("问"), pending], params: params)
+        XCTAssertNil(resumed.providerFailureMessage)
+        XCTAssertEqual(IOSWakeTaskOutput.text(in: resumed.messages, baseline: []), "可读正文")
+        XCTAssertEqual(recoveryProvider.recordedParams.count, 0)
+        let parts = toolCallMessage(toolCallId: "c", toolName: name, input: valid).parts
+            + toolCallMessage(toolCallId: "x", toolName: "lookup", input: "{}").parts
+        let mixed = makeMessage(role: .assistant, parts: parts)
+        let provider = ParamsRecordingProvider([mixed, assistantText("改口，雨")])
+        let engine = IOSAgentToolEngine(provider: provider, executors: [
+            name: RecordingExecutor(run.render(valid, callID: "c")), "lookup": RecordingExecutor(.filled("雨"))])
+        let result = await engine.run(providerSetting: makeProviderSetting(), messages: [userMessage("问")], params: params)
+        XCTAssertEqual(provider.recordedParams.count, 2)
+        XCTAssertEqual(result.messages.last?.toText(), "改口，雨")
+        XCTAssertNil(IOSWakeTaskOutput.card(in: result.messages, taskID: "a", runID: "r"))
+    }
+
     @MainActor
     func testFollowChatAutomationOverridesOnlyContinuationEffort() async {
         let chat = ParamsRecordingProvider([

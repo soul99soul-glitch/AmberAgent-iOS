@@ -360,6 +360,7 @@ struct DesktopToolApprovalSettings: View {
 struct DesktopRecordDetail: View {
     let workspace: DesktopWorkspace
     let record: DesktopConversationSummary
+    var resultMessageID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var snapshot: DesktopConversation?
     @State private var failed = false
@@ -380,10 +381,17 @@ struct DesktopRecordDetail: View {
             } else if let snapshot {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(snapshot.messages.filter { !$0.isHiddenFromTimeline }) { message in
+                        ForEach(snapshot.messages.filter { !$0.isHiddenFromTimeline && (resultMessageID == nil || resultMessageID == $0.id) }) { message in
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(message.role == .user ? "请求" : "回复").font(.caption).foregroundStyle(.secondary)
-                                if !message.text.isEmpty { Text(verbatim: message.text).textSelection(.enabled) }
+                                if workspace.settings.intelligentUIEnabled, message.state == .complete, let surface = message.scheduledSurface {
+                                    GenUINativeSurfaceView(surface: surface).environment(\.genUINativeActionsEnabled, false)
+                                } else if resultMessageID != nil || message.hasScheduledCard {
+                                    DesktopMarkdown(text: message.text, fontFamily: workspace.settings.messageFontFamily,
+                                        fontSize: workspace.settings.messageFontSize, streaming: false, maxWidth: 510,
+                                        messageID: message.id.uuidString, textPartIndex: 0, isMessageComplete: true)
+                                        .environment(\.desktopIntelligentUIEnabled, false)
+                                } else if !message.text.isEmpty { Text(verbatim: message.text).textSelection(.enabled) }
                                 ForEach(message.tools) { tool in
                                     Label(DesktopToolHumanDetailFormatter.humanTitle(for: tool.name, arguments: tool.input),
                                           systemImage: "wrench.and.screwdriver").font(.callout)
@@ -402,7 +410,7 @@ struct DesktopRecordDetail: View {
             } else {
                 snapshot = try? await workspace.storage.load(record.id)
             }
-            failed = snapshot == nil
+            failed = snapshot == nil || (resultMessageID != nil && snapshot?.messages.contains(where: { $0.id == resultMessageID }) != true)
         }
     }
 }

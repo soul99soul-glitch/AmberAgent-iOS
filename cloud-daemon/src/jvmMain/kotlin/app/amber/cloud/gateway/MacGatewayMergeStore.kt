@@ -612,7 +612,7 @@ class MacGatewayMergeStore(
         val platform = device.platform.trim().lowercase().ifEmpty { "macos" }
         val defaultHost = if (platform == "macos") "mac" else platform
         val cleanSchedules = request.schedules.take(MAX_SNAPSHOT_SCHEDULES).map { sched ->
-            sched.copy(
+            sched.summary().copy(
                 name = CredentialRedactor.redact(sched.name).take(160),
                 prompt = CredentialRedactor.redact(sched.prompt).take(4_000),
                 ownerDeviceId = sched.ownerDeviceId?.takeIf { it.isNotBlank() } ?: device.id,

@@ -13,6 +13,7 @@ import app.amber.cloud.orchestration.OutwardTextSanitizer
 import app.amber.cloud.orchestration.WorkItemState
 import app.amber.cloud.runtime.CloudAgentKernel
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 data class PublicAgent(val id: String, val name: String, val memoryPolicy: AgentMemoryPolicy, val tags: List<String>, val revision: Int)
@@ -47,6 +48,7 @@ data class PublicWorkDetail(
     val parentRunId: String? = null,
     val sourceRefs: List<String> = emptyList(),
     val sourcePaths: List<String> = emptyList(),
+    val uiSnapshot: JsonObject? = null,
 )
 
 /** Explicit public projections: raw profiles, tool parts, reasoning and session identities never serialize here. */
@@ -93,6 +95,7 @@ class AgentCentricApi(val kernel: CloudAgentKernel) {
             failure = it.failureReason?.let(::safe),
             sessionArchived = it.state.isTerminal,
             resultMarkdown = result,
+            uiSnapshot = it.validatedUiSnapshot(),
             outcome = it.settlementOutcome,
             conversationId = it.conversationId,
             parentRunId = it.parentRunId,

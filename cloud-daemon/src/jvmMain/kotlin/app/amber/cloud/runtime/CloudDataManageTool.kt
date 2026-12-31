@@ -39,7 +39,7 @@ internal object CloudDataManageTool {
 
     fun definition(kernel: CloudAgentKernel) = CloudToolDefinition(
         name = "data_manage",
-        description = "云端 todo、note、bot、device、schedule、inbox（限当前设备交接）、recipe、storyline、conversation（主时间线）、artifact（id 为任务编号，values.path 指定产物，已结束任务改名用 values.name，仅文件名）。先 list，再用 id + action，修改字段放 values。todo.clear_completed、note.clear 须明确给 ids（1–50 条）。device.revoke 仅撤销审批和管理权，unpair 解除配对。recipe 修改需 values.expected_hash。不能代批。",
+        description = "云端 todo、note、bot、device、schedule、inbox（限当前设备交接）、recipe、storyline、conversation（主时间线）、artifact（id 为任务编号，values.path 指定产物，已结束任务改名用 values.name，仅文件名）。先 list，再用 id + action，修改字段放 values。schedule.create 用 name、prompt、rule，可带 ui_template 或 ui_template_disabled。schedule.get/read 读取布局，update 可选一项 ui_template（nodes 数组，固定 root，展示仅 bind=/data/字段，禁止动作与静态 text）、reset_ui_template:true、ui_template_disabled 布尔值。todo.clear_completed、note.clear 须明确给 ids（1–50 条）。device.revoke 仅撤销审批和管理权，unpair 解除配对。recipe 修改需 values.expected_hash。不能代批。",
         highRisk = false, effect = ToolEffect.SIDE_EFFECT, ownerOnly = true,
         parameters = schema(
             """{"domain":{"type":"string"},"action":{"type":"string"},"id":{"type":"string"},
@@ -117,13 +117,14 @@ private class CloudDataRequest(
 
     suspend fun execute(): JsonObject {
         require(state in setOf("active", "archived", "all") && limit in 1..100)
-        if (action !in setOf("list", "clear", "clear_completed", "sync_status", "sync_now")) require(id.isNotBlank())
+        val creatingSchedule = action == "create" && args.text("domain") in setOf("schedule", "cron")
+        if (!creatingSchedule && action !in setOf("list", "clear", "clear_completed", "sync_status", "sync_now")) require(id.isNotBlank())
         return when (args.text("domain")) {
             "todo" -> todo()
             "device" -> device()
             "bot" -> bot()
             "note" -> note()
-            "schedule" -> schedule()
+            "schedule", "cron" -> schedule()
             "inbox" -> inbox()
             "conversation" -> conversation()
             "recipe" -> recipe()
@@ -327,12 +328,40 @@ private class CloudDataRequest(
         fun row(s: app.amber.cloud.gateway.ScheduleSummaryDto) = buildJsonObject {
             put("id", s.id); put("name", safe(s.name)); put("rule", s.rule)
             put("enabled", s.enabled); put("running", s.running)
+            put("has_ui_template", s.hasUiTemplate)
+            put("ui_template_revision", s.uiTemplateRevision)
+            put("ui_template_disabled", s.uiTemplateDisabled)
+            if (action == "read" || action == "get") put("ui_template", s.uiTemplate ?: JsonNull)
             s.lastStatus?.let { put("lastStatus", safe(it)) }
+        }
+        fun flag(key: String) = values[key]?.let {
+            require(it is JsonPrimitive && !it.isString)
+            requireNotNull(it.booleanOrNull)
+        }
+        fun integer(value: JsonElement): Int {
+            require(value is JsonPrimitive && !value.isString)
+            return requireNotNull(value.intOrNull)
+        }
+        if (action == "create" || action == "update") {
+            require(args.keys.all { it in setOf("domain", "action", "id", "values", "state", "limit", "ids", "revision") })
+        }
+        if (action == "create") {
+            fields("name", "prompt", "rule", "intervalMinutes", "hour", "minute", "weekdays", "ui_template", "ui_template_disabled")
+            require(id.isEmpty())
+            val (code, result) = gateway.createSchedule(
+                name = field("name", 200), prompt = field("prompt", 24000), rule = field("rule", 20),
+                intervalMinutes = values["intervalMinutes"]?.let(::integer), deviceId = actor.id,
+                hour = values["hour"]?.let(::integer), minute = values["minute"]?.let(::integer),
+                weekdays = values["weekdays"]?.jsonArray?.map(::integer),
+                uiTemplate = values["ui_template"]?.jsonObject, uiTemplateDisabled = flag("ui_template_disabled"),
+            )
+            require(code == 200)
+            return success(row(result as app.amber.cloud.gateway.ScheduleSummaryDto))
         }
         if (action == "list") return rows(gateway.listSchedules().filter { it.ownerDeviceId == actor.id && gateway.getSchedule(it.id) != null }.map(::row))
         val old = gateway.getSchedule(id)?.takeIf { it.ownerDeviceId == actor.id } ?: return missing()
         when (action) {
-            "read" -> return success(row(old))
+            "get", "read" -> return success(row(old))
             "enable", "disable" -> {
                 if (gateway.setScheduleEnabled(id, action == "enable", actor.id).first != 200) return blockError("not_updated", false)
             }
@@ -343,9 +372,15 @@ private class CloudDataRequest(
                 }
             }
             "update" -> {
-                fields("name", "prompt")
-                gateway.editOwnedSchedule(actor.id, id, values["name"]?.let { field("name", 200) },
-                    values["prompt"]?.let { field("prompt", 24000) })
+                fields("name", "prompt", "ui_template", "reset_ui_template", "ui_template_disabled")
+                val reset = flag("reset_ui_template")
+                require(reset != false)
+                gateway.editOwnedSchedule(
+                    actor.id, id, values["name"]?.let { field("name", 200) },
+                    values["prompt"]?.let { field("prompt", 24000) },
+                    uiTemplate = values["ui_template"]?.jsonObject, resetUiTemplate = reset == true,
+                    uiTemplateDisabled = flag("ui_template_disabled"),
+                )
             }
             "delete" -> {
                 gateway.editOwnedSchedule(actor.id, id, null, null, delete = true)

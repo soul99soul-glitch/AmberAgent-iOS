@@ -141,8 +141,20 @@ internal class OrchestrationRollupCoordinator(
 
         val mergedSourceRefs = (existing.sourceRefs + report.sourceRefs).map { CredentialRedactor.redact(it.trim()) }.filter { it.isNotEmpty() }.distinct()
         val mergedSourcePaths = (existing.sourcePaths + report.sourcePaths).map { CredentialRedactor.redact(it.trim()) }.filter { it.isNotEmpty() }.distinct()
+        val silent = targetState == WorkItemState.COMPLETED && ScheduledUi.isSilent(report.summary)
+        val snapshot = report.uiSnapshot?.takeIf {
+            targetState == WorkItemState.COMPLETED && existing.scheduledUi != null && !silent &&
+                runCatching {
+                    val layout = ScheduledUi.layoutFrom(it, existing.workItemId)
+                    val frozen = existing.scheduledUi.template
+                    frozen == null || frozen["nodes"] == layout["nodes"]
+                }.getOrDefault(false)
+        }
         val settled = existing.copy(
             state = targetState,
+            scheduledUi = existing.scheduledUi?.copy(template = null),
+            watchSilent = silent,
+            uiSnapshot = snapshot,
             slotHeld = false,
             activeToolName = null,
             activeToolStartedAtMs = null,
@@ -169,7 +181,7 @@ internal class OrchestrationRollupCoordinator(
             }
             if (interrupted) return existing
         }
-        kernel.settlementListener(settled,report)
+        kernel.settlementListener(settled, report.copy(uiSnapshot = snapshot))
         existing.workerSessionId?.let { sessionId ->
             kernel.appendMessageToSessionInternal(sessionId,UIMessage.assistant("【任务结算 · ${report.outcome}】\n${CredentialRedactor.redact(report.summary)}"),nowEpochMs)
         }

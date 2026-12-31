@@ -62,7 +62,7 @@ enum ChatExecutionCardMetadata {
     static func makeMessage(
         id: KotlinUuid,
         payload: ChatExecutionCardPayload,
-        conclusionText: String
+        conclusionText: String, snapshot: String? = nil
     ) -> UIMessage {
         let seed = UIMessage.companion.assistant(prompt: "")
         var metadata: [String: Kotlinx_serialization_jsonJsonElement] = [:]
@@ -72,7 +72,10 @@ enum ChatExecutionCardMetadata {
            let literal = String(data: literalData, encoding: .utf8) {
             metadata[key] = Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: literal)
         }
-        let part = IosToolOutputJsonBridge.shared.textPart(text: conclusionText, metadata: metadata)
+        var part = IosToolOutputJsonBridge.shared.textPart(text: conclusionText, metadata: metadata)
+        if let snapshot {
+            part = IosToolOutputJsonBridge.shared.mergeTextMetadata(part: part, updates: [GenUINativeSurface.metadataKey: snapshot])
+        }
         return UIMessage(
             id: id,
             role: seed.role,
@@ -201,6 +204,7 @@ struct ExecutionLinePresentationTarget: Identifiable, Equatable {
 struct ChatExecutionCardView: View {
     let card: ChatExecutionCardPayload
     let conclusionText: String
+    var surface: GenUINativeSurface? = nil
 
     @Environment(IOSConversationStore.self) private var conversationStore: IOSConversationStore?
     @Environment(ChatViewModel.self) private var chatViewModel: ChatViewModel?
@@ -266,7 +270,11 @@ struct ChatExecutionCardView: View {
                     .fixedSize()
             }
 
-            if !trimmedConclusion.isEmpty {
+            if let surface, chatViewModel?.sharedSettings.snapshot.agentRuntime.generativeUi.enabled != false {
+                GenUINativeSurfaceView(surface: surface)
+                    .environment(\.genUINativeActionsEnabled, false)
+                    .id(surface.surfaceId)
+            } else if !trimmedConclusion.isEmpty {
                 AmberMarkdownView(markdown: trimmedConclusion, displaySetting: chatViewModel?.sharedSettings.displaySetting)
                     .foregroundStyle(AmberTheme.foreground2)
                     .textSelection(.enabled)

@@ -419,6 +419,17 @@ enum NativeTimelineToolFactsCache {
     }
 }
 
+struct ExecutionCardSnapshot: Equatable {
+    let surface: GenUINativeSurface
+    let digest: Int
+
+    init?(raw: String, messageID: String) {
+        guard let surface = ScheduledCardTemplate.snapshot(raw, messageID: messageID) else { return nil }
+        self.surface = surface
+        digest = raw.hashValue
+    }
+}
+
 struct NativeTimelineMessageFacts {
     let identity: ChatMessageContentIdentity
     let displayTexts: [Int: String]
@@ -435,6 +446,7 @@ struct NativeTimelineMessageFacts {
     let voiceCallCard: VoiceCallSummaryCardModel?
     let crossDeviceCard: CrossDeviceCard?
     let executionCard: ChatExecutionCardPayload?
+    let executionSnapshot: ExecutionCardSnapshot?
     let executionCardConclusionText: String?
     let botRelayCard: ChatBotRelayCardModel?
     var isVoiceCallSummaryCard: Bool { voiceCallCard != nil }
@@ -524,6 +536,13 @@ struct NativeTimelineMessageFacts {
                 ? ChatExecutionCardMetadata.decode(from: message, parts: parts)
                 : nil
             self.executionCard = decodedExecutionCard
+            if let card = decodedExecutionCard, ["completed","triggered"].contains(card.status),
+               let part = parts.compactMap({ $0 as? UIMessagePart.Text }).first,
+               let raw = IOSGenUIWave2Runtime.textSurfaceJSON(in: part) {
+                self.executionSnapshot = ExecutionCardSnapshot(raw: raw, messageID: message.id.toHexDashString())
+            } else {
+                self.executionSnapshot = nil
+            }
             self.isVisibleInTimeline = visible && (!protocolOnly || voiceCallCard != nil ||
                 crossDeviceCard != nil || decodedExecutionCard != nil)
             self.executionCardConclusionText = decodedExecutionCard != nil ? message.plainDisplayText() : nil
@@ -542,6 +561,7 @@ struct NativeTimelineMessageFacts {
             self.voiceCallCard = nil
             self.crossDeviceCard = nil
             self.executionCard = nil
+            self.executionSnapshot = nil
             self.executionCardConclusionText = nil
             self.botRelayCard = nil
             self.effectiveRole = rawRole
@@ -743,6 +763,7 @@ struct NativeTimelineEntry: Identifiable, Equatable {
     var crossDeviceCard: CrossDeviceCard? = nil
     var remoteResultKey: String? = nil
     var executionCard: ChatExecutionCardPayload? = nil
+    var executionSnapshot: ExecutionCardSnapshot? = nil
     var executionCardConclusionText: String? = nil
     var botRelayCard: ChatBotRelayCardModel? = nil
     var createdAtDate: Date? = nil
@@ -1218,6 +1239,7 @@ enum NativeTimelineProjector {
             crossDeviceCard: tailFacts.crossDeviceCard,
             remoteResultKey: tailFacts.remoteResultKey,
             executionCard: tailFacts.executionCard,
+            executionSnapshot: tailFacts.executionSnapshot,
             executionCardConclusionText: tailFacts.executionCardConclusionText,
             botRelayCard: tailFacts.botRelayCard,
             createdAtDate: tailFacts.createdAtDate
@@ -2150,6 +2172,7 @@ enum NativeTimelineProjector {
             crossDeviceCard: facts.crossDeviceCard,
             remoteResultKey: facts.remoteResultKey,
             executionCard: facts.executionCard,
+            executionSnapshot: facts.executionSnapshot,
             executionCardConclusionText: facts.executionCardConclusionText,
             botRelayCard: facts.botRelayCard,
             createdAtDate: facts.createdAtDate

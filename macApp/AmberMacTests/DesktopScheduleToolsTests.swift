@@ -46,18 +46,18 @@ import XCTest
         }
     }
 
-    func testCreateUpdateListAndIgnoreApprovalArguments() async throws {
+    func testCreateUpdateListWithoutApprovalArguments() async throws {
         let scheduler = await scheduler()
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
         let created = try json(try await DesktopScheduleTools.perform("schedule_create", arguments: [
             "name": "每日汇总", "prompt": "汇总新文件", "rule": "weekly", "weekdays": [2, 4], "hour": 9, "minute": 30,
-            "use_tools": false, "approval": ["autoApproveHighRisk": true]], scheduler: scheduler, calendar: calendar))
+            "use_tools": false], scheduler: scheduler, calendar: calendar))
         XCTAssertEqual(created["ok"] as? Bool, true)
         let task = try XCTUnwrap(scheduler.tasks.first)
         XCTAssertEqual(task.schedule, .weekly(days: [2, 4], hour: 9, minute: 30))
         XCTAssertFalse(task.toolsEnabled)
-        XCTAssertEqual(task.approval, DesktopUnattendedApproval(), "approval arguments are ignored")
+        XCTAssertEqual(task.approval, DesktopUnattendedApproval())
 
         _ = try await DesktopScheduleTools.perform("schedule_update", arguments: [
             "id": task.id.uuidString, "prompt": "汇总并列出待办", "enabled": false], scheduler: scheduler)
@@ -79,6 +79,7 @@ import XCTest
     func testInvalidDraftsAreRejectedWithReadableErrors() async throws {
         let scheduler = await scheduler()
         for (arguments, fragment) in [
+            (["name": "x", "prompt": "y", "rule": "daily", "hour": 9, "approval": ["autoApproveHighRisk": true]], "字段无效"),
             (["name": "x", "prompt": "y", "rule": "daily"], "hour"),
             (["name": "x", "prompt": "y", "rule": "weekly", "hour": 9], "weekdays"),
             (["name": "x", "prompt": "y", "rule": "interval", "interval_minutes": 5], "15"),

@@ -160,23 +160,49 @@ import Observation
     // MARK: editing
 
     @discardableResult
-    func save(task value: DesktopScheduledTask) async -> String? {
+    func save(task value: DesktopScheduledTask, style: ScheduledCardEdit? = nil, styleOnly: Bool = false) async -> String? {
         await waitUntilLoaded()
-        if let error = value.validationError { return error }
-        var value = value
-        let previous = tasks.first { $0.id == value.id }
-        if previous?.schedule != value.schedule || previous?.trigger != value.trigger || previous?.enabled != value.enabled || previous == nil {
-            value.nextRunAt = DesktopSchedulePlanner.initialNextRun(value, now: clock(), calendar: calendar())
-            dequeue(value.id)
-        }
-        if !value.enabled { dequeue(value.id) }
-        if value.enabled, value.trigger == nil, value.nextRunAt == nil, case .once = value.schedule { return "这个时间已经过去，请重新选择。" }
-        // Run history is owned by the scheduler, never by an editor's stale copy.
-        if let previous { value.lastRun = previous.lastRun; value.recentRuns = previous.recentRuns }
         await writes?.value
-        guard await save(value) else { return errorMessage }
-        if let index = tasks.firstIndex(where: { $0.id == value.id }) { tasks[index] = value } else { tasks.append(value) }
-        rescheduleTimer()
+        if !styleOnly, let error = value.validationError { return error }
+        let previous = tasks.first { $0.id == value.id }
+        if styleOnly, previous == nil { return "找不到这个定时任务。" }
+        let replan = !styleOnly && (previous?.schedule != value.schedule || previous?.trigger != value.trigger
+            || previous?.enabled != value.enabled || previous == nil)
+
+        // The editor owns the plan, never the run history, slot or style revision.
+        func merging(_ current: DesktopScheduledTask?) -> DesktopScheduledTask {
+            var draft = value
+            if let current {
+                if styleOnly { draft = current }
+                draft.lastRun = current.lastRun
+                draft.recentRuns = current.recentRuns
+                draft.nextRunAt = current.nextRunAt
+                draft.uiTemplate = current.uiTemplate
+                draft.uiTemplateRevision = current.uiTemplateRevision
+                draft.uiTemplateDisabled = current.uiTemplateDisabled
+            }
+            if let style { draft.applyStyle(style) }
+            if replan { draft.nextRunAt = DesktopSchedulePlanner.initialNextRun(draft, now: clock(), calendar: calendar()) }
+            return draft
+        }
+
+        var draft = merging(previous)
+        if !styleOnly, draft.enabled, draft.trigger == nil, draft.nextRunAt == nil, case .once = draft.schedule {
+            return "这个时间已经过去，请重新选择。"
+        }
+        guard await save(draft) else { return errorMessage }
+        if let index = tasks.firstIndex(where: { $0.id == draft.id }) {
+            if tasks[index] != previous {
+                // A completion or edit may have been queued while the store was writing.
+                draft = merging(tasks[index])
+                persist(draft)
+            }
+            tasks[index] = draft
+        } else if previous == nil {
+            tasks.append(draft)
+        } else { return "定时任务已删除。" }
+        if replan || (!styleOnly && !draft.enabled) { dequeue(draft.id) }
+        if !styleOnly { rescheduleTimer() }
         return nil
     }
 
@@ -330,6 +356,7 @@ import Observation
         update(task.id) { $0.record(started) }
         // The runner only sees the prompt; the event's details ride along at its end.
         var input = task
+        input.lastRun = started
         if let context { input.prompt += "\n\n" + context }
         runTasks[task.id] = Task { [weak self, runner] in
             var record = await runner(input, scheduledFor)
@@ -344,6 +371,17 @@ import Observation
             if let current = self.tasks.first(where: { $0.id == task.id }) { self.onRunFinished?(current, record) }
             self.drainQueue()
         }
+    }
+
+    func adoptCard(_ card: ScheduledCardReceipt, startedTask: DesktopScheduledTask) {
+        if startedTask.trigger == nil, case .once = startedTask.schedule { return }
+        let id = startedTask.id
+        guard card.firstLayout, card.taskID == id.uuidString, let task = tasks.first(where: { $0.id == id }),
+              task.lastRun?.status == .running, task.lastRun?.id.uuidString == card.runID,
+              task.uiTemplateRevision == card.revision, task.uiTemplate == nil, !task.uiTemplateDisabled,
+              let layout = ScheduledCardTemplate.fromSurface(card.surface) else { return }
+        if task.trigger == nil, case .once = task.schedule { return }
+        update(id) { $0.adoptStyle(layout, revision: card.revision) }
     }
 
     private func drainQueue() {

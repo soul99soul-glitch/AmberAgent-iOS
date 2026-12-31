@@ -457,7 +457,11 @@ extension ChatToolRuntime {
         case "conversation": return try await manageConversation(action, args, pending)
         case "inbox": return try await manageInbox(action, args, pending)
         case "storyline": return try await manageStoryline(action, args, pending)
-        case "schedule": return try await manageSchedule(action, args, pending)
+        case "schedule":
+            if action == "list", let conversation, values.isEmpty {
+                return list(try wakeScheduler.tasks(conversationID: conversation).map(IOSWakeToolExecutor.listItem))
+            }
+            return try await manageSchedule(action, args, pending)
         case "recipe": return try await manageRecipe(action, args, pending)
         case "artifact": return try await manageArtifact(action, args, pending)
         case "miniapp": return try await manageMiniApp(action, args, pending)

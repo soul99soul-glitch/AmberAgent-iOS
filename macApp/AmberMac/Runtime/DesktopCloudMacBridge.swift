@@ -414,6 +414,9 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
                     lastStatus: summary.lastStatus,
                     lastRunAt: summary.lastRunAt?.timeIntervalSince1970,
                     autoApprovesHighRisk: summary.autoApprovesHighRisk,
+                    hasUiTemplate: task.uiTemplate != nil,
+                    uiTemplateRevision: task.uiTemplateRevision,
+                    uiTemplateDisabled: task.uiTemplateDisabled,
                     executionHost: "mac"
                 )
             }

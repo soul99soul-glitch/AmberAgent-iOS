@@ -442,8 +442,10 @@ class ModelWorkerTurnRunner(
             scope = ExecutionScope.SUBAGENT,
             principal = principal,
             includeWorkerApprovalTools = kernel.config.workerApprovals,
-        ).filter { allowedTools == null || it.name in allowedTools || it.name in workerBaseTools } +
-            listOfNotNull(ASK_USER_TOOL.takeIf { askSource != null })
+        ).filter { allowedTools == null || it.name in allowedTools || it.name in workerBaseTools }.map { tool ->
+            if (tool.name == "task_finish" && item.scheduledUi != null) ScheduledUi.finishTool(tool, item.scheduledUi)
+            else tool
+        } + listOfNotNull(ASK_USER_TOOL.takeIf { askSource != null })
         val client = profile?.modelPreference?.let { modelClients[it] ?: error("Agent 模型配置已移除") } ?: modelClient
         val memories = profile?.takeIf { it.id != MAIN_AGENT_ID }?.let {
             memoryStore?.recallForPrompt(item.brief, agentId = it.id, memoryPolicy = AgentMemoryPolicy.HUB_ISOLATED)
@@ -545,19 +547,27 @@ class ModelWorkerTurnRunner(
                     persistedWithApproval = true
                     break
                 }
+                // Keep layout and values out of tool history and ordinary task_finish execution.
+                val card = if (call.toolName == "task_finish" && item.scheduledUi != null) args[ScheduledUi.ARGUMENT] else null
+                val toolArgs = if (card == null) args else JsonObject(args - ScheduledUi.ARGUMENT)
                 val out = try {
                     require(finish == null) { "结算后不能再执行工具" }
                     if(kernel.workerEvents.isStopping(item.workItemId))throw CancellationException("任务停止")
                     if(call.toolName=="task_finish")require(kernel.workerEvents.pending(item.workItemId).isEmpty()) {"有尚未消费的任务事件，请先读取下一轮输入"}
                     val result = if (call.toolName == ASK_USER_TOOL.name && askSource != null) {
                         askOwner(item, askSource, call.toolCallId, args)
-                    } else kernel.executeWorkerTool(principal, call.toolName, args)
+                    } else kernel.executeWorkerTool(principal, call.toolName, toolArgs)
                     val resultObj = runCatching { result.jsonObject }.getOrNull()
                     if (call.toolName == "task_finish" && resultObj?.get("ok")?.jsonPrimitive?.booleanOrNull == true) {
+                        val outcome = resultObj.getValue("outcome").jsonPrimitive.content
+                        val summary = CredentialRedactor.redact(resultObj.getValue("summary").jsonPrimitive.content)
                         finish = WorkerSettlementReport(
                             workItemId = item.workItemId,
-                            outcome = resultObj.getValue("outcome").jsonPrimitive.content,
-                            summary = CredentialRedactor.redact(resultObj.getValue("summary").jsonPrimitive.content),
+                            outcome = outcome,
+                            summary = summary,
+                            uiSnapshot = if (card is JsonObject && outcome == "completed" && !ScheduledUi.isSilent(summary)) {
+                                runCatching { ScheduledUi.seal(item, card) }.getOrNull()
+                            } else null,
                             artifacts = resultObj["artifacts"]?.jsonArray?.map { it.jsonObject.getValue("path").jsonPrimitive.content }.orEmpty(),
                         )
                     }
@@ -565,7 +575,7 @@ class ModelWorkerTurnRunner(
                 } catch (e: CancellationException) { throw e }
                   catch (e: Exception) { buildJsonObject { put("ok",false);put("error",CredentialRedactor.redact(e.message.orEmpty())) }.toString() }
                 executedParts[call.toolCallId] = call.copy(
-                    input = CredentialRedactor.redact(call.input),
+                    input = CredentialRedactor.redact(if (card == null) call.input else toolArgs.toString()),
                     output = listOf(UIMessagePart.Text(CredentialRedactor.redact(out))),
                 )
             }

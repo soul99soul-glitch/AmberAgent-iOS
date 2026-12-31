@@ -8,6 +8,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import java.nio.charset.StandardCharsets
 
 // ============================================================================
@@ -253,6 +255,7 @@ data class WorkItemSubmissionSpec(
     val parentRunId: String? = null,
     val executorKind: String? = null,
     val executorId: String? = null,
+    @kotlinx.serialization.Transient val scheduledUi: ScheduledUiRun? = null,
 ) {
     init {
         require(TASK_KEY_REGEX.matches(taskKey)) {
@@ -315,7 +318,17 @@ data class CloudWorkItemRecord(
     val schemaVersion: Int = DIALOGUE_CONTRACT_SCHEMA_VERSION,
     val sourceRefs: List<String> = emptyList(),
     val sourcePaths: List<String> = emptyList(),
-)
+    val scheduledUi: ScheduledUiRun? = null,
+    val watchSilent: Boolean = false,
+    // Accept malformed optional JSON without losing access to the work item and its Markdown.
+    val uiSnapshot: JsonElement? = null,
+) {
+    fun validatedUiSnapshot(): JsonObject? {
+        val snapshot = uiSnapshot as? JsonObject ?: return null
+        if (state != WorkItemState.COMPLETED) return null
+        return runCatching { ScheduledUi.layoutFrom(snapshot, workItemId); snapshot }.getOrNull()
+    }
+}
 
 @Serializable
 data class WorkerApprovalRecord(
@@ -354,6 +367,8 @@ data class WorkerSettlementReport(
             }
         }
     ),
+    // contentSha256 still identifies the unchanged text report. The snapshot is archived on the work item.
+    val uiSnapshot: JsonObject? = null,
 )
 
 @Serializable

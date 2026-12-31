@@ -5,6 +5,7 @@ import app.amber.cloud.channel.PRIMARY_CONVERSATION_ID
 import app.amber.cloud.orchestration.CloudPrincipal
 import app.amber.cloud.orchestration.ExecutionTargetNode
 import app.amber.cloud.orchestration.OrchestrationHash
+import app.amber.cloud.orchestration.ScheduledUiRun
 import app.amber.cloud.orchestration.SourceMessageProvenance
 import app.amber.cloud.orchestration.WorkItemSubmissionSpec
 import app.amber.cloud.security.CredentialRedactor
@@ -48,7 +49,12 @@ class NativeTaskApi(private val api: AgentCentricApi) {
     private val json = Json { encodeDefaults = true }
     private val legacyJson = Json(json) { explicitNulls = false }
 
-    suspend fun submit(device: PairedDevice, request: NativeTaskRequest): NativeTaskReceipt = submissions.withLock {
+    suspend fun submit(device: PairedDevice, request: NativeTaskRequest): NativeTaskReceipt =
+        submit(device, request, null)
+
+    internal suspend fun submit(
+        device: PairedDevice, request: NativeTaskRequest, scheduledUi: ScheduledUiRun?,
+    ): NativeTaskReceipt = submissions.withLock {
         require(Regex("[A-Za-z0-9._:-]{1,128}").matches(request.requestId)) { "无效 requestId" }
         require(NativeTaskRequest.validText(request.text)) { "text 必须为 1..${NativeTaskRequest.MAX_TEXT_LENGTH} 字符" }
         require(NativeTaskRequest.validTitle(request.title)) { "title 必须为 1..${NativeTaskRequest.MAX_TITLE_LENGTH} 字符" }
@@ -84,6 +90,7 @@ class NativeTaskApi(private val api: AgentCentricApi) {
                 parentRunId = request.parentRunId,
                 executorKind = request.executorKind,
                 executorId = request.executorId,
+                scheduledUi = scheduledUi,
             )), nowEpochMs = now,
         )
         val item = result.items.single()

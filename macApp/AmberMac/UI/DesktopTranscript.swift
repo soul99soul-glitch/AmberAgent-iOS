@@ -1449,6 +1449,7 @@ private struct DesktopMessageRow: View, Equatable {
                                 && bubbleIndex == bubbles.count - 1,
                             textPartIndex: textPartIndex
                         )
+                        .environment(\.desktopIntelligentUIEnabled, settings.intelligentUIEnabled && !message.hasScheduledCard)
                         .modifier(DesktopBubbleEntrance(arrival, part: .text(textPartIndex, bubbleIndex)))
                     }
                 }
@@ -1480,8 +1481,17 @@ private struct DesktopMessageRow: View, Equatable {
             }
         case .tool: EmptyView()
         case .genUiSurface(let surfaceJSON, let fallback, let toolCallID):
-            if settings.intelligentUIEnabled,
-               let surface = GenUINativeSurface.decodeValidated(from: surfaceJSON) {
+            if message.hasScheduledCard {
+                if settings.intelligentUIEnabled, message.state == .complete, let surface = message.scheduledSurface {
+                    GenUINativeSurfaceView(surface: surface)
+                        .environment(\.genUINativeActionsEnabled, false)
+                        .id(surface.surfaceId)
+                } else {
+                    assistantTextBubble(fallback, streaming: false, textPartIndex: blockIndex)
+                        .environment(\.desktopIntelligentUIEnabled, false)
+                }
+            } else if settings.intelligentUIEnabled,
+                      let surface = GenUINativeSurface.decodeValidated(from: surfaceJSON) {
                 GenUINativeSurfaceView(
                     surface: surface,
                     isPreview: message.state == .streaming,

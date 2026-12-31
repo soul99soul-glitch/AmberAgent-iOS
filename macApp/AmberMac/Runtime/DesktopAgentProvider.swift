@@ -407,6 +407,11 @@ private extension DesktopRunContext {
             }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
         }
+        if let card = context.genUIPolicy.scheduledCard,
+           let index = declarations.firstIndex(where: { $0.name == GenUINativeSurface.renderNativeToolName }) {
+            declarations[index] = DesktopToolDeclaration(name: GenUINativeSurface.renderNativeToolName,
+                description: card.guidance, parametersJSON: card.schema, needsApproval: false)
+        }
         if let index = declarations.firstIndex(where: { $0.name == DesktopMacUITools.run }),
            context.macUIAccess?.verifyPeer == nil, controlWorkspace?.settings.macDecision.active == true {
             declarations[index] = DesktopMacUITools.runDeclaration(active: true)
@@ -1503,7 +1508,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                         toolCallID: tool.toolCallId,
                         sourceMessageID: assistantResponseID,
                         enabled: genUIPolicy.semanticGeneration,
-                        arbiter: genUiTurnArbiter
+                        arbiter: genUiTurnArbiter, scheduled: genUIPolicy.scheduledCard
                     )
                 }
             case GenUINativeSurface.renderLiveToolName:

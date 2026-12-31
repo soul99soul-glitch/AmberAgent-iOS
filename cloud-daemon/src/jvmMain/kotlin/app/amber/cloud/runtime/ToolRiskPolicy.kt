@@ -166,7 +166,7 @@ object ToolRiskPolicy {
         if (name == "app_config" && domain in setOf("permissions", "sync", "cloud", "providers", "proactive",
                 "memory", "notifications", "extensions", "ssh_hosts", "rules_automation", "execution"))
             return ToolRiskLevel.L3
-        if (name == "data_manage" && (domain == "schedule" ||
+        if (name == "data_manage" && (domain in setOf("schedule", "cron") ||
                 (domain == "storyline" && action in setOf("resume", "unmute")) ||
                 (domain == "recipe" && action in setOf("update", "enable", "rollback")))) return ToolRiskLevel.L3
         return ToolRiskLevel.L2

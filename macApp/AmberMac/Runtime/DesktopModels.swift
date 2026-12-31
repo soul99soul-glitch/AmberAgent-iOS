@@ -354,12 +354,61 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var hasTrailingHiddenTool = false
     var canonicalJSON: String? {
         didSet {
+            scheduledSurface = Self.scheduledSurface(in: canonicalJSON, id: id)
             canonicalFlags = CanonicalFlags.scan(canonicalJSON)
             parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
         }
     }
     // Derived only from canonicalJSON. Normal rows skip repeated metadata scans during projection.
     private var canonicalFlags: CanonicalFlags
+    var hasScheduledCard: Bool { canonicalFlags.contains(.schedule) }
+    private(set) var scheduledSurface: GenUINativeSurface?
+
+    private static let scheduledRunKey = "amber.schedule.run"
+    private static func scheduledSurface(in raw: String?, id: UUID) -> GenUINativeSurface? {
+        guard let raw, raw.contains(scheduledRunKey),
+              let root = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let parts = root["parts"] as? [[String: Any]] else { return nil }
+        for part in parts where part["type"] as? String == "text" {
+            guard let meta = part["metadata"] as? [String: Any], meta[scheduledRunKey] != nil,
+                  let encoded = metadataRawJSON(meta, GenUINativeSurface.metadataKey) else { continue }
+            return ScheduledCardTemplate.snapshot(encoded, messageID: id.uuidString)
+        }
+        return nil
+    }
+
+    func scheduledReceipt(for run: ScheduledCardRun) -> ScheduledCardReceipt? {
+        guard role == .assistant, let canonicalJSON, canonicalJSON.contains(ScheduledCardReceipt.key),
+              let root = try? JSONSerialization.jsonObject(with: Data(canonicalJSON.utf8)) as? [String: Any],
+              let parts = root["parts"] as? [[String: Any]] else { return nil }
+        for part in parts where part["type"] as? String == "tool" && part["toolName"] as? String == GenUINativeSurface.renderNativeToolName {
+            guard let callID = part["toolCallId"] as? String, let outputs = part["output"] as? [[String: Any]] else { continue }
+            for out in outputs {
+                guard let metadata = out["metadata"] as? [String: Any],
+                      metadata[ScheduledCardReceipt.terminalKey] as? String == run.runID,
+                      let raw = Self.metadataRawJSON(metadata, ScheduledCardReceipt.key),
+                      let receipt = ScheduledCardReceipt.read(raw, taskID: run.taskID, runID: run.runID, callID: callID)
+                else { continue }
+                return receipt
+            }
+        }
+        return nil
+    }
+
+    // A plain response can still contain an interactive fence, even without the render tool.
+    mutating func markScheduledMarkdown(runID: String) {
+        guard role == .assistant, !hasScheduledCard, IOSIntelligentUIPayloadDetector.mayContainTaskUI(in: text) else { return }
+        applyCanonicalTextMetadata([Self.scheduledRunKey: runID])
+    }
+
+    mutating func attachScheduledCard(_ receipt: ScheduledCardReceipt) -> Bool {
+        guard role == .assistant, state == .complete, let raw = receipt.snapshotJSON(messageID: id.uuidString) else { return false }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = receipt.surface.fallback }
+        applyCanonicalTextMetadata([Self.scheduledRunKey: receipt.runID, GenUINativeSurface.metadataKey: raw])
+        guard scheduledSurface != nil else { return false }
+        parts = Self.parseCanonicalParts(from: canonicalJSON ?? "", fallbackTools: tools) ?? parts
+        return true
+    }
 
     private struct CanonicalFlags: OptionSet, Sendable {
         let rawValue: UInt8
@@ -368,12 +417,14 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         static let remote = Self(rawValue: 1 << 2)
         static let submission = Self(rawValue: 1 << 3)
         static let event = Self(rawValue: 1 << 4)
+        static let schedule = Self(rawValue: 1 << 5)
 
         private static let keys: [(Data, Self)] = [
             (Data(voiceCallIDKey.utf8), .voice),
             (Data(CrossDeviceCard.metadataKey.utf8), .card),
             (Data(remoteSourceLabelKey.utf8), .remote),
             (Data(DesktopIntelligentUISubmission.metadataKey.utf8), .submission),
+            (Data(scheduledRunKey.utf8), .schedule),
             (Data(GenUINativeSurface.eventMetadataKey.utf8), .event)
         ]
 
@@ -1024,6 +1075,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         self.reasoning = reasoning
         self.state = state
         self.canonicalJSON = canonicalJSON
+        scheduledSurface = Self.scheduledSurface(in: canonicalJSON, id: id)
         canonicalFlags = CanonicalFlags.scan(canonicalJSON)
         self.createdAt = createdAt
         parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)
@@ -1060,6 +1112,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         reasoning = try container.decodeIfPresent(String.self, forKey: .reasoning) ?? ""
         state = try container.decodeIfPresent(DesktopMessageState.self, forKey: .state) ?? .complete
         canonicalJSON = try container.decodeIfPresent(String.self, forKey: .canonicalJSON)
+        scheduledSurface = Self.scheduledSurface(in: canonicalJSON, id: id)
         canonicalFlags = CanonicalFlags.scan(canonicalJSON)
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
         parsedCanonicalCreatedAt = Self.parseCanonicalCreatedAt(canonicalJSON)

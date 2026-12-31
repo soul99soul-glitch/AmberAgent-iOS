@@ -242,6 +242,7 @@ object DialogueEventKinds {
     val localDeviceId: String? = null,
     val localConversationId: String? = null,
     val localAnchorMessageId: String? = null,
+    val uiSnapshot: kotlinx.serialization.json.JsonElement? = null,
 ) {
     fun historyText(): String = voiceMessage?.historyText(text) ?: text
 }
@@ -1162,7 +1163,9 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         var duplicated = 0
         for (rawEvent in events) {
             require(rawEvent.id.isNotBlank()) { "invalid_event_id" }
-            val normalized = rawEvent.copy(seq = 0L, ledgerId = rawEvent.ledgerId ?: ledgerId, mailConsentReceipt = null, historyDeviceId = null)
+            // Only a native settlement may originate a sealed work item snapshot.
+            val normalized = rawEvent.copy(seq = 0L, ledgerId = rawEvent.ledgerId ?: ledgerId,
+                mailConsentReceipt = null, historyDeviceId = null, uiSnapshot = null)
             val existingPayload = db.prepare("SELECT payload FROM dialogue_events WHERE id=?").use {
                 it.bindText(1, normalized.id)
                 if (it.step()) it.getText(0) else null
@@ -1172,6 +1175,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
                 val canonicalExisting = existing.copy(
                     seq = 0L,
                     ledgerId = existing.ledgerId ?: normalized.ledgerId,
+                    uiSnapshot = null,
                     mailConsentReceipt = null,
                     historyDeviceId = null,
                     createdAtMs = if (normalized.createdAtMs == null) null else existing.createdAtMs,
