@@ -164,5 +164,13 @@ final class IOSRecipeLifecycleTests: IOSRecipeIntegrationTestCase {
             "values": ["expected_hash": candidate, "rollback_hash": base]], pending)
         XCTAssertEqual(rollback["status"] as? String, "restored")
         XCTAssertEqual(try store.readLiveRecipe(name: name).hash, base)
+
+        let managed = IOSExecutionPolicySnapshot(capabilityPolicies: [:], globalAutoApproveEnabled: true,
+            highRiskAutoApproveEnabled: true, execJavaScriptEnabled: false, webSearchEnabled: true)
+        let retry = makeRecipeToolCall(name: "data_manage", input: IOSWorkspaceStore.json(args))
+        let result = await executeRecipeCall(runtime: runtime, toolCall: retry, snapshot: nil, bridge: nil,
+                                             runId: "managed-update", executionPolicy: managed)
+        guard case .completed = result else { return XCTFail("Managed recipe update paused") }
+        XCTAssertEqual(try store.readLiveRecipe(name: name).hash, candidate)
     }
 }

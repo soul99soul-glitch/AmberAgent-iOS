@@ -4,8 +4,7 @@ import Foundation
 
 extension DesktopKnowledgeStore {
     // The tool runtime owns approval; mutation methods here publish only after a durable write.
-    func executeTool(name: String, argumentsJSON: String, owner: UUID? = nil, isSpecialistBot: Bool = false,
-                     controlConfirmed: Bool = false) throws -> String {
+    func executeTool(name: String, argumentsJSON: String, owner: UUID? = nil, isSpecialistBot: Bool = false) throws -> String {
         if let loadError { throw DesktopRuntimeError.message(loadError) }
         guard let data = argumentsJSON.data(using: .utf8),
               let arguments = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -47,7 +46,7 @@ extension DesktopKnowledgeStore {
             guard specialistBots?.loadFailure == nil, !isSpecialistBot || bot != nil else {
                 throw DesktopRuntimeError.message("无法确认专职 Bot 的记忆归属。")
             }
-            return try memoryTool(arguments, agentId: bot.map { "bot:" + $0.id } ?? "global", controlConfirmed: controlConfirmed)
+            return try memoryTool(arguments, agentId: bot.map { "bot:" + $0.id } ?? "global")
         case "agent_soul_get", "agent_soul_update":
             let resolvedSoulStore = soulStore ?? DesktopAgentSoulStore(knowledge: self)
             return try resolvedSoulStore.executeTool(name: name, arguments: arguments)
@@ -55,7 +54,7 @@ extension DesktopKnowledgeStore {
         }
     }
 
-    private func memoryTool(_ arguments: [String: Any], agentId: String, controlConfirmed: Bool) throws -> String {
+    private func memoryTool(_ arguments: [String: Any], agentId: String) throws -> String {
         guard let action = arguments["action"] as? String else { throw DesktopRuntimeError.message("缺少记忆操作。") }
         let dryRun = arguments["dry_run"] as? Bool ?? false
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
@@ -117,11 +116,6 @@ extension DesktopKnowledgeStore {
             }
             record.content = record.content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !record.content.isEmpty, record.content.count <= 64_000 else { throw DesktopRuntimeError.message("记忆正文须为 1–64000 字符。") }
-            if action == "edit", !dryRun, !controlConfirmed, !Self.isSyncEligible(original),
-               record.scope != .shortTerm, !record.localOnly,
-               original.scope == .shortTerm || original.localOnly || arguments["scope"] != nil {
-                return try Self.json(["ok": false, "status": "approval_required"])
-            }
             let changed = record != original
             let saved = changed && !dryRun ? try saveMemory(record) : original
             let status = !changed ? "unchanged" : dryRun ? "would_change" : action == "create" ? "created" : "updated"

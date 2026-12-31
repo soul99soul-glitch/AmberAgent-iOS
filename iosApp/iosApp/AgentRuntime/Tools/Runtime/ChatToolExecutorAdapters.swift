@@ -682,8 +682,7 @@ extension ChatToolRuntime {
                 let args = ChatToolCallParsing.jsonObject(tool.input) ?? [:]
                 guard name != "composer_draft",
                       await self.allowsEditableTool(name, conversationId: conversationId),
-                      !IOSEditableTool.requiresConfirmation(name, args),
-                      self.effectiveHighRiskAutoApproveEnabled || !IOSEditableTool.needsApproval(name, args) else {
+                      !self.needsEditableApproval(name, args) else {
                     return .denied("请回到 App 前台确认后再试")
                 }
                 let pending = ChatPendingToolApproval(toolCall: tool, providerSetting: providerSetting, params: params,

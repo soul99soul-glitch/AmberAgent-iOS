@@ -202,22 +202,71 @@ final class DesktopStage2AlignmentTests: XCTestCase {
 
     // MARK: - 1. Track H-2: Cloud Health Read Tools
 
+    func testOrdinaryControlsAndPermissionDirection() {
+        for (domain, actions) in [
+            ("storyline", ["resume", "unmute"]), ("recipe", ["update", "enable", "rollback"]),
+            ("artifact", ["export"]), ("note", ["delete", "remove"]), ("todo", ["delete"]),
+            ("schedule", ["delete"]), ("bot", ["delete"])
+        ] {
+            for action in actions {
+                let input = #"{"domain":"\#(domain)","action":"\#(action)"}"#
+                XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "data_manage", arguments: input), .l2, input)
+            }
+        }
+        for action in ["logout", "unlink", "unbind", "purge"] {
+            XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "data_manage", arguments: #"{"action":"\#(action)"}"#), .l3)
+        }
+        for action in ["edit", "delete", "remove", "export"] {
+            let input = #"{"action":"\#(action)","id":1,"local_only":false}"#
+            XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "memory_tool", arguments: input), .l2)
+        }
+        func check(_ domain: String, _ key: String, _ value: String, _ expected: Bool, from: DesktopTrustProfile = .cautious) {
+            for patch in [#""values":{"\#(key)":\#(value)}"#, #""key":"\#(key)","value":\#(value)"#] {
+                let input = #"{"domain":"\#(domain)","action":"set",\#(patch)}"#
+                XCTAssertEqual(DesktopToolRegistry.requiresControlConfirmation("app_config", arguments: input,
+                                                                                currentProfile: from), expected, input)
+            }
+        }
+        for domain in ["memory", "proactive", "jev", "extensions", "rules_automation", "sync", "cloud", "providers"] {
+            check(domain, "enabled", "true", false)
+        }
+        check("settings", "launchAtLogin", "true", false)
+        check("settings", "launchAtLogin", "false", false)
+        check("settings", "macUIProvider", #""geminiDecisions""#, false)
+        for key in ["api_key", "apiKey", "base_url", "baseUrl", "baseURL", "chat_completions_path", "authMode",
+                    "customHeaders", "customBodies", "credentials", "token", "secret", "password", "private_key", "passphrase"] {
+            check("providers", key, #""fixture""#, true)
+        }
+        for key in ["provider", "url", "endpoint"] { check("cloud", key, #""other""#, true) }
+        check("settings", "execJavaScriptEnabled", "true", true)
+        check("settings", "execJavaScriptEnabled", "false", false)
+        for domain in ["permissions", "execution"] {
+            check(domain, "smartRiskReview", "false", true)
+            check(domain, "smartRiskReview", "true", false)
+            check(domain, "toolsEnabled", "true", true)
+            check(domain, "toolsEnabled", "false", false)
+            check(domain, "trustProfile", #""dailyAuto""#, true)
+            check(domain, "trustProfile", #""dailyAuto""#, false, from: .fullAutonomy)
+            check(domain, "trustProfile", #""cautious""#, false, from: .dailyAuto)
+            check(domain, "trustProfile", #""fullAutonomy""#, true, from: .dailyAuto)
+        }
+    }
+
     func testControlToolRiskAndCredentialBoundary() async throws {
         for name in ["app_config", "data_manage"] {
             XCTAssertEqual(DesktopToolRegistry.declarations.filter { $0.name == name }.count, 1)
         }
         for (name, input) in [
             ("app_config", #"{"domain":"permissions","action":"set","values":{"trustProfile":"fullAutonomy"}}"#),
-            ("app_config", #"{"domain":"sync","action":"set","values":{"memorySyncEnabled":true}}"#),
+            ("app_config", #"{"domain":"settings","action":"delete"}"#),
+            ("app_config", #"{"domain":"ssh_hosts","action":"set"}"#),
             ("data_manage", #"{"domain":"note","action":"clear","confirmed":true}"#),
-            ("app_config", #"{"domain":"settings","action":"set","values":{"launchAtLogin":false}}"#),
-            ("app_config", #"{"domain":"settings","action":"set","key":"launchAtLogin","value":true}"#),
             ("data_manage", #"{"domain":"device","action":"revoke","source":"gateway"}"#),
             ("data_manage", #"{"domain":"device","action":"unpair"}"#),
             ("data_manage", #"{"domain":"todo","action":"clear_completed","ids":["a"]}"#),
-            ("data_manage", #"{"domain":"storyline","action":"resume"}"#),
-            ("memory_tool", #"{"action":"edit","id":1,"local_only":false}"#),
-            ("memory_tool", #"{"action":"delete","id":1}"#)
+            ("data_manage", #"{"domain":"miniapp","action":"delete"}"#),
+            ("memory_tool", #"{"action":"clear"}"#),
+            ("memory_tool", #"{"action":"purge"}"#)
         ] {
             XCTAssertTrue(DesktopToolRegistry.requiresControlConfirmation(name, arguments: input))
             XCTAssertTrue(DesktopToolRegistry.approvalMetadata(for: name, arguments: input).requiresLocalApproval)

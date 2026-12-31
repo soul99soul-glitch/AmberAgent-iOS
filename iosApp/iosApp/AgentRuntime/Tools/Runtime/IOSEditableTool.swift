@@ -48,17 +48,32 @@ enum IOSEditableTool {
         return !["list_domains", "list", "get", "read", "sync_status"].contains(args["action"] as? String ?? "")
     }
 
+    static func allowsStandardAutoApprove(_ name: String, _ args: Object) -> Bool {
+        guard name == "data_manage", let action = args["action"] as? String else { return false }
+        switch args["domain"] as? String {
+        case "schedule": return ["update", "enable", "disable", "run_now", "delete"].contains(action)
+        case "todo": return ["update", "reopen", "pin", "unpin", "archive", "unarchive"].contains(action)
+        case "note": return ["update", "mark_read", "pin", "unpin", "archive", "unarchive"].contains(action)
+        case "bot": return ["update", "rename", "set_model", "pin", "unpin", "archive", "unarchive"].contains(action)
+        case "storyline": return ["update", "resume", "unmute"].contains(action)
+        case "inbox": return action == "archive"
+        case "device": return action == "rename" || action == "sync_now"
+        case "conversation": return ["rename", "pin", "unpin"].contains(action)
+        case "artifact": return action == "rename"
+        case "miniapp": return action == "rename" || action == "data_write"
+        default: return false
+        }
+    }
+
     // These operations require a fresh human decision even in fully managed mode.
-    static func requiresConfirmation(_ name: String, _ args: Object) -> Bool {
+    static func requiresConfirmation(_ name: String, _ args: Object, permissions: Object = [:]) -> Bool {
         guard needsApproval(name, args) else { return false }
         let action = args["action"] as? String
         let domain = args["domain"] as? String
         if name == "data_manage" {
             switch (domain, action) {
             case ("note", "clear"), ("todo", "clear_completed"), ("device", "unpair"), ("device", "revoke"),
-                 ("bot", "delete"), ("conversation", "delete"), ("artifact", "delete"),
-                 ("schedule", "run_now"), ("schedule", "update"), ("schedule", "delete"), ("recipe", "update"), ("recipe", "rollback"),
-                 ("miniapp", "delete"), ("miniapp", "bind"), ("miniapp", "update"), ("miniapp", "rollback"):
+                 ("conversation", "delete"), ("artifact", "delete"), ("miniapp", "delete"):
                 return true
             default: return false
             }
@@ -66,21 +81,35 @@ enum IOSEditableTool {
         if name == "mcp_manage" { return args["headers"] != nil || args["url"] != nil || action == "delete" }
         guard name == "app_config" else { return false }
         let values = args["values"] as? Object ?? [:]
-        if action == "delete" || domain == "permissions" || domain == "ssh_hosts" { return true }
+        if action == "delete" || domain == "ssh_hosts" { return true }
         if values["execJavaScriptEnabled"] as? Bool == true { return true }
-        if domain == "sync" { return values.values.contains { $0 as? Bool == true } }
-        if domain == "jev", values["modes"] != nil || values["apiStyle"] != nil || values["endpoint"] != nil { return true }
-        if domain == "extensions" {
-            return values["jev"] != nil || values["seatWebSearch"] as? Bool == true ||
-                values["pluginEnabled"] as? Bool == true || values["pluginEvent"] != nil
-        }
-        let sensitive = ["api_key","base_url","credentials","backgroundLookup","cloudAsrBaseUrl","cloudAsrApiKey",
-                         "cloudAsrLinkedProviderId","geminiLive","phoneApplications","miniAppHostWrite",
-                         "miniAppHostContext","miniAppSystemCapabilities","commitmentExtractionEnabled"]
+        if domain == "permissions", relaxesPermissions(values, current: permissions) { return true }
+        let sensitive = ["api_key", "base_url", "credentials", "cloudAsrBaseUrl", "cloudAsrApiKey",
+                         "cloudAsrLinkedProviderId", "authMode", "customHeaders", "customBodies"]
         if domain == "cloud", values["provider"] != nil { return true }
         let profile = values["profile"] as? Object ?? [:]
         return !Set(values.keys).isDisjoint(with: sensitive) ||
             !Set(profile.keys).isDisjoint(with: ["baseUrl", "provider", "linkedChatProviderId"])
+    }
+
+    private static func relaxesPermissions(_ values: Object, current: Object) -> Bool {
+        // These enums are ordered from least to most permissive. Review modes run in reverse.
+        func increases(_ next: Any?, _ previous: Any?, order: [String]) -> Bool {
+            guard let value = next as? String, let target = order.firstIndex(of: value) else { return false }
+            return target > (order.firstIndex(of: previous as? String ?? "") ?? 0)
+        }
+        if increases(values["mode"], current["mode"], order: IOSExecutionApprovalMode.allCases.map(\.rawValue)) ||
+            increases(values["autoApprovalGate"], current["autoApprovalGate"], order: ["active", "shadow", "off"]) {
+            return true
+        }
+        let policies = current["policies"] as? Object ?? [:]
+        if let changes = values["policies"] as? Object, changes.contains(where: {
+            increases($0.value, policies[$0.key], order: IOSAgentPermissionPolicy.allCases.map(\.rawValue))
+        }) { return true }
+        return values.contains { key, value in
+            guard let enabled = value as? Bool else { return false }
+            return key == "smartRiskReview" ? !enabled : enabled
+        }
     }
 
     static func address(_ endpoint: String) -> String {
@@ -129,6 +158,12 @@ enum IOSEditableTool {
             case "revoke": return "将撤销这台 iPhone 的指定跨端工具授权。"
             case "delete": return "将删除指定记录，请确认目标。"
             case "run_now": return "将立即运行指定计划，可能触发通知或实际操作。"
+            case "update" where args["domain"] as? String == "schedule":
+                if let values = args["values"] as? Object, !values.isEmpty,
+                   Set(values.keys).isSubset(of: ScheduledCardEdit.keys) {
+                    return "将修改定时任务的卡片样式，保留原有执行计划。"
+                }
+                return "将修改定时任务，请核对变更。"
             case "rollback" where args["domain"] as? String == "recipe":
                 return (args["values"] as? Object)?["rollback_hash"] as? String == "remove"
                     ? "将撤销首次安装并移除这份工作流。" : "将恢复该工作流的上一版本。"
@@ -188,13 +223,24 @@ extension ChatToolRuntime {
     typealias Fields = IOSEditableTool.Object
     typealias InvalidEdit = IOSEditableTool.Invalid
 
+    private func requiresEditableConfirmation(_ name: String, _ args: Fields) -> Bool {
+        let permissions = name == "app_config" && args["domain"] as? String == "permissions" ? permissionConfig() : [:]
+        return IOSEditableTool.requiresConfirmation(name, args, permissions: permissions)
+    }
+
+    func needsEditableApproval(_ name: String, _ args: Fields) -> Bool {
+        if requiresEditableConfirmation(name, args) { return true }
+        if effectiveHighRiskAutoApproveEnabled || !IOSEditableTool.needsApproval(name, args) { return false }
+        return !effectiveGlobalAutoApproveEnabled || !IOSEditableTool.allowsStandardAutoApprove(name, args)
+    }
+
     func executeEditable(_ pending: ChatPendingToolApproval, input: String, confirmed: Bool = false,
                          reviewedCloud: IOSCloudConfigSnapshot? = nil) async -> String {
         do {
             guard let args = ChatToolCallParsing.jsonObject(input), let action = args["action"] as? String else {
                 throw InvalidEdit("缺少 action")
             }
-            if !confirmed && IOSEditableTool.requiresConfirmation(pending.toolCall.toolName, args) {
+            if !confirmed && requiresEditableConfirmation(pending.toolCall.toolName, args) {
                 return IOSWorkspaceStore.json(["ok": false, "status": "requires_user_action", "error": "需要前台确认"])
             }
             let result: Fields

@@ -119,8 +119,8 @@ class CloudDataManageToolTest {
             assertEquals(JsonPrimitive("not_found"), request("artifact", "list", workId)["error"])
             kernel.orchestrationStore.upsertWorkItem(done.copy(sourceProvenance = listOf(native)))
             val newPath = """{"path":"new.txt"}"""
-            assertEquals(JsonPrimitive("download_ready"), request("artifact", "export", workId, newPath)["status"])
             approved = false
+            assertEquals(JsonPrimitive("download_ready"), request("artifact", "export", workId, newPath)["status"])
             assertEquals(JsonPrimitive("approval_required"), request("artifact", "delete", workId, newPath)["error"])
             assertTrue(files.resolve("new.txt").exists())
             approved = true
@@ -152,6 +152,7 @@ class CloudDataManageToolTest {
             assertEquals(JsonPrimitive("unsupported"), request("conversation", "delete", primary)["error"])
             assertEquals(JsonPrimitive("not_found"), request("artifact", "read", "unowned")["error"])
 
+            approved = false
             val blocks = assertNotNull(tools.blocks)
             val source = """{"schema":"amber.recipe.v2","steps":[{"id":"one","tool":"history_search"}]}"""
             val initial = blocks.manage("main", "recipe_write", buildJsonObject {
@@ -170,6 +171,7 @@ class CloudDataManageToolTest {
             assertEquals(Json.parseToJsonElement(source).jsonObject, assertNotNull(blocks.read("main", "recipe", "demo")))
             assertEquals(JsonPrimitive(true), request("recipe", "delete", "demo", """{"expected_hash":$first}""")["ok"])
             assertFalse("demo" in blocks.names("main", "recipe"))
+            approved = true
             request("device", "revoke", other.id)
             assertEquals(false, gateway.findDeviceById(other.id)?.trustedApprovalSurface)
             request("device", "unpair", other.id)

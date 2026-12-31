@@ -23,13 +23,14 @@ final class IOSEditableToolTests: XCTestCase {
             })
     }
 
-    private func pending(_ name: String, _ args: [String:Any], managed: Bool = true) -> ChatPendingToolApproval {
+    private func pending(_ name: String, _ args: [String:Any], managed: Bool = true,
+                         daily: Bool = true, conversationId: KotlinUuid? = nil) -> ChatPendingToolApproval {
         let call = UIMessagePart.Tool(toolCallId: UUID().uuidString, toolName: name, input: IOSWorkspaceStore.json(args),
             output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
         return ChatPendingToolApproval(toolCall: call, providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
             params: IOSChatForegroundFixtures.makeParams(toolNames: [name]), runId: "r", startedAt: 1, inputDigest: "",
-            conversationId: nil, baseMessages: [IOSChatForegroundFixtures.assistantMessage(parts: [call])],
-            executionPolicy: IOSExecutionPolicySnapshot(capabilityPolicies: [:], globalAutoApproveEnabled: true,
+            conversationId: conversationId, baseMessages: [IOSChatForegroundFixtures.assistantMessage(parts: [call])],
+            executionPolicy: IOSExecutionPolicySnapshot(capabilityPolicies: [:], globalAutoApproveEnabled: daily,
                 highRiskAutoApproveEnabled: managed, execJavaScriptEnabled: false, webSearchEnabled: true))
     }
 
@@ -100,6 +101,71 @@ final class IOSEditableToolTests: XCTestCase {
         let unknown = await invoke("update", ["typo":true])
         XCTAssertEqual(unknown?["ok"] as? Bool, false)
         XCTAssertEqual(scheduler.store.task(id: plan.id)?.uiTemplateRevision, 1)
+    }
+
+    func testScheduleApprovalInForegroundAndBackground() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let scheduler = IOSWakeScheduler(store: IOSWakeTaskStore(fileURL: file))
+        let rt = try runtime(wake: scheduler)
+        let owner = KotlinUuid.companion.random()
+        let plan = try scheduler.store.schedule(conversationID: owner.toHexDashString(), sourceRunID: "src",
+            origin: .init(userMessageID: "u", userText: "提醒我"), title: "提醒", prompt: "提醒我",
+            fireAt: Date().addingTimeInterval(3600), event: nil, requiresForeground: false, requestID: "req")
+        let template = ["nodes":[["type":"Text","id":"root","bind":"/data/body"]]]
+        let args: [String:Any] = ["domain":"schedule", "id":plan.id, "action":"update", "values":["ui_template":template]]
+        XCTAssertFalse(IOSEditableTool.requiresConfirmation("data_manage", args))
+        let params = IOSChatForegroundFixtures.makeParams(toolNames: [], tools: IOSEditableTool.declarations)
+        for (daily, managed) in [(false, false), (true, false), (true, true)] {
+            let request = pending("data_manage", args, managed: managed, daily: daily, conversationId: owner)
+            let outcome = await execute(rt, request)
+            let executors = rt.backgroundToolExecutors(providerSetting: request.providerSetting, params: params,
+                runId: "r", conversationId: owner, executionPolicy: request.executionPolicy)
+            let executor = try XCTUnwrap(executors["data_manage"])
+            if !daily {
+                guard case .waitingForApproval(.mcp(let card)) = outcome else { return XCTFail("missing confirmation") }
+                XCTAssertEqual(card.title, "确认数据操作")
+                XCTAssertTrue(card.reason.contains("卡片样式"))
+                _ = await rt.finishMcpApproval(pending: request, allow: false)
+                guard case .denied = await BackgroundExecutor(base: executor).run(request.toolCall) else {
+                    return XCTFail("cautious background write")
+                }
+                XCTAssertNil(scheduler.store.task(id: plan.id)?.uiTemplate)
+                continue
+            }
+            guard case .completed = outcome else { return XCTFail("unexpected approval") }
+            XCTAssertNotNil(scheduler.store.task(id: plan.id)?.uiTemplate)
+            let reset = pending("data_manage", ["domain":"schedule", "id":plan.id, "action":"update",
+                                                "values":["reset_ui_template":true]])
+            guard case .filled(let text) = await BackgroundExecutor(base: executor).run(reset.toolCall) else {
+                return XCTFail("background update denied")
+            }
+            XCTAssertEqual(ChatToolCallParsing.jsonObject(text)?["ok"] as? Bool, true)
+            XCTAssertNil(scheduler.store.task(id: plan.id)?.uiTemplate)
+        }
+    }
+
+    func testEditableApprovalPresentationAndDailyScope() {
+        for (name, title) in [("data_manage","确认数据操作"), ("app_config","确认设置变更"),
+                              ("mcp_manage","确认 MCP 配置"), ("composer_draft","确认发送草稿")] {
+            let card = McpToolApprovalRequest(id: "1", serverName: "Amber", toolName: name, argumentsPreview: "", reason: "")
+            XCTAssertEqual(card.title, title)
+            XCTAssertNotEqual(card.systemImage, "point.3.connected.trianglepath.dotted")
+            XCTAssertEqual(ChatToolApprovalPrompt.mcp(card).toolTitle, card.displayToolName)
+        }
+        for action in ["update", "enable", "disable", "run_now", "delete"] {
+            let args = ["domain":"schedule", "action":action]
+            XCTAssertFalse(IOSEditableTool.requiresConfirmation("data_manage", args))
+            XCTAssertTrue(IOSEditableTool.allowsStandardAutoApprove("data_manage", args))
+        }
+        for (domain, action) in [("todo","reopen"), ("note","update"), ("bot","rename"), ("storyline","resume"),
+                                 ("inbox","archive"), ("device","sync_now"), ("conversation","pin"),
+                                 ("artifact","rename"), ("miniapp","data_write")] {
+            XCTAssertTrue(IOSEditableTool.allowsStandardAutoApprove("data_manage", ["domain":domain, "action":action]))
+        }
+        for (domain, action) in [("todo","delete"), ("artifact","export"), ("recipe","enable"), ("unknown","update")] {
+            XCTAssertFalse(IOSEditableTool.allowsStandardAutoApprove("data_manage", ["domain":domain, "action":action]))
+        }
     }
 
     func testWakeDatesAndRequestIdentity() async throws {
@@ -200,21 +266,85 @@ final class IOSEditableToolTests: XCTestCase {
         XCTAssertFalse(IOSSecretArgumentRedaction.redactedArgumentsJSON(input).contains("test-secret"))
     }
 
-    func testJevEndpointNeedsApprovalBeforeSwitchAndReset() async throws {
+    func testManagedJevEndpointSwitchAndReset() async throws {
         let rt = try runtime()
         let original = rt.sharedSettings.jevSettings.resolvedEndpoint
         let set = pending("app_config", ["action":"set", "domain":"jev", "values":["endpoint":"relay.example"]])
-        guard case .waitingForApproval = await execute(rt, set) else { return XCTFail("Missing address approval") }
-        XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint, original)
-        _ = await rt.finishMcpApproval(pending: set, allow: true)
+        guard case .completed = await execute(rt, set) else { return XCTFail("Unexpected address approval") }
         XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint?.host, "relay.example")
         let get = pending("app_config", ["action":"get", "domain":"jev"])
         guard case .completed = await execute(rt, get) else { return XCTFail("Address read paused") }
         let reset = pending("app_config", ["action":"set", "domain":"extensions", "values":["jev":["endpoint":""]]])
-        guard case .waitingForApproval = await execute(rt, reset) else { return XCTFail("Missing reset approval") }
-        XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint?.host, "relay.example")
-        _ = await rt.finishMcpApproval(pending: reset, allow: true)
+        guard case .completed = await execute(rt, reset) else { return XCTFail("Unexpected reset approval") }
         XCTAssertEqual(rt.sharedSettings.jevSettings.resolvedEndpoint, original)
+    }
+
+    func testManagedProviderAndSSHChangesStillPause() async throws {
+        let rt = try runtime()
+        var requests = IOSSSHKeyToolCatalog.highRiskToolNames.map { pending($0, ["id": "fixture"]) }
+        requests.append(pending("ssh_profile_delete", ["id": "fixture"]))
+        for key in ["host", "password", "private_key", "passphrase", "key_id", "clear_credential"] {
+            requests.append(pending("ssh_profile_update", ["id": "fixture", key: "changed"]))
+        }
+        for key in ["api_key", "base_url"] {
+            requests.append(pending("provider_config_apply", ["provider_id": "fixture", key: "changed"]))
+        }
+        for request in requests {
+            guard case .waitingForApproval(.mcp) = await execute(rt, request) else {
+                return XCTFail("Expected approval for \(request.toolCall.toolName)")
+            }
+            _ = await rt.finishMcpApproval(pending: request, allow: false)
+        }
+    }
+
+    func testManagedControlBoundaries() {
+        for (domain, action) in [("bot", "delete"), ("recipe", "update"), ("recipe", "rollback"),
+                                 ("miniapp", "bind"), ("miniapp", "update"), ("miniapp", "rollback")] {
+            XCTAssertFalse(IOSEditableTool.requiresConfirmation("data_manage", ["domain": domain, "action": action]))
+        }
+        for (domain, keys) in [
+            ("sync", ["clipboard", "memory"]), ("jev", ["modes", "apiStyle", "endpoint"]),
+            ("extensions", ["jev", "seatWebSearch", "pluginEnabled", "pluginEvent"]),
+            ("settings", ["phoneApplications", "miniAppHostWrite", "miniAppHostContext", "miniAppSystemCapabilities"]),
+            ("cloud", ["backgroundLookup"]), ("voice_tts", ["geminiLive"]), ("proactive", ["commitmentExtractionEnabled"])
+        ] {
+            for key in keys {
+                XCTAssertFalse(IOSEditableTool.requiresConfirmation("app_config",
+                    ["domain": domain, "action": "set", "values": [key: true]]), key)
+            }
+        }
+        for key in ["api_key", "base_url", "credentials", "cloudAsrBaseUrl", "cloudAsrApiKey",
+                    "cloudAsrLinkedProviderId", "authMode", "customHeaders", "customBodies", "provider", "execJavaScriptEnabled"] {
+            XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config",
+                ["domain": "cloud", "action": "set", "values": [key: true, "backgroundLookup": false]]), key)
+        }
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", ["domain": "ssh_hosts", "action": "set"]))
+        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", ["domain": "providers", "action": "delete"]))
+        for args: [String: Any] in [["action": "delete"], ["action": "update", "headers": [:]], ["action": "add", "url": ""]] {
+            XCTAssertTrue(IOSEditableTool.requiresConfirmation("mcp_manage", args))
+        }
+        XCTAssertFalse(IOSEditableTool.requiresConfirmation("mcp_manage", ["action": "set_enabled", "enabled": true]))
+    }
+
+    func testPermissionDirectionUsesCurrentSettings() async throws {
+        let rt = try runtime()
+        let current: [String: Any] = ["mode": "dailyAuto", "autoApprovalGate": "active", "policies": ["test": "allowOncePerRun"]]
+        func asks(_ values: [String: Any]) -> Bool {
+            IOSEditableTool.requiresConfirmation("app_config", ["action": "set", "domain": "permissions", "values": values],
+                                                permissions: current)
+        }
+        XCTAssertTrue(asks(["mode": "fullAutonomy"]))
+        XCTAssertTrue(asks(["policies": ["test": "autoApprove"]]))
+        XCTAssertTrue(asks(["autoApprovalGate": "off"]))
+        XCTAssertTrue(asks(["autoApprovalGate": "shadow"]))
+        XCTAssertTrue(asks(["smartRiskReview": false]))
+        XCTAssertTrue(asks(["autoApproveHighRisk": true]))
+        XCTAssertFalse(asks(["mode": "cautious", "smartRiskReview": true, "autoApproveHighRisk": false,
+                             "policies": ["test": "askEveryTime"]]))
+        rt.sharedSettings.defaults.set(true, forKey: "app.amber.ios.highRiskAutoApprove")
+        let lower = pending("app_config", ["action": "set", "domain": "permissions", "values": ["mode": "dailyAuto"]])
+        guard case .completed = await execute(rt, lower) else { return XCTFail("Tightening should run immediately") }
+        XCTAssertEqual(rt.permissionConfig()["mode"] as? String, "dailyAuto")
     }
 
     func testManagedPermissionsAndDailyApproval() async throws {
@@ -412,7 +542,7 @@ final class IOSEditableToolTests: XCTestCase {
         let follow = try await set("models", ["slot":"voice","model_id":""])
         XCTAssertEqual(follow["ok"] as? Bool, true)
         XCTAssertNil(defaults.object(forKey: TaskModelSlot.voiceModelKey))
-        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", ["action":"set","domain":"sync","values":["memory":true]]))
+        XCTAssertFalse(IOSEditableTool.requiresConfirmation("app_config", ["action":"set","domain":"sync","values":["memory":true]]))
         XCTAssertFalse(IOSEditableTool.declarations.contains { $0.parametersJsonSchema()?.contains("include_secrets") == true })
     }
 
@@ -512,8 +642,9 @@ final class IOSEditableToolTests: XCTestCase {
         let archived = try todos.add(title: "archived", kind: .done)
         _ = try todos.update(id: archived.id, archived: true)
         for (domain, action) in [("todo","clear_completed"), ("device","unpair"), ("device","revoke"),
-                                 ("conversation","delete"), ("recipe","rollback"), ("schedule","run_now")] {
+                                 ("conversation","delete"), ("artifact","delete"), ("miniapp","delete"), ("note","clear")] {
             let args = ["domain":domain, "action":action]
+            XCTAssertTrue(IOSEditableTool.requiresConfirmation("data_manage", args))
             let request = pending("data_manage", args)
             let direct = await rt.executeEditable(request, input: request.toolCall.input)
             XCTAssertEqual(ChatToolCallParsing.jsonObject(direct)?["status"] as? String, "requires_user_action")

@@ -250,8 +250,8 @@ import XCTest
         XCTAssertThrowsError(try run(#"{"action":"merge","items":[{"id":\#(publicRow.id)},{"id":\#(id)}],"content":"合并"}"#))
         XCTAssertFalse(store.memories.contains(where: \.archived))
         let publish = #"{"action":"edit","id":\#(id),"local_only":false}"#
-        XCTAssertTrue(try run(publish).contains("approval_required"))
-        _ = try store.executeTool(name: "memory_tool", argumentsJSON: publish, controlConfirmed: true)
+        XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("memory_tool", arguments: publish))
+        XCTAssertTrue(try run(publish).contains("updated"))
         let edited = try XCTUnwrap(store.memories.first { $0.id == id })
         XCTAssertTrue(edited.dirty)
         XCTAssertFalse(edited.localOnly)
@@ -261,23 +261,21 @@ import XCTest
         let directory = temporary()
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = DesktopKnowledgeStore(directory: directory)
-        let short = try store.saveMemory(.init(content: "草稿", scope: .shortTerm))
         for scope in ["core", "long_term"] {
+            let short = try store.saveMemory(.init(content: "草稿 \(scope)", scope: .shortTerm))
             let input = #"{"action":"edit","id":\#(short.id),"scope":"\#(scope)"}"#
-            XCTAssertTrue(DesktopToolRegistry.requiresControlConfirmation("memory_tool", arguments: input))
-            XCTAssertTrue(DesktopToolRegistry.approvalMetadata(for: "memory_tool", arguments: input).requiresLocalApproval)
-            XCTAssertTrue(try store.executeTool(name: "memory_tool", argumentsJSON: input).contains("approval_required"))
-            XCTAssertEqual(store.memories.first?.scope, .shortTerm)
-            XCTAssertFalse(try XCTUnwrap(store.memories.first).dirty)
+            XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("memory_tool", arguments: input))
+            XCTAssertEqual(DesktopToolRegistry.approvalMetadata(for: "memory_tool", arguments: input).riskLevel, .l2)
+            XCTAssertTrue(try store.executeTool(name: "memory_tool", argumentsJSON: input).contains("updated"))
+            let saved = try XCTUnwrap(store.memories.first { $0.id == short.id })
+            XCTAssertEqual(saved.scope.rawValue, scope)
+            XCTAssertTrue(saved.dirty)
         }
+        let short = try store.saveMemory(.init(content: "本机草稿", scope: .shortTerm))
         let local = #"{"action":"edit","id":\#(short.id),"scope":"core","local_only":true}"#
         XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("memory_tool", arguments: local))
         _ = try store.executeTool(name: "memory_tool", argumentsJSON: local)
-        XCTAssertTrue(try XCTUnwrap(store.memories.first).localOnly)
-        let other = try store.saveMemory(.init(content: "公开草稿", scope: .shortTerm))
-        _ = try store.executeTool(name: "memory_tool", argumentsJSON:
-            #"{"action":"edit","id":\#(other.id),"scope":"long_term"}"#, controlConfirmed: true)
-        XCTAssertTrue(try XCTUnwrap(store.memories.first { $0.id == other.id }).dirty)
+        XCTAssertTrue(try XCTUnwrap(store.memories.first { $0.id == short.id }).localOnly)
         _ = try store.saveMemory(.init(content: "链接 https://example.org/?token=needle9348"))
         for action in ["search", "wiki_search"] {
             let out = try store.executeTool(name: "memory_tool", argumentsJSON: #"{"action":"\#(action)","query":"needle9348"}"#)

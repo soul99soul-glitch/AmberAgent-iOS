@@ -144,7 +144,7 @@ struct McpToolApprovalCard: View {
         if request.soulImportPreview != nil { return "\(verb)核心指令更新" }
         if request.mcpImportPreview != nil { return "\(verb) MCP 导入" }
         if request.skillImportPreview != nil { return "\(verb) Skill 导入" }
-        if request.isAppleCapability { return "\(verb)\(request.displayToolName)" }
+        if request.isAppleCapability || request.editablePresentation != nil { return "\(verb)\(request.displayToolName)" }
         return "\(verb) MCP 工具"
     }
 

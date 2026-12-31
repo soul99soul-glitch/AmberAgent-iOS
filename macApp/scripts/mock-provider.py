@@ -154,13 +154,17 @@ class ProviderHandler(BaseHTTPRequestHandler):
             self.event("[DONE]")
             return
         if body["model"] == "mock-schedule-create":
-            # Drafts one scheduled task, then reports the tool result back.
-            tool_outputs = [
-                message.get("content") for message in body.get("messages", [])
-                if isinstance(message, dict) and message.get("role") == "tool"
-            ]
-            if tool_outputs:
-                text = tool_outputs[-1] if isinstance(tool_outputs[-1], str) else json.dumps(tool_outputs[-1], ensure_ascii=False)
+            # Discover deferred tools just as a conversation must before creating the task.
+            names = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
+            outputs = [message for message in body.get("messages", []) if message.get("role") == "tool"]
+            if not outputs and "schedule_create" not in names:
+                self.event(chunk({"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": "schedule-search-call", "type": "function",
+                    "function": {"name": "tool_search", "arguments": '{"query":"schedule_create","limit":1}'},
+                }]}, "tool_calls"))
+            elif outputs and outputs[-1].get("tool_call_id") != "schedule-search-call":
+                result = outputs[-1].get("content")
+                text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
                 self.event(chunk({"role": "assistant", "content": "schedule-result:" + text[:300]}, "stop"))
             else:
                 self.event(chunk({

@@ -55,7 +55,7 @@ enum DesktopTaintGuard {
         if protectedOutboundSinks.contains(toolName) {
             return true
         }
-        if DesktopToolRegistry.isHighRisk(toolName, arguments: arguments) || DesktopToolRegistry.alwaysAsks(toolName) {
+        if DesktopToolRegistry.isHighRisk(toolName, arguments: arguments) {
             return true
         }
         if toolName == VoiceCallTool.name {

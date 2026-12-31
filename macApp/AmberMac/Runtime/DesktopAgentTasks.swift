@@ -381,7 +381,7 @@ final class DesktopAgentTasks {
 
     /// The single approval decision point. `policy` overrides the global switches (unattended runs pass their own).
     func autoApproves(_ toolName: String, policy: DesktopApprovalPolicy? = nil, hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
-        !DesktopToolRegistry.alwaysAsks(toolName) && (policy ?? globalApprovalPolicy).autoApproves(toolName, hostRisk: hostRisk, localMacAction: localMacAction)
+        (policy ?? globalApprovalPolicy).autoApproves(toolName, hostRisk: hostRisk, localMacAction: localMacAction)
     }
 
     /// Lets the model dispatch read-only sub-agents mid-conversation; needs the tool loop, so it runs through it.
@@ -576,7 +576,7 @@ final class DesktopAgentTasks {
                 }
                 guard cancellations[runID] != nil, !invalidated.contains(runID) else { return .stale }
                 if errorMessage == Self.decisionWriteError { errorMessage = nil }
-                if allow, approval.name != DesktopMacUITools.act, approval.question == nil, !DesktopToolRegistry.alwaysAsks(approval.name), canExtendApproval(record) {
+                if allow, approval.name != DesktopMacUITools.act, approval.question == nil, canExtendApproval(record) {
                     switch scope {
                     case .once: break
                     case .conversation: trustedConversations.insert(record.conversationID)

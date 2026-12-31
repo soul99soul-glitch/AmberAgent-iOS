@@ -59,7 +59,7 @@ final class IOSSettingsWiringTests: XCTestCase {
         XCTAssertEqual(settings.subAgentMaxConcurrentRuns, 3)
 
         let enable: [String: Any] = ["action": "set", "domain": "sync", "values": ["clipboard": true]]
-        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", enable))
+        XCTAssertFalse(IOSEditableTool.requiresConfirmation("app_config", enable))
         let sync = try await rt.appConfig("set", enable, pending, gateway: gateway)
         XCTAssertEqual(sync["ok"] as? Bool, true)
         XCTAssertTrue(IOSDeviceToolConsentStore(defaults: defaults).clipboard)

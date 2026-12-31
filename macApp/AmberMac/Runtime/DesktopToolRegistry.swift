@@ -352,43 +352,50 @@ enum DesktopToolRegistry {
         needsApproval: false
     )
 
-    /// High risk = can reach outside the conversation workspace or destroy data (iOS「含任意公网网站、远程命令等」).
-    /// Only「高风险自动批准」auto-runs these; ordinary writes/memory/agents fall under「全局自动批准」.
-    /// Creating or changing a scheduled task makes Amber act later, unattended: always ask, whatever the policy says.
-    static func alwaysAsks(_ name: String) -> Bool { name == "schedule_create" || name == "schedule_update" }
-
     static func isBlockTool(_ name: String) -> Bool {
         name.hasPrefix("recipe__") || name.hasPrefix("script__")
             || ["recipes_list", "scripts_list", "script_read", "script_write", "script_delete"].contains(name)
     }
 
-    static func requiresControlConfirmation(_ name: String, arguments: String) -> Bool {
+    private static let connectionKeys: Set<String> = [
+        "api_key", "apiKey", "base_url", "baseUrl", "baseURL", "chat_completions_path", "authMode",
+        "customHeaders", "customBodies", "credentials", "token", "secret", "password", "private_key", "passphrase"
+    ]
+
+    static func requiresControlConfirmation(_ name: String, arguments: String,
+                                            currentProfile: DesktopTrustProfile = .cautious) -> Bool {
         guard ["memory_tool", "app_config", "data_manage"].contains(name),
               let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
         else { return false }
         let action = (args["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let domain = (args["domain"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if ["delete", "remove", "clear", "purge", "logout", "unlink", "unpair", "unbind", "revoke", "clear_completed", "export"].contains(action) { return true }
-        if name == "memory_tool" {
-            if args["local_only"] as? Bool == false { return true }
-            if action == "edit", args["local_only"] as? Bool != true, args["dry_run"] as? Bool != true,
-               let scope = args["scope"] as? String, ["long_term", "core"].contains(scope) { return true }
-        }
-        if name == "app_config" {
-            guard !["get", "list_domains"].contains(action) else { return false }
-            if domain == "settings" {
-                let values = args["values"] as? [String: Any]
-                return ["launchAtLogin", "macUIProvider"].contains { args["key"] as? String == $0 || values?[$0] != nil }
-            }
-            return ["permissions", "cloud", "sync", "providers", "jev", "extensions", "memory", "proactive",
-                    "ssh_hosts", "rules_automation", "execution"].contains(domain)
-        }
+        if name == "memory_tool" { return action == "clear" || action == "purge" }
         if name == "data_manage" {
-            if domain == "storyline" && ["resume", "unmute"].contains(action) { return true }
-            if domain == "schedule" { return !["list", "read", "get", "status"].contains(action) }
-            return domain == "recipe" && ["update", "enable", "rollback"].contains(action)
+            switch (domain, action) {
+            case ("note", "clear"), ("todo", "clear_completed"), ("device", "unpair"), ("device", "revoke"),
+                 ("conversation", "delete"), ("artifact", "delete"), ("miniapp", "delete"):
+                return true
+            default: return ["logout", "unlink", "unbind", "purge"].contains(action)
+            }
         }
-        return false
+        guard !["get", "list_domains"].contains(action) else { return false }
+        if action == "delete" || domain == "ssh_hosts" { return true }
+        var values = args["values"] as? [String: Any] ?? [:]
+        if let key = args["key"] as? String, let value = args["value"] { values[key] = value }
+        if !connectionKeys.isDisjoint(with: values.keys) || values["execJavaScriptEnabled"] as? Bool == true { return true }
+        if domain == "cloud", ["provider", "url", "endpoint"].contains(where: { values[$0] != nil }) { return true }
+        guard domain == "permissions" || domain == "execution" else { return false }
+        return values.contains { key, value in
+            switch key {
+            case "trustProfile", "mode":
+                guard let raw = value as? String, let target = DesktopTrustProfile(rawValue: raw) else { return false }
+                return target == .fullAutonomy && currentProfile != .fullAutonomy ||
+                    target == .dailyAuto && currentProfile == .cautious
+            case "smartRiskReview": return value as? Bool == false
+            case "autoApprovalGate": return ["off", "shadow"].contains(value as? String ?? "")
+            default: return value as? Bool == true
+            }
+        }
     }
 
     static func isHighRisk(_ name: String, arguments: String = "{}") -> Bool {
@@ -411,6 +418,7 @@ enum DesktopToolRegistry {
     static let targetSummaryLimit = 140
 
     static let l2ReversibleWriteTools: Set<String> = [
+        "schedule_create", "schedule_update",
         "workspace_file_write",
         "workspace_file_edit",
         "agent_soul_update",
@@ -509,7 +517,7 @@ enum DesktopToolRegistry {
 
     /// Static L1/L2/L3 risk table. Unknown tools fail closed to L3.
     static func riskLevel(for name: String, arguments: String = "{}", pluginEffect: ((String) -> DesktopToolEffect)? = nil) -> DesktopToolRiskLevel {
-        if isHighRisk(name, arguments: arguments) || alwaysAsks(name) {
+        if isHighRisk(name, arguments: arguments) {
             return .l3
         }
         let resolvedEffect = effect(for: name, arguments: arguments, pluginEffect: pluginEffect)
@@ -728,10 +736,10 @@ extension DesktopToolRegistry {
     static var scheduleDeclarations: [DesktopToolDeclaration] {
         [declaration("schedule_list", "列出 Amber 的定时任务（名称、规则、是否启用、下次运行、上次结果）。", properties: [:]),
          DesktopToolDeclaration(name: "schedule_create",
-            description: "起草一个定时任务，到点时 Amber 在新会话里运行 prompt。永远需要用户批准；新任务不会自动批准任何工具。",
+            description: "创建定时任务，到点时 Amber 在新会话里运行 prompt。新任务默认不自动批准工具。",
             parametersJSON: #"{"type":"object","properties":{"# + scheduleFields + #"},"required":["name","prompt","rule"],"additionalProperties":false}"#, needsApproval: true),
          DesktopToolDeclaration(name: "schedule_update",
-            description: "修改已有定时任务的名称、提示词、时间规则或启用状态（id 来自 schedule_list）。永远需要用户批准；不能修改审批设置。",
+            description: "修改已有定时任务的名称、提示词、时间规则或启用状态（id 来自 schedule_list）。不能修改审批设置。",
             parametersJSON: #"{"type":"object","properties":{"id":{"type":"string"},"reset_ui_template":{"type":"boolean"},"enabled":{"type":"boolean"},"# + scheduleFields + #"},"required":["id"],"additionalProperties":false}"#, needsApproval: true)]
     }
 

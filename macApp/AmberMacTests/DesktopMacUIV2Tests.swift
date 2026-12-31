@@ -261,9 +261,9 @@ import SwiftUI
         let get = #"{"domain":"jev","action":"get"}"#
         XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("app_config", arguments: get))
         for input in [set, reset] {
-            XCTAssertTrue(DesktopToolRegistry.requiresControlConfirmation("app_config", arguments: input))
+            XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("app_config", arguments: input))
             let preview = try XCTUnwrap(settings.macDecision.approvalPreview(input)).arguments
-            XCTAssertTrue(DesktopToolRegistry.approvalMetadata(for: "app_config", arguments: preview).requiresLocalApproval)
+            XCTAssertFalse(DesktopToolRegistry.approvalMetadata(for: "app_config", arguments: preview).requiresLocalApproval)
             XCTAssertFalse(preview.contains("hidden"))
             XCTAssertTrue(preview.contains(input == set ? "proxy.example" : "恢复默认地址"))
         }
@@ -284,13 +284,6 @@ import SwiftUI
             try await agent.executeToolForTesting(runID: run, owner: owner, name: "app_config",
                 argumentsJSON: set, callID: "set-address", approvalPolicy: nil)
         }
-        let gated = try await edit()
-        XCTAssertTrue(gated.message.hasPrefix("needs_approval:"))
-        XCTAssertEqual(settings.macDecision.provider, .systemone)
-        let pending = try XCTUnwrap(tasks.records.first { $0.id == run }?.approval)
-        XCTAssertFalse(pending.arguments.contains("hidden"))
-        XCTAssertTrue(pending.arguments.contains("proxy.example"))
-        _ = await tasks.decide(runID: run, allow: true)?.value
         let change = try await edit()
         XCTAssertTrue(change.succeeded)
         XCTAssertFalse(change.message.contains("hidden"))
@@ -316,14 +309,14 @@ import SwiftUI
         XCTAssertEqual(settings.macDecision.resolvedEndpoint, IOSJevProvider.gemini.endpoint)
     }
 
-    func testDecisionApprovalBindsImplicitEndpointAndGatesLegacyProviderWrites() async throws {
+    func testDecisionApprovalBindsImplicitEndpointInCautiousMode() async throws {
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(),
                                        voiceSecrets: DesktopMemoryVoiceSecretStore())
         let tasks = DesktopAgentTasks(defaults: defaults)
         let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
             provider: DesktopKMPProvider(), initialConversations: [], agentTasks: tasks)
-        tasks.trustProfile = .fullAutonomy
+        tasks.trustProfile = .cautious
         let agent = DesktopAgentProvider(text: DesktopKMPProvider(), tasks: tasks, files: workspace.files,
             knowledge: workspace.knowledge, mcp: workspace.mcp, collaborations: workspace.collaborations,
             searchSettings: workspace.searchSettings)
@@ -358,18 +351,19 @@ import SwiftUI
         XCTAssertEqual(decision.resolvedEndpoint?.absoluteString, "https://relay.test/v1/systemone?region=hidden")
         let get = try await config(#"{"domain":"settings","action":"get","key":"macUIProvider"}"#, id: "get")
         XCTAssertTrue(get.succeeded && get.message.contains("systemone"))
+        tasks.trustProfile = .fullAutonomy
         for input in [
             #"{"domain":"jev","action":"set","key":"apiStyle","value":"geminiDecisions"}"#,
             #"{"domain":"settings","action":"set","key":"macUIProvider","value":"geminiDecisions"}"#,
             #"{"domain":"settings","action":"upsert","values":{"macUIProvider":"geminiDecisions","macUIControls":true}}"#
         ] {
-            let gated = try await config(input, id: UUID().uuidString)
-            XCTAssertTrue(gated.message.hasPrefix("needs_approval:"))
-            XCTAssertEqual(decision.provider, .systemone)
-            XCTAssertFalse(decision.controls)
-            XCTAssertEqual(tasks.records.first { $0.id == run }?.approval?.metadata.requiresLocalApproval, true)
-            _ = await tasks.decide(runID: run, allow: false)?.value
+            decision.provider = .systemone
+            let updated = try await config(input, id: UUID().uuidString)
+            XCTAssertTrue(updated.succeeded, updated.message)
+            XCTAssertEqual(decision.provider, .geminiDecisions)
+            XCTAssertNil(tasks.records.first { $0.id == run }?.approval)
         }
+        XCTAssertTrue(decision.controls)
         await tasks.finish(run, status: .completed)
     }
 

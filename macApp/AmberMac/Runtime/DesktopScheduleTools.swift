@@ -1,7 +1,7 @@
 import Foundation
 
 /// `schedule_list` / `schedule_create` / `schedule_update`: the model drafts scheduled tasks in a conversation.
-/// Create and update always go through the approval card (DesktopToolRegistry.alwaysAsks), and none of them can
+/// Create and update follow the conversation’s ordinary write policy. Neither operation can
 /// touch a task's approval policy; tasks made here start with nothing auto-approved.
 @MainActor enum DesktopScheduleTools {
     static func perform(_ name: String, arguments: [String: Any], scheduler: DesktopScheduler?, calendar: Calendar = .current) async throws -> String {

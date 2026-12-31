@@ -625,6 +625,21 @@ final class IOSThemePackToolTests: XCTestCase {
         XCTAssertFalse(runtime.isTryOnActive)
     }
 
+    func testManagedImportStillRequiresTryOnDecision() async {
+        let chat = makeRuntime()
+        let call = UIMessagePart.Tool(toolCallId: "theme-import", toolName: "theme_pack_import", input: importJSON(),
+            output: [], approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let pending = ChatPendingToolApproval(toolCall: call, providerSetting: makeProviderSetting(),
+            params: makeParams(toolNames: [call.toolName]), runId: "theme", startedAt: 1, inputDigest: "",
+            conversationId: nil, baseMessages: [IOSChatForegroundFixtures.assistantMessage(parts: [call])],
+            executionPolicy: IOSExecutionPolicySnapshot(capabilityPolicies: [:], globalAutoApproveEnabled: true,
+                highRiskAutoApproveEnabled: true, execJavaScriptEnabled: false, webSearchEnabled: true))
+        let result = await chat.execute(.init(kind: .advanced, toolCall: call), context: pending)
+        guard case .waitingForApproval(.mcp(let card)) = result else { return XCTFail("Missing try-on approval") }
+        XCTAssertNotNil(card.themePackPreview)
+        XCTAssertTrue(runtime.isTryOnActive)
+    }
+
     func testApprovalCardAndShellUseApplyRevertCopy() throws {
         let card = try source("iosApp/Chat/Presentation/Approvals/McpToolApprovalCard.swift")
         XCTAssertTrue(card.contains("套用"))
@@ -632,7 +647,9 @@ final class IOSThemePackToolTests: XCTestCase {
         let tryOnBar = try source("iosApp/DesignSystem/AmberThemeTryOnBar.swift")
         XCTAssertTrue(tryOnBar.contains("struct AmberThemeTryOnBar"))
         XCTAssertTrue(card.contains("arrow.uturn.backward"))
-        XCTAssertTrue(card.contains(".chatApprovalHitTarget()"))
+        XCTAssertTrue(card.contains("ToolApprovalCardChrome("))
+        let chrome = try source("iosApp/Chat/Presentation/Approvals/ToolApprovalCardChrome.swift")
+        XCTAssertEqual(chrome.components(separatedBy: ".chatApprovalHitTarget()").count - 1, 2)
         XCTAssertTrue(card.contains(".frame(width: 180, height: 120)"))
         let support = try source("iosApp/AgentRuntime/Tools/Approval/ChatToolApprovalModels.swift")
         XCTAssertTrue(support.contains("swatchpalette"))

@@ -1253,7 +1253,9 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
         )
-        let controlConfirmation = DesktopToolRegistry.requiresControlConfirmation(tool.toolName, arguments: tool.input)
+        let currentProfile = tool.toolName == "app_config" ? await tasks.trustProfile : .cautious
+        let controlConfirmation = DesktopToolRegistry.requiresControlConfirmation(
+            tool.toolName, arguments: tool.input, currentProfile: currentProfile)
         let singleApproval = controlConfirmation || DesktopCrossDevicePhase2ToolNames.requiresSingleApproval(tool.toolName, arguments: tool.input)
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         // Each child goes through this same gate. Shell scripts also need their own approval.
@@ -1426,7 +1428,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                     return .denied("此操作仅限本机主助手。")
                 }
                 output = try await controlWorkspace.runControlTool(tool.toolName, input: tool.input, owner: owner,
-                                                                   approval: (runID, tool.toolCallId))
+                                                                   approval: autoApproved ? nil : (runID, tool.toolCallId))
             case "read_page":
                 let allowed = policy?.denies("watch_video") != true && scopeLock.withLock { skillScope.permits("watch_video") }
                 let canWatch = await MainActor.run {
@@ -1550,8 +1552,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                     }
                 }
                 let result = try await knowledge.executeTool(name: tool.toolName, argumentsJSON: Self.json(ownedArguments),
-                                                             owner: owner, isSpecialistBot: isSpecialistBot,
-                                                             controlConfirmed: controlConfirmation && hasDecision)
+                                                             owner: owner, isSpecialistBot: isSpecialistBot)
                 output = tool.toolName == "memory_tool" ? DesktopControlOutput.sanitize(result) : result
                 if tool.toolName == "use_skill", let name = args["name"] as? String {
                     let allowed = await MainActor.run { knowledge.allSkills.first(where: { $0.name == name && $0.enabled })?.allowedTools ?? [] }

@@ -330,7 +330,8 @@ class CloudToolRegistry(
         }
 
         val turn = currentCoroutineContext()[app.amber.cloud.orchestration.RouterTurnAuthContext]
-        if (turn?.trustedApprovalSurface == false && (def.ownerOnly || toolName in ToolRiskPolicy.controlTools)) {
+        val control = toolName in ToolRiskPolicy.controlTools || toolName in ToolRiskPolicy.scheduleWriteTools
+        if (turn?.trustedApprovalSurface == false && (def.ownerOnly || control)) {
             return blockError("untrusted_approval_surface", false)
         }
         if (def.ownerOnly && !isOwnerAuthorized(def, scope, principal)) {
@@ -355,12 +356,14 @@ class CloudToolRegistry(
             }
         }
 
-        if (toolName in ToolRiskPolicy.controlTools) {
+        if (control) {
             if (scope != ExecutionScope.MAIN_AGENT || principal !is CloudPrincipal.OwnerUser || path.isNotEmpty() ||
                 context != null || (turn != null && (!turn.directPrivateOwnerTurn || turn.isHubIsolated ||
                     turn.turnPrivacyState?.usedPrivateDeviceData == true))) return blockError("control_forbidden")
             val level = riskLevel(toolName, args)
-            if (level == ToolRiskLevel.L3 || level == ToolRiskLevel.L2 && !autoApproveWrites) {
+            val routineSchedule = turn?.ownerAuthorized == true && turn.nativePrivateOwnerTurn &&
+                ToolRiskPolicy.isRoutineScheduleWrite(toolName, args)
+            if (level == ToolRiskLevel.L3 || level == ToolRiskLevel.L2 && !autoApproveWrites && !routineSchedule) {
                 val allowed = if (turn != null) {
                     confirmControl?.invoke(toolName, args, turn.conversationId) == true
                 } else {

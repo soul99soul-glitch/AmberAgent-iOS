@@ -358,14 +358,7 @@ extension ChatToolRuntime {
             result["councilSeats"] = sharedSettings.savedCouncilSeats
             return result
         case "permissions":
-            let mode = IOSExecutionApprovalMode.resolved(globalAutoApprove: defaults.bool(forKey: "app.amber.ios.globalAutoApprove"),
-                                                        highRiskAutoApprove: defaults.bool(forKey: "app.amber.ios.highRiskAutoApprove"))
-            var policies: Fields = [:]
-            if let store = localToolExecutor?.permissionStore {
-                for cap in IOSCapabilityRegistry.capabilities { policies[cap.id] = store.policy(for: cap).rawValue }
-            }
-            return ["mode": mode.rawValue, "options": IOSExecutionApprovalMode.allCases.map(\.rawValue),
-                    "policies": policies, "autoApprovalGate": sharedSettings.jevSettings.mode(for: .autoApprovalGate).rawValue]
+            return permissionConfig()
         case "jev":
             let jev = sharedSettings.jevSettings
             var result: Fields = ["apiStyle": jev.apiStyle.rawValue, "providerModel": jev.providerModel,
@@ -642,6 +635,18 @@ extension ChatToolRuntime {
             }
         }
         for change in changes { change() }
+    }
+
+    func permissionConfig() -> Fields {
+        let defaults = sharedSettings.defaults
+        let mode = IOSExecutionApprovalMode.resolved(globalAutoApprove: defaults.bool(forKey: "app.amber.ios.globalAutoApprove"),
+                                                    highRiskAutoApprove: defaults.bool(forKey: "app.amber.ios.highRiskAutoApprove"))
+        var policies: Fields = [:]
+        if let store = localToolExecutor?.permissionStore {
+            for cap in IOSCapabilityRegistry.capabilities { policies[cap.id] = store.policy(for: cap).rawValue }
+        }
+        return ["mode": mode.rawValue, "options": IOSExecutionApprovalMode.allCases.map(\.rawValue),
+                "policies": policies, "autoApprovalGate": sharedSettings.jevSettings.mode(for: .autoApprovalGate).rawValue]
     }
 
     private func writePermissions(_ values: Fields) throws {

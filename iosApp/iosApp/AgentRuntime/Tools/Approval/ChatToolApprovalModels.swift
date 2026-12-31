@@ -275,6 +275,17 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
         egressAuthorization != nil || CrossDeviceToolNames.allToolNames.contains(toolName)
     }
 
+    var editablePresentation: (title: String, icon: String)? {
+        guard serverName == "Amber" else { return nil }
+        switch toolName {
+        case "data_manage": return ("确认数据操作", "tray.full")
+        case "app_config": return ("确认设置变更", "gearshape")
+        case "mcp_manage": return ("确认 MCP 配置", "server.rack")
+        case "composer_draft": return ("确认发送草稿", "paperplane")
+        default: return nil
+        }
+    }
+
     var title: String {
         if isCrossDeviceTool {
             switch toolName {
@@ -301,6 +312,8 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             case let name where name.hasPrefix("weather_"): "确认天气读取"
             default: "确认 iPhone 操作"
             }
+        } else if let editablePresentation {
+            editablePresentation.title
         } else if toolName == "soul_import" {
             "更新核心指令"
         } else if toolName == "skill_import" {
@@ -448,6 +461,7 @@ struct McpToolApprovalRequest: Identifiable, Equatable {
             default: return "laptopcomputer.and.iphone"
             }
         }
+        if let editablePresentation { return editablePresentation.icon }
         if toolName == IOSShortcutRunnerToolCatalog.toolName { return "bolt.square" }
         if toolName.hasPrefix("calendar_") { return "calendar.badge.clock" }
         if toolName.hasPrefix("reminder_") { return "checklist" }

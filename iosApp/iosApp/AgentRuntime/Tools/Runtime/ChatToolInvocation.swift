@@ -332,8 +332,8 @@ enum ChatToolApprovalPrompt {
             "Workspace"
         case .ish(let request):
             request.title
-        case .mcp:
-            "MCP 工具"
+        case .mcp(let request):
+            request.editablePresentation == nil ? "MCP 工具" : request.displayToolName
         case .council(let request):
             request.title
         case .askUser:

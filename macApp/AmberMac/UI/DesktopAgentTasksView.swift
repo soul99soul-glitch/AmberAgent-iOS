@@ -201,7 +201,7 @@ struct DesktopToolApprovalCard: View {
                         .padding(.leading, 14)
                     }
                     HStack(spacing: 8) {
-                        if tasks.canExtendApproval(task), !DesktopToolRegistry.alwaysAsks(approval.name) {
+                        if tasks.canExtendApproval(task) {
                             Menu("仅这一次") {
                                 Button("仅这一次") { decide(true) }
                                 Button("本次会话 · \(DesktopTrustProfile.fullAutonomy.title)") { decide(true, scope: .conversation) }

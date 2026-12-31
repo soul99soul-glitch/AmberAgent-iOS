@@ -135,8 +135,7 @@ final class ChatDynamicToolLifecycle {
         if IOSEditableTool.names.contains(toolName), !recipeUpdate {
             let call = pending.toolCall
             let args = dataArgs ?? ChatToolCallParsing.jsonObject(input) ?? [:]
-            if IOSEditableTool.requiresConfirmation(toolName, args) ||
-                (!runtime.effectiveHighRiskAutoApproveEnabled && IOSEditableTool.needsApproval(toolName, args)) {
+            if runtime.needsEditableApproval(toolName, args) {
                 var reviewedCloud: IOSCloudConfigSnapshot?
                 var preview = IOSEditableTool.preview(toolName, args)
                 if toolName == "app_config", args["domain"] as? String == "cloud" {
@@ -625,7 +624,7 @@ final class ChatDynamicToolLifecycle {
                     for: pending.toolCall,
                     prepared: prepared
                 )
-                if !recipeUpdate && runtime.effectiveHighRiskAutoApproveEnabled {
+                if runtime.effectiveHighRiskAutoApproveEnabled {
                     let resultText = try await runtime.recipeToolService.applyPreparedRecipeImport(prepared)
                     return .completed(runtime.messagesByFinishingToolCall(
                         pending.toolCall,

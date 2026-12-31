@@ -2,8 +2,9 @@ package app.amber.cloud.runtime
 
 import app.amber.cloud.security.CredentialRedactor
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 /**
@@ -118,7 +119,8 @@ object ToolRiskPolicy {
         "proactive_wakeup_list",
     ) + P3_DEVICE_L1_TOOLS
 
-    val L2_REVERSIBLE_WRITE_TOOLS = setOf(
+    val scheduleWriteTools = setOf("schedule_create", "schedule_update")
+    val L2_REVERSIBLE_WRITE_TOOLS = scheduleWriteTools + setOf(
         "workspace_file_write",
         "workspace_file_edit",
         "memory_write",
@@ -137,8 +139,6 @@ object ToolRiskPolicy {
 
     val L3_IRREVERSIBLE_OR_EXTERNAL_TOOLS = CloudToolRegistry.BUILTIN_HIGH_RISK_NAMES + setOf(
         "plugin_install",
-        "schedule_create",
-        "schedule_update",
     )
 
     /**
@@ -156,20 +156,50 @@ object ToolRiskPolicy {
 
     val controlTools = setOf("memory_tool", "app_config", "data_manage")
 
+    fun isRoutineScheduleWrite(name: String, args: JsonObject): Boolean =
+        name in scheduleWriteTools || (name == "data_manage" &&
+            args.text("domain")?.trim() in setOf("schedule", "cron") &&
+            args.text("action")?.trim() in setOf("create", "update", "enable", "disable", "run_now", "delete"))
+
+    private val destructiveDataActions = setOf(
+        "note" to "clear", "todo" to "clear_completed", "device" to "unpair", "device" to "revoke",
+        "conversation" to "delete", "artifact" to "delete", "miniapp" to "delete",
+    )
+    private val connectionKeys = setOf(
+        "api_key", "apiKey", "base_url", "baseUrl", "chat_completions_path", "authMode", "customHeaders",
+        "customBodies", "credentials", "token", "secret", "password", "private_key", "passphrase",
+    )
+
+    private fun sensitiveConfig(domain: String?, args: JsonObject): Boolean {
+        fun sensitive(key: String, value: JsonElement?): Boolean {
+            if (key in connectionKeys || (key == "execJavaScriptEnabled" && value == JsonPrimitive(true))) return true
+            if (domain in setOf("cloud", "providers") &&
+                key in setOf("provider", "endpoint", "url", "geminiDecisionsEndpoint")) return true
+            if (domain != "permissions" && domain != "execution") return false
+            return when (key) {
+                "smartRiskReview" -> value == JsonPrimitive(false)
+                "autoApprovalGate" -> value == JsonPrimitive("off") || value == JsonPrimitive("shadow")
+                "mode", "trustProfile" -> value == JsonPrimitive("dailyAuto") || value == JsonPrimitive("fullAutonomy")
+                else -> value == JsonPrimitive(true)
+            }
+        }
+        return args.text("key")?.let { sensitive(it, args["value"]) } == true ||
+            (args["values"] as? JsonObject)?.any { (key, value) -> sensitive(key, value) } == true
+    }
+
     private fun controlRisk(name: String, args: JsonObject): ToolRiskLevel {
         val domain = args.text("domain")?.trim()?.lowercase()
         val action = args.text("action")?.trim()?.lowercase()
         if (action in setOf("get", "list", "list_domains", "read", "search", "status", "sync_status",
                 "wiki_read", "wiki_search", "wiki_history")) return ToolRiskLevel.L1
-        if (action in setOf("delete", "remove", "clear", "purge", "logout", "unlink", "unpair", "unbind", "revoke", "clear_completed", "export"))
-            return ToolRiskLevel.L3
-        if (name == "app_config" && domain in setOf("permissions", "sync", "cloud", "providers", "proactive",
-                "memory", "notifications", "extensions", "ssh_hosts", "rules_automation", "execution"))
-            return ToolRiskLevel.L3
-        if (name == "data_manage" && (domain in setOf("schedule", "cron") ||
-                (domain == "storyline" && action in setOf("resume", "unmute")) ||
-                (domain == "recipe" && action in setOf("update", "enable", "rollback")))) return ToolRiskLevel.L3
-        return ToolRiskLevel.L2
+        val confirm = when (name) {
+            "memory_tool" -> action == "clear" || action == "purge"
+            "data_manage" -> (domain to action) in destructiveDataActions ||
+                action in setOf("logout", "unlink", "unbind", "purge")
+            "app_config" -> action == "delete" || domain == "ssh_hosts" || sensitiveConfig(domain, args)
+            else -> false
+        }
+        return if (confirm) ToolRiskLevel.L3 else ToolRiskLevel.L2
     }
 
     fun classify(
@@ -218,6 +248,7 @@ object ToolRiskPolicy {
             "proactive_monitor_create", "proactive_monitor_update", "proactive_monitor_delete" -> "已更新 Watchtower 静默巡检规则（L2：可随时启停或删除）"
             "proactive_webhook_create", "proactive_webhook_delete" -> "已更新个人签名入站 Webhook 配置（L2：可随时启停或吊销）"
             "schedule_self_wakeup", "proactive_wakeup_create", "proactive_wakeup_cancel" -> "已更新定时提醒唤醒（L2：可随时查看或取消）"
+            "data_manage", "memory_tool", "app_config", "schedule_create", "schedule_update" -> "已执行 `$toolName`（L2）"
             else -> "已执行可逆写入 `$toolName`（L2）"
         }
     }

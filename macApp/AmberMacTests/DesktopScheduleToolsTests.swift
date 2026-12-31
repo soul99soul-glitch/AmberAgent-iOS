@@ -1,7 +1,7 @@
 import XCTest
 @testable import AmberMac
 
-/// `schedule_*` tools: the model drafts scheduled tasks; a person always approves; approval policy never moves.
+/// `schedule_*` tools: ordinary chat writes cannot grant permissions to unattended runs.
 @MainActor final class DesktopScheduleToolsTests: XCTestCase {
     private final class NoActivity: DesktopScheduleActivity {
         func begin() {}
@@ -21,16 +21,43 @@ import XCTest
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
     }
 
-    func testCreateAndUpdateAlwaysAskEvenWithEveryAutoApproveOn() {
+    func testCreateAndUpdateFollowOrdinaryWritePolicy() {
         let tasks = DesktopAgentTasks(defaults: UserDefaults(suiteName: "amber.schedule-tools.a.\(UUID().uuidString)")!)
-        tasks.autoApprove = true
-        tasks.autoApproveHighRisk = true
-        XCTAssertFalse(tasks.autoApproves("schedule_create"))
-        XCTAssertFalse(tasks.autoApproves("schedule_update"))
-        let everything = DesktopApprovalPolicy(autoApproveOrdinary: true, autoApproveHighRisk: true, allowedTools: ["schedule_create"])
-        XCTAssertFalse(tasks.autoApproves("schedule_create", policy: everything))
+        for name in ["schedule_create", "schedule_update"] {
+            XCTAssertEqual(DesktopToolRegistry.riskLevel(for: name), .l2)
+            for profile in DesktopTrustProfile.allCases {
+                tasks.trustProfile = profile
+                XCTAssertEqual(tasks.autoApproves(name), profile != .cautious)
+            }
+            let limited = DesktopApprovalPolicy(autoApproveOrdinary: true, autoApproveHighRisk: true, allowedTools: ["schedule_create"])
+            XCTAssertEqual(tasks.autoApproves(name, policy: limited), name == "schedule_create")
+        }
         XCTAssertEqual(DesktopToolRegistry.effect(for: "schedule_list", arguments: "{}"), .pure, "listing needs no approval")
         XCTAssertEqual(DesktopToolRegistry.effect(for: "schedule_create", arguments: "{}"), .sideEffect)
+    }
+
+    func testScheduleStyleUsesOrdinaryApprovalWithoutWeakeningControlGates() {
+        let tasks = DesktopAgentTasks(defaults: UserDefaults(suiteName: "amber.schedule-tools.\(UUID())")!)
+        for values in [#"{"ui_template":{"nodes":[{"id":"root","type":"Text","bind":"/data/body"}]}}"#,
+                       #"{"reset_ui_template":true}"#, #"{"ui_template_disabled":true}"#] {
+            let input = #"{"domain":"schedule","action":"update","values":\#(values)}"#
+            XCTAssertFalse(DesktopToolRegistry.requiresControlConfirmation("data_manage", arguments: input))
+            XCTAssertFalse(DesktopToolRegistry.isHighRisk("data_manage", arguments: input))
+            XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "data_manage", arguments: input), .l2)
+        }
+        for managed in [false, true] {
+            let policy = DesktopApprovalPolicy(autoApproveOrdinary: true, autoApproveHighRisk: managed)
+            XCTAssertTrue(tasks.autoApproves("data_manage", policy: policy))
+        }
+        for (name, input) in [
+            ("data_manage", #"{"domain":"conversation","action":"delete"}"#),
+            ("data_manage", #"{"domain":"note","action":"clear"}"#),
+            ("data_manage", #"{"domain":"artifact","action":"delete"}"#),
+            ("app_config", #"{"domain":"permissions","action":"set","key":"toolsEnabled","value":true}"#)
+        ] {
+            XCTAssertTrue(DesktopToolRegistry.requiresControlConfirmation(name, arguments: input))
+            XCTAssertTrue(DesktopToolRegistry.isHighRisk(name, arguments: input))
+        }
     }
 
     func testOnlyConversationRunsGetTheTools() {

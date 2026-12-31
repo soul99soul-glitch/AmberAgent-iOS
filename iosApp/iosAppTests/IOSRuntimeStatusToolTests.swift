@@ -523,7 +523,7 @@ final class IOSRuntimeStatusToolTests: XCTestCase {
         let address = "test.cn-beijing.maas.aliyuncs.com"
         let url = "https://" + address + "/compatible-mode/v1/systemone"
         let direct: [String: Any] = ["action":"set", "domain":"jev", "values":["endpoint":address]]
-        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", direct))
+        XCTAssertFalse(IOSEditableTool.requiresConfirmation("app_config", direct))
         XCTAssertTrue(IOSEditableTool.preview("app_config", direct).contains(address))
         _ = try await runtime.appConfig("set", direct, pending)
         let read = try await runtime.appConfig("get", ["domain":"jev"], pending)
@@ -533,7 +533,7 @@ final class IOSRuntimeStatusToolTests: XCTestCase {
         let status = await executeRuntimeStatus(runtime: runtime, toolCall: makeToolCall())
         XCTAssertEqual(jevObject(parseJSON(status))["endpoint"] as? String, url)
         let nested: [String: Any] = ["action":"set", "domain":"extensions", "values":["jev":["endpoint":""]]]
-        XCTAssertTrue(IOSEditableTool.requiresConfirmation("app_config", nested))
+        XCTAssertFalse(IOSEditableTool.requiresConfirmation("app_config", nested))
         let reset = try await runtime.appConfig("set", nested, pending)
         XCTAssertEqual(reset["ok"] as? Bool, true)
         XCTAssertNil(settings.jevSettings.customEndpoint)

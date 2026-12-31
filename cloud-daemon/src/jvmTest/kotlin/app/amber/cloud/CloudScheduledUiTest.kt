@@ -162,27 +162,26 @@ class CloudScheduledUiTest {
                 kernel.orchestrationStore.dialogue.accept(DialogueInput("input-$device", device, "r-$device",
                     "message", "修改样式", "personal", conversationId = primary), "hash-$device")
             }
-            var approved = false
-            kernel.toolRegistry.confirmControl = { _, _, _ -> approved }
+            kernel.toolRegistry.confirmControl = { _, _, _ -> fail("Unexpected manual schedule approval") }
             suspend fun request(action: String, values: String = "{}", who: String = owner.id, domain: String = "schedule") =
                 withContext(RouterTurnAuthContext(true, primary, nativeInputId = "input-$who")) {
                     kernel.toolRegistry.executeGate("data_manage", buildJsonObject {
                         put("domain", domain); put("action", action)
                         if (action != "create") put("id", id)
                         put("values", obj(values))
-                    }, principal = CloudPrincipal.OwnerUser(who,"c3"), autoApproveWrites = true).jsonObject
+                    }, principal = CloudPrincipal.OwnerUser(who,"c3"), autoApproveWrites = kernel.autoApproveOrdinaryTools).jsonObject
                 }
             assertEquals(JsonPrimitive("not_found"), request("get", who = other.deviceId)["error"])
             assertFalse("nodes" in request("list").toString())
             assertContains(request("read").toString(), "layoutOnly")
-            assertEquals(JsonPrimitive("approval_required"), request("update", """{"reset_ui_template":true}""", domain = "cron")["error"])
-            approved = true
+            assertEquals(JsonPrimitive("not_found"), request("delete", who = other.deviceId)["error"])
             assertEquals(JsonPrimitive(true), request("create",
                 """{"name":"天气","rule":"weekly","prompt":"只读","ui_template_disabled":true}""")["ok"])
             assertTrue(state.listSchedules().single { it.id != id }.uiTemplateDisabled)
             state.claimScheduleForManualRun(id, owner)
             assertEquals(JsonPrimitive(false), request("update", """{"name":"在途改名"}""")["ok"])
             assertEquals(JsonPrimitive(false), request("delete")["ok"])
+            assertEquals(JsonPrimitive("not_found"), request("update", """{"ui_template":$template}""", who = other.deviceId)["error"])
             assertEquals(JsonPrimitive(true), request("update", """{"ui_template":$template}""")["ok"])
             state.attachScheduleWorkItem(id, "work:old")
             state.settleScheduleForWorkItem("work:old", "completed", null)
@@ -203,8 +202,10 @@ class CloudScheduledUiTest {
             assertContains(request("get").toString(), "newStyle")
             assertEquals(JsonPrimitive(true), request("update", """{"name":"新晨报"}""")["ok"])
             assertEquals(changed.copy(name = "新晨报"), state.getSchedule(id))
-            assertEquals(JsonPrimitive(true), request("update", """{"reset_ui_template":true}""")["ok"])
+            assertEquals(JsonPrimitive(true), request("update", """{"reset_ui_template":true}""", domain = "cron")["ok"])
             assertEquals(previous.copy(name = "新晨报", uiTemplate = null, hasUiTemplate = false, uiTemplateRevision = 5), state.getSchedule(id))
+            assertEquals(JsonPrimitive(true), request("delete")["ok"])
+            assertNull(state.getSchedule(id))
         } finally { kernel.closeTest(); dir.deleteRecursively() }
     }
 
