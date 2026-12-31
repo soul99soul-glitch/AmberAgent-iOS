@@ -551,7 +551,7 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     private var pressFormat: AVAudioFormat?
 
     func finishPress(_ completion: @escaping @MainActor @Sendable () -> Void) {
-        guard nearFieldMode == .nearFieldGate else { completion(); return }
+        guard nearFieldMode.usesGate else { completion(); return }
         tapState.capture.finishPress { [weak self] tail in
             if let self, !self.isMuted, !tail.isEmpty, let format = self.pressFormat,
                let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(tail.count)) {
@@ -566,6 +566,9 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
     func setNearFieldMode(_ mode: CompanionNearFieldMode) {
         guard mode != nearFieldMode else { return }
         nearFieldMode = mode
+        #if os(iOS)
+        pressFormat = mode == .voiceLock ? AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) : nil
+        #endif
         tapState.capture.reset(mode: mode)
         refreshGain()
     }
@@ -671,15 +674,10 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
             guard let ticket = sharedState.capture.ticket(for: tap), buffer.frameLength > 0,
                   let copy = Self.copyPCMBuffer(buffer) else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            sharedState.capture.submit(ticket) { [weak self] gate, gated in
-                let pcm = copy.buffer
-                let rate = pcm.format.sampleRate
-                guard var samples = Self.firstChannel(pcm) else { return nil }
-                if gated {
-                    gate.filter(&samples, sampleRate: rate)
-                    // Never leave an unfiltered second channel for a downstream converter.
-                    Self.replaceChannels(pcm, samples: samples)
-                }
+            sharedState.capture.submit(ticket) { [weak self] filter, gated in
+                guard let output = Self.processInput(copy, filter: &filter, gated: gated),
+                      let samples = Self.firstChannel(output.buffer) else { return nil }
+                let rate = output.buffer.format.sampleRate
                 let (speaking, allowBarge) = sharedState.lock.withLock {
                     (sharedState.isAgentSpeaking, sharedState.allowAutoBargeIn)
                 }
@@ -697,14 +695,38 @@ final class VoiceAudioPipeline: VoiceAudioPipelineControlling {
                 return { [weak self] in
                     guard let self, self.isRunning, !self.isInterrupted, !self.isMuted,
                           self.generation == generation else { return }
-                    if gated { self.pressFormat = copy.buffer.format }
-                    self.onAudioBuffer?(copy.buffer)
+                    if gated { self.pressFormat = output.buffer.format }
+                    self.onAudioBuffer?(output.buffer)
                     if emitLevel { self.onInputLevelChanged?(result.normalizedLevel) }
                     if changed { self.onSpeechActivityChanged?(result.isSpeechFrame) }
                     if result.triggeredBargeIn && allowBarge { self.onBargeInDetected?() }
                 }
             }
         }
+    }
+
+    private nonisolated static func processInput(
+        _ copy: PCMBufferTransfer, filter: inout VoiceCaptureFilter, gated: Bool
+    ) -> PCMBufferTransfer? {
+        guard gated else { return copy }
+        #if os(iOS)
+        if let denoiser = filter.denoiser {
+            var samples = denoiser.run(copy.buffer)
+            guard !samples.isEmpty,
+                  let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+                  let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))
+            else { return nil }
+            filter.gate.filter(&samples, sampleRate: 16_000)
+            pcm.frameLength = pcm.frameCapacity
+            replaceChannels(pcm, samples: samples)
+            return PCMBufferTransfer(buffer: pcm)
+        }
+        #endif
+        guard var samples = firstChannel(copy.buffer) else { return nil }
+        filter.gate.filter(&samples, sampleRate: copy.buffer.format.sampleRate)
+        // Never leave an unfiltered second channel for a downstream converter.
+        replaceChannels(copy.buffer, samples: samples)
+        return copy
     }
 
     private nonisolated static func firstChannel(_ pcm: AVAudioPCMBuffer) -> [Float]? {

@@ -501,9 +501,14 @@ private final class VoiceCallTeardownHandle: @unchecked Sendable {
     var conversationId: String?
     var audioInterruptionObserver: NSObjectProtocol?
     var voiceSettingsObserver: NSObjectProtocol?
+    var voiceLockObserver: NSObjectProtocol?
     var reconnectBackgroundTask = UIBackgroundTaskIdentifier.invalid
 
     func removeAudioObservers() {
+        if let voiceLockObserver {
+            NotificationCenter.default.removeObserver(voiceLockObserver)
+            self.voiceLockObserver = nil
+        }
         if let voiceSettingsObserver {
             NotificationCenter.default.removeObserver(voiceSettingsObserver)
             self.voiceSettingsObserver = nil
@@ -1606,6 +1611,16 @@ final class VoiceCallSession {
         let handle = VoiceCallTeardownHandle()
         handle.keepAliveOwner = owner
         handle.conversationId = activeConversationId
+        handle.voiceLockObserver = NotificationCenter.default.addObserver(
+            forName: VoiceLockDenoiser.unavailable, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.callGeneration == generation, self.isCompanionModeActive,
+                      let store = self.boundSettingsStore, store.voiceSettings.companionNearFieldMode == .voiceLock else { return }
+                store.voiceSettings.companionNearFieldMode = .nearFieldGate
+                self.showTransientFallbackNotice("主人声纹未能启用，已切回近场门控。请检查模型和样音。")
+            }
+        }
         handle.voiceSettingsObserver = NotificationCenter.default.addObserver(
             forName: IOSSharedSettingsStore.voiceSettingsChanged, object: nil, queue: .main
         ) { [weak self] _ in

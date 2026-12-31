@@ -89,9 +89,9 @@ final class VoiceNearFieldGateTests: XCTestCase {
         let ticket = try XCTUnwrap(stream.ticket(for: tap))
         let near = tone(0.1)
         let done = expectation(description: "press completed")
-        stream.submit(ticket) { gate, _ in
+        stream.submit(ticket) { filter, _ in
             var frame = near
-            gate.filter(&frame, sampleRate: 16_000)
+            filter.gate.filter(&frame, sampleRate: 16_000)
             return nil
         }
         stream.finishPress { tail in

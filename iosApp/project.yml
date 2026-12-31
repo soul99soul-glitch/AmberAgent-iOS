@@ -6,6 +6,7 @@ options:
     watchOS: "11.0"
   xcodeVersion: "17.0"
   generateEmptyDirectories: true
+  preGenCommand: bash scripts/prepare-sherpa-onnx.sh
 
 settings:
   base:
@@ -79,6 +80,8 @@ targets:
       - path: Resources/Fonts/jetbrains_mono.ttf
         buildPhase: resources
       - path: Resources/Licenses/CPython-3.14.7.txt
+        buildPhase: resources
+      - path: Resources/Licenses/VoiceLock.txt
         buildPhase: resources
       - path: Resources/Licenses/OpenBSD-SSH.txt
         buildPhase: resources
@@ -255,6 +258,8 @@ targets:
       - package: AmberPhoneControl
       - framework: Shared.framework
         embed: false
+      - framework: SherpaOnnxC.xcframework
+        embed: true
       - framework: Python.xcframework
         embed: true
       - package: swift-nio
@@ -483,6 +488,8 @@ targets:
         buildPhase: resources
       - path: Resources/Licenses/CPython-3.14.7.txt
         buildPhase: resources
+      - path: Resources/Licenses/VoiceLock.txt
+        buildPhase: resources
       - path: Resources/Licenses/OpenBSD-SSH.txt
         buildPhase: resources
       - path: AmberShellPythonRuntime
@@ -685,6 +692,8 @@ targets:
       - package: AmberPhoneControl
       - framework: Shared.framework
         embed: false
+      - framework: SherpaOnnxC.xcframework
+        embed: true
       - framework: Python.xcframework
         embed: true
       - package: swift-nio

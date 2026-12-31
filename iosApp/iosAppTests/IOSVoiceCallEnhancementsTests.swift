@@ -476,6 +476,11 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         let first = await set(#"{"enabled":true,"contextHint":"同一场景"}"#)
         XCTAssertTrue(first.contains(#""intervalSeconds":10"#))
         XCTAssertEqual(pipeline.nearFieldMode, .nearFieldGate)
+        settings.voiceSettings.companionNearFieldMode = .voiceLock
+        XCTAssertEqual(pipeline.nearFieldMode, .voiceLock)
+        NotificationCenter.default.post(name: VoiceLockDenoiser.unavailable, object: nil)
+        XCTAssertEqual(settings.voiceSettings.companionNearFieldMode, .nearFieldGate)
+        XCTAssertEqual(pipeline.nearFieldMode, .nearFieldGate)
         settings.voiceSettings.companionNearFieldMode = .agcOff
         XCTAssertEqual(pipeline.nearFieldMode, .agcOff)
         session.toggleMute()

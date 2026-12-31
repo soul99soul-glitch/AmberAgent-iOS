@@ -345,9 +345,13 @@ struct TTSSettingsView: View {
                                 Text(mode.title)
                             }
                         }
+                        .disabled(mode == .voiceLock && VoiceLockSettings.shared.status?.ready != true)
                     }
                 }
                 .menuOrder(.fixed)
+                TTSSettingsDivider()
+                VoiceLockSettingsRow(settings: sharedSettings, activity: .shared,
+                                     selected: voiceSettings.companionNearFieldMode == .voiceLock)
             }
 
         }

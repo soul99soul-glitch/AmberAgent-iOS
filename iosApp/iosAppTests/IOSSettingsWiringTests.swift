@@ -19,8 +19,10 @@ final class IOSSettingsWiringTests: XCTestCase {
         let pending = ChatPendingToolApproval(toolCall: call, providerSetting: IOSChatForegroundFixtures.makeProviderSetting(),
             params: IOSChatForegroundFixtures.makeParams(toolNames: ["app_config"]), runId: "fixture", startedAt: 1,
             inputDigest: "", conversationId: nil, baseMessages: [IOSChatForegroundFixtures.assistantMessage(parts: [call])])
+        let voiceFiles = VoiceLockTests.fixture()
+        defer { try? FileManager.default.removeItem(at: voiceFiles.root) }
         @MainActor func set(_ domain: String, _ values: [String: Any]) async throws -> [String: Any] {
-            try await rt.appConfig("set", ["domain": domain, "values": values], pending, gateway: gateway)
+            try await rt.appConfig("set", ["domain": domain, "values": values], pending, gateway: gateway, voiceLockFiles: voiceFiles)
         }
         let display = try await set("settings", ["replyDeliveryMode": "segmented", "followGeneration": false,
                                                  "completionHaptic": false, "fontScale": 1.1])
@@ -44,6 +46,16 @@ final class IOSSettingsWiringTests: XCTestCase {
         }
 
         XCTAssertEqual(settings.voiceSettings.companionNearFieldMode, .nearFieldGate)
+        let unavailable = try await set("voice_tts", ["companionNearFieldMode": "voiceLock"])
+        XCTAssertEqual(unavailable["ok"] as? Bool, false)
+        XCTAssertEqual(unavailable["reason"] as? String, "voice_lock_not_ready")
+        XCTAssertEqual(unavailable["modelReady"] as? Bool, false)
+        try await VoiceLockTests.install(voiceFiles)
+        let missingSample = try await set("voice_tts", ["companionNearFieldMode": "voiceLock"])
+        XCTAssertEqual(missingSample["sampleReady"] as? Bool, false)
+        XCTAssertEqual(missingSample["modelReady"] as? Bool, true)
+        XCTAssertEqual(settings.voiceSettings.companionNearFieldMode, .nearFieldGate)
+        try VoiceLockTests.writeSample(voiceFiles)
         for mode in CompanionNearFieldMode.allCases {
             let saved = try await set("voice_tts", ["companionNearFieldMode": mode.rawValue])
             XCTAssertEqual(saved["ok"] as? Bool, true)

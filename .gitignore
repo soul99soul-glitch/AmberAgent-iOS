@@ -27,7 +27,8 @@ iosApp/**/*.xcodeproj/
 iosApp/**/*.xcworkspace/
 iosApp/**/DerivedData/
 iosApp/**/build/
-# Regeneratable CPython iOS artifact; build it from the pinned official source.
+# Reconstructed by the pinned iOS prepare scripts.
+/iosApp/SherpaOnnxC.xcframework/
 /iosApp/Python.xcframework/
 /iosApp/Python.xcframework.receipt
 

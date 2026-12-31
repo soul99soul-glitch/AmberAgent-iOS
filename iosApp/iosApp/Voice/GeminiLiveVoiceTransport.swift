@@ -775,7 +775,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
 
         gain.apply(nearFieldMode, to: inputNode)
         let capture = capture
-        let tap = capture.reset(replacingTap: true)
+        let tap = capture.reset(mode: nearFieldMode, replacingTap: true)
         let targetFormat = captureFormat16k
         captureGeneration &+= 1
         let generation = captureGeneration
@@ -785,6 +785,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
                   !pcm.isEmpty else { return }
             capture.submit(ticket) { [weak self] gate, gated in
                 let filtered = gated ? gate.filterPCM16k(pcm) : pcm
+                guard !filtered.isEmpty else { return nil }
                 let level = Self.pcm16NormalizedRMS(filtered)
                 return { [weak self] in
                     guard let self, self.captureGeneration == generation, self.isStarted,
@@ -859,7 +860,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
         recovery = nil
         interrupted = false
         isStarted = false
-        capture.reset(replacingTap: true)
+        capture.reset(mode: .off, replacingTap: true)
         if let node = engine?.inputNode { gain.apply(.off, to: node) }
         gain = VoiceGainPolicy()
         playbackGeneration &+= 1

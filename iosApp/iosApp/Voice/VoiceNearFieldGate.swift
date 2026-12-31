@@ -4,12 +4,20 @@ import OSLog
 
 enum CompanionNearFieldMode: String, Codable, CaseIterable, Sendable {
     case off, agcOff, nearFieldGate
+    #if os(iOS)
+    case voiceLock
+    #endif
+
+    var usesGate: Bool { self != .off && self != .agcOff }
 
     var title: String {
         switch self {
         case .off: "关闭"
         case .agcOff: "仅关自动增益"
         case .nearFieldGate: "近场门控"
+        #if os(iOS)
+        case .voiceLock: "主人声纹"
+        #endif
         }
     }
 }
@@ -106,6 +114,48 @@ struct VoiceNearFieldGate: Sendable {
     }
 }
 
+/// All resampling, enrollment, inference and gating happen on the same serial queue.
+struct VoiceCaptureFilter {
+    var gate = VoiceNearFieldGate()
+    #if os(iOS)
+    private(set) var denoiser: VoiceLockDenoiser?
+    #endif
+
+    mutating func reset(mode: CompanionNearFieldMode) throws {
+        gate.reset()
+        #if os(iOS)
+        if mode == .voiceLock {
+            if let denoiser { denoiser.reset() }
+            else { denoiser = try VoiceLockDenoiser() }
+        } else {
+            denoiser = nil
+        }
+        #endif
+    }
+
+    mutating func filterPCM16k(_ data: Data) -> Data {
+        #if os(iOS)
+        if let denoiser {
+            var output = denoiser.run(data)
+            gate.filter(&output, sampleRate: 16_000)
+            return output.map { Int16(clamping: Int($0 * 32768)) }.withUnsafeBytes { Data($0) }
+        }
+        #endif
+        return gate.filterPCM16k(data)
+    }
+
+    mutating func finish() -> [Float] {
+        #if os(iOS)
+        if let denoiser {
+            var output = denoiser.finish()
+            gate.filter(&output, sampleRate: 16_000)
+            return output + gate.finish()
+        }
+        #endif
+        return gate.finish()
+    }
+}
+
 /// The lock protects admission only. The serial queue owns the delay line.
 /// Bound both queued input and completed buffers awaiting delivery on main.
 final class VoiceCaptureStream: @unchecked Sendable {
@@ -114,9 +164,9 @@ final class VoiceCaptureStream: @unchecked Sendable {
     private var epoch = 0
     private var tap = 0
     private var muted = false
-    private var gated = false
+    private var mode: CompanionNearFieldMode = .off
     private var pending = 0
-    private var gate = VoiceNearFieldGate()
+    private var filter = VoiceCaptureFilter()
 
     @discardableResult
     func reset(muted: Bool? = nil, mode: CompanionNearFieldMode? = nil, replacingTap: Bool = false) -> Int {
@@ -124,8 +174,23 @@ final class VoiceCaptureStream: @unchecked Sendable {
             epoch &+= 1
             if replacingTap { tap &+= 1 }
             if let muted { self.muted = muted }
-            if let mode { gated = mode == .nearFieldGate }
-            queue.async { self.gate.reset() }
+            if let mode { self.mode = mode }
+            let requested = self.mode
+            let ticket = epoch
+            queue.async {
+                guard !requested.usesGate || self.lock.withLock({ ticket == self.epoch }) else { return }
+                do {
+                    try self.filter.reset(mode: requested)
+                } catch {
+                    #if os(iOS)
+                    // The empty denoiser slot still uses the near-field gate. Never run auto-lock.
+                    DispatchQueue.main.async {
+                        guard self.lock.withLock({ ticket == self.epoch }) else { return }
+                        NotificationCenter.default.post(name: VoiceLockDenoiser.unavailable, object: nil)
+                    }
+                    #endif
+                }
+            }
             return tap
         }
     }
@@ -141,23 +206,23 @@ final class VoiceCaptureStream: @unchecked Sendable {
             return epoch
         }
         queue.async {
-            let tail = self.lock.withLock({ ticket == self.epoch }) ? self.gate.finish() : []
+            let tail = self.lock.withLock({ ticket == self.epoch }) ? self.filter.finish() : []
             DispatchQueue.main.async {
                 completion(self.lock.withLock({ ticket == self.epoch }) ? tail : [])
             }
         }
     }
 
-    func submit(_ ticket: Int, process: @escaping @Sendable (inout VoiceNearFieldGate, Bool) -> (@MainActor @Sendable () -> Void)?) {
-        let enabled: Bool? = lock.withLock {
-            guard !muted, ticket == epoch, pending < 12 else { return nil }
-            pending += 1
-            return gated
-        }
-        guard let enabled else { return }
+    func submit(_ ticket: Int, process: @escaping @Sendable (inout VoiceCaptureFilter, Bool) -> (@MainActor @Sendable () -> Void)?) {
+        // Enqueue before unlocking so finishPress cannot overtake a frame we admitted.
+        lock.lock()
+        defer { lock.unlock() }
+        guard !muted, ticket == epoch, pending < 12 else { return }
+        pending += 1
+        let enabled = mode.usesGate
         queue.async {
             guard self.lock.withLock({ ticket == self.epoch }),
-                  let deliver = process(&self.gate, enabled) else {
+                  let deliver = process(&self.filter, enabled) else {
                 self.lock.withLock { self.pending -= 1 }
                 return
             }
