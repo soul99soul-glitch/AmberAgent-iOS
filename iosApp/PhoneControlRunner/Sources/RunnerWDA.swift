@@ -166,14 +166,16 @@ extension RunnerTests {
   // MARK: - Trees
 
   /// The foreground app's tree with live AX elements on every node.
-  func foregroundTree(_ target: Foreground? = nil) throws -> UINode {
+  func foregroundTree(_ target: Foreground? = nil, requireComplete: Bool = false) throws -> UINode {
     let target = target ?? foreground()
     if let element = target.element {
       let tree = IPURBridge.wdaTree(
         forAXElement: element, maxDepth: Self.defaultMaxDepth, maxNodes: Self.defaultMaxNodes,
         extensionCallLimit: Self.defaultExtensionCalls,
         rememberKey: target.pid > 0 ? String(target.pid) : nil, includeElements: true)
-      if (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] as? [String: Any] {
+      if (tree[IPURTreeOkKey] as? Bool) == true,
+         !requireComplete || tree[IPURTreeTruncatedKey] as? Bool == false,
+         let root = tree[IPURTreeRootKey] as? [String: Any] {
         return UINode(raw: root, parent: nil, pid: target.pid)
       }
       NSLog("ipu-runner: element tree via private AX failed: %@", tree[IPURTreeErrorKey] as? String ?? "?")
@@ -188,7 +190,8 @@ extension RunnerTests {
       throw RunnerError.failed("cannot read the foreground tree: \(failure.map { String(describing: $0) } ?? "no snapshot")")
     }
     let tree = IPURBridge.wdaTree(forSnapshot: snapshot as AnyObject, maxNodes: Self.defaultMaxNodes, includeElements: true)
-    guard let root = tree[IPURTreeRootKey] as? [String: Any] else {
+    guard !requireComplete || tree[IPURTreeTruncatedKey] as? Bool == false,
+          let root = tree[IPURTreeRootKey] as? [String: Any] else {
       throw RunnerError.failed(tree[IPURTreeErrorKey] as? String ?? "snapshot serialization failed")
     }
     return UINode(raw: root, parent: nil, pid: target.pid)
@@ -989,22 +992,61 @@ extension RunnerTests {
   func guardVisualGesture(_ body: [String: Any], points: [CGPoint]) throws {
     guard let expected = body["amber_visual_pid"] as? NSNumber else { return }
     let target = foreground()
-    let refusal = RunnerError(status: 409, code: "unsupported operation",
-      message: "安全输入、系统弹窗或无法核实当前点击目标，请本人操作。", dropped: true)
-    guard expected.int32Value == target.pid, !points.isEmpty,
-          alertBesideTree(nil, pid: target.pid, scanSpringBoard: true) == "0" else { throw refusal }
-    for point in points {
-      guard let hit = IPURBridge.accessibilityElement(at: point),
-            !isOtherApp(IPURBridge.pid(forAXElement: hit), than: target.pid) else { throw refusal }
-      let tree = IPURBridge.wdaTree(forAXElement: hit, maxDepth: 1, maxNodes: 1,
-                                    extensionCallLimit: 0, rememberKey: nil, includeElements: false)
-      guard let raw = tree[IPURTreeRootKey] as? [String: Any], let type = raw["type"] as? String,
-            type != "XCUIElementTypeSecureTextField", type != "XCUIElementTypeAlert" else { throw refusal }
+    try Self.validateVisualGesture(expected: expected.int32Value, pid: target.pid, points: points,
+      alerts: { self.alertBesideTree(nil, pid: target.pid, scanSpringBoard: true) },
+      hitAt: { point in
+        guard let hit = IPURBridge.accessibilityElement(at: point) else { return nil }
+        let pid = IPURBridge.pid(forAXElement: hit)
+        guard pid == target.pid else { return (pid, nil) }
+        let tree = IPURBridge.wdaTree(forAXElement: hit, maxDepth: 1, maxNodes: 1,
+                                      extensionCallLimit: 0, rememberKey: nil, includeElements: false)
+        guard tree[IPURTreeOkKey] as? Bool == true,
+              let raw = tree[IPURTreeRootKey] as? [String: Any] else { return nil }
+        return (pid, UINode(raw: raw, parent: nil, pid: pid))
+      },
+      root: { try? self.foregroundTree(target, requireComplete: true) },
+      currentPID: {
+        IPURBridge.invalidateRequestCache()
+        return self.foreground().pid
+      })
+  }
+
+  static func validateVisualGesture(expected: Int32, pid: Int32, points: [CGPoint],
+                                    alerts: () -> String?, hitAt: (CGPoint) -> (pid: Int32, node: UINode?)?,
+                                    root: () -> UINode?, currentPID: () -> Int32) throws {
+    func refusal(_ code: String, _ message: String) -> RunnerError {
+      RunnerError(status: 409, code: code, message: message, dropped: true)
     }
-    guard let root = try? foregroundTree(target), !root.descendants().contains(where: { node in
-      node.type == "XCUIElementTypeAlert" ||
-        (node.type == "XCUIElementTypeSecureTextField" && points.contains(where: { node.rect.contains($0) }))
-    }), foreground().pid == target.pid else { throw refusal }
+    let changed = refusal("foreground_app_changed", "前台应用已变化，请重新观察。")
+    let alert = refusal("system_alert_present", "检测到系统或应用弹窗，请先处理弹窗。")
+    let secure = refusal("secure_input_detected", "检测到密码或安全输入框，请本人操作。")
+    let unavailable = refusal("hit_test_unavailable", "无法核实坐标命中目标，请重新观察。")
+    guard pid > 0, expected == pid else { throw changed }
+    guard !points.isEmpty else { throw unavailable }
+    switch alerts() {
+    case "0": break
+    case "1": throw alert
+    default: throw refusal("alert_state_unverifiable", "无法确认当前弹窗状态，请重新观察。")
+    }
+    for point in points {
+      guard let hit = hitAt(point), hit.pid > 0 else { throw unavailable }
+      guard hit.pid == pid else {
+        throw refusal("target_obscured_by_other_app", "坐标目标被其他应用或系统界面遮挡，请重新观察。")
+      }
+      guard let node = hit.node, let type = node.attributes["type"] as? String, !type.isEmpty else { throw unavailable }
+      if type == "XCUIElementTypeSecureTextField" { throw secure }
+      if type == "XCUIElementTypeAlert" { throw alert }
+      guard node.rect.contains(point) else { throw unavailable }
+    }
+    guard let tree = root(), tree.pid == pid else {
+      throw refusal("accessibility_tree_unavailable", "无法读取完整的前台界面树核实安全状态，请重新观察。")
+    }
+    for node in [tree] + tree.descendants() {
+      if node.type == "XCUIElementTypeAlert" { throw alert }
+      if node.type == "XCUIElementTypeSecureTextField",
+         node.isFocused || points.contains(where: { node.rect.contains($0) }) { throw secure }
+    }
+    guard currentPID() == pid else { throw changed }
   }
 
   private func performActions(_ request: HTTPRequest) throws -> HTTPResponse {

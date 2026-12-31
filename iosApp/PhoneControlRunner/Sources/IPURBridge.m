@@ -268,22 +268,11 @@ static BOOL IPURUseRequestCache(void)
   } else if (candidates.count > 1) {
     // Several apps report active (split screen, a PiP, an app extension): ask the AX server
     // who owns the probe point, like WDA's active-app detection point.
-    id axClient = [self axClient];
-    SEL hitTest = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
-    if (axClient != nil && [axClient respondsToSelector:hitTest]) {
-      NSError *error = nil;
-      id hit = nil;
-      @try {
-        hit = ((IPURMsgSendElementAtPoint)objc_msgSend)(axClient, hitTest, probe(), &error);
-      } @catch (__unused NSException *exception) {
-        hit = nil;
-      }
-      int hitPID = [self pidForAXElement:hit];
-      for (id element in candidates) {
-        if (hitPID > 0 && [self pidForAXElement:element] == hitPID) {
-          chosen = element;
-          break;
-        }
+    int hitPID = [self islandHitPIDAtPoint:probe()];
+    for (id element in candidates) {
+      if (hitPID > 0 && [self pidForAXElement:element] == hitPID) {
+        chosen = element;
+        break;
       }
     }
     if (chosen == nil) chosen = candidates.firstObject;
@@ -294,37 +283,34 @@ static BOOL IPURUseRequestCache(void)
   return chosen;
 }
 
-+ (nullable id)accessibilityElementAtPoint:(CGPoint)point
-{
-  id axClient = [self axClient];
-  SEL hitTest = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
-  if (axClient == nil || ![axClient respondsToSelector:hitTest]) return nil;
-  NSError *error = nil;
-  id hit = nil;
-  @try {
-    hit = ((IPURMsgSendElementAtPoint)objc_msgSend)(axClient, hitTest, point, &error);
-  } @catch (__unused NSException *exception) {
-    hit = nil;
-  }
-  return hit;
-}
-
 // XCAXClient_iOS advertises accessibilityElementForElementAtPoint:error: but raises
 // "only supported in the local macOS AX interface" on device. A nil root asks iOS
 // for the topmost element across processes, including SpringBoard over the app.
-+ (int)islandHitPIDAtPoint:(CGPoint)point
++ (nullable id)accessibilityElementAtPoint:(CGPoint)point
 {
   id client = [self axClient];
   SEL selector = NSSelectorFromString(@"hitTestElement:withPoint:error:");
-  if (![client respondsToSelector:selector]) return 0;
   typedef id (*HitTest)(id, SEL, id, CGPoint, NSError **);
   NSError *error = nil;
+  id hit = nil;
   @try {
-    id hit = ((HitTest)objc_msgSend)(client, selector, nil, point, &error);
-    return error == nil ? [self pidForAXElement:hit] : 0;
+    if ([client respondsToSelector:selector]) {
+      hit = ((HitTest)objc_msgSend)(client, selector, nil, point, &error);
+    } else {
+      SEL local = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
+      if (![client respondsToSelector:local]) return nil;
+      hit = ((IPURMsgSendElementAtPoint)objc_msgSend)(client, local, point, &error);
+    }
   } @catch (__unused NSException *exception) {
-    return 0;
+    return nil;
   }
+  return error == nil ? hit : nil;
+}
+
++ (int)islandHitPIDAtPoint:(CGPoint)point
+{
+  id hit = [self accessibilityElementAtPoint:point];
+  return hit ? [self pidForAXElement:hit] : 0;
 }
 
 + (nullable XCUIApplication *)applicationForPID:(int)pid

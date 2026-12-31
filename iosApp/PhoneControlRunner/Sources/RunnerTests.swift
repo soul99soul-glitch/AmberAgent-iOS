@@ -540,31 +540,38 @@ final class RunnerTests: XCTestCase {
     if let root, let alert = firstNode(in: root, type: "XCUIElementTypeAlert") {
       found = describeAlert(alert, pid: pid)
     } else {
-      // Every other active process can hold the alert (SpringBoard, the app under a web sheet,
-      // another view service). Answering "0" without looking there would prime `alertCache` with
-      // a wrong "no alert" that the next `/alert/text` reuses.
-      let others = AlertScan.othersThan(target: pid, in: alertCandidatePIDs(target: pid))
-      if !others.isEmpty {
-        guard scanSpringBoard else { return nil }
-        var unreadable = false
-        for other in others {
-          switch alertInProcess(pid: other) {
-          case .some(.some(let alert)):
-            found = alert
-          case .some(.none):
-            continue
-          case .none:
-            unreadable = true
-            continue
+      let board = IPURBridge.systemApplicationElement().map { IPURBridge.pid(forAXElement: $0) }
+      guard let result = Self.scanOtherAlerts(target: pid, springBoard: board,
+        active: IPURBridge.activeApplicationPIDs().map(\.int32Value), scan: scanSpringBoard,
+        read: alertInProcess, isBackground: { other in
+          guard let app = IPURBridge.application(forPID: other) else { return false }
+          switch app.state {
+          case .runningBackground, .runningBackgroundSuspended, .notRunning: return true
+          default: return false
           }
-          break
-        }
-        // An unread process can still hold the alert: say "cannot tell", not "no alert".
-        if found == nil && unreadable { return nil }
-      }
+        }) else { return nil }
+      found = result
     }
-    alertCache = (Date(), found)
+    // A gesture checks its own foreground tree separately. Never cache a partial negative.
+    if root != nil || found != nil { alertCache = (Date(), found) }
     return found == nil ? "0" : "1"
+  }
+
+  /// Only ignore a failed read when the process is known to be off screen.
+  /// SpringBoard is mandatory even when XCTest reports it as backgrounded.
+  static func scanOtherAlerts(target: Int32, springBoard: Int32?, active: [Int32], scan: Bool,
+                              read: (Int32) -> FoundAlert??, isBackground: (Int32) -> Bool) -> FoundAlert?? {
+    let candidates = AlertScan.candidatePIDs(springBoard: springBoard, target: target, active: active)
+    var unknown = (springBoard ?? 0) <= 0
+    for other in AlertScan.othersThan(target: target, in: candidates) {
+      guard scan else { return nil }
+      guard let result = read(other) else {
+        if other == springBoard || !isBackground(other) { unknown = true }
+        continue
+      }
+      if let alert = result { return .some(alert) }
+    }
+    return unknown ? nil : .some(nil)
   }
 
   /// SpringBoard, the target, then every other active process, by pid.
@@ -689,6 +696,7 @@ final class RunnerTests: XCTestCase {
     let point = CGPoint(x: try requiredNumber(body, "x"), y: try requiredNumber(body, "y"))
     let duration = max(0.05, (number(body, "duration_ms") ?? 1000) / 1000)
     try clearIsland(over: point)
+    try guardVisualGesture(body, points: [point])
     return try gesture("longpress", synthesized: {
       IPURBridge.synthesizeLongPress(at: point, duration: duration, pid: 0)
     }) { app in

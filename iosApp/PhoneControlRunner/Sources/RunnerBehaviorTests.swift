@@ -160,9 +160,103 @@ final class RunnerBehaviorTests: XCTestCase {
     return raw
   }
 
-  @MainActor func testIslandPointHitWorksOnIOS() {
+  @MainActor func testIslandPointHitWorksOnIOS() throws {
     let center = RunnerTests().screenCenter()
-    XCTAssertGreaterThan(IPURBridge.islandHitPID(at: center), 0)
+    let hit = try XCTUnwrap(IPURBridge.accessibilityElement(at: center))
+    let pid = IPURBridge.pid(forAXElement: hit)
+    XCTAssertGreaterThan(pid, 0)
+    XCTAssertEqual(pid, IPURBridge.islandHitPID(at: center))
+  }
+
+  func testVisualGestureRejectsUnsafeOrUnverifiableTargetsBeforeDispatch() throws {
+    let point = CGPoint(x: 160.8, y: 109.25)
+    let end = CGPoint(x: 180, y: 300)
+    func node(_ type: String, _ rect: [Int] = [0, 0, 402, 874]) -> UINode {
+      UINode(raw: axNode(type, nil, rect), parent: nil, pid: 42)
+    }
+    var pid: Int32 = 42
+    var finalPID: Int32 = 42
+    var alerts: String? = "0"
+    var hit: (Int32, UINode?)? = (42, node("Other"))
+    var tree: UINode? = node("Application")
+    var points = [point]
+    func check(_ code: String? = nil, line: UInt = #line) throws {
+      do {
+        try RunnerTests.validateVisualGesture(expected: 42, pid: pid, points: points,
+          alerts: { alerts }, hitAt: { _ in hit }, root: { tree }, currentPID: { finalPID })
+        XCTAssertNil(code, "Expected refusal", line: line)
+      } catch let error as RunnerError {
+        let response = HTTPResponse.from(error)
+        XCTAssertEqual(response.status, 409, line: line)
+        XCTAssertEqual(response.headers["X-IPU-Dropped"], "1", line: line)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: [String: String]])
+        XCTAssertEqual(body["value"]?["error"], code, line: line)
+        XCTAssertFalse(error.message.isEmpty, line: line)
+        if code == "hit_test_unavailable" { XCTAssertFalse(error.message.contains("弹窗"), line: line) }
+      }
+    }
+    try check()
+    pid = 7
+    try check("foreground_app_changed")
+    pid = 42
+    finalPID = 7
+    try check("foreground_app_changed")
+    finalPID = 42
+    alerts = nil
+    try check("alert_state_unverifiable")
+    alerts = "1"
+    try check("system_alert_present")
+    alerts = "0"
+    points = []
+    try check("hit_test_unavailable")
+    points = [point]
+    hit = nil
+    try check("hit_test_unavailable")
+    hit = (0, nil)
+    try check("hit_test_unavailable")
+    hit = (7, nil)
+    try check("target_obscured_by_other_app")
+    hit = (42, nil)
+    try check("hit_test_unavailable")
+    hit = (42, node("Other", [0, 0, 20, 20]))
+    try check("hit_test_unavailable")
+    hit = (42, node("Alert"))
+    try check("system_alert_present")
+    hit = (42, node("SecureTextField"))
+    try check("secure_input_detected")
+    hit = (42, node("Other"))
+    tree = nil
+    try check("accessibility_tree_unavailable")
+    tree = node("Alert")
+    try check("system_alert_present")
+    tree = UINode(raw: axNode("Application", nil, [0, 0, 402, 874], [
+      axNode("SecureTextField", nil, [160, 290, 100, 40])
+    ]), parent: nil, pid: 42)
+    try check()
+    points.append(end)
+    try check("secure_input_detected")
+  }
+
+  func testAlertScanRequiresSpringBoardAndChecksOtherAppsEvenAfterFailedRead() {
+    let alert = RunnerTests.FoundAlert(node: [:], pid: 9, text: "Test", buttons: [])
+    func scan(board: Int32? = 1, unreadable: Set<Int32>, background: Set<Int32> = [],
+              present: Int32? = nil) -> RunnerTests.FoundAlert?? {
+      RunnerTests.scanOtherAlerts(target: 42, springBoard: board, active: [42, 7, 9], scan: true,
+        read: { pid in
+          XCTAssertNotEqual(pid, 42)
+          if unreadable.contains(pid) { return nil }
+          return .some(pid == present ? alert : nil)
+        }, isBackground: { background.contains($0) })
+    }
+    guard case .some(.none) = scan(unreadable: [7], background: [7]) else {
+      return XCTFail("An unreadable background process must not block a safe tap")
+    }
+    XCTAssertTrue(scan(board: nil, unreadable: []) == nil)
+    XCTAssertTrue(scan(unreadable: [1], background: [1]) == nil)
+    XCTAssertTrue(scan(unreadable: [7]) == nil)
+    guard case .some(.some(_)) = scan(unreadable: [7], present: 9) else {
+      return XCTFail("A real alert must take precedence over an unknown scan")
+    }
   }
 
   func testIslandRequiresAmberTaskTitleEvenWhenAnotherBannerHasButtons() {

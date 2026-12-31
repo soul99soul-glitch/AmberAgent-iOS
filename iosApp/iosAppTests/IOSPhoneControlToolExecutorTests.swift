@@ -412,6 +412,22 @@ final class IOSPhoneControlToolExecutorTests: XCTestCase {
         }
     }
 
+    func testVisualRefusalKeepsRunnerReasonAndNonDispatchReceipt() throws {
+        let problem = PhoneControlProblem(.runner, "无法核实坐标命中目标，请重新观察。",
+            statusCode: 409, runnerCode: "hit_test_unavailable", wasDroppedBeforeExecution: true)
+        guard case .failed(let text) = IOSPhoneControlToolExecutor.actionOutcome(.unsent(problem)) else {
+            return XCTFail("Expected a pre-dispatch refusal")
+        }
+        let object = try decodedObject(text)
+        XCTAssertEqual(object["code"] as? String, "runner")
+        XCTAssertEqual(object["runner_code"] as? String, problem.runnerCode)
+        XCTAssertEqual(object["message"] as? String, problem.message)
+        XCTAssertEqual(object["http_status"] as? Int, 409)
+        XCTAssertEqual(object["dropped_before_execution"] as? Bool, true)
+        XCTAssertEqual(object["outcome"] as? String, "not_sent")
+        XCTAssertEqual(object["retry_safe"] as? Bool, true)
+    }
+
     func testDispatchedWebDriverFailureRemainsUnknownAtEngineBoundary() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PhoneToolFailureProtocol.self]

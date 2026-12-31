@@ -21,6 +21,31 @@ extension PhoneRunnerClientTests {
         XCTAssertEqual(fixture.requests.count, count)
     }
 
+    func testVisualGesture409PreservesRefusalAndDoesNotRetry() async throws {
+        let refusal = #"{"value":{"error":"hit_test_unavailable","message":"无法核实坐标命中目标，请重新观察。"}}"#
+        for path in ["/tap", "/swipe", "/actions"] {
+            let fixture = Fixture(Fixture.popupObservation + Fixture.screenshot + Fixture.pointPreflight + [
+                .json("POST", path, refusal, status: 409, headers: ["X-IPU-Dropped": "1"]),
+            ])
+            let client = try makeClient(fixture)
+            _ = try await client.observe()
+            let id = try await client.screenshotObservation().observationID
+            let action: PhoneAction
+            switch path {
+            case "/tap": action = .tapPoint(observationID: id, x: 0.4, y: 0.125)
+            case "/swipe": action = .swipePoint(observationID: id, startX: 0.4, startY: 0.5, endX: 0.4, endY: 0.2)
+            default: action = .longPressPoint(observationID: id, x: 0.4, y: 0.125, durationMs: 750)
+            }
+            let result = await client.act(action)
+            XCTAssertEqual(result, .unsent(PhoneControlProblem(.runner, "无法核实坐标命中目标，请重新观察。",
+                statusCode: 409, runnerCode: "hit_test_unavailable", wasDroppedBeforeExecution: true)))
+            let posts = fixture.requests.filter { $0.path == path }
+            XCTAssertEqual(posts.count, 1)
+            let body = try JSONDecoder().decode(JSONValue.self, from: XCTUnwrap(posts.first).body)
+            XCTAssertEqual(body["amber_visual_pid"]?.number, 42)
+        }
+    }
+
     func testVisualTapUsesFullScreenPointsForUntargetablePopupAndConsumesEvidence() async throws {
         let fixture = Fixture(Fixture.popupObservation + Fixture.screenshot + Fixture.pointPreflight + [
             .json("POST", "/tap", #"{"value":null}"#),
