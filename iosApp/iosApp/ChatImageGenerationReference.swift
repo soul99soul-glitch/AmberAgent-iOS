@@ -32,6 +32,36 @@ enum ChatImageGenerationReference {
         return stringValue(id)
     }
 
+    static let editHint = #"后续改图用 {"reference_images":["latest_generated"]}，latest_generated 指本批末张生成图，指定某张请传 files[].url，latest 指用户附图，改生成图勿同时设 use_attached_image: true。"#
+
+    #if os(iOS)
+    /// Only the original typed outputs establish provenance. The repository checks file
+    /// availability at read time, so a deleted last image never selects an older one.
+    @MainActor static func historyReference(_ tool: UIMessagePart.Tool) -> UIMessagePart.Tool? {
+        guard tool.isExecuted, !tool.toolCallId.isEmpty,
+              tool.approvalState is ToolApprovalState.Auto || tool.approvalState is ToolApprovalState.Approved else { return nil }
+        let output = tool.output
+        let urls = output.compactMap { ($0 as? UIMessagePart.Image)?.url }
+        guard !urls.isEmpty, urls.allSatisfy({ raw in
+            guard raw.hasPrefix(ChatGeneratedImageURL.scheme + "://image-generation/"),
+                  let url = URL(string: raw), ["png", "jpg", "webp"].contains(url.pathExtension.lowercased()) else { return false }
+            return IOSImageGenerationRepository.chatImageURLString(filePath: url.lastPathComponent) == raw
+        }) else { return nil }
+        let analysis = ChatToolOutputAnalysis(output: output)
+        guard !analysis.indicatesFailure, analysis.imageFailureReason == nil else { return nil }
+        if let status = analysis.firstJSONObject?["status"] as? String,
+           !["ok", "success", "succeeded", "completed"].contains(status.lowercased()) { return nil }
+        let receipt: [String: Any] = [
+            "status": "ok", "source": "generate_image", "count": urls.count,
+            "files": urls.map { ["url": $0] }, "edit_hint": editHint
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys, .withoutEscapingSlashes]) else { return nil }
+        var parts: [UIMessagePart] = urls.map { UIMessagePart.Image(url: $0, metadata: nil) }
+        parts.append(UIMessagePart.Text(text: String(decoding: data, as: UTF8.self), metadata: nil))
+        return PromptTranscript.shared.doCopyTool(tool: tool, input: "{}", output: parts)
+    }
+    #endif
+
     @MainActor static func result(_ record: IOSImageGenerationRecord, repository: IOSImageGenerationRepository) -> [UIMessagePart] {
         var output: [UIMessagePart] = record.files.map {
             UIMessagePart.Image(url: IOSImageGenerationRepository.chatImageURLString(filePath: $0.path), metadata: nil)

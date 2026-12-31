@@ -655,6 +655,34 @@ extension DesktopModelSettingsTests {
         XCTAssertFalse(relaunched.keepRunningOnClose)
     }
 
+    func testAppConfigRealtimeVoicePatchesValidateBeforePersisting() async throws {
+        let defaults = defaults(), credentials = DesktopMemoryCredentials()
+        let settings = DesktopSettings(defaults: defaults, credentials: credentials)
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(),
+            provider: DesktopKMPProvider(), initialConversations: [], agentTasks: DesktopAgentTasks(defaults: defaults))
+        let dash = ["workspaceID": "my-workspace", "model": DashScopeVoiceOptions.liveModel,
+                    "voice": "zhixia", "region": "ap-southeast-1", "vad": "server_vad"]
+        let patch: [String: Any] = ["geminiLiveModel": GeminiLiveModel.duplex.rawValue, "geminiLiveVoice": "Kore", "dashScopeVoice": dash]
+        let result = try await workspace.manageAppConfig(domain: "voice_tts", action: "set", arguments: ["values": patch])
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertEqual(result["effective"] as? String, "next_call")
+        let partial = try await workspace.manageAppConfig(domain: "voice_tts", action: "set",
+            arguments: ["key": "dashScopeVoice", "value": ["voice": "yunshu"]])
+        XCTAssertEqual(partial["ok"] as? Bool, true)
+        for invalid in [["api_key": "forbidden"], ["workspaceID": "x.example"], ["vad": "typo"]] {
+            let rejected = try await workspace.manageAppConfig(domain: "voice_tts", action: "set",
+                arguments: ["values": ["dashScopeVoice": invalid, "geminiLiveVoice": "Fola"]])
+            XCTAssertEqual(rejected["ok"] as? Bool, false)
+        }
+        let loaded = DesktopSettings(defaults: defaults, credentials: credentials).voiceSettings
+        XCTAssertEqual(loaded.geminiLiveModel, .duplex)
+        XCTAssertEqual(loaded.geminiLiveVoice, .kore)
+        XCTAssertEqual(loaded.dashScopeVoice.vad, .server)
+        XCTAssertEqual(loaded.dashScopeVoice.effectiveVoice, "yunshu")
+        XCTAssertEqual(DashScopeRealtimeWire.workspaceHost(loaded.dashScopeVoice), "my-workspace.ap-southeast-1.maas.aliyuncs.com")
+        XCTAssertTrue(loaded.dashScopeVoice.isLive)
+    }
+
     func testAppConfigDisplayAndCallPreferencesPersist() async throws {
         let defaults = defaults(), credentials = DesktopMemoryCredentials()
         let settings = DesktopSettings(defaults: defaults, credentials: credentials)

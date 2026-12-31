@@ -218,6 +218,7 @@ sealed interface ProactiveTriggerSignal {
         val actionByMs: Long? = null,
         override val topicKey: String = "insight:$insightTopicHash",
         override val timestampEpochMs: Long = System.currentTimeMillis(),
+        val changeFingerprint: String? = null,
     ) : ProactiveTriggerSignal {
         override val category: TriggerCategory = TriggerCategory.MEMORY_COMMITMENT
     }

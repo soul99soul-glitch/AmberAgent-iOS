@@ -529,10 +529,8 @@ final class IOSThreadOrchestrationToolService {
         if let override = maxConcurrentRunsOverride {
             return min(10, max(1, override))
         }
-        if let settingsValue = sharedSettingsProvider()?.subAgentMaxConcurrentRuns {
-            let legacySeededDefault = Int(IosSettingsDefaults.shared.defaultSeededSettings().agentRuntime.subAgent.maxConcurrentRuns)
-            let effective = settingsValue == legacySeededDefault ? Self.defaultMaxConcurrentRuns : settingsValue
-            return min(10, max(1, effective))
+        if let settings = sharedSettingsProvider(), settings.hasConfiguredSubAgentLimit {
+            return settings.subAgentMaxConcurrentRuns
         }
         return min(10, max(1, Self.defaultMaxConcurrentRuns))
     }

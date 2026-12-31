@@ -305,6 +305,7 @@ enum VoiceCallPromptPolicy {
         let companionStatus = registry.companionStatusSummary?() ?? "当前陪伴状态：未开启。"
         #if os(iOS)
         let sendInstruction = "本通话里需要文字交付时必须先调用 `send_to_chat` 把完整资料与链接发到主对话流，收到 visible=true 后才能告知已发送。"
+            + "调用 `set_voice_companion_mode` 开关或续时陪伴（传 enabled，可选 durationMinutes、intervalSeconds、nextInSeconds 与 contextHint），调用 `get_voice_companion_status` 查询当前真实陪伴状态与剩余时长（也兼容 voice_call 工具）。"
         #else
         let sendInstruction = ""
         #endif
@@ -312,7 +313,7 @@ enum VoiceCallPromptPolicy {
             + "\n" + time
             + "\n" + companionStatus
             + "\n" + VoiceCompanionRequest.guidance
-            + "\n" + sendInstruction + "调用 `set_voice_companion_mode` 开关或续时陪伴（传 enabled，可选 durationMinutes 与 contextHint），调用 `get_voice_companion_status` 查询当前真实陪伴状态与剩余时长（也兼容 voice_call 工具）。"
+            + "\n" + sendInstruction
     }
 
     static let baseStyle = baseStyle(companionActive: false)
@@ -374,7 +375,7 @@ enum VoiceCallTool {
     static let invitationTitle = "Amber 邀请你语音通话"
     static let invitationBody = "点按接通语音。"
     static let description = "发起、结束、查询 Amber 语音通话，或在通话中开关主动陪伴模式。仅当用户明确要求语音通话或明确同意语音联系时调用 start。用户要求挂断时调用 end，默认等当前回复播完再挂断；在标准语音中，调用 end 后用一句自然的告别语作为最终回复。通话中用 action=\"set_voice_companion_mode\" 作为你的主动陪伴开关：打开后系统会在安静停顿时把话筒交回给你，方便你自然主动开口陪聊。"
-    static let schema = #"{"type":"object","properties":{"action":{"type":"string","enum":["start","end","status","set_voice_companion_mode"]},"enabled":{"type":"boolean","description":"用于 set_voice_companion_mode：true 开启或续时主动陪伴，false 退出陪伴并回到普通通话"},"durationMinutes":{"type":"integer","minimum":1,"description":"用于 set_voice_companion_mode：开启或新增延长的分钟数，不传默认 30"},"contextHint":{"type":"string","description":"用于 set_voice_companion_mode：可选，记下此刻的场景、氛围或话题线索"},"reason":{"type":"string"},"immediate":{"type":"boolean","default":false,"description":"仅用于 end，立即挂断并跳过告别播报"}},"required":["action"],"additionalProperties":false}"#
+    static let schema = #"{"type":"object","properties":{"action":{"type":"string","enum":["start","end","status","set_voice_companion_mode"]},"enabled":{"type":"boolean","description":"用于 set_voice_companion_mode：true 开启或续时主动陪伴，false 退出陪伴并回到普通通话"},"durationMinutes":{"type":"integer","minimum":1,"description":"用于 set_voice_companion_mode：开启或新增延长的分钟数，首次默认 30，已开启时仅调频或预约不加时"},"intervalSeconds":{"type":"integer","minimum":0,"description":"常态静默秒数，默认 10，0 安静陪伴或至少 5。已开启时只调频不续时"},"nextInSeconds":{"type":"integer","minimum":5,"description":"预约一次主动接话，秒数至少 5，不自动续时"},"interval_seconds":{"type":"integer","description":"intervalSeconds 的别名"},"next_in_seconds":{"type":"integer","description":"nextInSeconds 的别名"},"contextHint":{"type":"string","description":"用于 set_voice_companion_mode：可选，记下此刻的场景、氛围或话题线索"},"reason":{"type":"string"},"immediate":{"type":"boolean","default":false,"description":"仅用于 end，立即挂断并跳过告别播报"}},"required":["action"],"additionalProperties":false}"#
 
     enum Action: String, Decodable {
         case start, end, status
@@ -419,9 +420,10 @@ enum VoiceCallTool {
 
     static func status(
         phase: VoiceCallPhase, realtime: Bool, conversationID: String?, appActive: Bool, microphone: String,
-        companionActive: Bool = false, companionRemainingMinutes: Int? = nil, companionContextHint: String? = nil
+        companionActive: Bool = false, companionRemainingMinutes: Int? = nil, companionContextHint: String? = nil,
+        pacingFields: [String: Any] = [:]
     ) -> String {
-        result("ok", fields: [
+        result("ok", fields: pacingFields.merging([
             "in_call": phase.isActive,
             "mode": realtime ? "realtime" : "standard",
             "phase": phase.rawValue,
@@ -431,7 +433,7 @@ enum VoiceCallTool {
             "companion_active": companionActive,
             "companion_remaining_minutes": companionRemainingMinutes as Any? ?? NSNull(),
             "companion_context_hint": companionContextHint as Any? ?? NSNull(),
-        ])
+        ]) { _, value in value })
     }
 
     static func invitationInfo(conversationID: String) -> [String: String] {
@@ -698,6 +700,7 @@ protocol VoiceCallTransport: AnyObject {
     /// True when the transport directly owns full-duplex audio I/O (such as WebRTC),
     /// instructing `VoiceCallSession` to skip local `VoiceAudioPipeline`, ASR, and TTS playback.
     var handlesFullDuplexAudio: Bool { get }
+    var supportsTimedPrompt: Bool { get }
     var hasActiveDelegation: Bool { get }
     var canCancelActiveDelegation: Bool { get }
     func attach(callbacks: VoiceCallTransportCallbacks)
@@ -719,6 +722,7 @@ protocol VoiceCallTransport: AnyObject {
 
 extension VoiceCallTransport {
     var handlesFullDuplexAudio: Bool { false }
+    var supportsTimedPrompt: Bool { true }
     var hasActiveDelegation: Bool { false }
     var canCancelActiveDelegation: Bool { true }
     func start() async throws {}

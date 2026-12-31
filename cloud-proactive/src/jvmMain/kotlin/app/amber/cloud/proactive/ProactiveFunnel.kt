@@ -939,7 +939,8 @@ class L1DeterministicFilter(
     }
 
     private fun evaluateProactiveInsight(signal: ProactiveTriggerSignal.ProactiveInsightSignal): L1Outcome {
-        val dedupKey = "insight:${signal.insightTopicHash}"
+        // Deduplicate the changed fact separately, retaining the original topic for mute and feedback.
+        val dedupKey = "insight:${signal.insightTopicHash}" + (signal.changeFingerprint?.let { ":$it" } ?: "")
         if (!recordTimedDedupKey(dedupKey, signal.timestampEpochMs, INSIGHT_DEDUP_WINDOW_MS)) {
             return L1Outcome.DroppedUnchanged(reason = "主动洞察主题 $dedupKey 7 天内已留言")
         }

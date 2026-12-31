@@ -613,6 +613,9 @@ class HeartbeatDigOrchestrator(
             fetchedAtMs = selected.fetchedAtMs,
             access = selected.access,
             deliveryMode = mode,
+            // The source, fingerprint and known facts have already been checked above.
+            hasNewPublicFact = judgment.hasSubstantialDelta ||
+                loop.details.story?.nextMilestoneAtMs?.let { it <= judgeAt } == true,
             state = judgment.state?.storyLine(),
             nextMilestoneAtMs = next,
             timeSensitive = judgment.timeSensitive,
@@ -935,6 +938,7 @@ class HeartbeatDigOrchestrator(
                 evidenceExpiresAtMs = minOf(loop.expiresAtMs, commitAt + 24L * 3_600_000L),
                 nowMs = commitAt,
                 resolveLoopOnPublish = resolveLoopOnPublish,
+                voiceLimit = restraintGate.budgetConfig.dailyMaxPushes,
                 isExternalStateValid = {
                     heartbeatAllowed(configVersionAtClaim, clockMs()) && !restraintGate.isTopicMuted(topicKey, clockMs()) &&
                         (loop.details.story?.origin != "local" || pairedDevicesProvider().any { it.id == loop.ownerId }) &&
@@ -956,6 +960,7 @@ class HeartbeatDigOrchestrator(
                         isPrivateSource = payload.isPrivate,
                         title = if (payload.isPrivate) "" else payload.title,
                         allowSilentNoteOnDeliverySuppression = true,
+                        hasNewPublicFact = payload.hasNewPublicFact,
                     )
                     (verdict as? RestraintVerdict.AllowedToPush)?.also {
                         gateTier = it.tier
@@ -1103,6 +1108,10 @@ class HeartbeatDigOrchestrator(
     ): PublicDeltaJudgmentDto? {
         val systemPrompt = buildString {
             append(buildPublicDeltaJudgeSystemPrompt(if (includeConversationSummaries) loop.details.intent else "", includeConversationSummaries))
+            if (includeConversationSummaries) {
+                appendLine()
+                append(openLoopStore.proactiveVoiceGuidance(loop.conversationId, nowMs))
+            }
             if (includeConversationSummaries && loop.details.story != null) {
                 appendLine()
                 append(CredentialRedactor.redact(persona()).take(1_200))
@@ -1287,7 +1296,7 @@ class HeartbeatDigOrchestrator(
                 fetchedAtMs 不是发布时间。state 用一句话，summary 只写可自然复述的单条事实（不含来源，≤60字）。确已尘埃落定才同时设 settled 和 resolves_loop。
                 $PROACTIVE_VOICE_GUIDANCE
                 只输出一个 JSON，字段按需省略：
-                {"deliveryMode":"push|hold_for_chat|silent_note|none","sourceIndex":0,"title":"","summary":"","delivery_text":"","state":"","score":20,
+                {"has_substantial_delta":true,"deliveryMode":"push|hold_for_chat|silent_note|none","sourceIndex":0,"title":"","summary":"","delivery_text":"","state":"","score":20,
                 "timeSensitive":false,"settled":false,"resolves_loop":false,"nextMilestoneAtMs":null,"voiceMessage":"可选口语","pureVoice":false}
             """.trimIndent()
         }

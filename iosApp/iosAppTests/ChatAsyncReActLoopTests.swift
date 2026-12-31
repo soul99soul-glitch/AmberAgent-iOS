@@ -224,6 +224,213 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         return false
     }
 
+    private struct ImageEditInvocation: @unchecked Sendable {
+        let executor: any IOSToolExecutor
+        let tool: UIMessagePart.Tool
+
+        nonisolated func run() async -> IOSAgentToolOutcome {
+            await executor.execute(tool: tool, isUserInitiated: false)
+        }
+    }
+
+    private final class ImageEditTransport: IOSImageGenerationHTTPTransport {
+        var bodies: [Data] = []
+
+        func send(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
+            bodies.append(try XCTUnwrap(request.httpBody))
+            // Stop at the wire boundary, without adding a result to the shared image history.
+            throw URLError(.cancelled)
+        }
+    }
+
+    func testTextFollowupEditsGeneratedOriginalThroughForegroundExecutor() async throws {
+        typealias F = IOSChatForegroundFixtures
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = makeDefaults()
+        let settings = makeSharedSettings(defaults: defaults)
+        let provider = settings.addProvider(IosSettingsMutations.shared.buildBlankOpenAIProvider(
+            name: "Image", apiKey: "fixture", baseUrl: "https://example.test/v1"))
+        let configured = settings.upsertProviderImageModel(
+            providerId: provider.id.description(), modelId: "qwen-image-3.5", displayName: "Image")
+        settings.setImageGenerationModelId(try XCTUnwrap(configured?.models.first).id.description())
+        let transport = ImageEditTransport()
+        let runtime = ChatToolRuntime(settingsStore: SettingsStore(userDefaults: defaults), sharedSettings: settings,
+            localToolExecutor: nil, searchTransport: IOSForegroundNoopSearchTransport(), imageTransport: transport,
+            mcpManager: IOSMcpManager(serverProvider: { [] }))
+        let model = makeViewModel(defaults: defaults, sharedSettings: settings, store: store)
+        let run = ChatConversationRun(conversationId: KotlinUuid.companion.random())
+        let root = ChatGeneratedImageURL.generatedImageDirectory
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let files = (0..<2).map { _ in root.appendingPathComponent(UUID().uuidString + ".png") }
+        defer { for file in files { try? FileManager.default.removeItem(at: file) } }
+        let urls = files.map { IOSImageGenerationRepository.chatImageURLString(filePath: $0.path) }
+        let pixels = try [UIColor.red, .blue].map { color in
+            try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).image { context in
+                color.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+            }.pngData())
+        }
+        for (bytes, file) in zip(pixels, files) { try bytes.write(to: file) }
+        let draw = F.userMessage("画两张")
+        let edit = F.userMessage("把背景改成绿色")
+        let record = IOSImageGenerationRecord(id: "draw", prompt: "private", model: "qwen-image-3.5",
+            aspectRatio: .square, count: 2, style: "", source: "chat",
+            files: files.map { IOSGeneratedImageFile(id: $0.lastPathComponent, path: $0.path, mimeType: "image/png") },
+            createdAt: 1)
+        let output = ChatImageGenerationReference.result(record, repository: .shared)
+        func receipt(_ parts: [UIMessagePart]) throws -> [String: Any] {
+            let text = try XCTUnwrap(parts.last as? UIMessagePart.Text)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.text.utf8)) as? [String: Any])
+        }
+        let originalReceipt = try receipt(output)
+        let fileList = try XCTUnwrap(originalReceipt["files"] as? [[String: String]])
+        XCTAssertEqual(fileList.compactMap { $0["url"] }, urls)
+        XCTAssertEqual(fileList.compactMap { $0["mime_type"] }, ["image/png", "image/png"])
+        XCTAssertTrue(try XCTUnwrap(originalReceipt["edit_hint"] as? String)
+            .contains(#"{"reference_images":["latest_generated"]}"#))
+        let result = UIMessagePart.Tool(toolCallId: "draw", toolName: "generate_image", input: #"{"prompt":"private"}"#,
+            output: output, approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        let params = F.makeParams(toolNames: ["generate_image"])
+        for mixed in [true, false] {
+            let parts: [UIMessagePart] = mixed ? [result, UIMessagePart.Text(text: "画好了", metadata: nil)] : [result]
+            let original = F.assistantMessage(parts: parts)
+            run.state.messages = [draw, original, edit]
+            let baseline = model.buildTaskBaselineMessages(in: run, anchorUserMessageId: edit.id.toHexDashString())
+            let retained = try XCTUnwrap(F.toolPart(toolCallId: "draw", in: baseline))
+            XCTAssertEqual(retained.input, "{}")
+            let history = try receipt(retained.output)
+            XCTAssertNil(history["prompt"])
+            let references = try XCTUnwrap(history["files"] as? [[String: String]])
+            XCTAssertEqual(references.compactMap { $0["url"] }, urls)
+            let selector = mixed ? try XCTUnwrap(references.first?["url"]) : "latest_generated"
+            let call = UIMessagePart.Tool(toolCallId: "edit", toolName: "generate_image",
+                input: #"{"prompt":"edit","reference_images":["\#(selector)"]}"#, output: [],
+                approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+            let working = baseline + [F.assistantMessage(parts: [call])]
+            let executors = runtime.foregroundToolExecutors(providerSetting: F.makeProviderSetting(), params: params,
+                runId: UUID().uuidString, startedAt: 1, inputDigest: "edit", conversationId: run.state.conversationId,
+                toolExposureBridge: nil, baseMessagesProvider: { working }, approvalPromptBox: .init())
+            let executor = try XCTUnwrap(executors["generate_image"])
+            transport.bodies.removeAll()
+            let outcome = await ImageEditInvocation(executor: executor, tool: call).run()
+            XCTAssertEqual(transport.bodies.count, 1, "\(outcome)")
+            if let data = transport.bodies.first {
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                XCTAssertEqual(body["image"] as? String, "data:image/png;base64," + pixels[mixed ? 0 : 1].base64EncodedString())
+            }
+            XCTAssertTrue(run.state.messages[1] === original)
+            XCTAssertEqual(try receipt(result.output)["prompt"] as? String, "private")
+            if !mixed {
+                let background = runtime.backgroundToolExecutors(providerSetting: F.makeProviderSetting(), params: params,
+                    runId: UUID().uuidString, messages: baseline, mediaSnapshot: IOSChatBackgroundMessagesSnapshot(working))
+                let bg = try XCTUnwrap(background["generate_image"])
+                _ = await ImageEditInvocation(executor: bg, tool: call).run()
+                XCTAssertEqual(transport.bodies.count, 2)
+                XCTAssertEqual(transport.bodies.first, transport.bodies.last)
+                try FileManager.default.removeItem(at: files[1])
+                _ = await ImageEditInvocation(executor: executor, tool: call).run()
+                XCTAssertEqual(transport.bodies.count, 2, "末张已删不能悄悄改第一张")
+            }
+        }
+    }
+
+    func testGeneratedImageBaselineKeepsOnlyLastDeliveredBatchInActiveEpisode() throws {
+        typealias F = IOSChatForegroundFixtures
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let defaults = makeDefaults()
+        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        let id = KotlinUuid.companion.random()
+        defer { ChatEpisodeStore.shared.remove(conversationIds: [id.toHexDashString()]) }
+        let run = ChatConversationRun(conversationId: id)
+        let attachment = "data:image/png;base64,QUJD"
+        let first = F.makeMessage(role: .user, parts: [UIMessagePart.Image(url: attachment, metadata: nil)])
+        let edit = F.userMessage("再改")
+        func image(_ name: String) -> UIMessagePart.Image {
+            UIMessagePart.Image(url: "amber-image-generation://image-generation/\(name).png", metadata: nil)
+        }
+        func tool(_ id: String, _ output: [UIMessagePart], name: String = "generate_image") -> UIMessagePart.Tool {
+            UIMessagePart.Tool(toolCallId: id, toolName: name, input: #"{"api_key":"private","prompt":"private"}"#,
+                output: output, approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        }
+        let old = F.assistantMessage(parts: [tool("old", [image("old")])])
+        let failure = F.assistantMessage(parts: [tool("failed", [image("failed"),
+            UIMessagePart.Text(text: #"{"ok":false,"reason":"failed"}"#, metadata: nil)])])
+        let instant = KotlinInstant.companion.fromEpochMilliseconds(epochMilliseconds: 1_700_000_000_000)
+        let recent = F.assistantMessage(parts: [
+            UIMessagePart.Reasoning(reasoning: "private", createdAt: instant, finishedAt: instant, metadata: nil),
+            tool("recent", [image("new"), UIMessagePart.Text(text: #"{"status":"ok","prompt":"private"}"#, metadata: nil)]),
+            tool("search", [image("search")], name: "search_web"),
+            tool("capture", [image("screen")], name: "screenshot"),
+            tool("pending", []),
+            tool("remote", [UIMessagePart.Image(url: "https://example.test/a.png", metadata: nil)]),
+            tool("placeholder", [UIMessagePart.Text(text: #"{"files":[{"url":"fake"}]}"#, metadata: nil)]),
+            UIMessagePart.Text(text: "完成", metadata: nil)
+        ])
+        let live = F.assistantMessage(parts: [tool("live", [image("live")])])
+        let slot = ChatAsyncTaskSlot(conversationId: id, inputDigest: "live", anchorUserMessageId: nil,
+            phoneControlUserInitiated: false, providerSetting: F.makeProviderSetting(),
+            params: F.makeParams(toolNames: []), toolExposureBridge: nil, recipeCatalogSnapshot: nil, baselineMessages: [])
+        slot.generatedMessageIds = [live.id.toHexDashString()]
+        run.registerSlot(slot)
+        let future = F.assistantMessage(parts: [tool("future", [image("future")])])
+        func baseline(_ run: ChatConversationRun) -> [UIMessage] {
+            model.buildTaskBaselineMessages(in: run, anchorUserMessageId: edit.id.toHexDashString())
+        }
+        run.state.messages = [first, old, recent, failure, live, edit, future]
+        let history = baseline(run)
+        XCTAssertEqual(history.map(\.id), [first.id, recent.id, edit.id])
+        let kept = try XCTUnwrap(history.first { $0.id == recent.id })
+        XCTAssertEqual(kept.parts.count, 2)
+        XCTAssertEqual((kept.parts.last as? UIMessagePart.Text)?.text, "完成")
+        let projection = try XCTUnwrap(F.toolPart(toolCallId: "recent", in: history))
+        XCTAssertEqual(projection.input, "{}")
+        XCTAssertFalse(try XCTUnwrap(projection.output.last as? UIMessagePart.Text).text.contains("private"))
+        let enriched = try ChatImageGenerationReference.enrichToolInput(
+            #"{"reference_images":["latest","latest_generated"]}"#, messages: history).get()
+        let request = try IOSImageGenerationRepository.shared.toolRequest(from: enriched, modelId: "qwen-image-3.5")
+        XCTAssertEqual(request.references.map(\.source), [attachment, image("new").url])
+
+        // Switching branches removes the newer batch. A failed attempt cannot replace the older one.
+        run.state.messages = [first, old, failure, edit]
+        XCTAssertNotNil(F.toolPart(toolCallId: "old", in: baseline(run)))
+        let other = ChatConversationRun(conversationId: KotlinUuid.companion.random())
+        other.state.messages = [edit]
+        XCTAssertTrue(baseline(other).flatMap { $0.getTools() }.isEmpty)
+        XCTAssertNotNil(ChatEpisodeStore.shared.sealCurrentEpisodeIfNeeded(
+            conversationId: id.toHexDashString(), messages: [first, old], reason: .manualNewTopic))
+        XCTAssertTrue(baseline(run).flatMap { $0.getTools() }.isEmpty)
+    }
+
+    func testBackgroundFollowupDoesNotPersistProjectedImageReceiptOverOriginal() async throws {
+        typealias F = IOSChatForegroundFixtures
+        let (store, directory) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await store.bootstrap()
+        let id = try XCTUnwrap(store.currentConversation?.id)
+        let defaults = makeDefaults()
+        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        let run = ChatConversationRun(conversationId: id)
+        let draw = F.userMessage("画一张")
+        let edit = F.userMessage("改颜色")
+        let tool = UIMessagePart.Tool(toolCallId: "original", toolName: "generate_image", input: #"{"prompt":"original"}"#,
+            output: [UIMessagePart.Image(url: "amber-image-generation://image-generation/original.png", metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared, streamIndex: nil, metadata: nil)
+        run.state.messages = [draw, F.assistantMessage(parts: [tool]), edit]
+        let saved = await store.save(messages: run.state.messages, to: id)
+        XCTAssertTrue(saved)
+        let baseline = model.buildTaskBaselineMessages(in: run, anchorUserMessageId: edit.id.toHexDashString())
+        XCTAssertEqual(F.toolPart(toolCallId: "original", in: baseline)?.input, "{}")
+        let reply = F.assistantText("改好了")
+        let completed = await store.saveBackgroundCompletion(baseMessages: baseline, completedMessages: baseline + [reply], to: id)
+        XCTAssertTrue(completed)
+        let restarted = IOSConversationStore(baseDirectory: directory)
+        await restarted.bootstrap()
+        XCTAssertEqual(F.toolPart(toolCallId: "original", in: restarted.currentMessages)?.input, tool.input)
+        XCTAssertEqual(restarted.currentMessages.last?.id, reply.id)
+    }
+
     func testNewTaskBaselineStripsHistoryInternalsWithoutChangingTimeline() throws {
         let (store, directory) = try makeStore()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1755,7 +1962,15 @@ final class ChatAsyncReActLoopTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         await store.bootstrap()
         let defaults = makeDefaults()
-        let model = makeViewModel(defaults: defaults, sharedSettings: makeSharedSettings(defaults: defaults), store: store)
+        // Unlisted chat models now support watch_video by default. Exercise a text-only model without tools.
+        let settings = makeSharedSettings(defaults: defaults)
+        let chat = try XCTUnwrap(settings.snapshot.getCurrentChatModel())
+        let provider = try XCTUnwrap(ChatProviderConfiguration.provider(for: chat, providers: settings.snapshot.providers))
+        _ = try XCTUnwrap(settings.upsertProviderChatModel(providerId: provider.id.description(),
+            modelUuid: chat.id.description(), modelId: chat.modelId, displayName: chat.displayName,
+            contextWindowTokens: nil, modelType: .chat, manualAbilities: [], headers: []))
+        XCTAssertFalse(try XCTUnwrap(settings.snapshot.getCurrentChatModel()).supportsToolCalls)
+        let model = makeViewModel(defaults: defaults, sharedSettings: settings, store: store)
         model.kernelTextProviderOverrideForTesting = ScriptedAsyncLoopProvider()
         let video = ChatViewModel.PendingChatMedia(
             kind: .video, fileURL: directory.appendingPathComponent("clip.mp4"), mimeType: "video/mp4",

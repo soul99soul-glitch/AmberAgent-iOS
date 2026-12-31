@@ -27,6 +27,26 @@ class ProactiveUrgencyFeedbackTest {
             .toEpochMilli()
 
     @Test
+    fun newFactsSkipOnlyOrdinaryTopicCooldown() {
+        val now = epochMsAt(2026, 12, 12, 10, 0)
+        val gate = ProactiveRestraintGate(budgetConfig = InterruptionBudgetConfig(dailyMaxPushes = 2))
+        fun deliver(id: String, changed: Boolean, at: Long = now, topic: String = "story") =
+            gate.evaluateAndConsumeHeartbeatDelivery(id, topic, "进展", 12, true, at,
+                isPrivateSource = false, allowSilentNoteOnDeliverySuppression = true, hasNewPublicFact = changed)
+        assertFalse(assertIs<RestraintVerdict.AllowedToPush>(deliver("first", false)).silentNoteOnly)
+        assertTrue(assertIs<RestraintVerdict.AllowedToPush>(deliver("ordinary", false)).silentNoteOnly)
+        assertFalse(assertIs<RestraintVerdict.AllowedToPush>(deliver("change", true)).silentNoteOnly)
+        assertTrue(assertIs<RestraintVerdict.AllowedToPush>(deliver("full", true)).silentNoteOnly)
+        assertEquals(2, gate.statusSnapshot(now).pushesToday)
+        gate.muteTopicForDays("story", now)
+        assertIs<RestraintVerdict.DeferredByBudget>(deliver("mute", true))
+        repeat(3) { gate.recordTopicIgnored("ignored", now) }
+        assertIs<RestraintVerdict.DroppedLowScore>(deliver("ignored", true, topic = "ignored"))
+        assertTrue(assertIs<RestraintVerdict.AllowedToPush>(
+            deliver("quiet", true, epochMsAt(2026, 12, 13, 1, 0), "other")).silentNoteOnly)
+    }
+
+    @Test
     fun `a failed feedback write is retryable and an older opened card leaves the current card pending`() {
         val dir = Files.createTempDirectory("proactive-gate-write").toFile()
         val file = File(dir, "restraint-gate.json")

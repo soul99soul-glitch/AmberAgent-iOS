@@ -224,6 +224,7 @@ class ProactiveEngine(
                     signalId = l1.signalId,
                     allowMorningBuffer = l1.retryableDedupKey == null,
                     insight = signal is ProactiveTriggerSignal.ProactiveInsightSignal,
+                    hasNewInsightFact = (signal as? ProactiveTriggerSignal.ProactiveInsightSignal)?.changeFingerprint != null,
                     preferActiveDelivery = l1.preferActiveDelivery && (signal !is ProactiveTriggerSignal.ProactiveInsightSignal ||
                         signal.actionByMs?.let { it > evalTimeMs && it <= evalTimeMs + 7_200_000L } == true),
                     title = l1.title,

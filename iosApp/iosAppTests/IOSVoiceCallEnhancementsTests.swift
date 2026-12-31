@@ -308,6 +308,205 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         XCTAssertEqual(tick(2701), .goodbye)
     }
 
+    func testDynamicPacingWindowsAndExtensionRemainIndependent() throws {
+        let start = Date(timeIntervalSince1970: 0)
+        var clock = VoiceCallPacing(start: start)
+        func tick(_ seconds: Double, supported: Bool = true) -> VoiceCallPacing.Pulse? {
+            clock.pulse(now: start.addingTimeInterval(seconds), busy: false, hasWork: false, supportsTimedPrompt: supported)
+        }
+        for interval in [10, 30, 120] {
+            clock = VoiceCallPacing(start: start)
+            XCTAssertTrue(clock.configure(.init(enabled: true, intervalSeconds: interval == 10 ? nil : interval), now: start))
+            XCTAssertNil(tick(Double(interval - 1)))
+            XCTAssertEqual(tick(Double(interval)), .companion(minutesLeft: 30 - interval / 60))
+        }
+        let end = try XCTUnwrap(clock.companionEnd)
+        XCTAssertTrue(clock.configure(.init(enabled: true, intervalSeconds: 60), now: start.addingTimeInterval(1670)))
+        XCTAssertNil(tick(1679))
+        XCTAssertNil(tick(1680, supported: false))
+        XCTAssertEqual(tick(1680), .offerExtension)
+        XCTAssertTrue(clock.configure(.init(enabled: true, intervalSeconds: 30), now: start.addingTimeInterval(1740)))
+        XCTAssertEqual(clock.companionEnd, end)
+        XCTAssertNil(tick(1750))
+        XCTAssertEqual(tick(1770), .companion(minutesLeft: 1))
+        XCTAssertTrue(clock.configure(.init(enabled: true, durationMinutes: 3, intervalSeconds: 180), now: start.addingTimeInterval(1770)))
+        XCTAssertEqual(clock.companionEnd, end.addingTimeInterval(180))
+        XCTAssertNil(tick(1860))
+        XCTAssertEqual(tick(1950), .offerExtension)
+        XCTAssertTrue(clock.configure(.init(enabled: true), now: start.addingTimeInterval(1951)))
+        XCTAssertEqual(clock.companionEnd, end.addingTimeInterval(1980))
+        XCTAssertEqual(clock.intervalSeconds, 180)
+    }
+
+    func testOneShotDefersRegularPulsesFromToolAndClassicReply() throws {
+        let start = Date(timeIntervalSince1970: 0)
+        let tool = try XCTUnwrap(VoiceCompanionRequest.decode(#"{"enabled":true,"intervalSeconds":10,"nextInSeconds":120}"#))
+        let reply = try XCTUnwrap(VoicePulseReply.parse(#"{"say":null,"nextInSeconds":120}"#))
+        XCTAssertNil(reply.speech)
+        for request in [tool, try XCTUnwrap(reply.pacing)] {
+            var clock = VoiceCallPacing(start: start)
+            XCTAssertTrue(clock.configure(.init(enabled: true, intervalSeconds: 10), now: start))
+            XCTAssertTrue(clock.configure(request, now: start))
+            func tick(_ seconds: Double) -> VoiceCallPacing.Pulse? {
+                clock.pulse(now: start.addingTimeInterval(seconds), busy: false, hasWork: false)
+            }
+            XCTAssertNil(tick(10))
+            XCTAssertNil(tick(119))
+            XCTAssertEqual(tick(120), .companion(minutesLeft: 28))
+            XCTAssertNil(clock.nextDueAt)
+            XCTAssertNil(tick(129))
+            XCTAssertEqual(tick(130), .companion(minutesLeft: 28))
+        }
+    }
+
+    func testSilentShortPulsesDoNotPostponeExtensionOrOverrideQuietMode() throws {
+        let start = Date(timeIntervalSince1970: 0)
+        var clock = VoiceCallPacing(start: start)
+        func tick(_ seconds: Double) -> VoiceCallPacing.Pulse? {
+            clock.pulse(now: start.addingTimeInterval(seconds), busy: false, hasWork: false)
+        }
+        XCTAssertTrue(clock.configure(.init(enabled: true, durationMinutes: 3, intervalSeconds: 5), now: start))
+        for second in stride(from: 45, through: 55, by: 5) {
+            XCTAssertEqual(tick(Double(second)), .companion(minutesLeft: 3))
+            XCTAssertNil(try XCTUnwrap(VoicePulseReply.parse("SILENT")).speech)
+        }
+        XCTAssertEqual(tick(60), .offerExtension)
+        XCTAssertEqual(tick(65), .companion(minutesLeft: 2))
+        XCTAssertEqual(tick(70), .companion(minutesLeft: 2))
+        for interval in [0, 5] {
+            clock = VoiceCallPacing(start: start)
+            XCTAssertTrue(clock.configure(.init(enabled: true, durationMinutes: 2, intervalSeconds: interval, nextInSeconds: 90), now: start))
+            clock.noteBusy(at: start.addingTimeInterval(5))
+            XCTAssertNil(tick(14))
+            XCTAssertEqual(tick(15), interval == 0 ? nil : .offerExtension)
+            XCTAssertEqual(tick(90), .companion(minutesLeft: 1))
+            XCTAssertEqual(tick(120), .goodbye)
+        }
+    }
+
+    func testQuietModeOneShotAndDuplexDoNotConsumeUnsendableEvents() throws {
+        let start = Date(timeIntervalSince1970: 0)
+        var clock = VoiceCallPacing(start: start)
+        func tick(_ seconds: Double, supported: Bool = true) -> VoiceCallPacing.Pulse? {
+            clock.pulse(now: start.addingTimeInterval(seconds), busy: false, hasWork: false, supportsTimedPrompt: supported)
+        }
+        XCTAssertNil(tick(150, supported: false))
+        XCTAssertEqual(tick(151), .checkIn)
+        XCTAssertEqual(tick(540, supported: false), .goodbye)
+        XCTAssertTrue(clock.configure(.init(enabled: true, durationMinutes: 1, intervalSeconds: 0, nextInSeconds: 90), now: start))
+        let status = clock.statusFields(at: start, supportsTimedPrompt: false)
+        XCTAssertEqual(status["exceedsCompanionEnd"] as? Bool, true)
+        XCTAssertEqual(status["nextDueAtMs"] as? Int64, 90_000)
+        XCTAssertEqual(status["quietMode"] as? Bool, true)
+        XCTAssertNotNil(status["timedPromptNote"])
+        XCTAssertNil(tick(59))
+        XCTAssertEqual(tick(60, supported: false), .goodbye)
+        XCTAssertTrue(clock.configure(.init(enabled: true, durationMinutes: 1), now: start.addingTimeInterval(59)))
+        XCTAssertNil(tick(89))
+        XCTAssertNil(tick(90, supported: false))
+        clock.noteBusy(at: start.addingTimeInterval(91))
+        XCTAssertEqual(tick(92), .companion(minutesLeft: 1))
+        XCTAssertNil(clock.nextDueAt)
+        XCTAssertNil(tick(119))
+        XCTAssertEqual(tick(120), .goodbye)
+        XCTAssertTrue(clock.configure(.init(enabled: true, nextInSeconds: 5), now: start))
+        XCTAssertTrue(clock.configure(.init(enabled: true, intervalSeconds: 10), now: start))
+        XCTAssertNil(clock.nextDueAt)
+        clock.noteBusy(at: start.addingTimeInterval(5))
+        XCTAssertNil(tick(14))
+        XCTAssertEqual(tick(15), .offerExtension)
+        XCTAssertTrue(clock.configure(.init(enabled: false), now: start))
+        XCTAssertEqual(clock.intervalSeconds, 10)
+        XCTAssertNil(clock.companionEnd)
+    }
+
+    func testPulseJSONIsValidatedBeforeSpeechAndPacing() throws {
+        let nullable = try XCTUnwrap(VoicePulseReply.parse(#"{"say":"喝口水","intervalSeconds":60,"nextInSeconds":null}"#))
+        XCTAssertEqual(nullable.speech, "喝口水")
+        XCTAssertEqual(nullable.pacing, .init(enabled: true, intervalSeconds: 60))
+        let unchanged = try XCTUnwrap(VoicePulseReply.parse(#"{"say":null,"intervalSeconds":null,"nextInSeconds":null}"#))
+        XCTAssertNil(unchanged.pacing)
+        let parsed = try XCTUnwrap(VoicePulseReply.parse("<think>想想</think>```json\n{\"say\":\"喝口水吧\",\"intervalSeconds\":60}\n```"))
+        XCTAssertEqual(parsed.speech, "喝口水吧")
+        XCTAssertEqual(parsed.pacing?.intervalSeconds, 60)
+        for value in ["null", "\"\"", "\" SILENT \""] {
+            let quiet = try XCTUnwrap(VoicePulseReply.parse("{\"say\":\(value),\"next_in_seconds\":120}"))
+            XCTAssertNil(quiet.speech)
+            XCTAssertEqual(quiet.pacing?.nextInSeconds, 120)
+        }
+        for value in [#"{"say":"错播""#, #"{"say":true}"#, #"{"say":"错播","intervalSeconds":2}"#,
+                      #"{"say":"错播","durationMinutes":3}"#, #"{"say":"错播","nextInSeconds":0}"#,
+                      #"{"say":"错播","intervalSeconds":true}"#, #"{"say":"错播","intervalSeconds":5.5}"#,
+                      #"{"say":"错播","intervalSeconds":"60"}"#, #"{"say":null,"nextInSeconds":-5}"#] {
+            XCTAssertNil(VoicePulseReply.parse(value), value)
+        }
+        let command = VoiceCompanionRequest.parseDelegationCommand("set_voice_companion_mode(enabled=true, interval_seconds=30, nextInSeconds=120)")
+        XCTAssertEqual(command, .set(.init(enabled: true, intervalSeconds: 30, nextInSeconds: 120)))
+        XCTAssertEqual(VoiceCompanionRequest.parseDelegationCommand("set_voice_companion_mode(enabled=true, intervalSeconds=5.2)"), .invalidSet)
+        XCTAssertEqual(VoiceCompanionRequest.parseDelegationCommand(#"set_voice_companion_mode{"enabled":true,"nextInSeconds":0}"#), .invalidSet)
+    }
+
+    func testClassicPulseQuietRescheduleAndStaleReplyNeverReachTranscript() async throws {
+        let settings = makeVoiceAuxSettings()
+        let profile = TtsEngineProfile(id: "pulse-tts", name: "Pulse", provider: .openaiCompatible,
+            baseUrl: "https://example.invalid", apiKeyRef: nil, linkedChatProviderId: nil, groupId: nil,
+            model: "test", voiceId: "test", speed: 1, instructions: "", streaming: true)
+        settings.upsertTtsProfile(profile, apiKey: "fixture", activate: true)
+        let recorder = RecordingCompanionTTS()
+        let player = IOSTTSPlayer(cloudSynthesizer: recorder, playbackBackend: ImmediateCompanionAudioBackend())
+        let aux = ScriptedCompanionAuxProvider(responses: [
+            #"{"say":"喝口水吧。","intervalSeconds":30}"#,
+            #"{"say":null,"intervalSeconds":0,"nextInSeconds":30}"#,
+            #"{"say":"过时的口播","intervalSeconds":5}"#
+        ])
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings,
+                               autoGenerateResponses: false, auxiliaryTextProvider: aux)
+        let session = VoiceCallSession(permissionChecker: GrantedPermissionChecker(), audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(), ttsPlayer: player,
+            transportFactory: { MockCascadedVoiceTransport(replyText: "") }, postCallDigestEnabled: false)
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        let id = vm.currentConversationId?.toHexDashString()
+        let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+        func set(_ input: String) async -> String {
+            await VoiceCallSession.executeSetCompanionTool(input, conversationID: id, expectedEpoch: epoch, session: session)
+        }
+        let first = await set(#"{"enabled":true,"contextHint":"同一场景"}"#)
+        XCTAssertTrue(first.contains(#""intervalSeconds":10"#))
+        let end = session.companionEndDate
+        let status = { VoiceCallSession.executeGetCompanionStatusTool(conversationID: id, expectedEpoch: epoch, session: session) }
+        session.pollProactiveVoice(now: Date().addingTimeInterval(11))
+        try await waitUntil { !recorder.spokenTexts.isEmpty && session.phase == .listening }
+        XCTAssertTrue(status().contains(#""intervalSeconds":30"#))
+        XCTAssertTrue(vm.messages.contains { $0.toText().contains("喝口水吧") })
+        session.pollProactiveVoice(now: Date().addingTimeInterval(31))
+        try await waitUntil { status().contains(#""quietMode":true"#) }
+        XCTAssertEqual(aux.prompts.count, 2)
+        XCTAssertTrue(aux.prompts.first?.contains("remainingMinutes=") == true)
+        session.pollProactiveVoice(now: Date().addingTimeInterval(29))
+        XCTAssertEqual(aux.prompts.count, 2)
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        aux.beforeReply = { for await _ in gate.stream { break } }
+        session.pollProactiveVoice(now: Date().addingTimeInterval(31))
+        try await waitUntil { aux.prompts.count == 3 }
+        let update = await set(#"{"enabled":true,"interval_seconds":0}"#)
+        XCTAssertTrue(update.contains("同一场景"))
+        XCTAssertEqual(session.companionEndDate, end)
+        gate.continuation.finish()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(status().contains(#""intervalSeconds":0"#))
+        XCTAssertFalse(vm.messages.contains { $0.toText().contains("过时的口播") || $0.toText().contains("nextInSeconds") })
+        session.pollProactiveVoice(now: Date().addingTimeInterval(1750))
+        XCTAssertEqual(aux.prompts.count, 3)
+        XCTAssertEqual(recorder.spokenTexts, ["喝口水吧。"])
+        XCTAssertFalse(vm.messages.contains { $0.toText().contains("intervalSeconds") })
+        let invalid = await set(#"{"enabled":true,"intervalSeconds":-1}"#)
+        XCTAssertTrue(invalid.contains("至少 5"))
+        XCTAssertEqual(session.companionEndDate, end)
+        XCTAssertTrue(status().contains(#""quietMode":true"#))
+    }
+
     func testOrdinarySilenceDoesNotBurnOrHangUpOverWork() {
         let start = Date()
         var clock = VoiceCallPacing(start: start)
@@ -403,6 +602,39 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
         try await waitUntil { signaling.socket.sentTexts.contains { $0.contains("陪伴已开启") } }
         XCTAssertEqual(received, VoiceCompanionRequest.decode(json))
         XCTAssertTrue(executor.startedItemIds.isEmpty)
+    }
+
+    func testCodexQuietModeMutesOnlyTheOutstandingTimedTurn() async throws {
+        let settings = makeIsolatedSettingsStore()
+        var prefs = settings.voiceSettings
+        prefs.callEngineMode = .codexRealtime
+        settings.voiceSettings = prefs
+        let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+        let signaling = makeStubSignalingClient()
+        let peer = MockPeerEngine()
+        let transport = CodexRealtimeVoiceTransport(signalingClient: signaling.client, peerEngine: peer,
+            delegationExecutor: MockDelegationExecutor(), instructions: "test")
+        let session = VoiceCallSession(permissionChecker: GrantedPermissionChecker(), audioPipeline: NoopAudioPipeline(),
+            cuePlayer: NoopCuePlayer(), realtimeTransportFactory: { _ in transport }, postCallDigestEnabled: false)
+        await session.startCall(viewModel: vm, sharedSettings: settings)
+        defer { session.endCall() }
+        let id = vm.currentConversationId?.toHexDashString()
+        let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+        session.setRemoteVolume(0.7)
+        _ = await VoiceCallSession.executeSetCompanionTool(#"{"enabled":true}"#,
+            conversationID: id, expectedEpoch: epoch, session: session)
+        session.pollProactiveVoice(now: Date().addingTimeInterval(11))
+        try await waitUntil { signaling.socket.sentTexts.contains { $0.contains("陪伴还剩约") } }
+        _ = await VoiceCallSession.executeSetCompanionTool(#"{"enabled":true,"intervalSeconds":0}"#,
+            conversationID: id, expectedEpoch: epoch, session: session)
+        XCTAssertEqual(peer.volume, 0)
+        signaling.socket.enqueueIncoming(#"{"type":"output_transcript.added","item":{"id":"old","text":"迟到"}}"#)
+        signaling.socket.enqueueIncoming(#"{"type":"turn.done","turn":{"id":"old","role":"assistant","transcript":"迟到"}}"#)
+        try await waitUntil { peer.volume == 0.7 }
+        XCTAssertFalse(vm.messages.contains { $0.toText().contains("迟到") })
+        signaling.socket.enqueueIncoming(#"{"type":"turn.done","turn":{"id":"u","role":"user","transcript":"在吗"}}"#)
+        signaling.socket.enqueueIncoming(#"{"type":"turn.done","turn":{"id":"reply","role":"assistant","transcript":"在的"}}"#)
+        try await waitUntil { vm.messages.contains { $0.toText() == "在的" } }
     }
 
     func testCodexProactiveSpeechUsesSpeakableSessionContextAppend() async throws {
@@ -1522,6 +1754,30 @@ final class IOSVoiceCallEnhancementsTests: XCTestCase {
             "mic.slash.fill"
         )
         XCTAssertFalse(VoiceCallBarPresentation.showsCompanionCycleIcon(phase: .reconnecting, isMuted: false, isCompanionModeActive: true))
+    }
+
+    func testMutingActiveRealtimeMicAllowsOrdinaryAndCompanionGoodbyes() async throws {
+        for companion in [false, true] {
+            let settings = makeIsolatedSettingsStore()
+            var prefs = settings.voiceSettings
+            prefs.callEngineMode = .codexRealtime
+            settings.voiceSettings = prefs
+            let vm = ChatViewModel(settingsStore: SettingsStore(userDefaults: settings.defaults), sharedSettings: settings)
+            let transport = MockRealtimeVoiceTransport()
+            let session = VoiceCallSession(permissionChecker: GrantedPermissionChecker(),
+                audioPipeline: NoopAudioPipeline(), cuePlayer: NoopCuePlayer(),
+                realtimeTransportFactory: { _ in transport }, postCallDigestEnabled: false)
+            await session.startCall(viewModel: vm, sharedSettings: settings)
+            defer { session.endCall() }
+            if companion { _ = transport.invokeSetCompanion(.init(enabled: true, durationMinutes: 1)) }
+            let deadline = session.companionEndDate ?? Date().addingTimeInterval(540)
+            transport.emitAudioLevels(input: 0.08, output: 0)
+            session.toggleMute()
+            session.pollProactiveVoice(now: deadline)
+            try await waitUntil { !transport.injectedContexts.isEmpty }
+            XCTAssertEqual(transport.injectedContexts.count, 1)
+            XCTAssertTrue(transport.injectedContexts.first?.text.contains(companion ? "说好的时间到了" : "我先挂啦") == true)
+        }
     }
 
     func testCodexRealtimeCompanionIsModelDrivenIgnoresAmbientNoiseAndSupportsExtendExit() async throws {
@@ -2733,6 +2989,7 @@ private actor StubWebSocketConnector: CodexRealtimeWebSocketConnector {
 
 @MainActor
 private final class MockPeerEngine: CodexRealtimePeerConnectionEngine {
+    private(set) var volume = 1.0
     var onConnectionLost: ((String) -> Void)?
     var onRouteChanged: ((VoiceAudioRoute) -> Void)?
     var onAudioInterruptionChanged: ((Bool) -> Void)?
@@ -2741,7 +2998,7 @@ private final class MockPeerEngine: CodexRealtimePeerConnectionEngine {
         _ = try await exchangeOffer("v=0\r\n")
     }
     func setInputMuted(_ muted: Bool) {}
-    func setRemoteVolume(_ value: Double) {}
+    func setRemoteVolume(_ value: Double) { volume = value }
     func toggleSpeakerRoute() {}
     func currentAudioRoute() -> VoiceAudioRoute { .speaker }
     func pollAudioLevels() async -> CodexRealtimeAudioLevels { .init(inputLevel: 0, outputLevel: 0) }
@@ -2891,6 +3148,7 @@ private final class MockCascadedVoiceTransport: VoiceCallTransport {
 private final class ScriptedCompanionAuxProvider: IOSAgentTextProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var queued: [String]
+    var beforeReply: (@Sendable () async -> Void)?
     private var recordedPrompts: [String] = []
     private var recordedMaxTokens: [Int32?] = []
     private var recordedModel: String?
@@ -2922,6 +3180,7 @@ private final class ScriptedCompanionAuxProvider: IOSAgentTextProvider, @uncheck
             recordedLevel = params.reasoningLevel
             return queued.isEmpty ? "" : queued.removeFirst()
         }
+        await beforeReply?()
         return IOSChatForegroundFixtures.chunk(with: IOSChatForegroundFixtures.assistantText(reply))
     }
 }

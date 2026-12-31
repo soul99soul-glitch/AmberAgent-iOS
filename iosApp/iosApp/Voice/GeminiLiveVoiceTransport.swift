@@ -179,8 +179,12 @@ enum GeminiLiveWireProtocol {
                         ],
                         "durationMinutes": [
                             "type": "INTEGER",
-                            "description": "本次开启或新增延长的分钟数，不传默认 30 分钟。"
+                            "description": "本次开启或新增延长的分钟数，首次默认 30 分钟，只调频或预约不加时。"
                         ],
+                        "intervalSeconds": ["type": "INTEGER", "description": "常态静默秒数，默认 10，0 安静听答或至少 5。"],
+                        "nextInSeconds": ["type": "INTEGER", "description": "单次预约秒数，至少 5。"],
+                        "interval_seconds": ["type": "INTEGER", "description": "intervalSeconds 的别名"],
+                        "next_in_seconds": ["type": "INTEGER", "description": "nextInSeconds 的别名"],
                         "contextHint": [
                             "type": "STRING",
                             "description": "可选，一句话记下此刻的场景、氛围或想聊的话题线索。"
@@ -1053,6 +1057,7 @@ final class AVAudioEngineGeminiLiveAudioEngine: GeminiLiveAudioEngine {
 class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTransport {
     var transportName: String { isDuplex ? "gemini-live-duplex" : "gemini-live-websocket" }
     var isDuplex: Bool { model == .duplex }
+    var supportsTimedPrompt: Bool { !isDuplex }
     var usesOverlappingSpeech: Bool { isDuplex }
     private var playbackQueue = Data()
     private var drainingPlayback = false
@@ -1327,10 +1332,14 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
 
     func interruptReadingPlayback() {
         if usesOverlappingSpeech { interruptPlayback(); return }
+        interruptPendingTurn()
+    }
+
+    func interruptPendingTurn() {
         // The request can already be on the wire before the first audio frame arrives.
         playbackInterrupted = true
         interruptPlayback()
-        // Finish the old partial now, before a jump can arm the next segment.
+        // Commit only the prefix already presented, before the next turn starts.
         finalizePendingAssistantTranscriptIfNeeded()
     }
 
@@ -1994,7 +2003,7 @@ class GeminiLiveVoiceTransport: VoiceCallTransport, RealtimeReconnectableVoiceTr
             } else if let request = call.companion {
                 reply = callbacks?.setCompanion?(request) ?? VoiceCallTool.result("not_in_call", ok: false)
             } else {
-                reply = VoiceCallTool.result("invalid_companion_request", ok: false)
+                reply = VoiceCallTool.result("invalid_companion_request", ok: false, fields: ["message": VoiceCompanionRequest.invalidMessage])
             }
             let result = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
             let response = toolResponse(

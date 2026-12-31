@@ -284,6 +284,60 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         return (session, vm, socket, audio, executor)
     }
 
+    func testDuplexNoTimedFramesOrConsumedAppointmentBeforeExpiry() async throws {
+        let (session, vm, socket, _, _) = try await startLiveCall(model: .duplex)
+        defer { session.endCall() }
+        let id = vm.currentConversationId?.toHexDashString()
+        let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+        let initial = socket.sentObjects.count
+        session.pollProactiveVoice(now: Date().addingTimeInterval(152))
+        let reply = await VoiceCallSession.executeSetCompanionTool(
+            #"{"enabled":true,"durationMinutes":2,"intervalSeconds":5,"next_in_seconds":10}"#,
+            conversationID: id, expectedEpoch: epoch, session: session)
+        XCTAssertTrue(reply.contains(#""supportsTimedPrompt":false"#))
+        let end = try XCTUnwrap(session.companionEndDate)
+        session.pollProactiveVoice(now: end.addingTimeInterval(-30))
+        await Task.yield()
+        XCTAssertEqual(socket.sentObjects.count, initial)
+        let status = VoiceCallSession.executeGetCompanionStatusTool(conversationID: id, expectedEpoch: epoch, session: session)
+        XCTAssertNotNil(ChatToolCallParsing.jsonObject(status)?["nextDueAtMs"] as? Int64)
+        session.pollProactiveVoice(now: end)
+        XCTAssertEqual(socket.sentObjects.count, initial, "到期调度不能注入主动文本或音频")
+        for _ in 0..<40 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
+        // During the drain, the transport independently keeps its continuous 16 kHz stream alive.
+        for frame in socket.sentObjects.dropFirst(initial) {
+            XCTAssertNil(frame["clientContent"])
+            XCTAssertNil(frame["realtimeInput"])
+            switch frame["event_type"] as? String {
+            case "input.audio.append":
+                XCTAssertEqual(frame["data"] as? String, Data(repeating: 0, count: 6_400).base64EncodedString())
+            case "interaction.complete", "interaction.disconnect": break
+            default: XCTFail("Duplex 到期不应发送其他帧")
+            }
+        }
+    }
+
+    func testTimedPromptDeclarationsAndBothDashScopeFrames() async throws {
+        let declarations = GeminiLiveWireProtocol.declarations(supportsSendToChat: true)
+        let companion = try XCTUnwrap(declarations.first { $0["name"] as? String == VoiceCompanionRequest.name })
+        let parameters = try XCTUnwrap(companion["parameters"] as? [String: Any])
+        let properties = try XCTUnwrap(parameters["properties"] as? [String: [String: Any]])
+        for key in ["intervalSeconds", "nextInSeconds", "interval_seconds", "next_in_seconds"] {
+            XCTAssertEqual(properties[key]?["type"] as? String, "INTEGER")
+        }
+        for model in [DashScopeVoiceOptions.defaultModel, DashScopeVoiceOptions.liveModel] {
+            let socket = MockGeminiLiveSocket()
+            let transport = DashScopeRealtimeVoiceTransport(configurationProvider: { nil },
+                delegationExecutor: MockGeminiDelegationExecutor(), options: .init(model: model), instructions: "",
+                webSocketFactory: { socket }, audioEngine: MockGeminiLiveAudioEngine())
+            XCTAssertTrue(transport.supportsTimedPrompt)
+            try await transport.sendText("接着聊", proactive: true, socket: socket)
+            XCTAssertEqual(socket.sentObjects.compactMap { $0["type"] as? String },
+                model == DashScopeVoiceOptions.liveModel ? ["session.item.create"] : ["conversation.item.create", "response.create"])
+        }
+    }
+
     func testDuplexSessionKeepsConcurrentUserCaptionsAndRejectsTextBeforeMutation() async throws {
         let (session, vm, socket, audio, _) = try await startLiveCall(model: .duplex)
         defer { session.endCall() }
@@ -426,6 +480,50 @@ final class IOSGeminiLiveVoiceTests: XCTestCase {
         XCTAssertFalse(session.isCompanionModeActive)
         XCTAssertNil(session.companionEndDate)
         XCTAssertTrue(session.isActive)
+    }
+
+    func testRetimingSentCompanionTurnDropsLateAudioAndTranscriptOnly() async throws {
+        let (session, vm, socket, audio, _) = try await startLiveCall()
+        defer { session.endCall() }
+        let id = vm.currentConversationId?.toHexDashString()
+        let epoch = try XCTUnwrap(session.toolEpoch(for: id))
+        func configure(_ json: String) async {
+            _ = await VoiceCallSession.executeSetCompanionTool(json, conversationID: id, expectedEpoch: epoch, session: session)
+        }
+        func reply(_ text: String) {
+            socket.emitJSON(["serverContent": [
+                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": "AQI="]]]],
+                "outputTranscription": ["text": text, "finished": true], "turnComplete": true
+            ]])
+        }
+        for change in [#"{"enabled":true,"intervalSeconds":0}"#, #"{"enabled":false}"#, #"{"enabled":true,"intervalSeconds":60}"#] {
+            await configure(#"{"enabled":true,"intervalSeconds":10}"#)
+            let sent = socket.sentObjects.count
+            let played = audio.enqueuedPCM.count
+            session.pollProactiveVoice(now: Date().addingTimeInterval(11))
+            try await waitUntil { socket.sentObjects.dropFirst(sent).contains { $0["clientContent"] != nil } }
+            if change == #"{"enabled":false}"# {
+                // A completed transcript is not the PCM turn boundary.
+                socket.emitJSON(["serverContent": ["outputTranscription": ["text": "已说的前半句", "finished": true]]])
+            }
+            await configure(change)
+            reply("迟到的主动接话")
+            XCTAssertEqual(audio.enqueuedPCM.count, played)
+            XCTAssertFalse(vm.messages.contains { $0.toText().contains("迟到的主动接话") })
+            socket.emitJSON(["serverContent": ["inputTranscription": ["text": "在吗", "finished": true]]])
+            await configure(#"{"enabled":true,"intervalSeconds":0}"#)
+            reply("在的")
+            XCTAssertEqual(audio.enqueuedPCM.count, played + 1)
+            XCTAssertEqual(vm.messages.filter { $0.toText() == "在的" }.count, played + 1)
+        }
+        XCTAssertEqual(vm.messages.filter { $0.toText() == "已说的前半句" }.count, 1)
+        session.work.enqueue("委派已完成")
+        session.pollProactiveVoice()
+        try await waitUntil { session.work.results.isEmpty }
+        await configure(#"{"enabled":false}"#)
+        reply("委派结果")
+        XCTAssertEqual(audio.enqueuedPCM.count, 4)
+        XCTAssertTrue(vm.messages.contains { $0.toText() == "委派结果" })
     }
 
     func testPauseBeforeFirstReadingFrameSilencesOnlyOldTurn() async throws {

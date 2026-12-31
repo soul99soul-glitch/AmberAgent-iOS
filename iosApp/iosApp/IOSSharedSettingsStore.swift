@@ -120,6 +120,12 @@ final class IOSSharedSettingsStore {
     private static let hiddenModelsKey = "app.amber.ios.hiddenModels.v1"
     private(set) var hiddenModelIDs: [String: Set<String>]
     let magpieRoutes: MagpieGatewayRoutes
+    // Old snapshots encode defaults too. Honor their saved limit, including 2.
+    private let subAgentLimitConfiguredKey = "app.amber.ios.subAgentLimitConfigured"
+    var hasConfiguredSubAgentLimit: Bool {
+        get { defaults.object(forKey: subAgentLimitConfiguredKey) as? Bool ?? (defaults.object(forKey: fullSettingsJsonKey) != nil) }
+        set { defaults.set(newValue, forKey: subAgentLimitConfiguredKey) }
+    }
     private let fullSettingsJsonKey = "app.amber.ios.sharedSettingsJson"
     private let seatsKey = "app.amber.ios.councilSeats"
     private let remoteSyncStatusKey = "app.amber.ios.remoteSyncStatus"
@@ -308,6 +314,7 @@ final class IOSSharedSettingsStore {
         }
         func commitRoutes(_ saved: Bool) -> Bool {
             guard saved else { return false }
+            hasConfiguredSubAgentLimit = true
             if hiddenModels != nil { saveHiddenModels(restoredHidden) }
             for id in Set(oldRoutes.keys).union(restoredRoutes.keys) {
                 magpieRoutes.save(restoredRoutes[id], id: id)
@@ -372,6 +379,11 @@ final class IOSSharedSettingsStore {
             written.append((key, oldValue))
         }
         // Commit the masked configuration only after every required credential succeeded.
+        if runtimeSettings.agentRuntime.subAgent.maxConcurrentRuns != snapshot.agentRuntime.subAgent.maxConcurrentRuns {
+            hasConfiguredSubAgentLimit = true
+        } else if defaults.object(forKey: subAgentLimitConfiguredKey) == nil {
+            hasConfiguredSubAgentLimit = defaults.object(forKey: fullSettingsJsonKey) != nil
+        }
         defaults.set(proposed.json, forKey: fullSettingsJsonKey)
         snapshot = runtimeSettings
         saveHiddenModels(hiddenModelIDs)

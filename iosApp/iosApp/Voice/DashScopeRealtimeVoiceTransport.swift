@@ -39,6 +39,36 @@ enum DashScopeRealtimeWire {
         return id + "." + (options.region ?? .beijing).rawValue + ".maas.aliyuncs.com"
     }
 
+    // Both app_config writers accept a partial update of the same non-secret settings.
+    static func applying(_ raw: Any, to current: DashScopeVoiceOptions) -> DashScopeVoiceOptions? {
+        guard let fields = raw as? [String: String], !fields.isEmpty,
+              Set(fields.keys).isSubset(of: ["model", "voice", "region", "workspaceID", "vad"]),
+              fields.values.allSatisfy({ $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) &&
+                  $0.rangeOfCharacter(from: .controlCharacters) == nil }) else { return nil }
+        var updated = current
+        if let model = fields["model"] {
+            guard !model.isEmpty else { return nil }
+            updated.model = model
+        }
+        if let voice = fields["voice"] {
+            updated.voice = voice
+            guard voice.isEmpty || updated.effectiveVoice == voice else { return nil }
+        }
+        if let region = fields["region"] {
+            guard let value = DashScopeVoiceOptions.Region(rawValue: region) else { return nil }
+            updated.region = value
+        }
+        if let vad = fields["vad"] {
+            guard let value = DashScopeVAD(rawValue: vad) else { return nil }
+            updated.vad = value
+        }
+        if let workspace = fields["workspaceID"] {
+            updated.workspaceID = workspace
+            guard workspace.isEmpty || workspaceHost(updated) != nil else { return nil }
+        }
+        return updated
+    }
+
     static func event(_ type: String, fields: [String: Any] = [:]) -> [String: Any] {
         var frame = fields
         frame["type"] = type
@@ -105,6 +135,7 @@ enum DashScopeRealtimeWire {
 @MainActor
 final class DashScopeRealtimeVoiceTransport: GeminiLiveVoiceTransport {
     override var transportName: String { options.isLive ? "dashscope_live" : "dashscope_realtime" }
+    override var supportsTimedPrompt: Bool { true }
     override var usesOverlappingSpeech: Bool { options.isLive }
     override var closeFrame: [String: Any]? { options.isLive ? DashScopeRealtimeWire.event("session.close") : nil }
     private var liveCaptionTasks: [String: Task<Void, Never>] = [:]

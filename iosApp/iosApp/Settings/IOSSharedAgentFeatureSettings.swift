@@ -27,12 +27,15 @@ extension IOSSharedSettingsStore {
         restoreSnapshot(IosSettingsMutations.shared.setDynamicSubAgentsAllowed(settings: snapshot, allowed: allowed))
     }
 
-    func setSubAgentExecutionLimits(maxConcurrentRuns: Int, timeoutMinutes: Int) {
-        restoreSnapshot(IosSettingsMutations.shared.setSubAgentExecutionLimits(
+    @discardableResult
+    func setSubAgentExecutionLimits(maxConcurrentRuns: Int? = nil, timeoutMinutes: Int) -> Bool {
+        guard restoreSnapshot(IosSettingsMutations.shared.setSubAgentExecutionLimits(
             settings: snapshot,
-            maxConcurrentRuns: Int32(maxConcurrentRuns),
+            maxConcurrentRuns: Int32(maxConcurrentRuns ?? subAgentMaxConcurrentRuns),
             timeoutMinutes: Int32(timeoutMinutes)
-        ))
+        )) else { return false }
+        if maxConcurrentRuns != nil { hasConfiguredSubAgentLimit = true }
+        return true
     }
 
     func setSubAgentModelPool(modelIds: [String]) {

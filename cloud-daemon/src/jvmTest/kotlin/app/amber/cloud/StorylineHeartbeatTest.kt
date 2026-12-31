@@ -83,7 +83,7 @@ class StorylineHeartbeatTest {
         isExternalStateValid = { true }, consumeGateOnce = { RestraintVerdict.AllowedToPush(1, 3, silent) },
     )
 
-    @Test fun onlyCommittedEventsDispatchOnceAndCooldownIsAtomic() = runStory {
+    @Test fun onlyCommittedEventsDispatchOnceAndRepeatVoiceRespectsSilentDelivery() = runStory {
         val loop = create()
         val store = orchestrationStore.openLoops
         val dialogue = orchestrationStore.dialogue
@@ -107,11 +107,13 @@ class StorylineHeartbeatTest {
             assertTrue(assertNotNull(published.event.voiceMessage).pureVoice)
             assertIs<OpenLoopCommitOutcome.AlreadyPublished>(commit(published.loop, "spoken"))
             assertEquals(listOf("proactive:spoken" to true), notifications)
-            val second = assertIs<OpenLoopCommitOutcome.Published>(commit(published.loop, "cooldown"))
-            assertNull(second.event.voiceMessage)
+            val second = assertIs<OpenLoopCommitOutcome.Published>(commit(published.loop, "second"))
+            assertEquals(published.event.voiceMessage, second.event.voiceMessage)
+            assertEquals(2, dialogue.proactiveVoiceHistory(now, conversation).count)
             now += 25 * hour
             val silent = assertIs<OpenLoopCommitOutcome.Published>(commit(second.loop, "silent", true))
             assertNull(silent.event.voiceMessage)
+            assertEquals(0, dialogue.proactiveVoiceHistory(now, conversation).count)
             assertEquals(fact, silent.event.text)
             assertEquals(3, notifications.size)
             assertEquals(3, store.listDeliveredFacts(now).size)
@@ -179,6 +181,26 @@ class StorylineHeartbeatTest {
         assertEquals(OpenLoopRecord.STATUS_RESOLVED, store.getLoop(b.id)?.status)
         assertEquals(OpenLoopRecord.STATUS_ACTIVE, store.getLoop(mail.id)?.status)
         assertEquals(MailWatchRecord.STATUS_ACTIVE, store.getMailWatch(mail.authRef!!)?.status)
+    }
+
+    @Test fun dueMilestoneReopensTopicForVerifiedNewEvidence() = runStory {
+        val loop = create(mode = "active")
+        val store = orchestrationStore.openLoops
+        heartbeatDigOrchestrator.publicFetcherOverride = {
+            val text = if (now == start + 24 * hour) "交接时间待定" else fact
+            PublicEvidenceFetchResult("新闻", "https://news.test/report", "search", now.toString(), text, text)
+        }
+        now = start + 24 * hour // first daytime tick after the 23:00 due time
+        val next = now + hour
+        response = """{"deliveryMode":"push","score":21,"summary":"交接时间待定","delivery_text":"交接时间待定。","nextMilestoneAtMs":$next,"voiceMessage":"交接时间还没定。"}"""
+        assertIs<HeartbeatTickOutcome.Published>(runHeartbeatDigTick(now))
+        assertEquals(next, store.getLoop(loop.id)?.nextCheckAtMs)
+        now = next
+        response = """{"deliveryMode":"push","score":21,"summary":"$fact","delivery_text":"$fact。","voiceMessage":"时间定下来啦。"}"""
+        val second = assertIs<HeartbeatTickOutcome.Published>(runHeartbeatDigTick(now))
+        assertContains(prompts.last().first().toText(), "过去 24 小时主动语音 1 条，距上次 60 分钟")
+        assertEquals("时间定下来啦。", orchestrationStore.dialogue.findEvent(second.eventId)?.voiceMessage?.transcript)
+        assertEquals(2, proactiveEngine.restraintGate.statusSnapshot(now).heartbeatDeliveriesToday)
     }
 
     @Test fun probeHoldsWithoutChargingThenStrongerFactPushesWithLockedSourceAndVoice() = runStory {

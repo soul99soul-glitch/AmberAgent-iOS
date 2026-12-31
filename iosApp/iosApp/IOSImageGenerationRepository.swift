@@ -474,6 +474,7 @@ final class IOSImageGenerationRepository {
             "prompt": record.prompt,
             "aspect_ratio": record.aspectRatio.title,
             "count": record.files.count,
+            "edit_hint": ChatImageGenerationReference.editHint,
             "files": record.files.map { ["url": Self.chatImageURLString(filePath: $0.path), "mime_type": $0.mimeType] }
         ]
         return jsonString(payload)

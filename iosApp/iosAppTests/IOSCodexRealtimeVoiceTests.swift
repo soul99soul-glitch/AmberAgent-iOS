@@ -1442,6 +1442,10 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
         XCTAssertTrue(VoiceCallRuntimeRegistry.shared.isActive(forConversationId: convId))
 
         let initialTransport = createdTransports[0]
+        let originalCallbacks = try XCTUnwrap(initialTransport.callbacks)
+        let receipt = try XCTUnwrap(originalCallbacks.setCompanion?(.init(enabled: true, intervalSeconds: 0, nextInSeconds: 120)))
+        let due = try XCTUnwrap(ChatToolCallParsing.jsonObject(receipt)?["nextDueAtMs"] as? Int64)
+        let end = try XCTUnwrap(session.companionEndDate)
         initialTransport.callbacks?.onUserTranscriptDelta?("u_partial", "大哥帮我看看")
         initialTransport.callbacks?.onDelegationStarted?("d1")
         initialTransport.callbacks?.onUserTranscriptDelta?("u_partial", "明天行程")
@@ -1477,6 +1481,13 @@ final class IOSCodexRealtimeVoiceTests: XCTestCase {
 
         // Verify rebuilt transport received flushed transcripts, reconnect continuation hint, and preserved mute state.
         let reconnectedContext = try XCTUnwrap(builtContexts.last)
+        XCTAssertTrue(reconnectedContext.instructions.contains("intervalSeconds=0"))
+        let stale = try XCTUnwrap(originalCallbacks.setCompanion?(.init(enabled: true, intervalSeconds: 5)))
+        XCTAssertEqual(VoiceCallTool.resultStatus(stale), "stale_call")
+        let status = try XCTUnwrap(createdTransports.last?.callbacks?.getCompanionStatus?())
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(status)?["nextDueAtMs"] as? Int64, due)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(status)?["intervalSeconds"] as? Int, 0)
+        XCTAssertEqual(session.companionEndDate, end)
         XCTAssertTrue(reconnectedContext.isReconnect)
         XCTAssertTrue(reconnectedContext.instructions.contains("【通话重连续聊提示】"))
         XCTAssertTrue(reconnectedContext.instructions.contains("不要重新寒暄"))

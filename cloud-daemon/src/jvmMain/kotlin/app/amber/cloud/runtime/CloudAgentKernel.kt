@@ -985,6 +985,10 @@ class CloudAgentKernel(
         return results + pollProactiveInsight(nowMs, evaluationClock)
     }
 
+    private fun proactiveVoices(nowMs: Long) = ProactiveVoices {
+        orchestrationStore.dialogue.proactiveVoiceHistory(nowMs).guidance(nowMs)
+    }
+
     private suspend fun runRegularProactiveCycle(nowMs: Long, evaluationClock: () -> Long = clockMs): List<ProactiveRunResult> {
         supertagMaintenance.runDue(nowMs)
         scheduleRunner.runDue(nowMs)
@@ -1000,17 +1004,25 @@ class CloudAgentKernel(
                 )
             }
         }
-        return withContext(ProactiveVoices()) {
+        return withContext(proactiveVoices(nowMs)) {
             proactiveEngine.pollAllSources(targetChatId = "", channel = null, nowOverrideMs = nowMs) { signal, result ->
                 completeProactiveResult(signal, result, evaluationClock())
             }
         }
     }
 
+    private val insightPoll = kotlinx.coroutines.sync.Mutex()
+
     private suspend fun pollProactiveInsight(nowMs: Long, evaluationClock: () -> Long): List<ProactiveRunResult> =
-        withContext(ProactiveVoices()) {
-            val results = proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
-                completeProactiveResult(signal, result, evaluationClock())
+        withContext(proactiveVoices(nowMs)) {
+            // Manual and resident polls must not claim separate cues before onResult records delivery.
+            if (!insightPoll.tryLock()) return@withContext emptyList()
+            val results = try {
+                proactiveEngine.pollSource(proactiveInsightCheckinSource, "", null, nowMs, evaluationClock) { signal, result ->
+                    completeProactiveResult(signal, result, evaluationClock())
+                }
+            } finally {
+                insightPoll.unlock()
             }
             try {
                 tidyMemoriesIfDue(evaluationClock())
@@ -1045,7 +1057,7 @@ class CloudAgentKernel(
     suspend fun triggerProactiveSignal(
         signal: ProactiveTriggerSignal,
         nowOverrideMs: Long? = null,
-    ): ProactiveRunResult = withContext(ProactiveVoices()) {
+    ): ProactiveRunResult = withContext(proactiveVoices(nowOverrideMs ?: clockMs())) {
         val evalNowMs = nowOverrideMs ?: signal.timestampEpochMs
         val res = proactiveEngine.processSignal(
             signal = signal,
@@ -1286,6 +1298,7 @@ class CloudAgentKernel(
         val proactiveEvent = try {
             orchestrationStore.dialogue.appendProactive(
                 candidate, nowMs,
+                voiceLimit = proactiveEngine.restraintGate.budgetConfig.dailyMaxPushes,
                 quietSinceMs = if (personalKind == ProactiveInsightCheckinSource.CATEGORY_SPONTANEOUS) {
                     nowMs - ProactiveInsightCheckinSource.CHAT_SILENCE_MS
                 } else null,

@@ -1046,19 +1046,30 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         }
     }
 
-    internal fun allowProactiveVoice(conversationId: String, nowMs: Long): Boolean = synchronized(lock) {
+    internal data class VoiceHistory(val count: Int, val lastAtMs: Long?) {
+        fun guidance(nowMs: Long): String {
+            val elapsed = lastAtMs?.let { "距上次 ${(nowMs - it).coerceAtLeast(0L) / 60_000} 分钟" } ?: "此前没有记录"
+            return "本会话过去 24 小时主动语音 $count 条，$elapsed。结合对方偏好和当下需要决定是否用语音，避免频繁打扰。"
+        }
+    }
+
+    // A slower writer may have captured an earlier clock value. Count all newer commits too.
+    internal fun proactiveVoiceHistory(
+        nowMs: Long, conversationId: String = PRIMARY_CONVERSATION_ID.toString(),
+    ): VoiceHistory = synchronized(lock) {
         db.prepare("""
-            SELECT 1 FROM dialogue_events
+            SELECT count(CASE WHEN json_extract(payload,'$.createdAtMs') > ? THEN 1 END),
+                   max(json_extract(payload,'$.createdAtMs'))
+            FROM dialogue_events
             WHERE json_extract(payload,'$.kind')='proactive_message'
               AND json_extract(payload,'$.voiceMessage') IS NOT NULL
-              AND json_extract(payload,'$.createdAtMs') > ?
               AND COALESCE(json_extract(payload,'$.conversationId'), ?) = ?
-            LIMIT 1
         """.trimIndent()).use {
             it.bindLong(1, nowMs - 86_400_000L)
             it.bindText(2, PRIMARY_CONVERSATION_ID.toString())
             it.bindText(3, conversationId)
-            !it.step()
+            check(it.step())
+            VoiceHistory(it.getLong(0).toInt(), if (it.isNull(1)) null else it.getLong(1))
         }
     }
 
@@ -1067,6 +1078,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
         nowMs: Long,
         quietSinceMs: Long? = null,
         expectedChatHeadId: String? = null,
+        voiceLimit: Int,
     ): DialogueEvent? = transaction {
         if (expectedChatHeadId != null && recentPrimaryChat().firstOrNull()?.id != expectedChatHeadId) {
             return@transaction null
@@ -1078,7 +1090,7 @@ class DialogueEventStore(private val db: SQLiteConnection, private val lock: Any
             createdAtMs = nowMs,
             voiceMessage = event.voiceMessage?.forProactiveDelivery(
                 event.text, !event.privateAudienceOnly && event.proactive?.silent != true &&
-                    allowProactiveVoice(event.conversationId ?: PRIMARY_CONVERSATION_ID.toString(), nowMs),
+                    proactiveVoiceHistory(nowMs, event.conversationId ?: PRIMARY_CONVERSATION_ID.toString()).count < voiceLimit,
             ),
         )
         if (appendEventRawLocked(stored)) findEventLocked(stored.id) else null

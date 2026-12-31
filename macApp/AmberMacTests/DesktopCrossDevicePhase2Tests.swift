@@ -2373,6 +2373,22 @@ extension DesktopChatSyncTests {
         XCTAssertEqual((try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])?["action"] as? String, "removed")
     }
 
+    func testLocalSystemVoiceEventProducesAudioAndReportsLengthFallback() async throws {
+        let settings = DesktopSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!, credentials: DesktopMemoryCredentials(),
+                                       voiceSecrets: DesktopMemoryVoiceSecretStore())
+        let tools = DesktopReplyTools(settings: settings, owner: UUID(), history: [])
+        guard case .filledParts(let output) = await tools.send("你好", eventID: UUID().uuidString) else { return XCTFail() }
+        let audio = try XCTUnwrap(output.first as? UIMessagePart.Audio)
+        let clip = try XCTUnwrap(VoiceClip(audio))
+        defer { try? FileManager.default.removeItem(at: clip.url) }
+        XCTAssertGreaterThan(try AVAudioFile(forReading: clip.url).length, 0)
+        XCTAssertEqual(clip.transcript, "你好")
+        let long = String(repeating: "我", count: 600)
+        guard case .filledParts(let parts) = await tools.send(long, eventID: UUID().uuidString) else { return XCTFail() }
+        XCTAssertEqual((parts.first as? UIMessagePart.Text)?.text, long)
+        XCTAssertTrue((parts.last as? UIMessagePart.Text)?.text.contains("已降级为文字。原因是语音超过 60 秒") == true)
+    }
+
     func testDurationFallbackAndCanonicalHistory() async throws {
         XCTAssertEqual(try VoiceMessageTool.duration(60), 60)
         XCTAssertThrowsError(try VoiceMessageTool.duration(60.001))
@@ -2393,6 +2409,11 @@ extension DesktopChatSyncTests {
         }
         XCTAssertFalse(DesktopVoiceTurn.isTerminal(invocation))
         XCTAssertTrue(DesktopVoiceTurn.isTerminal(finished(parts)))
+        let fallback = finished(parts)
+        let textOnly = DesktopVoiceTurn.display(fallback).parts.compactMap { ($0 as? UIMessagePart.Text)?.text }
+        XCTAssertEqual(textOnly, ["你好"])
+        let model = DesktopVoiceTurn.request([fallback], index: "").first
+        XCTAssertTrue((model?.parts.last as? UIMessagePart.Text)?.text.contains("已降级为文字") == true)
         let clip = VoiceClip(url: URL(fileURLWithPath: "/tmp/local-only.mp3"), seconds: 5, transcript: "你好")
         let result = finished([try clip.part()])
         XCTAssertTrue(DesktopVoiceTurn.isTerminal(result))
@@ -2488,6 +2509,43 @@ final class DesktopCloudStorylineTests: XCTestCase {
         addrs: [], port: 1, fingerprint: "test", deviceId: "mac")
     private let client = DesktopCloudClient(addrs: ["127.0.0.1"], port: 47821, fingerprint: "test",
         token: "test", protocolClasses: [ApprovalStubURLProtocol.self])
+
+    func testAppConfigCloudTimePatchRoundTripsOnlyValidatedFields() async throws {
+        let suite = "amber.cloud.times.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); ApprovalStubURLProtocol.setHandler(nil) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let tokens = MemoryCloudTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test")
+        defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let store = DesktopCloudSelfStore(settings: settings, searchSettings: DesktopSearchSettings(defaults: defaults),
+                                          defaults: defaults, tokens: tokens)
+        store.client = client
+        let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage(), provider: DesktopKMPProvider())
+        workspace.cloudSelf = store
+        let patch = ["quietHoursStart": "22:40", "quietHoursEnd": "07:05", "pulseTime": "09:15"]
+        ApprovalStubURLProtocol.setHandler { request in
+            if request.url?.path == "/v2/proactive/summary" { return (200, Data(#"{"restraint":{}}"#.utf8)) }
+            guard request.url?.path == "/v2/proactive/restraint", request.httpMethod == "PATCH" else { return (404, Data()) }
+            var body = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream, body.isEmpty {
+                stream.open()
+                defer { stream.close() }
+                var bytes = [UInt8](repeating: 0, count: 4096)
+                let count = stream.read(&bytes, maxLength: bytes.count)
+                if count > 0 { body.append(bytes, count: count) }
+            }
+            guard (try? JSONDecoder().decode([String: String].self, from: body)) == patch else { return (400, Data()) }
+            return (200, Data("{\"restraint\":".utf8) + body + Data("}".utf8))
+        }
+        let result = try await workspace.manageAppConfig(domain: "proactive", action: "set", arguments: ["values": patch])
+        XCTAssertEqual(result["after"] as? [String: String], patch)
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        let invalid = try await workspace.manageAppConfig(domain: "proactive", action: "set",
+            arguments: ["key": "pulseTime", "value": "24:00"])
+        XCTAssertEqual(invalid["status"] as? String, "invalid_value")
+        XCTAssertEqual(store.proactiveSummary?.restraint.pulseTime, "09:15")
+    }
 
     func testCloudSystemVoiceWithoutAttachmentHasPlayableAudioAndNoDuplicateText() async throws {
         let session = DesktopCloudDialogueSession(client: client, connection: connection)

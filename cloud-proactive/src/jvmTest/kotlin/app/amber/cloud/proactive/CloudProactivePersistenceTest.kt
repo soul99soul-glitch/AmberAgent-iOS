@@ -71,7 +71,7 @@ class CloudProactivePersistenceTest {
         val day = epochMsAt(2026, 11, 23, 22, 0)
         val night = epochMsAt(2026, 11, 23, 23, 0)
         val nextDay = epochMsAt(2026, 11, 24, 8, 0)
-        val gate = ProactiveRestraintGate()
+        val gate = ProactiveRestraintGate(heartbeatSeed = HeartbeatConfig(intervalMinutes = 0))
         assertNull(gate.reserveHeartbeatTokens(100, day))
         gate.updateConfig(heartbeatIntervalMinutes = 30, heartbeatMaxTokensPerDay = 500)
         val firstDay = assertNotNull(gate.tryReserveHeartbeatDig(day))

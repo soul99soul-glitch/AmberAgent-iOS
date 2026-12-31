@@ -403,8 +403,10 @@ extension ChatToolRuntime {
                       }) else { throw InvalidEdit("子代理模型不可用或重复") }
                 sharedSettings.setSubAgentModelPool(modelIds: ids)
             }
-            if count != sharedSettings.subAgentMaxConcurrentRuns || minutes != sharedSettings.subAgentTimeoutMinutes {
-                sharedSettings.setSubAgentExecutionLimits(maxConcurrentRuns: count, timeoutMinutes: minutes)
+            if values["subAgentMaxConcurrentRuns"] != nil || minutes != sharedSettings.subAgentTimeoutMinutes {
+                guard sharedSettings.setSubAgentExecutionLimits(
+                    maxConcurrentRuns: values["subAgentMaxConcurrentRuns"] == nil ? nil : count, timeoutMinutes: minutes
+                ) else { throw InvalidEdit("子代理执行设置未保存") }
             }
             if let enabled = values["dynamicSubAgents"] as? Bool { sharedSettings.setDynamicSubAgentsAllowed(enabled) }
             if let dynamic = values["dynamicSeatGeneration"] as? Bool { council.dynamicSeatGeneration = dynamic }

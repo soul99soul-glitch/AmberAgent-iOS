@@ -239,7 +239,143 @@ class ProactiveAntiSpamAndInsightTest {
     }
 
     @Test
-    fun recentReplyBlocksGreetingsAndDecliningDoesNotTriggerRepeatedRequests() = runBlocking {
+    fun silentReviewBacksOffAcrossRestartWithoutConsumingTheDailyGreeting() = runBlocking {
+        val dir = Files.createTempDirectory("greeting-review").toFile()
+        val hour = 3_600_000L
+        var now = epochMsAt(2026, 12, 12, 9, 0)
+        var calls = 0
+        val model = insightModel { messages, _ ->
+            assertTrue("过去 24 小时主动语音 0 条" in messages.first().toText())
+            calls++
+            UIMessage.assistant(if (calls == 1) "SILENT" else
+                """{"should_send":true,"category":"spontaneous_checkin","body":"今早忽然想起你来啦。"}""")
+        }
+        fun open() = CloudAgentKernel(dir, model, masterSecretOverride = "greeting-review", clockMs = { now })
+        var kernel = open()
+        try {
+            kernel.orchestrationStore.dialogue.append(DialogueEvent("old", DialogueEventKinds.USER_MESSAGE,
+                "user", "晚安", "chat", createdAtMs = now - 10 * hour))
+            assertTrue(kernel.runProactiveCycle(now).isEmpty())
+            assertEquals(0, kernel.proactiveEngine.restraintGate.statusSnapshot(now).pushesToday)
+            closeKernel(kernel)
+            kernel = open()
+            now += hour
+            assertTrue(kernel.runProactiveCycle(now).isEmpty())
+            assertEquals(1, calls)
+            now += hour
+            assertEquals(true, assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(now).single()).durablyRecorded)
+            now += 8 * hour
+            assertTrue(kernel.runProactiveCycle(now).isEmpty())
+            assertEquals(2, calls)
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun freshVenueChangeWithAnImminentDeadlineCanReachDeliveryWithinAnHour() = runBlocking {
+        val dir = Files.createTempDirectory("early-insight").toFile()
+        var now = epochMsAt(2026, 12, 12, 9, 0)
+        val by = epochMsAt(2026, 12, 12, 10, 0)
+        var calls = 0
+        val kernel = CloudAgentKernel(dir, insightModel { _, _ ->
+            calls++
+            UIMessage.assistant(if (calls == 1)
+                """{"should_send":true,"category":"unclosed_followup","title":"项目彩排","body":"彩排在1号楼。","followup_id":"original"}"""
+            else
+                """{"should_send":true,"category":"unclosed_followup","title":"彩排改期","body":"彩排提前到十点，记得去2号楼。","followup_id":"changed","evidence_id":"changed","impact":"schedule_change","action_by_ms":$by}""")
+        }, masterSecretOverride = "early-insight", clockMs = { now })
+        try {
+            fun post(id: String, hint: String) {
+                kernel.proactiveFollowupStore.upsertBatch("phone", listOf(
+                    ProactiveFollowupCandidate(id, subject = "项目彩排", contextHint = hint,
+                        windowStartMs = now, windowEndMs = by, createdAtMs = now)
+                ), now)
+            }
+            post("original", "1号楼")
+            val first = assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(now).single())
+            now += 45 * 60_000L
+            post("changed", "改地点，换到2号楼，改期到今天 10 点，请确认参加")
+            val result = kernel.runProactiveCycle(now)
+            assertEquals(2, calls)
+            val second = assertIs<ProactiveRunResult.PushedAtL3>(result.single())
+            assertEquals(first.l1Delta.topicKey, second.l1Delta.topicKey)
+            assertTrue(first.l1Delta.signalId != second.l1Delta.signalId)
+            assertEquals(true, second.durablyRecorded)
+            assertFalse(second.restraintVerdict.silentDelivery)
+            assertTrue(kernel.proactiveFollowupStore.listDue(now).isEmpty())
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun ordinaryOrStaleEvidenceCannotOpenTheThreeHourReviewWindow() = runBlocking {
+        val dir = Files.createTempDirectory("ordinary-insight").toFile()
+        val start = epochMsAt(2026, 12, 12, 9, 0)
+        var now = start
+        var calls = 0
+        val kernel = CloudAgentKernel(dir, insightModel { _, _ ->
+            calls++
+            UIMessage.assistant(if (calls == 1)
+                """{"should_send":true,"category":"unclosed_followup","title":"彩排","body":"带上资料。","followup_id":"original"}"""
+            else
+                """{"should_send":true,"category":"cross_source","title":"无关提醒","body":"记得准备车票。"}""")
+        }, masterSecretOverride = "ordinary-insight", clockMs = { now })
+        try {
+            fun candidate(id: String, hint: String, at: Long) = ProactiveFollowupCandidate(
+                id, subject = id, contextHint = hint, windowStartMs = now, windowEndMs = now + 3_600_000L, createdAtMs = at)
+            kernel.proactiveFollowupStore.upsertBatch("phone", listOf(candidate("original", "带资料", now)), now)
+            assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(now).single())
+            now += 45 * 60_000L
+            kernel.proactiveFollowupStore.upsertBatch("phone", listOf(
+                candidate("review", "1号楼", now), candidate("stale", "改地点到2号楼", start - 1)
+            ), now)
+            assertTrue(kernel.runProactiveCycle(now).isEmpty())
+            assertEquals(1, calls)
+            now += 45 * 60_000L
+            kernel.proactiveFollowupStore.upsertBatch("phone", listOf(candidate("new", "换到3号楼", now)), now)
+            // A fresh candidate cannot lend the exception to an unrelated, unreferenced draft.
+            assertTrue(kernel.proactiveInsightCheckinSource.pollAll(now).isEmpty())
+            assertEquals(2, calls)
+            now = start + 179 * 60_000L
+            kernel.proactiveFollowupStore.upsertBatch("phone", listOf(candidate("regular", "带上车票", now)), now)
+            assertTrue(kernel.proactiveInsightCheckinSource.pollAll(now).isEmpty())
+            assertEquals(2, calls)
+            now += 60_000L
+            assertEquals(1, kernel.proactiveInsightCheckinSource.pollAll(now).size)
+            assertEquals(3, calls)
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun changedFollowupGetsANewDeliveryKeyButKeepsTheMutedTopic() = runBlocking {
+        val dir = Files.createTempDirectory("followup-change").toFile()
+        val hour = 3_600_000L
+        var now = epochMsAt(2026, 12, 12, 9, 0)
+        var revision = 1
+        val kernel = CloudAgentKernel(dir, insightModel { _, _ ->
+            UIMessage.assistant("""{"should_send":true,"category":"unclosed_followup","title":"项目彩排","body":"项目彩排在${revision}号楼。","followup_id":"f$revision"}""")
+        }, masterSecretOverride = "followup-change", clockMs = { now })
+        try {
+            suspend fun post(hint: String): List<ProactiveRunResult> {
+                val candidate = ProactiveFollowupCandidate("f$revision", subject = "项目彩排", contextHint = hint,
+                    windowStartMs = now, windowEndMs = now + hour, createdAtMs = now)
+                kernel.proactiveFollowupStore.upsertBatch("phone", listOf(candidate), now)
+                return kernel.runProactiveCycle(now)
+            }
+            val first = assertIs<ProactiveRunResult.PushedAtL3>(post("1号楼").single())
+            now += 4 * hour
+            revision++
+            val second = assertIs<ProactiveRunResult.PushedAtL3>(post("改地点，换到2号楼").single())
+            assertTrue(second.l1Delta.signalId != first.l1Delta.signalId)
+            assertEquals(first.l1Delta.topicKey, second.l1Delta.topicKey)
+            assertEquals(true, second.durablyRecorded)
+            kernel.proactiveEngine.restraintGate.muteTopicForDays(second.l1Delta.topicKey, now)
+            now += 24 * hour
+            revision++
+            assertTrue(post("改地点，换到3号楼").isEmpty())
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun recentReplyBlocksGreetingsAndDecliningAllowsSameDayReviewAfterTwoHours() = runBlocking {
         val dir = Files.createTempDirectory("insight-leave-space").toFile()
         val morning = epochMsAt(2026, 12, 12, 9, 0)
         val hour = 3_600_000L
@@ -256,11 +392,18 @@ class ProactiveAntiSpamAndInsightTest {
             assertTrue(kernel.runProactiveCycle(morning).isEmpty())
             assertEquals(0, calls)
             assertTrue(kernel.runProactiveCycle(morning + 7 * hour).isEmpty())
-            assertTrue(kernel.runProactiveCycle(morning + 12 * hour).isEmpty())
+            assertTrue(kernel.runProactiveCycle(morning + 8 * hour).isEmpty())
             assertEquals(1, calls)
-            assertEquals(0, kernel.proactiveEngine.restraintGate.statusSnapshot(morning + 12 * hour).pushesToday)
-            val later = morning + 31 * hour
-            assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(later).single())
+            val gate = kernel.proactiveEngine.restraintGate
+            assertEquals(0, gate.statusSnapshot(morning + 8 * hour).pushesToday)
+            val later = morning + 9 * hour
+            val delivered = assertIs<ProactiveRunResult.PushedAtL3>(kernel.runProactiveCycle(later).single())
+            assertEquals(true, delivered.durablyRecorded)
+            assertEquals(2, calls)
+            assertEquals(1, gate.statusSnapshot(later).pushesToday)
+            // The next morning is a new date, but only 15 hours after delivery.
+            assertTrue(kernel.runProactiveCycle(morning + 24 * hour).isEmpty())
+            assertEquals(2, calls)
             val event = dialogue.page(0, 50).items.single { it.proactive != null }
             assertTrue(event.omitOriginSuffix)
             assertNull(event.voiceMessage)

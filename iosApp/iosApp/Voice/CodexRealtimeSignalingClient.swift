@@ -1512,6 +1512,10 @@ enum CodexRealtimePromptBuilder {
         return sections.joined(separator: "\n\n")
     }
 
+    static let companionInstructions = #"""
+    本通道发起一次 client 委派，开启或续时写 set_voice_companion_mode{"enabled":true,"durationMinutes":30,"contextHint":"可选场景或话题"}；只调频或预约写 set_voice_companion_mode{"enabled":true,"intervalSeconds":30,"nextInSeconds":120}（两项可单独传，不增加时长，intervalSeconds=0 安静陪伴）；退出写 set_voice_companion_mode{"enabled":false}；查询写 get_voice_companion_status。
+    """#
+
     static func buildInitialItems(
         from messages: [UIMessage],
         maxMessages: Int = defaultInitialItemsMaxMessages,

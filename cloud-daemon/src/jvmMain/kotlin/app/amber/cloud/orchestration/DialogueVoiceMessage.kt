@@ -19,11 +19,12 @@ private val structuredContent = Regex("""`|\]\(|(?m)^\s*\|.*\||\{\s*"[^"]+"\s*:|
 private val webLink = Regex("""[a-z]{2,16}://(?:www\.)?|www\.""", RegexOption.IGNORE_CASE)
 private val spokenMarkup = Regex("""(?m)^\s*(?:[-+*>]|\d+\.)\s|\*[^*]+\*|_[^_]+_|~~.+~~|(?:[\w-]+\.)+[a-zA-Z]{2,}""")
 
-// A single plain source in the caption is fine. Keep data-heavy updates readable as text.
+// Validate what will actually be spoken. Preserve a rich caption alongside its independent script.
 internal fun DialogueVoiceMessage?.forProactiveDelivery(text: String, allowed: Boolean): DialogueVoiceMessage? {
-    if (!allowed || this == null || structuredContent.containsMatchIn(text) || webLink.findAll(text).take(2).count() > 1) return null
+    if (!allowed || this == null) return null
     if (webLink.containsMatchIn(transcript) || spokenMarkup.containsMatchIn(transcript) || structuredContent.containsMatchIn(transcript)) return null
-    return DialogueVoiceMessage.from(transcript, pureVoice)
+    val richCaption = structuredContent.containsMatchIn(text) || webLink.findAll(text).take(2).count() > 1
+    return DialogueVoiceMessage.from(transcript, pureVoice && !richCaption)
 }
 
 @Serializable

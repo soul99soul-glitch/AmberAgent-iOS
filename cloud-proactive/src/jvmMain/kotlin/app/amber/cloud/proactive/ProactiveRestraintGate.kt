@@ -725,6 +725,18 @@ class ProactiveRestraintGate(
         return clean.isNotEmpty() && clean in consumedHeartbeatSignalIds
     }
 
+    @Synchronized
+    fun canReviewSelfWakeup(topicKey: String, nowMs: Long): Boolean {
+        val today = Instant.ofEpochMilli(nowMs).atZone(budgetConfig.zoneId).toLocalDate()
+        if (!heartbeatConfig.isEnabled || quietHours.isInQuietHours(nowMs) || isTopicMuted(topicKey, nowMs)) return false
+        if (currentDay != null && !today.isAfter(currentDay) &&
+            (pushesToday >= budgetConfig.dailyMaxPushes ||
+                (categoryCountsToday["insight"] ?: 0) >= budgetConfig.maxPerCategoryPerDay)
+        ) return false
+        if (lastGlobalPushEpochMs != Long.MIN_VALUE && nowMs - lastGlobalPushEpochMs < budgetConfig.globalCooldownMs) return false
+        return lastPushByTopic[topicKey]?.let { nowMs - it >= budgetConfig.topicCooldownMs } ?: true
+    }
+
     /**
      * 心跳/补挖补充消息的最终单次消费型守门（§4.2 & §4.3.5 & Q6 发现/推送解耦）：
      * - 同一 `signalId` 在 gate 持久化状态中仅扣额一次，崩溃重放不重复扣额；
@@ -744,9 +756,11 @@ class ProactiveRestraintGate(
         isPrivateSource: Boolean,
         title: String = "",
         allowSilentNoteOnDeliverySuppression: Boolean = false,
+        hasNewPublicFact: Boolean = false,
     ): RestraintVerdict {
         val cleanSignalId = signalId.trim()
         require(cleanSignalId.isNotEmpty()) { "signalId 不能为空" }
+        val newFact = hasNewPublicFact && !isPrivateSource
 
         if (!heartbeatConfig.isEnabled) {
             return RestraintVerdict.DeferredByBudget(
@@ -827,7 +841,7 @@ class ProactiveRestraintGate(
                 score < 20
             val suppressionReason = when {
                 quietHours.isInQuietHours(nowEpochMs) -> "quiet_hours"
-                inTopicCooldown -> "topic_cooldown"
+                inTopicCooldown && !newFact -> "topic_cooldown"
                 inGlobalCooldown -> "global_cooldown"
                 effectiveDailyCap <= 0 || heartbeatDeliveriesToday >= effectiveDailyCap || effectivePushesToday >= budgetConfig.dailyMaxPushes -> "daily_budget"
                 else -> null
@@ -877,6 +891,7 @@ class ProactiveRestraintGate(
             signalId = cleanSignalId,
             allowMorningBuffer = false,
             title = if (isPrivateSource) "" else title,
+            hasNewFact = newFact,
         ) { silentDelivery ->
             // Record both budgets and the idempotency key in the same atomic gate write.
             heartbeatDeliveriesToday += 1
@@ -1160,9 +1175,11 @@ class ProactiveRestraintGate(
         preferActiveDelivery: Boolean = false,
         title: String = "",
         insight: Boolean = false,
+        hasNewInsightFact: Boolean = false,
     ): RestraintVerdict = evaluateAndConsumeLocked(
         topicKey, summary, score, noteworthy, nowEpochMs, isScheduledBriefing,
         urgency, userRequested, signalId, allowMorningBuffer, preferActiveDelivery, title, insight,
+        hasNewFact = insight && hasNewInsightFact,
     )
 
     private fun evaluateAndConsumeLocked(
@@ -1179,6 +1196,7 @@ class ProactiveRestraintGate(
         preferActiveDelivery: Boolean = false,
         title: String = "",
         insight: Boolean = false,
+        hasNewFact: Boolean = false,
         onNormalPush: (silentDelivery: Boolean) -> Unit = {},
     ): RestraintVerdict {
         val cleanSignalId = signalId?.trim()?.takeIf { it.isNotEmpty() }
@@ -1371,7 +1389,7 @@ class ProactiveRestraintGate(
         // Tier 1 (9 <= S < 14)：如果是低紧急度事项且非即时行动项，按分级规则也可配置进入 Pulse，
         // 这里对 >= effectiveMinScore 的事项继续检查冷却与日预算桶（冷却期仅抑制强推，不阻断静默便签记录）
         val lastTopicPush = lastPushByTopic[topicKey]
-        if (lastTopicPush != null && nowEpochMs - lastTopicPush < budgetConfig.topicCooldownMs) {
+        if (!hasNewFact && lastTopicPush != null && nowEpochMs - lastTopicPush < budgetConfig.topicCooldownMs) {
             if (insight) return silentInsight("topic_cooldown")
             val buffered = allowMorningBuffer && summary.isNotBlank()
             val recorded = if (buffered) {

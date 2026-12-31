@@ -45,6 +45,7 @@ struct DesktopCloudConnection: Codable, Equatable, Sendable {
 
 struct DesktopCloudRestraintSnapshot: Codable, Equatable, Sendable {
     var quietHoursEnabled: Bool = true
+    var pulseTime: String = "08:30"
     var quietHoursStart: String = "23:00"
     var quietHoursEnd: String = "08:00"
     var zoneId: String = "Asia/Shanghai"
@@ -64,7 +65,7 @@ struct DesktopCloudRestraintSnapshot: Codable, Equatable, Sendable {
     var autoReactionsEnabled: Bool = true
 
     private enum CodingKeys: String, CodingKey {
-        case quietHoursEnabled, quietHoursStart, quietHoursEnd, zoneId
+        case pulseTime, quietHoursEnabled, quietHoursStart, quietHoursEnd, zoneId
         case dailyMaxPushes, pushesToday, remainingToday
         case heartbeatIntervalMinutes, heartbeatMaxDigsPerDay, heartbeatMaxTokensPerDay, heartbeatMaxDeliveriesPerDay
         case heartbeatDigsToday, heartbeatTokensUsedToday, heartbeatTokensReservedToday, heartbeatDeliveriesToday
@@ -74,6 +75,7 @@ struct DesktopCloudRestraintSnapshot: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         quietHoursEnabled = try c.decodeIfPresent(Bool.self, forKey: .quietHoursEnabled) ?? true
+        pulseTime = try c.decodeIfPresent(String.self, forKey: .pulseTime) ?? "08:30"
         quietHoursStart = try c.decodeIfPresent(String.self, forKey: .quietHoursStart) ?? "23:00"
         quietHoursEnd = try c.decodeIfPresent(String.self, forKey: .quietHoursEnd) ?? "08:00"
         zoneId = try c.decodeIfPresent(String.self, forKey: .zoneId) ?? "Asia/Shanghai"

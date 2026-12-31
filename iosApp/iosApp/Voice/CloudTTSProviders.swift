@@ -441,13 +441,14 @@ enum VoiceMessageTool {
     @MainActor private static var pending: [String: Task<VoiceClip, Error>] = [:]
 
     @MainActor static func resolve(_ text: String, store: IOSSharedSettingsStore?, eventID: String? = nil,
-                                   attachment: String? = nil, gateway: MacGatewayStore = .shared) async throws -> VoiceClip {
+                                   attachment: String? = nil, gateway: MacGatewayStore = .shared,
+                                   persistLocally: Bool = false) async throws -> VoiceClip {
         let key = eventID.map { event in
             gateway.connection.map { "\($0.gatewayId):\($0.deviceId):\(event)" } ?? event
         } ?? UUID().uuidString
         if let task = pending[key] { return try await task.value }
         let task = Task {
-            let root = eventID == nil ? URL.applicationSupportDirectory : URL.cachesDirectory
+            let root = eventID == nil || persistLocally ? URL.applicationSupportDirectory : URL.cachesDirectory
             let url = root.appending(path: "Attachments/Voice").appending(path: cacheName(key))
             let systemURL = url.deletingPathExtension().appendingPathExtension("caf")
             if eventID != nil, let cached = try? await read(url, text: text) { return cached }

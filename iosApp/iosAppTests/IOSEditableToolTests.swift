@@ -644,6 +644,60 @@ extension IOSEditableToolTests {
         XCTAssertFalse(IOSWorkspaceStore.json(changed).contains("fixture-new"))
     }
 
+    func testVoicePersonaAndDashScopePartialUpdatesAndExplicitConcurrency() async throws {
+        let rt = try runtime()
+        let dash = ["model": DashScopeVoiceOptions.liveModel, "voice": "zhixia", "workspaceID": "workspace",
+                    "vad": "server_vad", "region": "ap-southeast-1"]
+        let persona = RingSpeechPolicy.Persona.neutral.rawValue
+        let result = try await configure(rt, "voice_tts", ["personaKey": persona, "dashScopeVoice": dash])
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertEqual(result["effective"] as? String, "next_call")
+        XCTAssertEqual(rt.sharedSettings.defaults.string(forKey: RingSpeechPolicy.personaKey), persona)
+        let partial = try await configure(rt, "voice_tts", ["dashScopeVoice": ["voice": "yunshu"]])
+        XCTAssertEqual(partial["ok"] as? Bool, true)
+        let saved = rt.sharedSettings.voiceSettings.dashScopeVoice
+        XCTAssertEqual(saved.effectiveVoice, "yunshu")
+        XCTAssertEqual(saved.vad, .server)
+        XCTAssertEqual(DashScopeRealtimeWire.workspaceHost(saved), "workspace.ap-southeast-1.maas.aliyuncs.com")
+        for invalid in [["region": "wrong"], ["vad": "bad"], ["api_key": "secret-fixture"]] {
+            let failed = try await configure(rt, "voice_tts", ["personaKey": RingSpeechPolicy.Persona.always.rawValue, "dashScopeVoice": invalid])
+            XCTAssertEqual(failed["ok"] as? Bool, false)
+            XCTAssertFalse(IOSWorkspaceStore.json(failed).contains("secret-fixture"))
+            XCTAssertEqual(rt.sharedSettings.voiceSettings.dashScopeVoice, saved)
+            XCTAssertEqual(rt.sharedSettings.defaults.string(forKey: RingSpeechPolicy.personaKey), persona)
+        }
+        let limit = try await configure(rt, "execution", ["subAgentMaxConcurrentRuns": 2])
+        XCTAssertEqual(limit["ok"] as? Bool, true)
+        XCTAssertTrue(rt.sharedSettings.hasConfiguredSubAgentLimit)
+    }
+
+    func testCloudTimeFieldsUseConnectedProactivePatch() async throws {
+        let rt = try runtime()
+        let gateway = MacGatewayStore(defaults: rt.sharedSettings.defaults)
+        let connection = MacGatewayConnection(gatewayId: "fixture", name: "cloud", addrs: ["example.invalid"],
+            port: 443, fingerprint: "fp", deviceId: "d")
+        let patch = ["quietHoursStart": "23:12", "quietHoursEnd": "07:12", "pulseTime": "08:45"]
+        let args: [String: Any] = ["domain": "proactive", "action": "set", "values": patch]
+        let request = pending("app_config", args)
+        let offline = try await rt.appConfig("set", args, request, gateway: gateway)
+        XCTAssertEqual(offline["status"] as? String, "requires_user_action")
+        let patched = expectation(description: "PATCH time fields")
+        let client = MacGatewayClient(addrs: ["example.invalid"], port: 443, fingerprint: "fp", token: "fixture",
+            transport: { request, _ in
+                if request.httpMethod == "PATCH" {
+                    patched.fulfill()
+                    XCTAssertEqual(request.url?.path, "/v2/proactive/restraint")
+                    XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody)), patch)
+                } else { XCTAssertEqual(request.url?.path, "/v2/proactive/summary") }
+                return (try JSONEncoder().encode(["restraint": patch]), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+        gateway.configureForTesting(connection: connection, client: client)
+        let result = try await rt.appConfig("set", args, request, gateway: gateway)
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        XCTAssertEqual(result["after"] as? [String: String], patch)
+        await fulfillment(of: [patched], timeout: 1)
+    }
+
     func testInvalidVoiceSettingsAndKeychainFailureAreAtomic() async throws {
         let rt = try runtime(failKeychain: true)
         let before = rt.sharedSettings.voiceSettings

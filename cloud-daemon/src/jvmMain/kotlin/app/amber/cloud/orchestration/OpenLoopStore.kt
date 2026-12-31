@@ -101,6 +101,7 @@ data class PendingEvidencePayload(
     val timeSensitive: Boolean = false,
     val nextMilestoneAtMs: Long? = null,
     val voiceMessage: DialogueVoiceMessage? = null,
+    val hasNewPublicFact: Boolean = false,
 )
 
 @Serializable
@@ -1401,6 +1402,9 @@ class OpenLoopStore(
         }
     }
 
+    internal fun proactiveVoiceGuidance(conversationId: String, nowMs: Long): String =
+        dialogue.proactiveVoiceHistory(nowMs, conversationId).guidance(nowMs)
+
     /**
      * 发布前单事务重核并提交（§4.3.4 & §4.3.5）：
      * 1. 在同一 SQLite 事务内重核 loop 状态/版本、关联 mailWatch 状态/版本与有效期、`source head`；
@@ -1425,6 +1429,7 @@ class OpenLoopStore(
         nowMs: Long,
         resolveLoopOnPublish: Boolean,
         isExternalStateValid: () -> Boolean,
+        voiceLimit: Int = app.amber.cloud.proactive.InterruptionBudgetConfig().dailyMaxPushes,
         consumeGateOnce: () -> RestraintVerdict.AllowedToPush?,
     ): OpenLoopCommitOutcome = transaction {
         expireStaleLocked(nowMs)
@@ -1580,7 +1585,7 @@ class OpenLoopStore(
             localAnchorMessageId = story?.localAnchorMessageId,
             voiceMessage = payload.voiceMessage?.forProactiveDelivery(
                 safeBody, !payload.isPrivate && !gateVerdict.silentDelivery &&
-                    dialogue.allowProactiveVoice(loop.conversationId, nowMs),
+                    dialogue.proactiveVoiceHistory(nowMs, loop.conversationId).count < voiceLimit,
             ),
             topicId = eventId,
             workItemId = null,

@@ -267,11 +267,8 @@ struct ChatExecutionCardView: View {
             }
 
             if !trimmedConclusion.isEmpty {
-                Text(verbatim: trimmedConclusion)
-                    .font(.subheadline)
+                AmberMarkdownView(markdown: trimmedConclusion, displaySetting: chatViewModel?.sharedSettings.displaySetting)
                     .foregroundStyle(AmberTheme.foreground2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
 

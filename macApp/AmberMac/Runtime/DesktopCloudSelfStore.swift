@@ -780,10 +780,14 @@ enum DesktopRemoteDelivery {
         maxDigsPerDay: Int? = nil,
         maxTokensPerDay: Int? = nil,
         maxDeliveriesPerDay: Int? = nil,
-        autoReactionsEnabled: Bool? = nil
+        autoReactionsEnabled: Bool? = nil,
+        quietHoursStart: String? = nil, quietHoursEnd: String? = nil, pulseTime: String? = nil
     ) async {
         guard let client else { return }
         var body: [String: Any] = [:]
+        if let quietHoursStart { body["quietHoursStart"] = quietHoursStart }
+        if let quietHoursEnd { body["quietHoursEnd"] = quietHoursEnd }
+        if let pulseTime { body["pulseTime"] = pulseTime }
         if let intervalMinutes { body["heartbeatIntervalMinutes"] = intervalMinutes }
         if let maxDigsPerDay { body["heartbeatMaxDigsPerDay"] = maxDigsPerDay }
         if let maxTokensPerDay { body["heartbeatMaxTokensPerDay"] = maxTokensPerDay }

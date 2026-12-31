@@ -1572,7 +1572,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 output = await executeHealthTool(tool.toolName, tool.input)
             case VoiceMessageTool.name:
                 guard let replyTools, let text = args["text"] as? String else { return .failed("缺少语音内容。") }
-                return await replyTools.send(text)
+                return await replyTools.send(text, eventID: UUID().uuidString)
             case "media_playback":
                 guard let replyTools, args["action"] as? String == "play", args["media_type"] as? String == "voice",
                       args["url"] == nil else { return .failed("仅支持重播本对话中的语音条。") }

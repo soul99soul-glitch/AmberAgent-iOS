@@ -765,6 +765,11 @@ final class DesktopSettings {
         // Validate the complete patch against the requested selection before mutating either slot.
         let target = domain == "models" ? appConfigFields(domain, id: id, modelPatch: patch) : current
         guard patch.keys.allSatisfy({ target.writers[$0] != nil }) else { return failure("unsupported") }
+        if domain == "voice_tts", let raw = patch["dashScopeVoice"] {
+            guard let updated = DashScopeRealtimeWire.applying(raw, to: settings.voiceSettings.dashScopeVoice)
+            else { return failure("invalid_value") }
+            patch["dashScopeVoice"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(updated))
+        }
         let before = current.values.filter { patch[$0.key] != nil }
         let writes: [DesktopConfigFields.Write]
         // Resolve the system login item before applying other preferences in a mixed patch.
@@ -799,7 +804,9 @@ final class DesktopSettings {
                     maxDigsPerDay: patch["heartbeatMaxDigsPerDay"] as? Int,
                     maxTokensPerDay: patch["heartbeatMaxTokensPerDay"] as? Int,
                     maxDeliveriesPerDay: patch["heartbeatMaxDeliveriesPerDay"] as? Int,
-                    autoReactionsEnabled: patch["autoReactionsEnabled"] as? Bool)
+                    autoReactionsEnabled: patch["autoReactionsEnabled"] as? Bool,
+                    quietHoursStart: patch["quietHoursStart"] as? String, quietHoursEnd: patch["quietHoursEnd"] as? String,
+                    pulseTime: patch["pulseTime"] as? String)
                 guard cloud.heartbeatError == nil else { return failure("failed") }
             default: for apply in writes { try apply() }
             }
@@ -811,7 +818,8 @@ final class DesktopSettings {
         else if domain == "settings", patch["launchAtLogin"] != nil { effective = "next_login" }
         else if domain == "settings", patch["keepRunningOnClose"] != nil { effective = "next_window_close" }
         else if domain == "voice_tts", patch.keys.contains(where: {
-            ["callEngineMode", "callInterruptMode", "showLiveTranscriptInCall", "codexRealtimeVoice", "asrMode", "customVocabulary"].contains($0)
+            ["callEngineMode", "callInterruptMode", "showLiveTranscriptInCall", "codexRealtimeVoice", "asrMode", "customVocabulary",
+             "geminiLiveModel", "geminiLiveVoice", "dashScopeVoice"].contains($0)
         }) { effective = "next_call" }
         else if ["models", "execution", "persona_bots", "search", "memory", "extensions"].contains(domain) {
             effective = "next_turn"
@@ -880,6 +888,12 @@ final class DesktopSettings {
             f.bind("showLiveTranscriptInCall", s, \.voiceSettings.showLiveTranscriptInCall)
             f.bind("callInterruptMode", s, \.voiceSettings.callInterruptMode)
             f.bind("codexRealtimeVoice", s, \.voiceSettings.codexRealtimeVoice)
+            f.bind("geminiLiveModel", s.voiceSettings.geminiLiveModel.rawValue,
+                   valid: { GeminiLiveModel(rawValue: $0) != nil }) { value in
+                if let model = GeminiLiveModel(rawValue: value) { s.voiceSettings.geminiLiveModel = model }
+            }
+            f.bind("geminiLiveVoice", s, \.voiceSettings.geminiLiveVoice)
+            f.bind("dashScopeVoice", s, \.voiceSettings.dashScopeVoice)
             f.bind("customVocabulary", s.voiceSettings.customVocabulary.map(DesktopHistoryRedaction.redact), valid: {
                 $0.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && DesktopHistoryRedaction.redact($0) == $0 }
             }) { s.voiceSettings.customVocabulary = $0 }
@@ -986,7 +1000,10 @@ final class DesktopSettings {
             f.values["paired"] = cloudSelf?.connection != nil
             f.values["reachable"] = cloudSelf?.isReachable
         case "proactive":
-            if let r = cloudSelf?.proactiveSummary?.restraint {
+            if let cloud = cloudSelf, cloud.client != nil, let r = cloud.proactiveSummary?.restraint {
+                for (key, time) in [("quietHoursStart", r.quietHoursStart), ("quietHoursEnd", r.quietHoursEnd), ("pulseTime", r.pulseTime)] {
+                    f.bind(key, time, valid: { $0.wholeMatch(of: /([01][0-9]|2[0-3]):[0-5][0-9]/) != nil }) { _ in }
+                }
                 f.bind("heartbeatIntervalMinutes", r.heartbeatIntervalMinutes, valid: { $0 == 0 || (15...1440).contains($0) }) { _ in }
                 f.bind("heartbeatMaxDigsPerDay", r.heartbeatMaxDigsPerDay, valid: { (0...48).contains($0) }) { _ in }
                 f.bind("heartbeatMaxTokensPerDay", r.heartbeatMaxTokensPerDay, valid: { (0...500_000).contains($0) }) { _ in }

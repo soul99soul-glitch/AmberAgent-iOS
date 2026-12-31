@@ -462,7 +462,9 @@ extension ChatToolRuntime {
             let input = try ChatImageGenerationReference.enrichToolInput(toolCall.input, messages: messages).get()
             var request = try repository.toolRequest(from: input, modelId: config.id, baseURL: config.baseURL)
             request.googleNative = config.google
-            let record = try await repository.generate(request: request, apiKey: config.key, baseURL: config.baseURL)
+            let record = try await repository.generate(
+                request: request, apiKey: config.key, baseURL: config.baseURL, transport: imageTransport
+            )
             return ChatImageGenerationReference.result(record, repository: repository)
         } catch {
             return [

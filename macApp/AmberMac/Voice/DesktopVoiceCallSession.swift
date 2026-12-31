@@ -954,8 +954,13 @@ final class DesktopVoiceCallSession {
             clockTag: { [weak self] in self?.pacing.tag() ?? "" },
             setCompanion: { _ in VoiceCallTool.result("unsupported_on_macos", ok: false) },
             getCompanionStatus: { [weak self] in
-                let active = self?.callGeneration == generation && self?.isActive == true
-                return VoiceCallTool.result("ok", fields: ["in_call": active, "companion_active": false])
+                guard let self, self.callGeneration == generation, self.isActive else {
+                    return VoiceCallTool.result("ok", fields: ["in_call": false, "companion_active": false])
+                }
+                var fields = self.pacing.statusFields(at: self.now(), supportsTimedPrompt: self.transport?.supportsTimedPrompt == true)
+                fields["in_call"] = true
+                fields["companion_active"] = false
+                return VoiceCallTool.result("ok", fields: fields)
             },
             sendToChat: { [weak self] request in
                 guard let self, self.callGeneration == generation, self.isActive, !Task.isCancelled,
@@ -1061,7 +1066,8 @@ final class DesktopVoiceCallSession {
             phase: ownsCall || !isActive ? phase : .idle,
             realtime: ownsCall ? callEngineMode.isRealtime : preferredRealtime,
             conversationID: ownsCall ? conversationID.uuidString.lowercased() : nil,
-            appActive: appActive, microphone: Self.microphonePermission
+            appActive: appActive, microphone: Self.microphonePermission,
+            pacingFields: ownsCall ? pacing.statusFields(at: now(), supportsTimedPrompt: transport?.supportsTimedPrompt == true) : [:]
         )
     }
 
@@ -2063,9 +2069,15 @@ final class DesktopVoiceCallSession {
         let hasWork = workspace.isConversationGenerating(owner) || workspace.agentTasks.records.contains {
             $0.conversationID == owner && ($0.status == .waiting || $0.status == .running)
         }
-        // A Duplex interaction cannot accept proactive text.
-        guard !isDuplex else { return }
-        guard let pulse = pacing.pulse(now: now(), busy: false, hasWork: hasWork) else { return }
+        guard let pulse = pacing.pulse(now: now(), busy: false, hasWork: hasWork,
+                                       supportsTimedPrompt: transport.supportsTimedPrompt) else { return }
+        if !transport.supportsTimedPrompt {
+            // No final text turn will arrive. Drain any real audio before closing.
+            automaticHangup = true
+            requestGracefulHangup()
+            gracefulHangup.realtimeTurnFinished()
+            return
+        }
         let text: String
         switch pulse {
         case .checkIn:

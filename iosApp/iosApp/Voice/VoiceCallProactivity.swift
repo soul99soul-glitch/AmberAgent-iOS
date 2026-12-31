@@ -1,6 +1,7 @@
 import Foundation
 #if os(iOS)
 @preconcurrency import Shared
+#endif
 
 enum VoiceCompanionDelegationCommand: Equatable, Sendable {
     case set(VoiceCompanionRequest)
@@ -13,15 +14,28 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
     static let name = "set_voice_companion_mode"
     static let statusToolName = "get_voice_companion_status"
 
+    #if os(macOS)
+    static let setToolDescription = "macOS 暂不支持切换陪伴模式。"
+    #else
     static let setToolDescription = "你的主动陪伴开关：打开后，通话安静停顿时系统会把话筒交回给你，让你可以自然主动开口陪聊。感受到用户想找人陪着聊、边做事边听声音、倾诉或希望你多带话题时，可顺手开启；续时或回归普通通话时也可随时调用。"
-    static let setToolSchema = #"{"type":"object","properties":{"enabled":{"type":"boolean","description":"true 开启或续时主动陪伴，false 退出陪伴并回到普通通话（不会挂断）"},"durationMinutes":{"type":"integer","minimum":1,"description":"本次开启或新增延长的分钟数，不传默认 30 分钟"},"contextHint":{"type":"string","description":"可选，一句话记下此刻的场景、氛围或想聊的话题线索"}},"required":["enabled"],"additionalProperties":false}"#
+    #endif
+    static let setToolSchema = #"{"type":"object","properties":{"enabled":{"type":"boolean","description":"true 开启或续时主动陪伴，false 退出陪伴并回到普通通话（不会挂断）"},"durationMinutes":{"type":"integer","minimum":1,"description":"本次开启或新增延长的分钟数，首次默认 30，已开启时仅调频或预约不加时"},"intervalSeconds":{"type":"integer","minimum":0,"description":"常态静默秒数，默认 10，0 安静陪伴或至少 5。已开启时只调频不续时"},"nextInSeconds":{"type":"integer","minimum":5,"description":"预约一次主动接话，秒数至少 5，不自动续时"},"interval_seconds":{"type":"integer","description":"intervalSeconds 的别名"},"next_in_seconds":{"type":"integer","description":"nextInSeconds 的别名"},"contextHint":{"type":"string","description":"可选，一句话记下此刻的场景、氛围或想聊的话题线索"}},"required":["enabled"],"additionalProperties":false}"#
 
-    static let statusToolDescription = "查询当前语音通话的真实状态，包括是否在通话中、是否已开启主动陪伴模式、陪伴剩余分钟数和当前场景线索。不确定自己是否已开启陪伴或还剩多久时，直接调用本工具确认。"
+    static let statusToolDescription = "查询本次通话的陪伴状态、剩余分钟数、场景线索、接话间隔、单次预约和通道是否支持定时开口。"
     static let statusToolSchema = #"{"type":"object","properties":{},"additionalProperties":false}"#
 
     let enabled: Bool
     var durationMinutes: Int?
     var contextHint: String?
+    var intervalSeconds: Int?
+    var nextInSeconds: Int?
+
+    static let invalidMessage = "enabled 为布尔值，durationMinutes 为正整数，intervalSeconds 为 0 或至少 5 的整数，nextInSeconds 为至少 5 的整数。"
+    var changesPacing: Bool { intervalSeconds != nil || nextInSeconds != nil }
+    var hasValidPacing: Bool {
+        let interval = intervalSeconds ?? 10
+        return (interval == 0 || interval >= 5) && (5...Int.max / 1000).contains(nextInSeconds ?? 5)
+    }
 
     static func decode(_ json: String) -> Self? {
         let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -40,7 +54,17 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
             return nil
         }
         let hint = (dictionary["contextHint"] as? String) ?? (dictionary["context_hint"] as? String)
-        return Self(enabled: enabled, durationMinutes: durationMinutes, contextHint: hint)
+        var request = Self(enabled: enabled, durationMinutes: durationMinutes, contextHint: hint)
+        for (key, alias, path) in [("intervalSeconds", "interval_seconds", \Self.intervalSeconds),
+                                   ("nextInSeconds", "next_in_seconds", \Self.nextInSeconds)] {
+            let values = [dictionary[key], dictionary[alias]].compactMap { $0 }.filter { !($0 is NSNull) }
+            guard let raw = values.first else { continue }
+            guard values.count == 1,
+                  let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let seconds = Int(number.stringValue) else { return nil }
+            request[keyPath: path] = seconds
+        }
+        return request.hasValidPacing ? request : nil
     }
 
     /// Parses realtime client-delegation prompts targeting companion toggle or status query.
@@ -82,7 +106,7 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
             if body.hasPrefix("("), body.hasSuffix(")") {
                 body = String(body.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if let decoded = decode(body) { return (true, decoded) }
+            if body.hasPrefix("{") { return (true, decode(body)) }
             return (true, parseKeyValueBody(body))
         }
         if trimmed.hasPrefix(VoiceCallTool.name) {
@@ -112,9 +136,17 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
             return nil
         }
         let enabled = enabledMatch.lowercased() == "true"
-        let durationMinutes = firstMatchedInt(in: body, pattern: #"(?i)\b(?:durationMinutes|duration_minutes)\s*[:=]\s*"?(\d+)"?"#)
+        var values: [String: Any] = ["enabled": enabled]
+        for key in ["durationMinutes", "duration_minutes", "intervalSeconds", "interval_seconds", "nextInSeconds", "next_in_seconds"] {
+            let prefix = #"(?i)\b("# + key + #")\s*[:=]\s*"#
+            guard firstMatchedString(in: body, pattern: prefix) != nil else { continue }
+            let pattern = #"(?i)\b"# + key + #"\s*[:=]\s*"?([0-9]+)"?(?=\s*(?:,|$|\w+\s*[:=]))"#
+            guard let number = firstMatchedInt(in: body, pattern: pattern) else { return nil }
+            values[key] = number
+        }
         let hint = firstMatchedString(in: body, pattern: #"(?i)\b(?:contextHint|context_hint)\s*[:=]\s*["']([^"']+)["']"#)
-        return Self(enabled: enabled, durationMinutes: durationMinutes, contextHint: hint)
+        values["contextHint"] = hint
+        return decode(from: values)
     }
 
     private static func parseBool(_ raw: Any?) -> Bool? {
@@ -152,21 +184,24 @@ struct VoiceCompanionRequest: Codable, Equatable, Sendable {
         firstMatchedString(in: text, pattern: pattern).flatMap(Int.init)
     }
 
+    #if os(iOS)
     static let guidance = """
     【主动陪伴】
     `set_voice_companion_mode` 是你的主动陪伴开关：打开后，当通话安静停顿片刻，系统会把话筒交回给你，让你可以主动开口接着聊（不打开则默认等待用户先说话）。
     `get_voice_companion_status` 可以随时查看当前是否已开启陪伴模式以及剩余时长。通话中状态会变化，以最新工具返回为准，打开后才算真正进入陪伴模式。
     只要你感受到对方想找人陪着聊、边忙手头事边听声音、倾诉放松，或希望你多带些话题，都可以顺手打开陪伴模式，不必等固定口令；默认陪伴 30 分钟，续时填新增分钟数，关闭则回到普通对话且不挂断。
+    根据对方意愿和当下节奏调整 intervalSeconds（默认 10，0 安静听答、不主动询问续时，正整数至少 5）；nextInSeconds 可单独预约一次（至少 5 秒）。已开启时带任一节奏参数且不填 durationMinutes 就不会加时。仅传 enabled=true 会续 30 分钟。supportsTimedPrompt=false 时无法定时主动开口。
     进入陪伴后，按你当下的人设、彼此的记忆和聊天氛围自由发挥节奏与话题就好，想讲故事或展开聊天时可以自然讲完整，聊完再留点呼吸空间，也别念出工具名或内部时间标签。
     """
+    #endif
 }
-
-#endif
 
 /// One call owns the clock, including across transport reconnects. A quiet check-in
 /// does not count as a user response and must not keep an abandoned call alive.
 struct VoiceCallPacing {
-    static let companionSilenceSeconds: TimeInterval = 10
+    private(set) var intervalSeconds = 10
+    private(set) var nextDueAt: Date?
+    private(set) var pacingVersion = 0
 
     enum Pulse: Equatable {
         case companion(minutesLeft: Int), offerExtension, checkIn, goodbye
@@ -176,6 +211,7 @@ struct VoiceCallPacing {
     private(set) var lastInteraction: Date
     private(set) var companionEnd: Date?
     private var lastPulse: Date?
+    private var lastBusy: Date?
     private var offeredExtension = false
     private var checkedInSince: Date?
 
@@ -193,41 +229,90 @@ struct VoiceCallPacing {
 
     mutating func interacted(at now: Date, user: Bool) {
         lastInteraction = now
-        if user { checkedInSince = nil }
+        if user {
+            checkedInSince = nil
+            pacingVersion &+= 1
+        }
     }
 
     mutating func configure(_ request: VoiceCompanionRequest, now: Date) -> Bool {
-        let minutes = request.durationMinutes ?? 30
-        guard !request.enabled || minutes > 0 else { return false }
-        if request.enabled {
-            let base = max(now, companionEnd ?? now)
-            companionEnd = base.addingTimeInterval(Double(minutes) * 60)
-        } else {
+        guard request.hasValidPacing, !request.enabled || (1...Int.max / 60).contains(request.durationMinutes ?? 1) else { return false }
+        if let seconds = request.nextInSeconds,
+           Int64(exactly: (now.addingTimeInterval(Double(seconds)).timeIntervalSince1970 * 1000).rounded()) == nil {
+            return false
+        }
+        if !request.enabled {
             companionEnd = nil
+            intervalSeconds = 10
+            nextDueAt = nil
+            offeredExtension = false
+        } else {
+            if companionEnd == nil || request.durationMinutes != nil || !request.changesPacing {
+                let minutes = request.durationMinutes ?? 30
+                companionEnd = max(now, companionEnd ?? now).addingTimeInterval(Double(minutes) * 60)
+                offeredExtension = false
+            }
+            if let interval = request.intervalSeconds { intervalSeconds = interval }
+            if request.changesPacing {
+                nextDueAt = request.nextInSeconds.map { now.addingTimeInterval(Double($0)) }
+            }
         }
         lastPulse = nil
-        offeredExtension = false
+        lastBusy = nil
         interacted(at: now, user: true)
         return true
     }
 
-    mutating func pulse(now: Date, busy: Bool, hasWork: Bool) -> Pulse? {
+    func statusFields(at now: Date, supportsTimedPrompt: Bool) -> [String: Any] {
+        var fields: [String: Any] = [
+            "enabled": isCompanionActive, "remainingMinutes": remainingCompanionMinutes(at: now) ?? 0,
+            "intervalSeconds": intervalSeconds, "quietMode": intervalSeconds == 0,
+            "supportsTimedPrompt": supportsTimedPrompt,
+            "nextDueAtMs": NSNull(), "nextInSeconds": NSNull()
+        ]
+        if !supportsTimedPrompt { fields["timedPromptNote"] = "当前通道不支持客户端定时主动开口，到期仍会结束通话。" }
+        if let nextDueAt, let companionEnd {
+            fields["nextDueAtMs"] = Int64((nextDueAt.timeIntervalSince1970 * 1000).rounded())
+            fields["nextInSeconds"] = max(0, Int(ceil(nextDueAt.timeIntervalSince(now))))
+            if nextDueAt > companionEnd { fields["exceedsCompanionEnd"] = true }
+        }
+        return fields
+    }
+
+    mutating func noteBusy(at now: Date) {
+        if isCompanionActive { lastBusy = now }
+    }
+
+    mutating func pulse(now: Date, busy: Bool, hasWork: Bool, supportsTimedPrompt: Bool = true) -> Pulse? {
         guard !busy else { return nil }
-        let silence = now.timeIntervalSince(max(lastInteraction, lastPulse ?? start))
+        let idleSince = max(lastInteraction, lastBusy ?? start)
+        let silence = now.timeIntervalSince(max(idleSince, lastPulse ?? start))
         if let end = companionEnd {
             let remaining = end.timeIntervalSince(now)
             if remaining <= 0 { return .goodbye }
-            guard silence >= Self.companionSilenceSeconds else { return nil }
-            lastPulse = now
-            if remaining <= 120, !offeredExtension {
+            guard supportsTimedPrompt else { return nil }
+            if let due = nextDueAt, now >= due {
+                nextDueAt = nil
+                lastPulse = now
+                return .companion(minutesLeft: Int(ceil(remaining / 60)))
+            }
+            guard intervalSeconds > 0 else { return nil }
+            let interval = TimeInterval(intervalSeconds)
+            // A SILENT attempt throttles the next pulse, but does not interrupt real idle time.
+            let regularDue = nextDueAt == nil && silence >= interval
+            let extensionDue = interval <= 120 ? now.timeIntervalSince(idleSince) >= 10 : regularDue
+            if remaining <= 120, !offeredExtension, extensionDue {
                 offeredExtension = true
+                lastPulse = now
                 return .offerExtension
             }
+            guard regularDue else { return nil }
+            lastPulse = now
             return .companion(minutesLeft: Int(ceil(remaining / 60)))
         }
         guard !hasWork else { return nil }
         if now.timeIntervalSince(checkedInSince ?? lastInteraction) >= 540 { return .goodbye }
-        guard silence >= 150, checkedInSince == nil else { return nil }
+        guard supportsTimedPrompt, silence >= 150, checkedInSince == nil else { return nil }
         checkedInSince = lastInteraction
         return .checkIn
     }
@@ -255,6 +340,40 @@ struct VoiceCallPacing {
 }
 
 #if os(iOS)
+/// Split control data before markdown cleanup, which would otherwise remove JSON fences and underscores.
+struct VoicePulseReply {
+    let speech: String?
+    let pacing: VoiceCompanionRequest?
+
+    static func parse(_ raw: String) -> Self? {
+        var text = SpeechTextNormalizer.assistantReply(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            guard text.hasSuffix("```"), let newline = text.firstIndex(of: "\n"),
+                  ["```", "```json"].contains(text[..<newline].trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            else { return nil }
+            text = text[newline...].dropLast(3).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard text.hasPrefix("{") else { return nil }
+        }
+        var pacing: VoiceCompanionRequest?
+        if text.hasPrefix("{") {
+            guard var object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+                  let say = object.removeValue(forKey: "say"), say is NSNull || say is String,
+                  Set(object.keys).isSubset(of: ["intervalSeconds", "interval_seconds", "nextInSeconds", "next_in_seconds"])
+            else { return nil }
+            text = (say as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !object.isEmpty {
+                object["enabled"] = true
+                guard let request = VoiceCompanionRequest.decode(from: object) else { return nil }
+                if request.changesPacing { pacing = request }
+            }
+        }
+        guard !text.contains("{"), !VoiceMilestoneThrottle.isInternal(text) else { return nil }
+        let spoken = VoiceDualTrackFormatter.stripFormatting(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !VoiceMilestoneThrottle.isInternal(spoken) else { return nil }
+        return Self(speech: spoken.isEmpty || spoken == "SILENT" ? nil : spoken, pacing: pacing)
+    }
+}
+
 /// Submission finishes on receipt. Its observer belongs to the call, never
 /// to a subsequent conversational turn or a realtime delegation continuation.
 @MainActor

@@ -187,10 +187,7 @@ struct SubAgentsView: View {
                     Picker("单任务超时", selection: Binding(
                         get: { sharedSettings.subAgentTimeoutMinutes },
                         set: { value in
-                            sharedSettings.setSubAgentExecutionLimits(
-                                maxConcurrentRuns: sharedSettings.subAgentMaxConcurrentRuns,
-                                timeoutMinutes: value
-                            )
+                            sharedSettings.setSubAgentExecutionLimits(timeoutMinutes: value)
                         }
                     )) {
                         ForEach(timeoutOptions, id: \.self) { minutes in

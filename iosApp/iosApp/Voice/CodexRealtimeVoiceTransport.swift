@@ -1221,7 +1221,7 @@ final class CodexRealtimeVoiceTransport: VoiceCallTransport {
             answerDelegation(itemId, result ?? "陪伴设置失败，当前不在通话中。")
             return
         case .invalidSet:
-            answerDelegation(itemId, "陪伴设置参数不完整，请重新确认。")
+            answerDelegation(itemId, VoiceCompanionRequest.invalidMessage)
             return
         case .status:
             let result = callbacks?.getCompanionStatus?() ?? VoiceCallTool.result("not_in_call", ok: false)

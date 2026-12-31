@@ -220,20 +220,54 @@ class CloudProactivePhase1Test {
     }
 
     @Test
-    fun proactiveVoiceGuardsApplyToBothCaptionAndSpeech() {
+    fun independentSpeechSurvivesRichTextAndConcurrentWritesRespectTheRollingBudget() = runBlocking {
+        val dir = Files.createTempDirectory("voice-window").toFile()
+        val now = epochMsAt(2026, 12, 12, 10, 0)
+        val kernel = CloudAgentKernel(dir, CloudModelClient { _, _ -> error("no model") },
+            masterSecretOverride = "voice-window", clockMs = { now })
+        try {
+            val dialogue = kernel.orchestrationStore.dialogue
+            val script = assertNotNull(DialogueVoiceMessage.from("材料发来了。", false))
+            val caption = "[材料](https://example.org/1) [附件](https://example.org/2)"
+            assertEquals(script, script.forProactiveDelivery(caption, true))
+            assertNull(script.copy(transcript = "看 https://example.org").forProactiveDelivery(caption, true))
+            assertNull(script.copy(transcript = "读".repeat(241)).forProactiveDelivery(caption, true))
+            val event = DialogueEvent("private", DialogueEventKinds.PROACTIVE_MESSAGE, "assistant", caption,
+                "chat", voiceMessage = script, privateAudienceOnly = true)
+            assertNull(dialogue.appendProactive(event, now, voiceLimit = 2)?.voiceMessage)
+            val stored = (1..6).map { n -> async(Dispatchers.Default) {
+                assertNotNull(dialogue.appendProactive(event.copy(id = "voice-$n", privateAudienceOnly = false),
+                    now, voiceLimit = 2))
+            } }.awaitAll()
+            assertEquals(2, stored.count { it.voiceMessage == script })
+            val late = event.copy(id = "late", privateAudienceOnly = false)
+            assertNull(dialogue.appendProactive(late, now - 1, voiceLimit = 2)?.voiceMessage)
+            assertTrue(stored.all { it.text == caption })
+            val history = dialogue.proactiveVoiceHistory(now + 60_000)
+            assertEquals(2, history.count)
+            assertEquals(now, history.lastAtMs)
+            assertEquals(0, dialogue.proactiveVoiceHistory(now, "another").count)
+            assertEquals(0, dialogue.proactiveVoiceHistory(now + 86_400_000L).count)
+        } finally { closeKernel(kernel); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun proactiveVoiceValidatesTheScriptIndependentlyOfCaptionLinks() {
         val voice = assertNotNull(DialogueVoiceMessage.from("有新进展啦。", pureVoice = false))
         val caption = "已经发布，见 https://www.example.org/news"
         assertEquals(voice, voice.forProactiveDelivery(caption, allowed = true))
         assertNull(voice.forProactiveDelivery(caption, allowed = false))
-        assertNull(voice.forProactiveDelivery("$caption https://example.org/more", allowed = true))
-        assertNull(voice.forProactiveDelivery("https://example.org/?id=1&lang=zh", allowed = true))
+        assertEquals(voice, voice.forProactiveDelivery("$caption https://example.org/more", allowed = true))
+        assertEquals(voice, voice.forProactiveDelivery("https://example.org/?id=1&lang=zh", allowed = true))
+        val limit = assertNotNull(voice.copy(transcript = "说".repeat(240)).forProactiveDelivery(caption, true))
+        assertEquals(60, limit.estimatedDurationSeconds)
         for (invalid in listOf("见 example.org", "*标题*", "`code`", "说".repeat(241))) {
             assertNull(voice.copy(transcript = invalid).forProactiveDelivery("有进展", allowed = true))
         }
     }
 
     @Test
-    fun proactiveVoiceUsesOnlyEligibleDeliveriesForCooldown() = runBlocking {
+    fun proactiveVoiceKeepsRichCaptionsAndCountsRepeatSpeechInTheRollingWindow() = runBlocking {
         val dir = Files.createTempDirectory("proactive-voice").toFile()
         val t = epochMsAt(2026, 11, 26, 10, 0)
         val l2 = CloudModelClient { messages, _ ->
@@ -256,15 +290,20 @@ class CloudProactivePhase1Test {
             }
 
             val structured = deliver("links", t, "[取件码](https://example.org/pickup) [地图](https://example.org/map)")
-            assertNull(structured.voiceMessage)
+            assertEquals("包裹到啦，回家顺路拿一下。", structured.voiceMessage?.transcript)
+            assertEquals(false, structured.voiceMessage?.pureVoice)
             assertTrue("取件码" in structured.text)
+            assertTrue("https://example.org/map" in structured.text)
             val first = deliver("first", t + 60_000)
             assertEquals("包裹到啦，回家顺路拿一下。", first.voiceMessage?.transcript)
             assertEquals(true, first.voiceMessage?.pureVoice)
             val next = deliver("next", t + 3_600_000)
-            assertNull(next.voiceMessage)
+            assertEquals(first.voiceMessage, next.voiceMessage)
+            val dialogue = kernel.orchestrationStore.dialogue
+            assertEquals(3, dialogue.proactiveVoiceHistory(t + 3_600_000).count)
             assertTrue("快递已到站" in next.text)
             assertEquals(true, deliver("tomorrow", t + 86_400_000 + 60_000).voiceMessage?.pureVoice)
+            assertEquals(2, dialogue.proactiveVoiceHistory(t + 86_400_000 + 60_000).count)
         } finally {
             closeKernel(kernel)
             dir.deleteRecursively()

@@ -371,6 +371,7 @@ final class DesktopVoiceAndRealtimeTests: XCTestCase {
     @MainActor
     final class StubCascadedTransport: VoiceCallTransport {
         let transportName = "stub-cascaded"
+        var supportsTimedPrompt = true
         var handlesFullDuplexAudio = false
         var callbacks: VoiceCallTransportCallbacks?
         var submittedTexts: [String] = []

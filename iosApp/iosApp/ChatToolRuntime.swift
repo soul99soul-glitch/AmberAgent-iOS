@@ -9,6 +9,7 @@ final class ChatToolRuntime {
     let sharedSettings: IOSSharedSettingsStore
     let localToolExecutor: IOSLocalToolExecutor?
     let searchTransport: any IOSSearchHTTPTransport
+    let imageTransport: any IOSImageGenerationHTTPTransport
     let mcpManager: IOSMcpManager
     private let skillFileStore: IOSSkillFileStore
     let workspaceStore: IOSWorkspaceStore
@@ -309,6 +310,7 @@ final class ChatToolRuntime {
         sharedSettings: IOSSharedSettingsStore,
         localToolExecutor: IOSLocalToolExecutor?,
         searchTransport: any IOSSearchHTTPTransport,
+        imageTransport: any IOSImageGenerationHTTPTransport = IOSURLSessionImageGenerationHTTPTransport(),
         mcpManager: IOSMcpManager,
         skillFileStore: IOSSkillFileStore = IOSSkillFileStore(),
         workspaceStore: IOSWorkspaceStore = .shared,
@@ -337,6 +339,7 @@ final class ChatToolRuntime {
         self.sharedSettings = sharedSettings
         self.localToolExecutor = localToolExecutor
         self.searchTransport = searchTransport
+        self.imageTransport = imageTransport
         self.mcpManager = mcpManager
         self.skillFileStore = skillFileStore
         self.workspaceStore = workspaceStore

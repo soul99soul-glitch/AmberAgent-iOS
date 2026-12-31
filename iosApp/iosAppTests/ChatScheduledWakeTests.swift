@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @preconcurrency import Shared
 @testable import iosApp
@@ -949,6 +950,43 @@ final class ChatScheduledWakeTests: XCTestCase {
 
         let modernColdRead = await IOSWakeTaskOutput.text(for: modernTask, in: store)
         XCTAssertEqual(modernColdRead, "执行线内的最新巡检结果")
+    }
+
+    func testTriggeredConclusionRendersMarkdownWithoutChangingTheStoredMessage() throws {
+        let payload = ChatExecutionCardPayload(taskId: "morning", executionConversationId: "execution",
+            runId: "daily-run", status: "triggered", title: "晨间安排", pixelHelperName: "独眼巨人")
+        let id = IOSWakeTaskOutput.conclusionCardMessageID(taskID: payload.taskId, runID: payload.runId)
+        let markdown = """
+        早安，今天的安排如下。
+
+        - 🛏️ **今天休假**，9:00–18:30，不用赶着出门。
+        - 📅 11:00–12:00 项目例会，已交接。
+
+        今晚见。
+        """
+        let message = ChatExecutionCardMetadata.makeMessage(id: id, payload: payload, conclusionText: markdown)
+        let timeline = NativeTimelineProjector.build(messages: [message], event: .conversationLoaded)
+        let entry = try XCTUnwrap(timeline.messageEntry(for: id.toHexDashString()))
+        let card = try XCTUnwrap(entry.executionCard)
+        let text = try XCTUnwrap(entry.executionCardConclusionText)
+        XCTAssertEqual(card, payload)
+        XCTAssertEqual(card.resolvedStatus.badgeTitle, "已触发")
+        XCTAssertEqual(text, markdown)
+
+        let renderer = ImageRenderer(content: ChatExecutionCardView(card: card, conclusionText: text)
+            .frame(width: 340).padding().background(AmberTheme.background))
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.uiImage)
+        let snapshot = XCTAttachment(image: image)
+        snapshot.lifetime = .keepAlways
+        add(snapshot)
+        let parsed = try XCTUnwrap(AmberMarkdownAstCache.shared.cachedResult(for: text))
+        let list = try XCTUnwrap(parsed.children.first { $0.type == .listUnordered })
+        XCTAssertEqual(list.children.count, 2)
+        let firstItem = try XCTUnwrap(list.children.first)
+        XCTAssertTrue(firstItem.children.contains { $0.type == .strong })
+        XCTAssertEqual(message.id, id)
+        XCTAssertEqual(message.plainDisplayText(), markdown)
     }
 
     func testExecutionAndBotRelayCardsArePreExtractedAndOrdinaryMessagesSkipExecutionCardJSONDecoding() throws {

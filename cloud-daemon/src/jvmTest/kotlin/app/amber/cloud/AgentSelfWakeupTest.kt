@@ -11,6 +11,7 @@ import app.amber.cloud.orchestration.DialogueEventKinds
 import app.amber.cloud.orchestration.DialogueInput
 import app.amber.cloud.orchestration.RouterTurnAuthContext
 import app.amber.cloud.proactive.ProactiveRunResult
+import app.amber.cloud.proactive.ProactiveWakeupRecord
 import app.amber.cloud.proactive.ProactiveWakeupStore
 import app.amber.cloud.runtime.CloudAgentKernel
 import app.amber.cloud.runtime.CloudModelClient
@@ -155,7 +156,7 @@ class AgentSelfWakeupTest {
     }
 
     @Test
-    fun discussedTopicOrQuietTriggerIsConsumedWithoutPromptOrDelayedReminder() = withKernel {
+    fun discussedTopicIsConsumedButQuietHoursKeepThePrivateCuePending() = withKernel {
         anchor()
         assertTrue(schedule())
         val dialogue = orchestrationStore.dialogue
@@ -164,11 +165,113 @@ class AgentSelfWakeupTest {
         assertTrue(runProactiveCycle(now).isEmpty())
         assertTrue(proactiveWakeupStore.listPending().isEmpty())
         assertTrue(schedule(args.replace("面试", "比赛").replace("60", "720")))
+        val cue = proactiveWakeupStore.listPending().single()
         now += 12 * hour
         assertTrue(runProactiveCycle(now).isEmpty())
-        assertTrue(proactiveWakeupStore.listPending().isEmpty())
+        assertEquals(cue, proactiveWakeupStore.listPending().single())
+        assertEquals(cue, ProactiveWakeupStore(proactiveDir).listPending().single())
+        assertEquals("比赛", cue.selfNote?.topicKey)
+        assertNull(cue.firedAtEpochMs)
         assertTrue(prompts.isEmpty())
         assertTrue(dialogue.page(0, 50).items.none { it.kind == DialogueEventKinds.PROACTIVE_MESSAGE })
+    }
+
+    @Test
+    fun temporaryGatesPreserveTheCueWhileExplicitRemindersRemainIndependent() = withKernel {
+        anchor()
+        assertTrue(schedule())
+        val cue = proactiveWakeupStore.listPending().single()
+        val reminder = proactiveWakeupStore.create(ProactiveWakeupRecord.KIND_AGENT, "按时出发",
+            triggerAtEpochMs = now + hour, userRequested = true, nowEpochMs = now)
+        val gate = proactiveEngine.restraintGate
+        now += hour
+        gate.updateConfig(heartbeatIntervalMinutes = 0, nowEpochMs = now)
+        assertTrue(proactiveInsightCheckinSource.pollAll(now).isEmpty())
+        assertEquals(reminder, proactiveWakeupStore.findDueAndExpireOverdue(now).due.single())
+        assertEquals(cue, proactiveWakeupStore.get(cue.id))
+        gate.updateConfig(heartbeatIntervalMinutes = 30, quietHoursStart = "11:00", quietHoursEnd = "13:00", nowEpochMs = now)
+        assertTrue(proactiveInsightCheckinSource.pollAll(now).isEmpty())
+        assertEquals(cue, proactiveWakeupStore.get(cue.id))
+        now += hour
+        gate.updateConfig(heartbeatMaxTokensPerDay = 0, nowEpochMs = now)
+        assertTrue(proactiveInsightCheckinSource.pollAll(now).isEmpty())
+        assertEquals(cue, proactiveWakeupStore.get(cue.id))
+        gate.updateConfig(heartbeatMaxTokensPerDay = 60_000, dailyMaxPushes = 1, nowEpochMs = now)
+        gate.evaluateAndConsume("other", "其他", 20, true, now)
+        assertTrue(proactiveInsightCheckinSource.pollAll(now).isEmpty())
+        assertEquals(cue, ProactiveWakeupStore(proactiveDir).get(cue.id))
+        gate.updateConfig(heartbeatIntervalMinutes = 0, nowEpochMs = now)
+        now = cue.triggerAtEpochMs + ProactiveWakeupStore.OVERDUE_LIMIT_MS + 1
+        assertTrue(proactiveInsightCheckinSource.pollAll(now).isEmpty())
+        val expired = assertNotNull(proactiveWakeupStore.get(cue.id))
+        assertEquals(ProactiveWakeupRecord.STATUS_EXPIRED, expired.status)
+        assertNull(expired.selfNote)
+        assertTrue(prompts.isEmpty())
+    }
+
+    @Test
+    fun overdueCuesAreReviewedOneAtATimeAcrossTheInsightCooldown() = withKernel {
+        anchor()
+        assertTrue(schedule())
+        assertTrue(schedule(args.replace("面试", "比赛").replace("60", "120")))
+        now += 2 * hour
+        assertEquals(1, runProactiveCycle(now).size)
+        val second = proactiveWakeupStore.listPending().single()
+        now += hour
+        assertTrue(runProactiveCycle(now).isEmpty())
+        assertEquals(second, ProactiveWakeupStore(proactiveDir).get(second.id))
+        assertEquals(1, prompts.size)
+        now += 2 * hour
+        assertEquals(1, runProactiveCycle(now).size)
+        assertEquals(2, prompts.size)
+        assertTrue(proactiveWakeupStore.listPending().isEmpty())
+    }
+
+    @Test
+    fun reviewCanMoveTheSamePrivateCueTwiceWithoutExtendingItsLifetime() = withKernel {
+        anchor()
+        assertTrue(schedule())
+        val original = proactiveWakeupStore.listPending().single()
+        now = original.triggerAtEpochMs
+        decision = { """{"should_send":false,"rescheduleInMinutes":30}""" }
+        assertTrue(runProactiveCycle(now).isEmpty())
+        val moved = ProactiveWakeupStore(proactiveDir).listPending().single()
+        assertEquals(original.copy(triggerAtEpochMs = now + hour / 2, originalTriggerAtMs = now, rescheduleCount = 1), moved)
+        assertFalse(proactiveWakeupStore.rescheduleSelfWakeup(original, now, 15, null))
+        now += hour / 2
+        decision = { """{"should_send":false,"rescheduleAtMs":${now + hour}}""" }
+        assertTrue(runProactiveCycle(now).isEmpty())
+        val last = ProactiveWakeupStore(proactiveDir).listPending().single()
+        assertEquals(moved.copy(triggerAtEpochMs = now + hour, rescheduleCount = 2), last)
+        now += hour
+        assertTrue(runProactiveCycle(now).isEmpty())
+        assertEquals(ProactiveWakeupRecord.STATUS_FIRED, proactiveWakeupStore.get(original.id)?.status)
+        assertEquals(1, proactiveWakeupStore.agentCreatedCountForDay(now))
+        assertEquals(3, prompts.size)
+    }
+
+    @Test
+    fun reschedulingRejectsStaleClaimsAmbiguityAndSlidingExpiry() = withKernel {
+        anchor()
+        assertTrue(schedule())
+        val store = proactiveWakeupStore
+        now += hour
+        val first = assertNotNull(store.dueSelfWakeups(now).singleOrNull())
+        assertTrue(store.takeDueSelfWakeup(first, now))
+        assertFalse(store.takeDueSelfWakeup(first, now))
+        assertFalse(store.rescheduleSelfWakeup(first, now, 0, null))
+        assertFalse(store.rescheduleSelfWakeup(first, now, Long.MAX_VALUE, null))
+        assertFalse(store.rescheduleSelfWakeup(first, now, 1, now + hour))
+        assertTrue(store.rescheduleSelfWakeup(first, now, 60, null))
+        now += hour
+        val next = assertNotNull(store.dueSelfWakeups(now).singleOrNull())
+        assertTrue(store.takeDueSelfWakeup(next, now))
+        assertFalse(store.rescheduleSelfWakeup(first, now - hour, 90, null))
+        assertFalse(store.rescheduleSelfWakeup(next, now, null, now + 12 * hour))
+        assertTrue(store.rescheduleSelfWakeup(next, now, null, now + 11 * hour))
+        now += 11 * hour + 1
+        assertNull(store.dueSelfWakeups(now).singleOrNull())
+        assertEquals(ProactiveWakeupRecord.STATUS_EXPIRED, store.get(first.id)?.status)
     }
 
     @Test

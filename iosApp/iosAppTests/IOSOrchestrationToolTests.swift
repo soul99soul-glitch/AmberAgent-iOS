@@ -872,6 +872,35 @@ final class IOSOrchestrationToolTests: IOSOrchestrationToolTestCase {
         XCTAssertEqual(third["ok"] as? Bool, true)
     }
 
+    func testExplicitTwoRejectsThirdSpawnEvenAfterRestart() async throws {
+        let base = makeTempDirectory("SpawnLimitTwo")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = makeStore(directory: base)
+        await store.newConversation()
+        let parent = try XCTUnwrap(store.currentConversation?.id)
+        let db = makeDatabase(directory: base)
+        let scheduler = FakeBackgroundScheduler()
+        let defaults = isolatedDefaults()
+        let settings = IOSSharedSettingsStore(userDefaults: defaults)
+        settings.setSubAgentExecutionLimits(timeoutMinutes: 7)
+        XCTAssertFalse(settings.hasConfiguredSubAgentLimit)
+        scheduler.activeSubAgentJobCount = 2
+        func spawn(_ source: IOSSharedSettingsStore, name: String) async -> [String: Any] {
+            let service = makeService(store: store, db: db, scheduler: scheduler, currentConversationId: { parent }, sharedSettings: source)
+            return parseJSON(await service.execute(toolName: "spawn_agent", arguments: spawnArguments(taskName: name),
+                providerSetting: makeProviderSetting(), params: makeParams(), runId: name))
+        }
+        let unconfigured = await spawn(settings, name: "default_limit")
+        XCTAssertEqual(unconfigured["ok"] as? Bool, true)
+        settings.setSubAgentExecutionLimits(maxConcurrentRuns: 2, timeoutMinutes: 7)
+        scheduler.activeSubAgentJobCount = 2
+        let rejected = await spawn(IOSSharedSettingsStore(userDefaults: defaults), name: "limit_two")
+        XCTAssertEqual(rejected["error"] as? String, "agent_limit_reached")
+        scheduler.activeSubAgentJobCount = 1
+        let allowed = await spawn(settings, name: "second_slot")
+        XCTAssertEqual(allowed["ok"] as? Bool, true)
+    }
+
     func testSettingsConcurrencyLimitSupportsTenChildRuns() async throws {
         let base = makeTempDirectory("SpawnLimitTen")
         defer { try? FileManager.default.removeItem(at: base) }

@@ -28,6 +28,28 @@ extension DesktopVoiceAndRealtimeTests {
         return (workspace, clock, transport, backend)
     }
 
+    func testDuplexSkipsTimedTextButReclaimsIdleCall() async throws {
+        let (workspace, clock, transport, backend) = await startSilenceCall(realtime: true)
+        let session = workspace.voiceCall
+        defer { session.endCall() }
+        transport.supportsTimedPrompt = false
+        let callbacks = try XCTUnwrap(transport.callbacks)
+        let status = try XCTUnwrap(callbacks.getCompanionStatus?())
+        XCTAssertTrue(status.contains(#""supportsTimedPrompt":false"#))
+        XCTAssertEqual(VoiceCallTool.resultStatus(try XCTUnwrap(callbacks.setCompanion?(.init(enabled: true)))), "unsupported_on_macos")
+        for time in [150, 539, 540] {
+            clock.elapsed = Double(time)
+            session.pollProactiveVoice()
+            await Task.yield()
+            XCTAssertTrue(session.isActive)
+            XCTAssertTrue(transport.proactive.isEmpty)
+        }
+        for _ in 0..<35 where session.isActive { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(session.isActive)
+        XCTAssertTrue(backend.requests.isEmpty)
+        XCTAssertTrue(transport.proactive.isEmpty)
+    }
+
     func testClassicQuietCheckInDoesNotExtendDeadlineAndGoodbyeDrains() async throws {
         let (workspace, clock, transport, backend) = await startSilenceCall(realtime: false)
         let session = workspace.voiceCall

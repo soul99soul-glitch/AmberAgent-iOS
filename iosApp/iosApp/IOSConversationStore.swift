@@ -1701,9 +1701,18 @@ final class IOSConversationStore {
                   acceptsImportEpoch(operationImportEpoch) else { return false }
 
             let current = conversation.currentMessages
-            let nextMessages: [UIMessage]
+            var nextMessages: [UIMessage]
             if Self.sameMessageIdentity(current, baseMessages) {
                 nextMessages = completedMessages
+                // The task baseline carries a reduced image receipt under the original ID.
+                // An unchanged reference must never replace the full stored assistant turn.
+                if let index = baseMessages.lastIndex(where: { message in
+                    message.role == .assistant && message.getTools().contains {
+                        $0.toolName == "generate_image" && $0.isExecuted
+                    }
+                }), nextMessages.indices.contains(index), nextMessages[index] == baseMessages[index] {
+                    nextMessages[index] = current[index]
+                }
             } else {
                 // Drain envelopes keep their persisted identity. A generated assistant may
                 // already be checkpointed with that same UUID, so its terminal projection

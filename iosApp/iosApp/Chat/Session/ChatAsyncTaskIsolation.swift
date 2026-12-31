@@ -473,26 +473,44 @@ extension ChatViewModel {
         } else {
             prefixSlice = allMessages[...]
         }
-        return prefixSlice.compactMap { message -> UIMessage? in
+        // Only image references need the episode boundary here. Resolve it against the
+        // selected branch before filtering out any tool-only boundary message.
+        lazy var episodeStart: Int = {
+            guard let id = ChatEpisodeStore.shared.activeBoundaryMessageId(
+                for: run.state.conversationId?.toHexDashString(), in: allMessages
+            ), let index = allMessages.lastIndex(where: { ChatMessageProjector.messageId(for: $0) == id })
+            else { return 0 }
+            return index + 1
+        }()
+        var imageMessageIndex: Int?
+        let baseline = prefixSlice.indices.reversed().compactMap { index -> UIMessage? in
+            let message = allMessages[index]
             guard !otherLiveIds.contains(ChatMessageProjector.messageId(for: message)),
                   !run.state.steerQueue.contains(where: { $0.status != .consumed && $0.messageId == message.id.toHexDashString() }) else { return nil }
             guard message.role == MessageRole.assistant else { return message }
-            // This is a new task's upload snapshot. Keep the timeline and the
-            // current task's subsequent tool rounds untouched.
-            let visibleParts = message.parts.filter { part in
-                if let text = part as? UIMessagePart.Text {
-                    return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let parts = message.parts
+            let visibleParts = parts.reversed().compactMap { part -> UIMessagePart? in
+                if imageMessageIndex == nil, let tool = part as? UIMessagePart.Tool,
+                   tool.toolName == "generate_image", index >= episodeStart,
+                   let reference = ChatImageGenerationReference.historyReference(tool) {
+                    imageMessageIndex = index
+                    return reference
                 }
-                return part is UIMessagePart.Image || part is UIMessagePart.Video ||
-                    part is UIMessagePart.Audio || part is UIMessagePart.Document
+                if let text = part as? UIMessagePart.Text {
+                    return text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+                }
+                if part is UIMessagePart.Image || part is UIMessagePart.Video ||
+                    part is UIMessagePart.Audio || part is UIMessagePart.Document { return part }
+                return nil
             }
             guard !visibleParts.isEmpty else { return nil }
-            guard visibleParts.count != message.parts.count else { return message }
-            return UIMessage(id: message.id, role: message.role, parts: visibleParts,
+            guard imageMessageIndex == index || visibleParts.count != parts.count else { return message }
+            return UIMessage(id: message.id, role: message.role, parts: visibleParts.reversed(),
                              annotations: message.annotations, createdAt: message.createdAt,
                              finishedAt: message.finishedAt, modelId: message.modelId,
                              usage: message.usage, translation: message.translation)
         }
+        return baseline.reversed()
     }
 
     /// Splices `taskTranscript` (`slot.baselineMessages + newGenerated`) into `state.messages`

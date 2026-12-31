@@ -35,6 +35,8 @@ data class ProactiveWakeupRecord(
     val firedAtEpochMs: Long? = null,
     val asVoice: Boolean = false,
     val selfNote: SelfWakeupNote? = null,
+    val originalTriggerAtMs: Long? = null,
+    val rescheduleCount: Int = 0,
 ) {
     companion object {
         const val KIND_SNOOZE = "snooze"
@@ -47,6 +49,9 @@ data class ProactiveWakeupRecord(
         const val STATUS_EXPIRED = "expired"
     }
 }
+
+internal val ProactiveWakeupRecord.selfWakeupDeadlineMs: Long
+    get() = (originalTriggerAtMs ?: triggerAtEpochMs) + ProactiveWakeupStore.OVERDUE_LIMIT_MS
 
 /**
  * 自唤醒持久化仓库（`@Synchronized` 线程安全，0600 原子写）。
@@ -129,18 +134,47 @@ class ProactiveWakeupStore(
         }
     }
 
-    /** Consume the one-shot decision before inference, including a decision to stay silent. */
+    /** Expire private notes even while review is disabled. Explicit reminders have their own pipeline. */
     @Synchronized
-    internal fun takeDueSelfWakeup(nowMs: Long): ProactiveWakeupRecord? {
-        val due = records.values.filter {
-            it.selfNote != null && it.status == ProactiveWakeupRecord.STATUS_PENDING && it.triggerAtEpochMs <= nowMs
-        }.minByOrNull { it.triggerAtEpochMs } ?: return null
-        val expired = nowMs - due.triggerAtEpochMs > OVERDUE_LIMIT_MS
+    internal fun dueSelfWakeups(nowMs: Long): List<ProactiveWakeupRecord> {
+        val (expired, due) = listPending().filter { it.selfNote != null && it.triggerAtEpochMs <= nowMs }
+            .partition { nowMs > it.selfWakeupDeadlineMs }
+        if (expired.isNotEmpty()) saveChanges(expired.map {
+            it.copy(status = ProactiveWakeupRecord.STATUS_EXPIRED, firedAtEpochMs = nowMs, selfNote = null)
+        })
+        return due
+    }
+
+    @Synchronized
+    internal fun takeDueSelfWakeup(due: ProactiveWakeupRecord, nowMs: Long): Boolean {
+        if (due.selfNote == null || due.status != ProactiveWakeupRecord.STATUS_PENDING ||
+            records[due.id] !== due || nowMs !in due.triggerAtEpochMs..due.selfWakeupDeadlineMs
+        ) return false
         saveChanges(listOf(due.copy(
-            status = if (expired) ProactiveWakeupRecord.STATUS_EXPIRED else ProactiveWakeupRecord.STATUS_FIRED,
-            firedAtEpochMs = nowMs, selfNote = null,
+            status = ProactiveWakeupRecord.STATUS_FIRED, firedAtEpochMs = nowMs, selfNote = null,
         )))
-        return due.takeUnless { expired }
+        return true
+    }
+
+    /** Compare against this exact review, so a late answer cannot undo a later decision. */
+    @Synchronized
+    internal fun rescheduleSelfWakeup(
+        due: ProactiveWakeupRecord, reviewedAtMs: Long, minutes: Long?, atMs: Long?,
+    ): Boolean {
+        if (due.selfNote == null || due.rescheduleCount >= MAX_RESCHEDULES || (minutes == null) == (atMs == null) ||
+            records[due.id] != due.copy(status = ProactiveWakeupRecord.STATUS_FIRED, firedAtEpochMs = reviewedAtMs, selfNote = null) ||
+            records.values.count { it.status == ProactiveWakeupRecord.STATUS_PENDING } >= MAX_PENDING
+        ) return false
+        val next = atMs ?: run {
+            if (minutes == null || minutes !in 1..OVERDUE_LIMIT_MS / 60_000L) return false
+            reviewedAtMs + minutes * 60_000L
+        }
+        if (next !in (reviewedAtMs + MIN_TRIGGER_DELAY_MS)..due.selfWakeupDeadlineMs) return false
+        saveChanges(listOf(due.copy(
+            originalTriggerAtMs = due.originalTriggerAtMs ?: due.triggerAtEpochMs,
+            triggerAtEpochMs = next, rescheduleCount = due.rescheduleCount + 1,
+        )))
+        return true
     }
 
     @Synchronized
@@ -401,6 +435,7 @@ class ProactiveWakeupStore(
         const val COMMITMENT_DEDUP_CREATED_WINDOW_MS = 10L * 60_000L
         const val COMMITMENT_DEDUP_TRIGGER_TOLERANCE_MS = 30L * 60_000L
         const val MAX_TERMINAL_HISTORY = 200
+        const val MAX_RESCHEDULES = 2
         const val OVERDUE_LIMIT_MS = 12 * 3_600_000L
 
         private val VALID_KINDS = setOf(
