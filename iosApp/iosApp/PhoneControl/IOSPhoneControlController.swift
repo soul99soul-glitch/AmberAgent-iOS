@@ -214,6 +214,10 @@ struct IOSPhoneControlReturnReceipt: Codable, Sendable, Equatable {
     let bundleID: String?
     let observedBundleID: String?
     let message: String
+    let activation_completed: Bool
+    let foreground_verified: Bool
+    let verification_attempts: Int
+    let failure_reason: String?
 }
 
 enum IOSPhoneControlError: LocalizedError {
@@ -767,7 +771,8 @@ final class IOSPhoneControlController {
     }
 
     private func islandEligible(_ runID: String, session: UUID, bundle: String? = nil) -> Bool {
-        guard owner?.sessionID == session, owner?.countdown == nil, UIApplication.shared.applicationState == .background,
+        guard owner?.sessionID == session, owner?.countdown == nil, owner?.returnInFlight == false,
+              UIApplication.shared.applicationState == .background,
               canDispatchAction(runID: runID) else { return false }
         if let bundle, bundle == hostBundleID || owner?.scope.contains(bundle) != true { return false }
         let keepAlive = BackgroundGenerationKeepAlive.shared
@@ -1262,14 +1267,18 @@ final class IOSPhoneControlController {
     }
 
     private func returnReceipt(outcome: String, verified: Bool = false, observedBundleID: String? = nil,
-                               message: String) -> IOSPhoneControlReturnReceipt {
+                               attempts: Int = 0, failure: String? = nil, message: String) -> IOSPhoneControlReturnReceipt {
         IOSPhoneControlReturnReceipt(outcome: outcome, verified: verified, bundleID: hostBundleID,
-            observedBundleID: observedBundleID, message: message)
+            observedBundleID: observedBundleID, message: message, activation_completed: outcome == "completed",
+            foreground_verified: verified, verification_attempts: attempts,
+            failure_reason: verified ? nil : failure ?? (outcome == "unknown" ? "activation_unknown" : "activation_not_sent"))
     }
 
     private func performReturnToAmber(_ context: Owner, client: PhoneRunnerClient,
                                      lease: IOSPhoneControlToolLease?, duringCleanup: Bool) async -> IOSPhoneControlReturnReceipt {
         var outcome = "not_sent"
+        var attempts = 0
+        var observedBundle: String?
         do {
             try Task.checkCancellation()
             try validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)
@@ -1292,15 +1301,49 @@ final class IOSPhoneControlController {
             case .completed:
                 outcome = "completed"
             }
-            try validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)
-            let observation = try await client.observe(maxNodes: 1)
-            try validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)
-            let verified = observation.bundleID == hostBundleID
-            if verified { onReturnToConversation(context.runID, context.conversationID) }
-            return returnReceipt(outcome: outcome, verified: verified, observedBundleID: observation.bundleID,
-                message: verified ? "已通过新的界面观察确认 Amber 在前台。" : "返回操作已执行，但新的界面观察未确认 Amber 在前台。")
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            var failure = "verification_timeout"
+            for delay in [0, 100, 250, 500, 1000] {
+                try Task.checkCancellation()
+                try validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)
+                if delay > 0 {
+                    try await Task.sleep(until: min(deadline, .now.advanced(by: .milliseconds(delay))), clock: .continuous)
+                }
+                try Task.checkCancellation()
+                try validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)
+                guard ContinuousClock.now < deadline else { break }
+                attempts += 1
+                do {
+                    observedBundle = try await client.checkReturnForeground(bundleID: hostBundleID,
+                        deadline: deadline, permit: permit)
+                } catch let problem as PhoneControlProblem where problem.kind == .appChanged {
+                    failure = "foreground_tree_mismatch"
+                    observedBundle = nil
+                    continue
+                }
+                try Task.checkCancellation()
+                try validateReturnOwner(context, lease: lease, duringCleanup: duringCleanup, returning: true)
+                guard observedBundle == hostBundleID else {
+                    failure = "launched_app_not_foreground"
+                    continue
+                }
+                onReturnToConversation(context.runID, context.conversationID)
+                return returnReceipt(outcome: outcome, verified: true, observedBundleID: hostBundleID,
+                    attempts: attempts, message: "已通过新的界面观察确认 Amber 在前台。")
+            }
+            return returnReceipt(outcome: outcome, observedBundleID: observedBundle, attempts: attempts,
+                failure: failure, message: "返回操作已执行，但前台核验失败，尚未确认 Amber 在前台。")
         } catch {
-            return returnReceipt(outcome: outcome, message: outcome == "completed"
+            let reason: String
+            if error is CancellationError || Task.isCancelled || error is IOSPhoneControlHandoffError || error is IOSPhoneControlError {
+                reason = "verification_interrupted"
+            } else if (error as? URLError)?.code == .timedOut {
+                reason = "verification_timeout"
+            } else {
+                reason = (error as? PhoneControlProblem)?.kind.rawValue ?? "verification_failed"
+            }
+            return returnReceipt(outcome: outcome, attempts: attempts, failure: outcome == "completed" ? reason : nil,
+                message: outcome == "completed"
                 ? "返回操作已执行，但前台核验失败：\(error.localizedDescription)"
                 : "未发送返回 Amber 的操作：\(error.localizedDescription)")
         }

@@ -1070,6 +1070,76 @@ final class IOSPhoneControlControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testReturnWaitsOutSourceAndFinalPIDChangesWithoutReactivating() async throws {
+        for automatic in [false, true] {
+            let bundle = try XCTUnwrap(Bundle.main.bundleIdentifier)
+            let host = "app.amber.test-host"
+            let http = ReadinessHTTPFixture(bundleID: bundle, activatedBundleID: host,
+                foregroundPIDs: [40, 41, 42, 42, 42], sourcePIDs: [41, 41, 42])
+            defer { http.unregister() }
+            let fixture = try HandoffControllerFixture(pairing: pairingData(),
+                session: ReadinessSessionStub(fixture: http), hostBundleID: host)
+            defer { fixture.clear() }
+            let controller = fixture.controller
+            IOSPhoneControlReturnPreference.set(true, fixture.defaults)
+            XCTAssertTrue(controller.claim(runID: "race", conversationID: "original", onStop: {}))
+            try await controller.start(runID: "race")
+            let receipt: IOSPhoneControlReturnReceipt?
+            if automatic {
+                receipt = await controller.stop(runID: "race", returnToAmber: true)?.returnReceipt
+                XCTAssertEqual(http.events.suffix(2), ["stop", "stop"])
+            } else {
+                let lease = try controller.beginPhoneTool(runID: "race")
+                receipt = await controller.returnToAmber(runID: "race", lease: lease)
+                controller.endPhoneTool(lease)
+                await controller.stop(runID: "race")
+            }
+            XCTAssertEqual(receipt?.outcome, "completed")
+            XCTAssertEqual(receipt?.verified, true, receipt?.message ?? "missing receipt")
+            XCTAssertEqual(receipt?.verification_attempts, 3)
+            XCTAssertEqual(receipt?.foreground_verified, true)
+            XCTAssertEqual(receipt?.activation_completed, true)
+            XCTAssertNil(receipt?.failure_reason)
+            XCTAssertEqual(fixture.activity.returnedConversations.map(\.conversationID), ["original"])
+            XCTAssertEqual(http.paths.filter { $0 == "/source" }.count, 3)
+            XCTAssertEqual(http.paths.filter { $0 == "/wda/apps/activate" }.count, 1)
+            XCTAssertFalse(http.paths.contains("/amber/collapse-island"))
+        }
+    }
+
+    @MainActor
+    func testReturnDoesNotPollPastTakeoverOrAcceptPersistentMismatch() async throws {
+        for takeover in [false, true] {
+            let bundle = try XCTUnwrap(Bundle.main.bundleIdentifier)
+            let http = ReadinessHTTPFixture(bundleID: bundle, activatedBundleID: bundle,
+                sourcePIDs: Array(repeating: 99, count: 6))
+            defer { http.unregister() }
+            let fixture = try HandoffControllerFixture(pairing: pairingData(), session: ReadinessSessionStub(fixture: http))
+            defer { fixture.clear() }
+            let controller = fixture.controller
+            XCTAssertTrue(controller.claim(runID: "blocked", onStop: {}))
+            try await controller.start(runID: "blocked")
+            let lease = try controller.beginPhoneTool(runID: "blocked")
+            let task = Task { await controller.returnToAmber(runID: "blocked", lease: lease) }
+            if takeover {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+                while !http.paths.contains("/source"), ContinuousClock.now < deadline { await Task.yield() }
+                try controller.requestHumanTakeover(runID: "blocked")
+            }
+            let receipt = await task.value
+            XCTAssertFalse(receipt.verified)
+            XCTAssertTrue(receipt.activation_completed)
+            XCTAssertEqual(receipt.failure_reason, takeover ? "verification_interrupted" : "foreground_tree_mismatch")
+            XCTAssertTrue((1...5).contains(receipt.verification_attempts))
+            XCTAssertEqual(http.paths.filter { $0 == "/wda/apps/activate" }.count, 1)
+            if takeover { XCTAssertEqual(http.paths.filter { $0 == "/source" }.count, 1) }
+            XCTAssertTrue(fixture.activity.returnedConversations.isEmpty)
+            controller.endPhoneTool(lease)
+            await controller.stop(runID: "blocked")
+        }
+    }
+
+    @MainActor
     func testAutomaticReturnRequiresPreferenceAndTerminalRequestAndPrecedesCleanup() async throws {
         for scenario in ["enabled", "disabled", "not_requested"] {
             let bundleID = try XCTUnwrap(Bundle.main.bundleIdentifier)

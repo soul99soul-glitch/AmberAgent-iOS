@@ -263,6 +263,42 @@ public actor PhoneRunnerClient {
         return stability
     }
 
+    /// One GET-only sample after activation. It must neither publish a partial tree nor
+    /// schedule an island gesture on the app we are leaving.
+    public func checkReturnForeground(bundleID: String, deadline: ContinuousClock.Instant,
+                                      permit: @MainActor @Sendable () -> Bool) async throws -> String {
+        guard !outcomeUnknown else { throw PhoneControlProblem(.previousOutcomeUnknown, "Unknown action result.") }
+        try await beginOperation(.observe)
+        defer { finishOperation() }
+        snapshot = nil
+        lastSettledChangedObservation = nil
+        func remaining() async throws -> TimeInterval {
+            guard await permit() else { throw CancellationError() }
+            try checkCanContinue()
+            let interval = ContinuousClock.now.duration(to: deadline).components
+            let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
+            guard seconds > 0 else { throw URLError(.timedOut) }
+            return seconds
+        }
+
+        let before = try await activeApp(timeoutInterval: remaining())
+        guard before.bundleID == bundleID else { return before.bundleID }
+        try checkScope(before)
+        let source = try await request(stage: .source, path: "/source",
+            query: ["format": "json", "max_nodes": "1"], timeoutInterval: remaining())
+        guard let pid = source.header("X-IPU-Pid").flatMap(Int.init), pid > 0 else {
+            throw PhoneControlProblem(.malformedResponse, "Missing or invalid source PID.")
+        }
+        guard pid == before.pid else {
+            throw PhoneControlProblem(.appChanged, "The source tree does not belong to the checked foreground process.")
+        }
+        _ = try SourceNode(source.value)
+        let after = try await activeApp(timeoutInterval: remaining())
+        try checkSameApp(before, after)
+        _ = try await remaining()
+        return after.bundleID
+    }
+
     /// For a completeness-dependent check only, bypassLightweightLimit requests up to 1,000
     /// nodes once. Callers must still check the runner's truncation flag.
     public func observe(maxNodes: Int = 500, includeScreenSize: Bool = false,
@@ -1148,8 +1184,8 @@ public actor PhoneRunnerClient {
         try Task.checkCancellation()
     }
 
-    private func activeApp() async throws -> ActiveApp {
-        let response = try await request(stage: .activeApp, path: "/wda/activeAppInfo")
+    private func activeApp(timeoutInterval: TimeInterval? = nil) async throws -> ActiveApp {
+        let response = try await request(stage: .activeApp, path: "/wda/activeAppInfo", timeoutInterval: timeoutInterval)
         guard let bundleID = response.value["bundleId"]?.string, !bundleID.isEmpty,
               let pid = response.value["pid"]?.number, pid > 0, pid <= Double(Int32.max) else {
             throw PhoneControlProblem(.malformedResponse, "Runner did not identify the foreground application.")

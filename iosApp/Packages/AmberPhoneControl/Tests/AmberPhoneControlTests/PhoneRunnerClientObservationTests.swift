@@ -5,6 +5,45 @@ import XCTest
 @testable import AmberPhoneControl
 
 extension PhoneRunnerClientTests {
+    func testReturnSampleIsReadOnlyAndCannotPublishActionableEvidence() async throws {
+        let fixture = Fixture(Fixture.observation + Fixture.screenshot + [
+            .json("POST", "/wda/apps/activate", #"{"value":null}"#)
+        ] + Fixture.observation)
+        let client = try makeClient(fixture)
+        let old = try await client.observe()
+        let shot = try await client.screenshotObservation()
+        await client.prepareIslandCollapse { _ in true }
+        let launch = await client.act(.launch(bundleID: "app.test"))
+        XCTAssertEqual(launch, .completed)
+        let bundle = try await client.checkReturnForeground(bundleID: "app.test",
+            deadline: .now.advanced(by: .seconds(2)), permit: { true })
+        XCTAssertEqual(bundle, "app.test")
+        XCTAssertEqual(fixture.requests.filter { $0.method == "POST" }.map(\.path), ["/wda/apps/activate"])
+        XCTAssertTrue(fixture.requests.suffix(3).allSatisfy { $0.method == "GET" && $0.timeoutInterval <= 2 })
+        let latest = await client.latestObservation
+        XCTAssertNil(latest)
+        assertUnsent(await client.act(.tap(ref: try XCTUnwrap(old.nodes[1].ref))), kind: .staleObservation)
+        assertUnsent(await client.act(.tapPoint(observationID: shot.observationID, x: 0.5, y: 0.5)), kind: .staleObservation)
+    }
+
+    func testReturnSampleRejectsMissingPIDAndStopsBeforeRevokedReads() async throws {
+        let fixture = Fixture([Fixture.active, .json("GET", "/source", Fixture.tree)])
+        let client = try makeClient(fixture)
+        do {
+            _ = try await client.checkReturnForeground(bundleID: "app.test", deadline: .now.advanced(by: .seconds(2)), permit: { true })
+            XCTFail("Missing PID must not pass")
+        } catch let problem as PhoneControlProblem { XCTAssertEqual(problem.kind, .malformedResponse) }
+        do {
+            _ = try await client.checkReturnForeground(bundleID: "app.test", deadline: .now.advanced(by: .seconds(2)), permit: { false })
+            XCTFail("Revoked permit")
+        } catch is CancellationError {}
+        do {
+            _ = try await client.checkReturnForeground(bundleID: "app.test", deadline: .now, permit: { true })
+            XCTFail("Expired deadline")
+        } catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
+        XCTAssertEqual(fixture.requests.count, 2)
+    }
+
     func testOutOfScopeObservationDoesNotReadTree() async throws {
         let fixture = Fixture([.json("GET", "/wda/activeAppInfo", #"{"value":{"bundleId":"personal.app","pid":77}}"#)])
         let client = try makeClient(fixture)

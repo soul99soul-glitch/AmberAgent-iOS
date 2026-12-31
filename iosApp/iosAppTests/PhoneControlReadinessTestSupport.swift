@@ -67,13 +67,22 @@ final class ReadinessHTTPFixture: @unchecked Sendable {
     private var recordedPaths: [String] = []
     private var recordedEvents: [String] = []
     private var activated = false
+    private var foregroundPIDs: [Int]
+    private var sourcePIDs: [Int]
+
+    func sourcePID() -> String {
+        lock.withLock { String(sourcePIDs.isEmpty ? 42 : sourcePIDs.removeFirst()) }
+    }
     private var validRequests = true
     var paths: [String] { lock.withLock { recordedPaths } }
     var events: [String] { lock.withLock { recordedEvents } }
     var onlySignedGETRequests: Bool { lock.withLock { validRequests } }
 
     init(bundleID: String, failSource: Bool = false, activatedBundleID: String? = nil,
-         failActivation: Bool = false, sourceBody: String? = nil) {
+         failActivation: Bool = false, sourceBody: String? = nil,
+         foregroundPIDs: [Int] = [], sourcePIDs: [Int] = []) {
+        self.foregroundPIDs = foregroundPIDs
+        self.sourcePIDs = sourcePIDs
         self.bundleID = bundleID
         self.failSource = failSource
         self.activatedBundleID = activatedBundleID
@@ -96,7 +105,8 @@ final class ReadinessHTTPFixture: @unchecked Sendable {
         case "/status": return #"{"value":{"ready":true,"sessionId":"check","auth":{"required":true,"scheme":"IPU-HMAC-SHA256"}}}"#
         case "/wda/activeAppInfo":
             let currentBundleID = lock.withLock { activated ? activatedBundleID ?? bundleID : bundleID }
-            return "{\"value\":{\"bundleId\":\"\(currentBundleID)\",\"pid\":42}}"
+            let pid = lock.withLock { foregroundPIDs.isEmpty ? 42 : foregroundPIDs.removeFirst() }
+            return "{\"value\":{\"bundleId\":\"\(currentBundleID)\",\"pid\":\(pid)}}"
         case "/wda/apps/activate" where activatedBundleID != nil:
             if failActivation { throw URLError(.networkConnectionLost) }
             lock.withLock { activated = true }
@@ -129,7 +139,7 @@ private final class ReadinessHTTPProtocol: URLProtocol, @unchecked Sendable {
         do {
             let body = try fixture.body(for: request)
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
-                "X-IPU-Pid": "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0"
+                "X-IPU-Pid": request.url?.path == "/source" ? fixture.sourcePID() : "42", "X-IPU-Backend": "private-ax", "X-IPU-Truncated": "0"
             ])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))

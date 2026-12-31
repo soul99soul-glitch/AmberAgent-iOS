@@ -439,6 +439,10 @@ final class IOSPhoneControlToolExecutor: IOSToolExecutor {
             await reportActivity(.openingApp)
             let receipt = await controller.returnToAmber(runID: runID, lease: lease)
             var fields: [String: Any] = ["outcome": receipt.outcome, "verified": receipt.verified]
+            fields["activation_completed"] = receipt.activation_completed
+            fields["foreground_verified"] = receipt.foreground_verified
+            fields["verification_attempts"] = receipt.verification_attempts
+            if let reason = receipt.failure_reason { fields["failure_reason"] = reason }
             if let bundleID = receipt.bundleID { fields["bundle_id"] = bundleID }
             if let observed = receipt.observedBundleID { fields["observed_bundle_id"] = observed }
             fields["retry_safe"] = false
