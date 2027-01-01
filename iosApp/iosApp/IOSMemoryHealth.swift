@@ -3,20 +3,20 @@ import Observation
 import UIKit
 @preconcurrency import Shared
 
-/// Same four input fields as the UI branch's MemoryHealthCheckSnapshot. Keep
-/// this data layer independent of that branch's presentation type.
 struct IOSMemoryHealthData: Equatable, Sendable {
     let supersededRatio: Double?
     let citedRatio: Double?
     let residentInjectedChars: Int?
     let maxPromptCharsBudget: Int?
+    let residentTruncated: Bool?
 }
 
 struct IOSMemoryPromptUsage: Codable, Equatable, Sendable {
-    /// Resident navigation only; relevant facts and experiences vary per turn.
+    /// Static core and resident navigation only; relevant facts and experiences vary per turn.
     let residentChars: Int
     let residentBudget: Int
     let totalMemoryPromptChars: Int
+    let residentTruncated: Bool?
 }
 
 struct IOSMemoryRecallObservation: Codable {
@@ -142,8 +142,9 @@ final class IOSMemoryHealthStore {
         }
     }
 
-    func recordPrompt(residentChars: Int, totalChars: Int) {
-        let observation = IOSMemoryPromptUsage(residentChars: residentChars, residentBudget: 1000, totalMemoryPromptChars: totalChars)
+    func recordPrompt(residentChars: Int, totalChars: Int, budget: Int, truncated: Bool) {
+        let observation = IOSMemoryPromptUsage(residentChars: residentChars, residentBudget: budget,
+                                              totalMemoryPromptChars: totalChars, residentTruncated: truncated)
         guard observation != latestPrompt else { return }
         if asyncDebouncedWrites, let snapshotFile {
             latestPrompt = observation
@@ -164,7 +165,7 @@ final class IOSMemoryHealthStore {
         } catch { errorMessage = "注入统计无法保存。" }
     }
 
-    func snapshot(records: [MemoryRecord], events: IOSMemoryEventStore) -> IOSMemoryHealthData {
+    func snapshot(records: [MemoryRecord], events: IOSMemoryEventStore, budget: Int = ResidentMemoryBudget.standard) -> IOSMemoryHealthData {
         let facts = records.filter { $0.kind != .topic }
         let byId = Dictionary(uniqueKeysWithValues: facts.map { ($0.id, $0) })
         let replaced = Set(facts.flatMap { $0.supersedesIds.map { Int32(truncating: $0) } })
@@ -191,7 +192,8 @@ final class IOSMemoryHealthStore {
             supersededRatio: universe.isEmpty || events.errorMessage != nil ? nil : Double(retired.count) / Double(universe.count),
             citedRatio: injected.isEmpty || events.errorMessage != nil ? nil : Double(injected.intersection(cited).count) / Double(injected.count),
             residentInjectedChars: latestPrompt?.residentChars,
-            maxPromptCharsBudget: latestPrompt?.residentBudget
+            maxPromptCharsBudget: budget,
+            residentTruncated: latestPrompt?.residentTruncated
         )
     }
 }
@@ -230,7 +232,7 @@ extension IOSMemoryEventStore {
 }
 
 extension IOSMemoryPersistence {
-    func memoryHealthSnapshot() -> IOSMemoryHealthData {
-        health.snapshot(records: records, events: events)
+    func memoryHealthSnapshot(budget: Int) -> IOSMemoryHealthData {
+        health.snapshot(records: records, events: events, budget: budget)
     }
 }

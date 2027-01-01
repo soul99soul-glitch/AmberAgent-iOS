@@ -37,6 +37,7 @@ targets:
         type: folder
         buildPhase: resources
       - path: ../iosApp/iosApp/AmberManual.swift
+      - path: ../iosApp/iosApp/ResidentMemoryBudget.swift
       - path: AmberMac
         excludes:
           - Info.plist
@@ -238,6 +239,7 @@ targets:
         type: folder
         buildPhase: resources
       - path: ../iosApp/iosApp/AmberManual.swift
+      - path: ../iosApp/iosApp/ResidentMemoryBudget.swift
       - path: AmberMac
         excludes:
           - Info.plist

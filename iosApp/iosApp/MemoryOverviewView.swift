@@ -350,7 +350,8 @@ struct MemoryOverviewView: View {
         VStack(spacing: 0) {
             AmberSectionLabel(text: "记忆体检")
             MemoryHealthCheckCard(
-                snapshot: healthSnapshot ?? MemoryHealthCheckSnapshot(persistence.memoryHealthSnapshot())
+                snapshot: healthSnapshot ?? MemoryHealthCheckSnapshot(persistence.memoryHealthSnapshot(budget: sharedSettings.residentBudget.value)),
+                budget: sharedSettings.residentBudget
             )
             .padding(.horizontal, 16)
         }
@@ -919,6 +920,7 @@ private struct MemoryPresetRow: View {
 /// 支持纯空数据（`.empty`）占位展示，待核心线程传入真实统计快照后自动点亮数值。
 struct MemoryHealthCheckCard: View {
     let snapshot: MemoryHealthCheckSnapshot
+    let budget: ResidentMemoryBudget
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -940,10 +942,18 @@ struct MemoryHealthCheckCard: View {
                 MemoryHealthMetricCell(
                     title: "常驻注入字数",
                     value: snapshot.residentCharsText,
-                    subtitle: snapshot.residentBudgetText ?? (snapshot.hasData ? "核心与画像" : "待统计"),
-                    tint: AmberTheme.accent
+                    subtitle: snapshot.overBudget ? "超出预算" : snapshot.residentBudgetText ?? "待统计",
+                    tint: snapshot.overBudget ? AmberTheme.accentAmber : AmberTheme.accent
                 )
             }
+            if snapshot.residentTruncated == true {
+                Text("上次组装时，核心条目或导航有截短或省略。")
+                    .font(.caption)
+                    .foregroundStyle(AmberTheme.muted)
+            }
+            Divider()
+            ResidentMemoryBudgetControls(budget: budget)
+                .font(.subheadline)
         }
         .padding(12)
         .background(

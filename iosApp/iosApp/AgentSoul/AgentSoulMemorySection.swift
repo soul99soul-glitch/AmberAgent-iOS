@@ -252,6 +252,7 @@ enum AgentMemoryPortraitBuilder {
 // MARK: - 「记忆 Memory」栏视图（方案 A：3 维画像摘要 + AI 一键整理去重 + 原始记忆默认折叠）
 
 struct AgentSoulMemorySection: View {
+    let budget: ResidentMemoryBudget
     var healthSnapshot: MemoryHealthCheckSnapshot? = nil
 
     @State private var persistence = IOSMemoryPersistence.shared
@@ -304,7 +305,8 @@ struct AgentSoulMemorySection: View {
                 .padding(.horizontal, 2)
 
             MemoryHealthCheckCard(
-                snapshot: healthSnapshot ?? MemoryHealthCheckSnapshot(persistence.memoryHealthSnapshot())
+                snapshot: healthSnapshot ?? MemoryHealthCheckSnapshot(persistence.memoryHealthSnapshot(budget: budget.value)),
+                budget: budget
             )
 
             if let archived = recentlyArchivedRecord {

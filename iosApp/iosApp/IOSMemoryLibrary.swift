@@ -453,8 +453,14 @@ struct MemoryHealthCheckSnapshot: Equatable, Sendable {
     var citedRatio: Double?
     /// 常驻注入字数，nil 表示暂无统计数据。
     var residentInjectedChars: Int?
-    /// 常驻注入预算上限（可选，用于辅助显示对比）。
+    /// 按当前常驻预算对比上次组装的实际用量。
     var maxPromptCharsBudget: Int?
+    var residentTruncated: Bool?
+
+    var overBudget: Bool {
+        guard let residentInjectedChars, let maxPromptCharsBudget else { return false }
+        return residentInjectedChars > maxPromptCharsBudget
+    }
 
     init(
         supersededRatio: Double? = nil,
@@ -475,6 +481,7 @@ struct MemoryHealthCheckSnapshot: Equatable, Sendable {
             residentInjectedChars: data.residentInjectedChars,
             maxPromptCharsBudget: data.maxPromptCharsBudget
         )
+        residentTruncated = data.residentTruncated
     }
 
     static let empty = MemoryHealthCheckSnapshot(
@@ -519,6 +526,6 @@ struct MemoryHealthCheckSnapshot: Equatable, Sendable {
 
     var residentBudgetText: String? {
         guard let maxPromptCharsBudget, maxPromptCharsBudget > 0 else { return nil }
-        return "上限 \(maxPromptCharsBudget) 字"
+        return "预算 \(maxPromptCharsBudget) 字"
     }
 }

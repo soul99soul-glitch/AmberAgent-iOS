@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct DesktopKnowledgeView: View {
     @Bindable var store: DesktopKnowledgeStore
+    var residentBudget: ResidentMemoryBudget? = nil
     var soulStore: DesktopAgentSoulStore? = nil
     var cloudSelf: DesktopCloudSelfStore? = nil
     var legacySystemPrompt = ""
@@ -191,6 +192,19 @@ struct DesktopKnowledgeView: View {
 
     private var memories: some View {
         VStack(spacing: 12) {
+            if let residentBudget {
+                ResidentMemoryBudgetControls(budget: residentBudget)
+                if let usage = store.lastCoreUsage {
+                    HStack {
+                        Text("上次常驻注入 \(usage.chars) 字")
+                        if usage.chars > residentBudget.value { Text("超出预算").foregroundStyle(.orange) }
+                        if usage.truncated { Text("已截短或省略部分核心记忆") }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
             HStack {
                 TextField("搜索记忆", text: $memoryQuery).textFieldStyle(.desktop)
                 Picker("范围", selection: $memoryScope) {

@@ -1923,7 +1923,8 @@ final class DesktopWorkspace {
 
         // Audience-isolated, query-independent, deterministically ID-sorted static Core Memory snapshot.
         let coreSnapshot = knowledgeEnabled && specialistBots.find(conversationID: conversationID) == nil
-            ? try knowledge.staticCoreMemorySnapshot(allowGlobalMemory: true, includeLocalOnly: true, now: nowMs)
+            ? try knowledge.staticCoreMemorySnapshot(allowGlobalMemory: true, includeLocalOnly: true, now: nowMs,
+                                                     maxChars: settings.residentBudget.value)
             : DesktopKnowledgeStore.StaticCoreMemorySnapshot(version: 0, recordIDs: [], prompt: "")
 
         let stableSystem: String

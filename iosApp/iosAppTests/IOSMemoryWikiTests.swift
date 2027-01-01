@@ -58,7 +58,7 @@ final class IOSMemoryWikiTests: XCTestCase {
         let page = IOSMemoryWikiTool.execute(args: ["action": "wiki_read", "path": "topics/9-习惯.md"], runtime: runtime, persistence: persistence, writePolicy: .allow)
         XCTAssertTrue((page["content"] as? String)?.contains("仅 Agent 笔记") == true)
         XCTAssertTrue((page["links"] as? [String])?.contains("../index.md") == true)
-        let index = try XCTUnwrap(persistence.wikiNavigation(runtime: runtime))
+        let index = try XCTUnwrap(persistence.wikiNavigation(runtime: runtime, budget: 1000, coreChars: 0)).text
         XCTAssertLessThanOrEqual(index.count, 1000)
         XCTAssertFalse(index.contains("仅 Agent 笔记"))
         XCTAssertTrue(IOSMemoryToolExecutor.requiresWriteApproval(input: #"{"action":"wiki_edit"}"#))

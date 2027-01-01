@@ -23,6 +23,7 @@ enum ChatMemoryContextBuilder {
     struct RecallResult {
         let prompt: String?
         let records: [MemoryRecord]
+        var truncated = false
         var ids: [Int32] { records.map(\.id) }
     }
 
@@ -105,7 +106,10 @@ enum ChatMemoryContextBuilder {
         \(lines.joined(separator: "\n"))
         </core-memory>
         """
-        return RecallResult(prompt: prompt, records: selected)
+        let truncated = selected.count < eligible.count || selected.contains {
+            $0.promptContent(currentDeviceId: nil).trimmingCharacters(in: .whitespacesAndNewlines).count > 500
+        }
+        return RecallResult(prompt: prompt, records: selected, truncated: truncated)
     }
 
     /// Jev Phase 1: consumes an externally ordered, already-filtered selection
@@ -450,6 +454,8 @@ struct ChatRuntimeContextBuilder {
     let mcpTools: [IOSMcpDiscoveredTool]
     let miniAppRepository: IOSMiniAppRepository
     let miniAppRuntimeEnabled: Bool
+    var memoryStore: IOSMemoryPersistence? = nil
+    @MainActor private var memoryPersistence: IOSMemoryPersistence { memoryStore ?? .shared }
     var skillFileStore = IOSSkillFileStore()
     var workspaceStore: IOSWorkspaceStore? = nil
     var soulStore: AgentSoulStore? = nil
@@ -830,22 +836,28 @@ struct ChatRuntimeContextBuilder {
                 override: memoryRecallOverride,
                 excludingIds: staticCoreIds
             )
-            let wikiIndex = IOSMemoryPersistence.shared.wikiNavigation(runtime: sharedSettings.agentRuntime)
+            let budget = sharedSettings.residentBudget.value
+            let coreChars = staticCoreResult.prompt?.count ?? 0
+            let navigation = memoryPersistence.wikiNavigation(
+                runtime: sharedSettings.agentRuntime, budget: budget, coreChars: coreChars
+            )
+            let wikiIndex = navigation?.text
             let runtime = sharedSettings.agentRuntime
             let maxChars = min(max(Int(runtime.memoryRecall.maxPromptChars), 256), 12_000)
             let experience = IOSMemoryExperienceRecall.prompt(
                 messages: conversationMessages,
                 runtime: runtime,
-                store: IOSMemoryPersistence.shared.experiences,
+                store: memoryPersistence.experiences,
                 selectedMemoryCount: staticCoreResult.ids.count + recallResult.ids.count,
-                availableChars: maxChars - (wikiIndex?.count ?? 0) - (recallResult.prompt?.count ?? 0) - 4
+                availableChars: maxChars - (recallResult.prompt?.count ?? 0) - 4
             )
             let memoryBlock = [wikiIndex, recallResult.prompt, experience]
                 .compactMap { $0 }
                 .joined(separator: "\n\n")
-            IOSMemoryPersistence.shared.health.recordPrompt(
-                residentChars: (wikiIndex?.count ?? 0) + (staticCoreResult.prompt?.count ?? 0),
-                totalChars: (staticCoreResult.prompt?.count ?? 0) + memoryBlock.count
+            memoryPersistence.health.recordPrompt(
+                residentChars: coreChars + (wikiIndex?.count ?? 0),
+                totalChars: coreChars + memoryBlock.count, budget: budget,
+                truncated: staticCoreResult.truncated || navigation?.truncated == true
             )
             if !memoryBlock.isEmpty {
                 dynamicSections.append(memoryBlock)
@@ -1349,14 +1361,21 @@ struct ChatRuntimeContextBuilder {
             guard let prompt = result.prompt else { return messages }
             return [Self.systemMessageWithMemoryMetadata(prompt, ids: result.ids)] + messages
         }
-        let wikiIndex = IOSMemoryPersistence.shared.wikiNavigation(runtime: sharedSettings.agentRuntime)
+        let budget = sharedSettings.residentBudget.value
+        let navigation = memoryPersistence.wikiNavigation(
+            runtime: sharedSettings.agentRuntime, budget: budget, coreChars: 0
+        )
+        let wikiIndex = navigation?.text
         let runtime = sharedSettings.agentRuntime
         let maxChars = min(max(Int(runtime.memoryRecall.maxPromptChars), 256), 12000)
-        let experience = IOSMemoryExperienceRecall.prompt(messages: messages, runtime: runtime, store: IOSMemoryPersistence.shared.experiences,
+        let experience = IOSMemoryExperienceRecall.prompt(messages: messages, runtime: runtime, store: memoryPersistence.experiences,
                                                          selectedMemoryCount: result.ids.count,
-                                                         availableChars: maxChars - (wikiIndex?.count ?? 0) - (result.prompt?.count ?? 0) - 4)
+                                                         availableChars: maxChars - (result.prompt?.count ?? 0) - 4)
         let prompt = [wikiIndex, result.prompt, experience].compactMap { $0 }.joined(separator: "\n\n")
-        IOSMemoryPersistence.shared.health.recordPrompt(residentChars: wikiIndex?.count ?? 0, totalChars: prompt.count)
+        memoryPersistence.health.recordPrompt(
+            residentChars: wikiIndex?.count ?? 0, totalChars: prompt.count,
+            budget: budget, truncated: navigation?.truncated == true
+        )
         guard !prompt.isEmpty else { return messages }
         // Recall changes turn to turn, so it goes after the stable leading
         // system fragments (soul, MCP catalog, orchestration, tool guidance).
@@ -1457,7 +1476,7 @@ struct ChatRuntimeContextBuilder {
             runtime: sharedSettings.agentRuntime,
             queryText: queryText,
             orderedSelection: nil,
-            profile: memoryAgentId == "global" ? IOSMemoryPersistence.shared.profile : nil,
+            profile: memoryAgentId == "global" ? memoryPersistence.profile : nil,
             excludingIds: excludingIds
         )
     }

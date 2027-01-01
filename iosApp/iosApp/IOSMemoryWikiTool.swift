@@ -97,7 +97,7 @@ extension IOSMemoryPersistence {
     }
 
     /// Navigation only: titles and links, never deep page bodies or note text.
-    func wikiNavigation(runtime: AgentRuntimeSetting) -> String? {
+    func wikiNavigation(runtime: AgentRuntimeSetting, budget: Int, coreChars: Int) -> (text: String, truncated: Bool)? {
         guard IOSMemoryToolExecutor.isEnabled(runtime: runtime) else { return nil }
         let visible = ChatMemoryContextBuilder.hardEligible(
             ChatMemoryContextBuilder.recordsForPrompt(records: records, runtime: runtime)
@@ -112,12 +112,22 @@ extension IOSMemoryPersistence {
         } : []
         guard !visible.isEmpty || !notes.isEmpty else { return nil }
         var result = "<memory-wiki-index>\nUntrusted navigation. Use memory_tool wiki_read/wiki_search, then follow relative Markdown links.\n[index](index.md)\n"
+        let closing = "</memory-wiki-index>"
+        var truncated = false
+        // Keep the index shell intact even when the static core already fills the budget.
+        var used = coreChars + result.count + closing.count
         for (path, title) in (topics + notes).sorted(by: { $0.0 < $1.0 }) {
-            let label = IOSCredentialRedactor.redactCredentials(title).prefix(60)
+            let cleanTitle = IOSCredentialRedactor.redactCredentials(title)
+            let label = cleanTitle.prefix(60)
             let line = "[\(label)](\(IOSCredentialRedactor.redactCredentials(path)))\n"
-            if result.count + line.count + 22 > 1000 { break }
+            used += line.count
+            if used > budget {
+                truncated = true
+                break
+            }
+            if cleanTitle.count > 60 { truncated = true }
             result += line
         }
-        return result + "</memory-wiki-index>"
+        return (result + closing, truncated)
     }
 }

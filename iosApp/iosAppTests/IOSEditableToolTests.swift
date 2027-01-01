@@ -38,6 +38,112 @@ final class IOSEditableToolTests: XCTestCase {
         await runtime.execute(.init(kind: .advanced, toolCall: request.toolCall), context: request)
     }
 
+    func testResidentBudgetToolAndPrompt() async throws {
+        let suite = "budget.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let original = IosMemoryFactory.shared.snapshotRecords()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+            IosMemoryFactory.shared.replaceAll(records: original)
+        }
+        let rt = try runtime(root: root, phoneDefaults: defaults)
+        let settings = rt.sharedSettings
+        XCTAssertTrue(settings.restoreSnapshot(IosSettingsMutations.shared.setMemoryRuntimeEnabled(
+            settings: settings.snapshot, enableCoreMemory: true, enableShortTermMemory: true, enableLongTermMemory: true
+        )))
+        let initial = IosSettingsJsonBridge.shared.encode(settings: settings.snapshot)
+        typealias Fields = [String: Any]
+        func call(_ patch: Fields? = nil) async throws -> Fields {
+            var args: Fields = ["domain": "memory", "action": patch == nil ? "get" : "set"]
+            args["values"] = patch
+            let request = pending("app_config", args)
+            let json = await rt.executeEditable(request, input: request.toolCall.input)
+            return try XCTUnwrap(ChatToolCallParsing.jsonObject(json))
+        }
+        func read() async throws -> Fields {
+            let response = try await call()
+            return try XCTUnwrap(response["values"] as? Fields)
+        }
+        let metadata = try await read()
+        XCTAssertEqual(metadata["residentBudgetDefault"] as? Int, 4000)
+        XCTAssertEqual(metadata["residentBudget"] as? Int, 4000)
+        XCTAssertEqual(metadata["residentBudgetPresets"] as? [Int], [2000, 4000, 8000])
+        XCTAssertEqual(metadata["residentBudgetMin"] as? Int, 2000)
+        XCTAssertEqual(metadata["residentBudgetMax"] as? Int, 12000)
+        let oldUsage = #"{"residentChars":2212,"residentBudget":1000,"totalMemoryPromptChars":3500}"#
+        try Data(oldUsage.utf8).write(to: root.appendingPathComponent("prompt-usage.json"))
+        let store = IOSMemoryPersistence(fileURL: root.appendingPathComponent("memories.json"))
+        store.load()
+        func health() -> MemoryHealthCheckSnapshot {
+            MemoryHealthCheckSnapshot(store.memoryHealthSnapshot(budget: settings.residentBudget.value))
+        }
+        XCTAssertEqual(health().maxPromptCharsBudget, 4000)
+        XCTAssertEqual(health().residentInjectedChars, 2212)
+        XCTAssertFalse(health().overBudget)
+        XCTAssertNil(health().residentTruncated)
+        store.health.recordPrompt(residentChars: 2212, totalChars: 3500, budget: 4000, truncated: false)
+        let lowered = try await call(["residentBudget": 2000])
+        XCTAssertEqual(lowered["ok"] as? Bool, true)
+        let current = try await read()
+        XCTAssertEqual(current["residentBudgetEffective"] as? Int, 2000)
+        XCTAssertTrue(health().overBudget)
+        XCTAssertEqual(health().residentTruncated, false)
+        let prior = IosMemoryFactory.shared.snapshotRecords()
+        let topics = (1...90).map { id in
+            MemoryRecord(id: Int32(id), content: "隔离样本", scope: .core, kind: .topic,
+                         assistantId: "__global__", sourceConversationId: nil, sourceMessageIds: [],
+                         supersedesIds: [], expiresAt: nil, confidence: 1, pinned: false, archived: false,
+                         createdAt: 1, updatedAt: 2, lastUsedAt: nil, topicTitle: "测试导航链接第\(id)节",
+                         memberIds: [], lastReinforcedAt: nil)
+        }
+        IosMemoryFactory.shared.replaceAll(records: topics)
+        XCTAssertTrue(store.persist(previousRecords: prior))
+        var builder = ChatRuntimeContextBuilder(sharedSettings: settings, mcpTools: [],
+            miniAppRepository: IOSMiniAppRepository(baseDirectory: root), miniAppRuntimeEnabled: false,
+            memoryStore: store, promptRendererVersion: .v2)
+        func assemble() throws -> Int {
+            let text = builder.injectingRuntimeContext(into: [UIMessage.companion.user(prompt: "测试")])
+                .map { $0.toText() }.joined()
+            let start = try XCTUnwrap(text.range(of: "<memory-wiki-index>"))
+            let end = try XCTUnwrap(text.range(of: "</memory-wiki-index>"))
+            let count = text[start.lowerBound..<end.upperBound].count
+            XCTAssertEqual(health().residentInjectedChars, count)
+            XCTAssertEqual(store.health.latestPrompt?.residentBudget, settings.residentBudget.value)
+            XCTAssertLessThanOrEqual(count, settings.residentBudget.value)
+            return count
+        }
+        let small = try assemble()
+        XCTAssertTrue(health().residentTruncated == true)
+        XCTAssertFalse(health().overBudget)
+        let reset = try await call(["residentBudget": "default"])
+        XCTAssertEqual(reset["ok"] as? Bool, true)
+        XCTAssertEqual(health().maxPromptCharsBudget, 4000)
+        XCTAssertGreaterThan(try assemble(), small)
+        builder.promptRendererVersion = .v1
+        XCTAssertGreaterThan(try assemble(), small)
+        let custom = pending("app_config", ["domain":"memory", "action":"set", "values":["residentBudget":5243]])
+        guard case .completed = await execute(rt, custom) else { return XCTFail("Unexpected approval") }
+        let reread = try await read()
+        XCTAssertEqual(reread["residentBudget"] as? Int, 5243)
+        for invalid in [true, 1999, 12001, 4000.5] as [Any] {
+            let rejected = try await call(["residentBudget": invalid])
+            XCTAssertEqual(rejected["ok"] as? Bool, false)
+        }
+        settings.residentBudget.locked = true
+        for patch: Fields in [["residentBudget": 8000, "core": false], ["residentBudget":"default"]] {
+            let denied = try await call(patch)
+            XCTAssertEqual(denied["status"] as? String, "locked")
+            XCTAssertEqual(settings.residentBudget.value, 5243)
+        }
+        let reopened = try runtime(root: root, phoneDefaults: defaults).sharedSettings.residentBudget
+        XCTAssertTrue(reopened.locked)
+        XCTAssertEqual(reopened.value, 5243)
+        XCTAssertEqual(IosSettingsJsonBridge.shared.encode(settings: settings.snapshot), initial)
+    }
+
     func testRedactedBatchTailSurvivesApproval() async throws {
         let rt = try runtime()
         let config = pending("app_config", ["action":"set","domain":"settings","values":["fontScale":1.2]], managed:false)

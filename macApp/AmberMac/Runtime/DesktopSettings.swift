@@ -236,6 +236,7 @@ final class DesktopSettings {
     private(set) var settingsRecoveryMessage: String?
     private(set) var hasSettingsRecoveryCopy: Bool
     let macDecision: DesktopMacUIDecision
+    let residentBudget: ResidentMemoryBudget
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let credentials: any DesktopCredentialStore
     @ObservationIgnored let voiceSecrets: any DesktopVoiceSecretStore
@@ -286,6 +287,7 @@ final class DesktopSettings {
         loadSIWCCredentials: @escaping (String) -> DesktopSIWCCredentials? = { DesktopSIWCAuthStore.load(providerId: $0) }
     ) {
         self.defaults = defaults
+        residentBudget = ResidentMemoryBudget(defaults: defaults)
         macDecision = DesktopMacUIDecision(defaults: defaults)
         self.credentials = credentials
         self.voiceSecrets = voiceSecrets
@@ -750,6 +752,7 @@ final class DesktopSettings {
         if domain == "extensions", id == nil || current.values["transport"] as? String == "stdio" {
             return try await mcp.manageStdio(action: action, id: id, patch: patch)
         }
+        if domain == "memory", let error = settings.residentBudget.validateAgentPatch(&patch) { return error }
         if domain == "jev" {
             guard patch.keys.allSatisfy({ ["apiStyle", "endpoint"].contains($0) }) else { return failure("unsupported") }
             let decision = settings.macDecision
@@ -975,6 +978,13 @@ final class DesktopSettings {
                 ($0.rawValue, !$0.requiresAPIKey || search.hasAPIKey(for: $0))
             })
         case "memory":
+            let budget = s.residentBudget
+            f.values = budget.config
+            if !budget.locked {
+                f.bind(ResidentMemoryBudget.field, budget.value, valid: ResidentMemoryBudget.range.contains) {
+                    budget.set($0)
+                }
+            }
             let plugins = self.plugins
             f.bind("enabled", plugins.isCoreEnabled(.knowledge)) { plugins.setCoreEnabled(.knowledge, enabled: $0) }
         case "persona_bots":

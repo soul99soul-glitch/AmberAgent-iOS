@@ -117,6 +117,10 @@ final class IOSSharedSettingsStore {
     @ObservationIgnored private var searchProviderMirror: [[String: String]] = []
 
     let defaults: UserDefaults
+    // Background runs can build their own settings store while the UI stays open.
+    @MainActor private static let deviceBudget = ResidentMemoryBudget(defaults: .standard)
+    @MainActor @ObservationIgnored private(set) lazy var residentBudget = defaults === UserDefaults.standard
+        ? Self.deviceBudget : ResidentMemoryBudget(defaults: defaults)
     private static let hiddenModelsKey = "app.amber.ios.hiddenModels.v1"
     private(set) var hiddenModelIDs: [String: Set<String>]
     let magpieRoutes: MagpieGatewayRoutes

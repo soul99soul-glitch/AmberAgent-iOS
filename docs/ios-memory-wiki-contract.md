@@ -62,23 +62,19 @@ UI 获取待确认项：`persistence.events.pendingCorrectionReviews(records: pe
 
 ## 体检数据与 UI 对接
 
-核心 API：`persistence.memoryHealthSnapshot() -> IOSMemoryHealthData`。四个同名字段可直接填 UI 分支现有模型，无需重定义它：
+两处记忆入口都用当前设置读取体检数据。
 
 ```swift
-let data = persistence.memoryHealthSnapshot()
-let snapshot = MemoryHealthCheckSnapshot(
-    supersededRatio: data.supersededRatio,
-    citedRatio: data.citedRatio,
-    residentInjectedChars: data.residentInjectedChars,
-    maxPromptCharsBudget: data.maxPromptCharsBudget
-)
+let data = persistence.memoryHealthSnapshot(budget: sharedSettings.residentBudget.value)
+let snapshot = MemoryHealthCheckSnapshot(data)
 ```
 
 - `supersededRatio`：已知被取代或明确作废且尚未恢复的原子记录 / 当前原子记录与 `supersedesIds` 已知历史记录的并集。排除主题；作废依据为纠错或自动提炼的 `memory_archived` 事件。普通过期、久未使用归档不当成错误。没有记录时为 `nil`。
 - `citedRatio`：已保存 `MemoryEventType.memoryUpdated` 使用事件中，同一 `(runId, memoryId)` 先被注入又被隐藏引用标记引用的对数 / 已注入的对数。重复工具轮次去重，未注入的主动工具引用不虚增分子。无观测为 `nil`，不会给旧会话倒推统计。
-- `residentInjectedChars`：最近一次实际组装进请求的常驻 **wiki 导航** `String.count`，不包含按需事实、经验、深层页面或历史正文。未组装过为 `nil`，禁用/无内容后为 0。
-- `maxPromptCharsBudget`：此常驻导航的 1000 字上限。它与事实召回的 24/6000 不是同一个预算；字段名与 UI 一致，UI 辅助文案宜显示“导航上限”。
+- `residentInjectedChars`：上次主会话组装的静态核心块与 Wiki 导航块的 Swift `String.count` 之和，含各块自身的包装。V1 只有导航。按需事实、画像、经验、深层页面和历史正文不计入。未组装过为 `nil`。
+- `maxPromptCharsBudget`：本机当前预算，默认 4000 字。历史样本里的 `residentBudget` 只记录当时的预算。静态核心仍按 12 条和 2000 字选取，导航按剩余预算追加完整链接，保留基础索引与闭合标签。超预算只比较实际字数和当前预算。
+- `residentTruncated`：上次组装实际截短核心正文、标题或省略条目、链接时为真，旧样本未知。与动态召回的 24 条、6000 字分开。
 
-如 UI 想显示全部 memory 区块而非仅常驻导航，可另读 `persistence.health.latestPrompt?.totalMemoryPromptChars`；这个值包含原召回提示词包装，不能当作 `MemoryRecallSetting.maxPromptChars` 的条目正文预算。
+如 UI 想显示全部 memory 区块（含动态部分），可另读 `persistence.health.latestPrompt?.totalMemoryPromptChars`；这个值包含原召回提示词包装，不能当作 `MemoryRecallSetting.maxPromptChars` 的条目正文预算。
 
 统计从本轮代码开始观测。事件文件不可读/保存失败时比例返回 `nil`，不将缺失证据显示为高质量；原文件保留。所有统计读取均使用已加载内存数据，不在 UI body 里读文件。

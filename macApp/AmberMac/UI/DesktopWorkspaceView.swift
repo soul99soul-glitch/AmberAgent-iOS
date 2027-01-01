@@ -229,6 +229,7 @@ struct DesktopWorkspaceView: View {
         .sheet(isPresented: $knowledgePresented, onDismiss: { deferRecord = false }) {
             DesktopKnowledgeView(
                 store: workspace.knowledge,
+                residentBudget: workspace.settings.residentBudget,
                 soulStore: workspace.agentSoul,
                 cloudSelf: workspace.cloudSelf,
                 legacySystemPrompt: workspace.settings.systemPrompt,

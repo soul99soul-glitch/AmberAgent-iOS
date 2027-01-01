@@ -295,7 +295,7 @@ struct AgentEmbodimentHomeSheet: View {
                             case .soul:
                                 soulSection
                             case .memory:
-                                AgentSoulMemorySection()
+                                AgentSoulMemorySection(budget: sharedSettings.residentBudget)
                             case .ideas:
                                 AgentSoulIdeasSection(onPick: handleIdeaPicked)
                             }

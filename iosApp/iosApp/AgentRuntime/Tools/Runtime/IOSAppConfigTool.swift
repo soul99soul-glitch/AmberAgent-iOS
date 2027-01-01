@@ -48,7 +48,7 @@ extension ChatToolRuntime {
                  "enableWebSearch","searchResultSize","dynamicSubAgents"],
             "models": ["slot","model_id","reasoning"],
             "memory": ["core","shortTerm","longTerm","extraction","runOnlyOnCharging","runOnlyOnIdle","dreamMaintenance","dreamModel",
-                       "maxItems","maxPromptChars","maxDailyRuns","dreamMaxDailyRuns"],
+                       "maxItems","maxPromptChars","residentBudget","maxDailyRuns","dreamMaxDailyRuns"],
             "execution": ["chatMaxToolResumeCount","liveActivity","execJavaScriptEnabled","subAgentTimeoutMinutes","subAgentMaxConcurrentRuns"],
             "extensions": IOSEditableTool.extensionFields,
             "search": ["enableWebSearch","searchResultSize","duckDuckGo","bing","jina","googleWebViewFallback"],
@@ -72,7 +72,7 @@ extension ChatToolRuntime {
         guard let domain = args["domain"] as? String, let fields = editableDomains[domain],
               ["get","set","upsert","delete"].contains(action) else { return ["ok": false, "status": "unsupported"] }
         let id = args["id"] as? String
-        let values = args["values"] as? Fields ?? [:]
+        var values = args["values"] as? Fields ?? [:]
         let deleting = action == "delete"
         let unsupported = Set(values.keys).subtracting(fields)
         guard unsupported.isEmpty else { return ["ok": false, "status": "unsupported", "fields": unsupported.sorted()] }
@@ -81,7 +81,7 @@ extension ChatToolRuntime {
             // JSON booleans and 0/1 both bridge through NSNumber. Never treat numeric inputs as consent.
             let counts: Set<String> = ["maxItems","maxPromptChars","maxDailyRuns","dreamMaxDailyRuns",
                                        "chatMaxToolResumeCount","subAgentTimeoutMinutes","subAgentMaxConcurrentRuns"]
-            for (key, value) in values {
+            for (key, value) in values where key != ResidentMemoryBudget.field {
                 guard let number = value as? NSNumber,
                       counts.contains(key) != (CFGetTypeID(number) == CFBooleanGetTypeID())
                 else { throw InvalidEdit("设置值类型无效 \(key)") }
@@ -108,7 +108,7 @@ extension ChatToolRuntime {
                 "cloud": "云端仅报告密钥状态。credentials 按键名写入，空串清除。delete 清除主模型密钥。",
                 "display": "长文本转为附件默认关闭。阈值 100–10000 字，步长 100，默认 1000。超过才转为 .txt。",
                 "settings": "watchQuickAction 使用 id、title、prompt 或 id、delete=true。replyDeliveryMode 选 live 或 segmented。phoneControlDriver 选 main_llm 或 decision_first，手机判断模式选 off、shadow 或 active。操作与效果检查的任务文字、界面文字和截图权限分别设置。",
-                "memory": "maxItems 为 1–40，maxPromptChars 为 256–12000。maxDailyRuns 和 dreamMaxDailyRuns 分别为每日自动提炼和整理次数上限。",
+                "memory": "residentBudget 为常驻注入字数，传 default 恢复默认，锁定后仅用户可改。动态召回 maxItems 为 1–40，maxPromptChars 为 256–12000。maxDailyRuns 和 dreamMaxDailyRuns 分别为每日自动提炼和整理次数上限。",
                 "sync": "clipboard 允许已配对设备在前台按需读写剪贴板。局域网加速由系统自动选择。",
                 "execution": "chatMaxToolResumeCount 是每轮工具循环上限，可选 \(SettingsStore.chatMaxToolResumeCountOptions)。子代理支持 1–60 分钟、1–10 路并发。",
                 "voice_tts": "音视频转写 mediaAsrMode 可选 online_first（默认）、local_first、local_only。全能模式 asrMode 可选 on_device_preferred、gemini_transcribe_live、qwen_audio_4_asr。dashScopeVoice 可按需提供 model、voice、workspaceID、region（cn-beijing 或 ap-southeast-1）、vad（semantic_vad 或 server_vad），下次通话生效。personaKey 可选仅耳机带人设、始终带人设、始终中性。陪伴拾音 companionNearFieldMode 可选 off、agcOff、nearFieldGate（默认）、voiceLock（需本机下载模型和录制样音），标准语音、Gemini Live 和百炼陪伴中即时生效。callInterruptMode 可用 auto、headphones_only、push_to_talk。customVocabulary 为 Gemini 转写词表。profile 用 name、provider、model、baseUrl、voiceId，api_key 放在 profile 外。",
@@ -162,7 +162,11 @@ extension ChatToolRuntime {
                 result = try configResult(await providerConfigToolService.execute(
                     toolName: "settings_set_model_slot", argumentsJSON: IOSWorkspaceStore.json(values)))
             }
-        case "memory": try writeMemory(values)
+        case "memory":
+            if let error = sharedSettings.residentBudget.validateAgentPatch(&values) { return error }
+            let rest = values.filter { $0.key != ResidentMemoryBudget.field }
+            if !rest.isEmpty { try writeMemory(rest) }
+            if let chars = values[ResidentMemoryBudget.field] as? Int { sharedSettings.residentBudget.set(chars) }
         case "execution": try writeExecution(values)
         case "sync":
             guard let flags = values as? [String: Bool] else { throw InvalidEdit("需要布尔值") }
@@ -308,12 +312,14 @@ extension ChatToolRuntime {
         case "memory":
             let runtime = sharedSettings.agentRuntime
             let worker = runtime.memoryWorker
-            return ["core": runtime.enableCoreMemory, "shortTerm": runtime.enableShortTermMemory,
+            var memory: Fields = ["core": runtime.enableCoreMemory, "shortTerm": runtime.enableShortTermMemory,
                     "longTerm": runtime.enableLongTermMemory, "extraction": worker.enabled && worker.extractionEnabled,
                     "runOnlyOnCharging": worker.runOnlyOnCharging, "dreamMaintenance": worker.dreamMaintenanceEnabled,
                     "dreamModel": worker.dreamModelEnabled, "runOnlyOnIdle": worker.runOnlyOnIdle,
                     "maxItems": Int(runtime.memoryRecall.maxItems), "maxPromptChars": Int(runtime.memoryRecall.maxPromptChars),
                     "maxDailyRuns": Int(worker.maxDailyRuns), "dreamMaxDailyRuns": Int(worker.dreamMaxDailyRuns)]
+            memory.merge(sharedSettings.residentBudget.config) { _, new in new }
+            return memory
         case "execution":
             return ["chatMaxToolResumeCount": settingsStore.chatMaxToolResumeCount,
                     "liveActivity": defaults.object(forKey: IOSExecutionPreferenceKeys.liveActivity) as? Bool ?? true,

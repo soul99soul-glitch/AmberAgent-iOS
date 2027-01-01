@@ -250,6 +250,83 @@ final class DesktopSoulPromptV2Phase1Tests: XCTestCase {
         XCTAssertEqual(syncMutations, 0)
     }
 
+    func testResidentBudgetFromAppConfigThroughRequest() async throws {
+        let root = temporaryDirectory()
+        let suite = "amber.resident.\(UUID())"
+        let (workspace, settings, knowledge, _, config, defaults) = try makeFixture(root: root, suiteName: suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let owner = try XCTUnwrap(workspace.conversations.first?.id)
+        typealias Fields = [String: Any]
+        func call(_ patch: Fields? = nil) async throws -> Fields {
+            var args: Fields = ["domain": "memory", "action": patch == nil ? "get" : "set"]
+            args["values"] = patch
+            let input = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
+            let json = try await workspace.runControlTool("app_config", input: input, owner: owner)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? Fields)
+        }
+        func assemble() throws -> String {
+            let messages = try workspace.requestMessages([DesktopMessage(role: .user, text: "测试")],
+                conversationID: owner, configuration: config, rendererVersion: .v2)
+            let system = try XCTUnwrap(messages.first?.text)
+            let start = try XCTUnwrap(system.range(of: "<core-memory-data "))
+            let end = try XCTUnwrap(system.range(of: "</core-memory-data>"))
+            let core = String(system[start.lowerBound..<end.upperBound])
+            XCTAssertEqual(core.count, knowledge.lastCoreUsage?.chars)
+            return core
+        }
+        let response = try await call()
+        let initial = try XCTUnwrap(response["values"] as? Fields)
+        XCTAssertEqual(initial["residentBudgetDefault"] as? Int, 4000)
+        XCTAssertEqual(initial["residentBudget"] as? Int, 4000)
+        XCTAssertEqual(initial["residentBudgetMin"] as? Int, 2000)
+        XCTAssertEqual(initial["residentBudgetMax"] as? Int, 12000)
+        XCTAssertEqual(initial["residentBudgetPresets"] as? [Int], [2000, 4000, 8000])
+        for i in 1...5 {
+            _ = try knowledge.saveMemory(DesktopMemoryRecord(content: "\(i)" + String(repeating: "字", count: 340),
+                                                            scope: .core, kind: .user))
+        }
+        var last = try XCTUnwrap(knowledge.memories.last)
+        let difference = 2212 - (try assemble()).count
+        last.content += String(repeating: "补", count: max(0, difference))
+        if difference < 0 { last.content.removeLast(-difference) }
+        _ = try knowledge.saveMemory(last)
+        let baseline = try assemble()
+        XCTAssertEqual(baseline.count, 2212)
+        XCTAssertEqual(knowledge.lastCoreUsage?.truncated, false)
+        let saved = knowledge.memories
+        let lowered = try await call(["residentBudget": 2000])
+        XCTAssertEqual(lowered["ok"] as? Bool, true)
+        let readback = try await call()
+        XCTAssertEqual((readback["values"] as? Fields)?["residentBudgetEffective"] as? Int, 2000)
+        XCTAssertGreaterThan(try XCTUnwrap(knowledge.lastCoreUsage?.chars), settings.residentBudget.value)
+        XCTAssertEqual(knowledge.lastCoreUsage?.truncated, false)
+        XCTAssertLessThanOrEqual(try assemble().count, 2000)
+        XCTAssertEqual(knowledge.lastCoreUsage?.truncated, true)
+        let reset = try await call(["residentBudget": "default"])
+        XCTAssertEqual(reset["ok"] as? Bool, true)
+        XCTAssertEqual(settings.residentBudget.value, 4000)
+        XCTAssertEqual(try assemble(), baseline)
+        let custom = try await call(["residentBudget": 5234])
+        XCTAssertEqual(custom["ok"] as? Bool, true)
+        for invalid in [true, 1999, 12001, 2000.5] as [Any] {
+            let rejected = try await call(["residentBudget": invalid])
+            XCTAssertEqual(rejected["ok"] as? Bool, false)
+        }
+        settings.residentBudget.locked = true
+        for patch: Fields in [["residentBudget": 8000, "enabled": false], ["residentBudget": "default"]] {
+            let denied = try await call(patch)
+            XCTAssertEqual(denied["status"] as? String, "locked")
+        }
+        let reopened = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        XCTAssertTrue(reopened.residentBudget.locked)
+        XCTAssertEqual(reopened.residentBudget.value, 5234)
+        XCTAssertEqual(knowledge.memories, saved)
+        XCTAssertTrue(workspace.plugins.isCoreEnabled(.knowledge))
+    }
+
     func testFiveLayerBoundariesStableRulesBotIsolationAndCoreMemoryDeduplication() throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

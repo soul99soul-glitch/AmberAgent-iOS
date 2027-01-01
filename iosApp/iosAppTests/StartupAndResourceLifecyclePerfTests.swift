@@ -799,7 +799,7 @@ final class StartupAndResourceLifecyclePerfTests: XCTestCase {
         )
         XCTAssertTrue(persistence.persist(previousRecords: prev))
         persistence.events.recordRecall(ids: [1], runId: "r-async", cited: false, now: 100)
-        persistence.health.recordPrompt(residentChars: 320, totalChars: 800)
+        persistence.health.recordPrompt(residentChars: 320, totalChars: 800, budget: 4000, truncated: false)
 
         await persistence.flush()
 

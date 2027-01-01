@@ -235,7 +235,7 @@ final class IOSMemoryLibraryTests: XCTestCase {
         XCTAssertEqual(populated.supersededRatioText, "15%")
         XCTAssertEqual(populated.citedRatioText, "63%")
         XCTAssertEqual(populated.residentCharsText, "840 字")
-        XCTAssertEqual(populated.residentBudgetText, "上限 2400 字")
+        XCTAssertEqual(populated.residentBudgetText, "预算 2400 字")
     }
 
     private func isolatedSettings() -> IOSSharedSettingsStore {
