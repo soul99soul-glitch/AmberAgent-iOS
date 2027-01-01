@@ -39,10 +39,14 @@ final class DesktopTranscriptScrollBox {
         // The new rows may already have changed geometry. Preserve the pre-send follow
         // intent and any correction the follower has scheduled for that growth.
         guard !enabled || !followsBottom else { return }
+        jumpAfterLayout(enabled: enabled, scroll: scroll)
+    }
+
+    func jumpAfterLayout(enabled: Bool, scroll: @escaping @MainActor () -> Void) {
         pause()
         let token = UUID()
         pendingJump = token
-        // Resolve the edge after SwiftUI has inserted the new bubble and resized the composer.
+        // Let SwiftUI measure the rows and composer before resolving the bottom anchor.
         DispatchQueue.main.async { [weak self] in
             guard let self, pendingJump == token else { return }
             pendingJump = nil
@@ -568,7 +572,10 @@ struct DesktopTranscript: View {
                 if let focusRequest, focusRequest.conversationID == conversation.id {
                     reveal(focusRequest.messageID, proxy: proxy)
                 } else {
-                    scrollBox.followsBottom = workspace.settings.automaticallyFollowGeneration
+                    // After long replies reflow, LazyVStack's estimated bottom can be past every row.
+                    scrollBox.jumpAfterLayout(enabled: workspace.settings.automaticallyFollowGeneration) {
+                        proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                    }
                 }
             }
             .onChange(of: focusRequest) { _, request in

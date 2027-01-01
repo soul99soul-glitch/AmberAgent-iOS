@@ -206,6 +206,35 @@ final class DesktopConversationLayoutTests: XCTestCase {
         return (groups(0..<third), groups(2 * third..<rep.pixelsWide))
     }
 
+    @MainActor func testOpeningLongRepliesDuringGenerationShowsLatestMessage() async throws {
+        let messages = (0..<8).flatMap { index in [
+            DesktopMessage(role: .user, text: "上一轮问题 \(index)"),
+            DesktopMessage(role: .assistant, text: String(repeating: "长", count: 2000))
+        ] }
+        let workspace = sendWorkspace(DesktopConversation(title: "长回复", messages: messages))
+        let prompt = "最新问题"
+        workspace.draft = prompt
+        workspace.send()
+
+        let host = NSHostingView(rootView: DesktopSelectedTranscript(workspace: workspace, focusRequest: nil, findRequest: 0)
+            .frame(width: 1008, height: 668)
+            .background(DesktopTheme.paper).environment(\.colorScheme, .light))
+        let window = NSWindow(contentRect: .init(x: -20000, y: 0, width: 1008, height: 668),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil; workspace.stop() }
+        try await Task.sleep(for: .milliseconds(500))
+
+        let scroll = try XCTUnwrap(findScroll(host))
+        // The estimated document bottom can coincide with the viewport even when every row is offscreen.
+        let rows = (scroll.accessibilityChildren() ?? []).compactMap { $0 as? NSView }
+        XCTAssertTrue(rows.contains { view in
+            (view.accessibilityValue() as? String) == prompt && !view.isHiddenOrHasHiddenAncestor && !view.visibleRect.isEmpty
+        })
+        XCTAssertGreaterThan(try visibleGroups(in: host, scroll: scroll).right, 0)
+    }
+
     @MainActor func testLongTranscriptStaysVisibleWhileMultilineComposerClears() async throws {
         let history = DesktopConversation(title: "多行发送", messages: (0..<36).map {
             DesktopMessage(role: .user, text: "之前的消息 \($0)")
