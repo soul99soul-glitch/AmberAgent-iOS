@@ -577,6 +577,17 @@ final class DesktopWorkspace {
     @ObservationIgnored var collabWrites: [UUID: [DesktopCollabWrite]] = [:]
     @ObservationIgnored var persistence: Task<Void, Never>?
     @ObservationIgnored var activeTasks: [UUID: ActiveGeneration] = [:]
+    @ObservationIgnored var detaching = Set<UUID>()
+    @ObservationIgnored var backgroundTokens: [UUID: UUID] = [:]
+    @ObservationIgnored var backgroundGenerations: [UUID: DesktopGeneration] = [:]
+    @ObservationIgnored var backgroundResults: [UUID: [DesktopMessage]] = [:]
+    @ObservationIgnored var backgroundConsumers: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var backgroundDeadlines: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var suspendingBackground = Set<UUID>()
+    #if DEBUG
+    @ObservationIgnored var beforeHandoffCommit: (() async -> Void)?
+    #endif
+    @ObservationIgnored var backgroundDeliveries = Set<UUID>()
     var activeToolHeadlines: [UUID: String] = [:]
     var avatarToolActivities: [UUID: DesktopAvatarSlot] = [:]
     var activeGenerations: [UUID: ActiveGeneration] {

@@ -80,6 +80,9 @@ import Observation
         rescheduleTimer()
     }
 
+    var taskWatches: DesktopTaskWatches?
+    func watchScheduleChanged() { rescheduleTimer() }
+
     func pluginScheduleChanged() { rescheduleTimer() }
 
     func enqueueHook(_ key: String, turn: DesktopPluginTurn?, automatic: Bool, metadata: DesktopPluginEventMetadata?) {
@@ -270,6 +273,7 @@ import Observation
 
     /// Evaluate every task against the clock. Safe to call any time; runs at most once per due slot.
     func tick() {
+        if isLoaded { taskWatches?.tick() }
         guard isLoaded, !isPaused else { rescheduleTimer(); return }
         let now = clock(), calendar = calendar()
         for task in tasks {
@@ -330,9 +334,10 @@ import Observation
 
     private func rescheduleTimer() {
         timer?.cancel()
-        guard timerEnabled, isLoaded, !isPaused else { timer = nil; return }
-        var dates = tasks.compactMap { $0.enabled && $0.trigger == nil ? $0.nextRunAt : nil }
-        if activeCount < Self.maxConcurrentRuns, let plugins {
+        guard timerEnabled, isLoaded else { timer = nil; return }
+        var dates: [Date] = isPaused ? [] : tasks.compactMap { $0.enabled && $0.trigger == nil ? $0.nextRunAt : nil }
+        if let next = taskWatches?.nextCheck { dates.append(next) }
+        if !isPaused, activeCount < Self.maxConcurrentRuns, let plugins {
             for (key, state) in plugins.eventStates where eventRuns[key] == nil {
                 if let next = state.nextRun, plugins.enabledEvent(key) != nil { dates.append(next) }
             }

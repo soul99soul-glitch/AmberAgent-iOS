@@ -76,6 +76,7 @@ struct DesktopAgentTask: Identifiable, Codable, Equatable, Sendable {
     enum ExecutionSource: String, Codable, Sendable { case chat, scheduled, delegation, recipe, background }
     var executionSource: ExecutionSource?
     var resultText: String?
+    var background: DesktopBackgroundWork?
 
     var hasIndependentWork: Bool {
         if let executionSource { return executionSource != .chat || recipeSteps?.isEmpty == false }
@@ -123,6 +124,7 @@ actor DesktopAgentJournal {
                         let uncertain = record.transactions.contains { $0.state == "started" }
                         record.status = uncertain ? .outcomeUnknown : .interrupted
                         record.approval = nil
+                        record.background?.clearApprovalNotice()
                         record.error = uncertain ? "上次工具执行中断，结果需要核对；不会自动重放。" : "上次任务已中断，可以从原会话继续。"
                         for index in record.transactions.indices {
                             switch record.transactions[index].state {
@@ -159,6 +161,10 @@ actor DesktopAgentJournal {
         var sanitized = value
         if var approval = sanitized.approval, approval.arguments != previous?.approval?.arguments {
             approval.arguments = DesktopMacUITools.contains(approval.name) ? "{}" : DesktopHistoryRedaction.redact(approval.arguments)
+            if sanitized.background != nil {
+                approval.arguments = DesktopBackgroundWork.redact(approval.arguments)
+                approval.reason = DesktopBackgroundWork.redact(approval.reason)
+            }
             sanitized.approval = approval
         }
         for index in sanitized.transactions.indices {
@@ -166,11 +172,15 @@ actor DesktopAgentJournal {
                 sanitized.transactions[index].canonicalInvocation = nil
             }
             let earlier = previous?.transactions.indices.contains(index) == true ? previous?.transactions[index] : nil
-            if let payload = sanitized.transactions[index].resultPayload, payload != earlier?.resultPayload {
-                sanitized.transactions[index].resultPayload = DesktopHistoryRedaction.redact(payload)
+            let transferring = previous?.background == nil && sanitized.background != nil
+            let backgroundData = sanitized.background != nil || sanitized.transactions[index].name == DesktopTaskWatchTool.name
+            if let payload = sanitized.transactions[index].resultPayload, transferring || payload != earlier?.resultPayload {
+                sanitized.transactions[index].resultPayload = !backgroundData
+                    ? DesktopHistoryRedaction.redact(payload) : DesktopBackgroundWork.redact(payload)
             }
-            if let canonical = sanitized.transactions[index].canonicalInvocation, canonical != earlier?.canonicalInvocation {
-                sanitized.transactions[index].canonicalInvocation = DesktopHistoryRedaction.redact(canonical)
+            if let canonical = sanitized.transactions[index].canonicalInvocation, transferring || canonical != earlier?.canonicalInvocation {
+                sanitized.transactions[index].canonicalInvocation = !backgroundData
+                    ? DesktopHistoryRedaction.redact(canonical) : DesktopBackgroundWork.redact(canonical)
             }
         }
         if let directory {
@@ -231,6 +241,8 @@ actor DesktopAgentJournal {
 enum DesktopApprovalScope { case once, conversation, global }
 
 struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
+    static let background = Self(autoApproveOrdinary: false, autoApproveHighRisk: false)
+
     // Delegated work has no scheduling tools. Permission is re-evaluated at each call.
     var followsMacProfile: Bool? = nil
     var autoApproveOrdinary: Bool
@@ -351,6 +363,8 @@ final class DesktopAgentTasks {
     }
 
     private var trustedConversations: Set<UUID> = []
+    @ObservationIgnored private var backgroundWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
+    @ObservationIgnored private var leasedNotes = Set<UUID>()
     @ObservationIgnored private var independentRuns: Set<UUID> = []
 
     func effectiveProfile(for owner: UUID) -> DesktopTrustProfile {
@@ -358,7 +372,7 @@ final class DesktopAgentTasks {
     }
 
     func canExtendApproval(_ run: DesktopAgentTask) -> Bool {
-        run.approval?.name != DesktopMacUITools.act && !independentRuns.contains(run.id) && effectiveProfile(for: run.conversationID) != .fullAutonomy
+        run.background == nil && run.approval?.name != DesktopMacUITools.act && !independentRuns.contains(run.id) && effectiveProfile(for: run.conversationID) != .fullAutonomy
     }
 
     func delegatedPolicy(for owner: UUID) -> DesktopApprovalPolicy {
@@ -396,7 +410,8 @@ final class DesktopAgentTasks {
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var decisions: [UUID: [String: Bool]] = [:]
     @ObservationIgnored private var approvalAnswers: [UUID: [String: String]] = [:]
-    @ObservationIgnored private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    @ObservationIgnored private var waiters: [UUID: [String: CheckedContinuation<Bool, Never>]] = [:]
+    @ObservationIgnored var handoffs: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     @ObservationIgnored private var cancellations: [UUID: @MainActor () -> Void] = [:]
     @ObservationIgnored private var deciding: Set<UUID> = []
     @ObservationIgnored private var loadFailed = false
@@ -407,6 +422,7 @@ final class DesktopAgentTasks {
     /// Approval lifecycle of unattended runs, for reporting to the Mac Gateway: (conversation, approval or nil when answered).
     @ObservationIgnored var onWorkspaceRead: (@MainActor (UUID, String, String) -> Void)?
     @ObservationIgnored weak var reportingBridge: DesktopCloudMacBridge?
+    @ObservationIgnored var onBackgroundApproval: ((DesktopAgentTask, DesktopToolApproval) -> Void)?
     @ObservationIgnored var onUnattendedApproval: (@MainActor (UUID, DesktopToolApproval?) -> Void)?
     @ObservationIgnored var onUnattendedApprovalDecision: (@MainActor (UUID, String, Bool, String?) -> Void)?
 
@@ -478,6 +494,9 @@ final class DesktopAgentTasks {
     func publish(_ incoming: DesktopAgentTask) {
         var record = incoming
         if let index = records.firstIndex(where: { $0.id == record.id }) {
+            if records[index].background != nil || record.background != nil {
+                guard records[index].updatedAt <= record.updatedAt else { return }
+            }
             if record.recipeSteps == nil, let plan = records[index].recipeSteps,
                record.transactions.count == records[index].transactions.count || plan.contains(where: { $0.status == "running" }) {
                 record.recipeSteps = plan
@@ -517,9 +536,22 @@ final class DesktopAgentTasks {
     func requestApproval(runID: UUID, approval: DesktopToolApproval,
                          endpointTarget: DesktopMacUIDecision.EndpointTarget? = nil) async throws {
         guard !invalidated.contains(runID) else { throw CancellationError() }
-        let record = try await journal.change(runID) { $0.status = .waiting; $0.approval = approval }
+        try Task.checkCancellation()
+        let record = try await journal.change(runID) {
+            guard $0.status == .running, $0.approval == nil else { throw CancellationError() }
+            $0.status = .waiting
+            $0.approval = approval
+            if var work = $0.background {
+                work.noticeID = UUID()
+                work.approvalID = approval.id
+                work.notice = "「\(DesktopBackgroundWork.excerpt(work.request, limit: 36))」等待你在右栏确认这次操作。"
+                $0.background = work
+            }
+        }
+        guard !invalidated.contains(runID) else { throw CancellationError() }
         endpointTargets[runID] = endpointTarget.map { (approval.id, $0) }
         publish(record)
+        if record.background != nil { onBackgroundApproval?(record, approval) }
         if record.route != nil || unattendedConversations[record.conversationID] != nil {
             reportingBridge?.reportApproval(record)
         }
@@ -544,13 +576,14 @@ final class DesktopAgentTasks {
     func awaitDecision(runID: UUID, toolID: String) async -> Bool {
         if invalidated.contains(runID) { return false }
         if let decision = decisions[runID]?[toolID] { return decision }
-        if Task.isCancelled { return false }
+        guard !Task.isCancelled, waiters[runID]?[toolID] == nil,
+              records.contains(where: { $0.id == runID && $0.approval?.id == toolID }) else { return false }
         return await withTaskCancellationHandler {
             await withCheckedContinuation {
                 if Task.isCancelled { $0.resume(returning: false) }
-                else { waiters[runID] = $0 }
+                else { waiters[runID, default: [:]][toolID] = $0 }
             }
-        } onCancel: { Task { @MainActor [weak self] in self?.waiters.removeValue(forKey: runID)?.resume(returning: false) } }
+        } onCancel: { Task { @MainActor [weak self] in self?.waiters[runID]?.removeValue(forKey: toolID)?.resume(returning: false) } }
     }
 
     /// The task's value is whether this decision was the one applied (false: already answered, run gone, or unsaved).
@@ -574,6 +607,7 @@ final class DesktopAgentTasks {
                 let record = try await journal.change(runID) {
                     guard $0.status == .waiting, $0.approval?.id == approval.id else { throw DesktopApprovalDecisionResult.stale }
                     $0.approval = nil; $0.status = .running
+                    $0.background?.clearApprovalNotice()
                 }
                 guard cancellations[runID] != nil, !invalidated.contains(runID) else { return .stale }
                 if errorMessage == Self.decisionWriteError { errorMessage = nil }
@@ -595,7 +629,7 @@ final class DesktopAgentTasks {
                     onUnattendedApproval?(record.conversationID, nil)
                     if !fromCloud { onUnattendedApprovalDecision?(runID, approval.id, allow, answer) }
                 }
-                waiters.removeValue(forKey: runID)?.resume(returning: allow)
+                waiters[runID]?.removeValue(forKey: approval.id)?.resume(returning: allow)
                 return .applied
             } catch DesktopApprovalDecisionResult.stale {
                 return .stale
@@ -633,19 +667,34 @@ final class DesktopAgentTasks {
         return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer, fromCloud: fromCloud, localUI: false)?.value ?? .stale
     }
 
-    func finish(_ runID: UUID, status: DesktopAgentStatus, error: String? = nil) async {
-        invalidated.insert(runID)
+    // A transferred stream settles once, with its complete result, in consumeBackground.
+    func finishProvider(_ id: UUID, status: DesktopAgentStatus, error: String? = nil) async {
+        await waitForHandoff(id)
+        guard backgroundSession(id) == nil else { return }
+        await finish(id, status: status, error: error)
+    }
+
+    func finish(_ runID: UUID, status: DesktopAgentStatus, error: String? = nil, result: String? = nil) async {
+        if status != .interrupted { invalidated.insert(runID) }
+        resumeBackground(runID)
         do {
-            let record = try await journal.change(runID) { $0.status = status; $0.error = error; $0.approval = nil }
+            let record = try await journal.change(runID) {
+                $0.status = status
+                $0.error = error
+                $0.approval = nil
+                if $0.background != nil {
+                    $0.settleBackground(result: result)
+                }
+            }
             publish(record)
             notifications?.clearApproval(runID: runID)
-            if let notifications, unattendedConversations[record.conversationID] == nil,
+            if let notifications, record.background == nil, unattendedConversations[record.conversationID] == nil,
                status == .completed || status == .failed || status == .outcomeUnknown {
                 Task { await notifications.notify(runID: runID, conversationID: record.conversationID,
                     outcome: status == .completed ? .completed : .failed) }
             }
         } catch { errorMessage = "无法保存任务终态，请保留应用并检查存储权限。" }
-        waiters.removeValue(forKey: runID)?.resume(returning: false)
+        waiters.removeValue(forKey: runID)?.values.forEach { $0.resume(returning: false) }
         independentRuns.remove(runID)
         cancellations[runID] = nil
         decisions[runID] = nil
@@ -656,9 +705,94 @@ final class DesktopAgentTasks {
 
     func cancel(_ runID: UUID) {
         invalidated.insert(runID)
+        resumeBackground(runID)
         cancellations[runID]?()
-        waiters.removeValue(forKey: runID)?.resume(returning: false)
+        waiters.removeValue(forKey: runID)?.values.forEach { $0.resume(returning: false) }
     }
 
-    func cancelAll() { for id in Array(cancellations.keys) { cancel(id) } }
+    func cancelAll(except preserved: Set<UUID> = []) {
+        for id in Array(cancellations.keys) where !preserved.contains(id) { cancel(id) }
+    }
+}
+
+extension DesktopAgentTasks {
+    func waitForHandoff(_ id: UUID) async {
+        if handoffs[id] != nil {
+            await withCheckedContinuation { handoffs[id, default: []].append($0) }
+        }
+    }
+
+    func backgroundSession(_ id: UUID) -> UUID? {
+        records.first { $0.id == id && $0.background != nil }?.conversationID
+    }
+
+    func isCancelled(_ id: UUID) -> Bool { invalidated.contains(id) }
+
+    func reopenBackground(_ id: UUID, cancel: @escaping @MainActor () -> Void) async throws {
+        guard !invalidated.contains(id), cancellations[id] == nil else { throw CancellationError() }
+        let record = try await journal.change(id) {
+            guard let work = $0.background, !work.paused, $0.status == .interrupted else { throw CancellationError() }
+            $0.status = .running
+            $0.error = nil
+        }
+        guard !invalidated.contains(id), !Task.isCancelled else { throw CancellationError() }
+        cancellations[id] = cancel
+        independentRuns.insert(id)
+        publish(record)
+    }
+
+    @discardableResult
+    func updateBackground(_ id: UUID, _ edit: @Sendable @escaping (inout DesktopBackgroundWork) throws -> Void) async -> Bool {
+        do {
+            let record = try await journal.change(id) {
+                guard var work = $0.background else { throw CancellationError() }
+                try edit(&work)
+                $0.background = work
+            }
+            publish(record)
+            return true
+        } catch { errorMessage = "后台检查点保存失败，未确认接管。"; return false }
+    }
+
+    func checkpointBackground(_ id: UUID, turns: [DesktopMessage]) async -> Bool {
+        let ids = Set(turns.map(\.id))
+        let summary = turns.suffix(10).map { turn in
+            ([DesktopBackgroundWork.redact(turn.text)] + turn.tools.map {
+                "\(DesktopBackgroundWork.redact($0.name)) · \($0.status.rawValue) · \(DesktopBackgroundWork.excerpt($0.output, limit: 512))"
+            })
+                .joined(separator: "\n")
+        }.joined(separator: "\n")
+        let excerpt = String(summary.suffix(8000))
+        let calls = Set(turns.flatMap(\.tools).filter { $0.status == .complete || $0.status == .denied }.map(\.id))
+        let saved = await updateBackground(id) {
+            $0.savedCallIDs.formUnion(calls)
+            $0.notes.removeAll { ids.contains($0.id) }
+            $0.checkpoint = excerpt
+        }
+        if saved { leasedNotes.subtract(ids) }
+        return saved
+    }
+
+    func backgroundNotes(_ id: UUID) -> [DesktopMessage] {
+        guard let state = records.first(where: { $0.id == id })?.background, !state.paused else { return [] }
+        return state.notes.filter { leasedNotes.insert($0.id).inserted }
+    }
+
+    func resumeBackground(_ id: UUID) {
+        for waiter in backgroundWaiters.removeValue(forKey: id) ?? [] { waiter.resume() }
+    }
+
+    func backgroundBoundary(_ id: UUID, model: Bool = false) async throws {
+        await waitForHandoff(id)
+        guard backgroundSession(id) != nil else { return }
+        while let record = records.first(where: { $0.id == id }), let work = record.background {
+            guard !Task.isCancelled, !invalidated.contains(id), work.deadline > Date(),
+                  !model || (record.requestDigests?.count ?? 0) < work.maxRounds else { throw CancellationError() }
+            if !work.paused { return }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { backgroundWaiters[id, default: []].append($0) }
+            } onCancel: { Task { @MainActor [weak self] in self?.resumeBackground(id) } }
+        }
+        throw CancellationError()
+    }
 }

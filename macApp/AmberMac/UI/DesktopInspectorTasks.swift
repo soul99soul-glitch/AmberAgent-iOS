@@ -26,6 +26,11 @@ struct DesktopInspectorRun: Identifiable {
     var token: UUID?
     var workItem: String?
     var waiting: Bool { record?.approval != nil }
+    var inactiveLabel: String? {
+        if record?.status == .interrupted { return "后台已中断" }
+        if record?.background?.paused == true { return "后台已暂停" }
+        return nil
+    }
 
     static func ordered(_ items: [Self]) -> [Self] {
         items.sorted {
@@ -38,7 +43,9 @@ struct DesktopInspectorRun: Identifiable {
 
 extension DesktopWorkspace {
     var inspectorRuns: [DesktopInspectorRun] {
-        var records = agentTasks.records.filter { $0.status == .running || $0.status == .waiting }
+        var records = agentTasks.records.filter {
+            $0.status == .running || $0.status == .waiting || ($0.status == .interrupted && $0.background != nil) || $0.background?.paused == true
+        }
         var result = [DesktopInspectorRun]()
         for token in generatingTaskIDs {
             guard let active = activeTasks[token] else { continue }
@@ -89,13 +96,22 @@ struct DesktopInspectorTaskRow: View {
 
     var body: some View {
         let steps = item.record.map(DesktopTaskStep.project) ?? []
+        if let watches = workspace.scheduler?.taskWatches,
+           let watch = watches.watches.first(where: { $0.id == item.id }) {
+            DesktopWatchTaskCard(watch: watch, service: watches, tasks: workspace.agentTasks)
+        } else {
+            runCard(steps: steps)
+        }
+    }
+
+    private func runCard(steps: [DesktopTaskStep]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(item.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 4)
-                DesktopRunClock(started: item.started, waiting: item.waiting)
+                if item.inactiveLabel == nil { DesktopRunClock(started: item.started, waiting: item.waiting) }
             }
-            Text(DesktopHumanStatusPhrase.taskLine(phase: item.waiting ? "waiting_approval" : "running", steps: steps))
+            Text(item.inactiveLabel ?? DesktopHumanStatusPhrase.taskLine(phase: item.waiting ? "waiting_approval" : "running", steps: steps))
                 .foregroundStyle(item.waiting ? DesktopTheme.accent : DesktopTheme.inkSecondary)
                 .lineLimit(1)
             ForEach(Array(steps.enumerated()), id: \.element.stepId) { index, step in
@@ -111,8 +127,16 @@ struct DesktopInspectorTaskRow: View {
                 DesktopToolApprovalCard(task: record, tasks: workspace.agentTasks, compact: true)
                     .id(DesktopCloudMacBridge.canonicalApprovalId(runID: record.id, toolCallId: approval.id))
             }
-            HStack {
+            HStack(spacing: 12) {
                 if let token = item.token {
+                    if let active = workspace.activeTasks[token], workspace.canDetach(active) {
+                        Button("转后台") {
+                            Task {
+                                do { try await workspace.detachToBackground(token) }
+                                catch { workspace.errorMessage = error.localizedDescription }
+                            }
+                        }
+                    }
                     Button(workspace.selectedSupplementRunID == token ? "取消补充" : "补充") {
                         guard let active = workspace.activeTasks[token] else { return }
                         guard workspace.isChatDestination(active.conversationID) else {
@@ -123,6 +147,22 @@ struct DesktopInspectorTaskRow: View {
                         workspace.cloudDialoguePresented = false
                         workspace.toggleSupplementTarget(token)
                         focus()
+                    }
+                } else if let record = item.record, let work = record.background {
+                    if work.tools && [.running, .waiting, .interrupted].contains(record.status) {
+                        Button("补充") { adding = true }
+                            .popover(isPresented: $adding) {
+                                HStack {
+                                    TextField("只补充给这项任务", text: $addition)
+                                    Button("发送") { control(record.id, .supplement) }
+                                        .disabled(addition.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }.frame(width: 240).padding()
+                            }
+                    }
+                    if item.inactiveLabel != nil {
+                        Button("恢复") { control(record.id, .resume) }
+                    } else {
+                        Button("暂停") { control(record.id, .pause) }
                     }
                 } else if let work = item.workItem {
                     Button("补充") { adding = true }
@@ -139,7 +179,8 @@ struct DesktopInspectorTaskRow: View {
                 }
                 Spacer()
                 Button("停止") {
-                    if let token = item.token { workspace.stopTask(token) }
+                    if let task = item.record, task.background != nil { control(task.id, .stop) }
+                    else if let token = item.token { workspace.stopTask(token) }
                     else if let work = item.workItem { workspace.changeDialogueTask(work) }
                     else if let run = item.record { workspace.agentTasks.cancel(run.id) }
                 }.foregroundStyle(DesktopTheme.danger)
@@ -148,6 +189,15 @@ struct DesktopInspectorTaskRow: View {
         .font(.system(size: 12))
         .padding(14)
         .desktopGlass(cornerRadius: 16)
+    }
+
+    private func control(_ id: UUID, _ action: DesktopTaskWatches.Control) {
+        Task {
+            do {
+                try await workspace.controlBackground(id, action: action, text: addition)
+                if action == .supplement { addition = ""; adding = false }
+            } catch { workspace.errorMessage = error.localizedDescription }
+        }
     }
 
     private func icon(_ status: String) -> String {
@@ -159,5 +209,61 @@ struct DesktopInspectorTaskRow: View {
         case "waiting_approval": "clock"
         default: "circle"
         }
+    }
+}
+
+struct DesktopWatchTaskCard: View {
+    let watch: DesktopTaskWatch
+    let service: DesktopTaskWatches
+    let tasks: DesktopAgentTasks
+    @State private var adding = false
+    @State private var note = ""
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("后台盯守 · Synara", systemImage: "eye").foregroundStyle(DesktopTheme.inkSecondary)
+            Text(watch.binding.requirement).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+            Text(watch.summary).foregroundStyle(DesktopTheme.inkSecondary)
+            DisclosureGroup("验收条件") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(watch.binding.workItemID)
+                    Text("目标版本 \(watch.binding.targetVersion) · \(watch.binding.threadIDs.count) 个子任务")
+                    Text(watch.binding.regression)
+                    Text("启动后观察 \(watch.binding.observationSeconds) 秒")
+                    if let note = watch.supplement { Text("后台补充 · \(note)") }
+                    Text("取消原任务请在 Synara 操作。")
+                }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if let record = tasks.records.first(where: { $0.id == watch.id }), let approval = record.approval {
+                DesktopToolApprovalCard(task: record, tasks: tasks, compact: true).id(approval.id)
+            }
+            if let error { Text(error).foregroundStyle(DesktopTheme.danger) }
+            HStack {
+                Button("补充") { adding = true }
+                    .popover(isPresented: $adding) {
+                        HStack {
+                            TextField(watch.binding.mcpServerID == nil ? "仅补充到这项盯守" : "批准后发给原委托", text: $note)
+                            Button("保存") { perform(.supplement) }.disabled(note.isEmpty)
+                        }.frame(width: 260).padding()
+                    }
+                Button(watch.paused ? "恢复" : "暂停") { perform(watch.paused ? .resume : .pause) }
+                Spacer()
+                Button("停止盯守") { perform(.stop) }
+                    .foregroundStyle(DesktopTheme.danger).help("停止跟进，保留原任务")
+            }.buttonStyle(.plain)
+        }
+        .font(.system(size: 12))
+        .padding(14)
+        .desktopGlass(cornerRadius: 16)
+    }
+
+    private func perform(_ action: DesktopTaskWatches.Control) {
+        do {
+            try service.control(action, id: watch.id, text: note)
+            error = nil
+            note = ""
+            adding = false
+        } catch { self.error = error.localizedDescription }
     }
 }

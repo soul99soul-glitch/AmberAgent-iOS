@@ -47,10 +47,11 @@ struct DesktopAgentTasksView: View {
                         .font(.system(size: 12)).foregroundStyle(task.status.color)
                 }
                 Spacer(minLength: 12)
-                Button(workspace.summaries.contains(where: { $0.id == task.conversationID }) ? "查看记录" : "原会话已删除") {
-                    workspace.openConversationRecord(task.conversationID); dismiss()
+                let owner = task.background?.origin ?? task.conversationID
+                Button(workspace.summaries.contains(where: { $0.id == owner }) ? "查看记录" : "原会话已删除") {
+                    workspace.openConversationRecord(owner); dismiss()
                 }
-                .disabled(!workspace.summaries.contains(where: { $0.id == task.conversationID }))
+                .disabled(!workspace.summaries.contains(where: { $0.id == owner }))
                 if task.status == .running || task.status == .waiting {
                     Button("停止") { workspace.agentTasks.cancel(task.id) }
                 }

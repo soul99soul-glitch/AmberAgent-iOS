@@ -333,6 +333,9 @@ import XCTest
         let (workspace, provider, tempRoot) = try makeWorkspace()
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
+        // Compare the four submitted segments without the two optional model prompt prefixes.
+        workspace.settings.injectCurrentTimePerTurn = false
+        workspace.settings.intelligentUIEnabled = false
         // 1. 输入第一段文字，粘贴单张图片
         workspace.draft = "这是修改前的截图："
         let pb1 = NSPasteboard(name: NSPasteboard.Name("amber.test.interleaved.1.\(UUID().uuidString)"))

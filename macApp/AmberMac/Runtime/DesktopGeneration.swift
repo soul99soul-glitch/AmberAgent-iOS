@@ -33,6 +33,8 @@ enum DesktopProviderEvent: Sendable {
 
 // The queue owns accepted events until the main actor claims them, including at Stop.
 final class DesktopGeneration: @unchecked Sendable {
+    @MainActor var requiresAgentJournal = false
+    @MainActor var moveToBackground: ((UUID) throws -> Void)?
     @MainActor var onSupplement: (() -> Void)?
     let signals: AsyncStream<Void>
     private let signal: AsyncStream<Void>.Continuation
@@ -49,6 +51,7 @@ final class DesktopGeneration: @unchecked Sendable {
     }
 
     private var unknownToolOutcome = false
+    var isStoppingOrFinished: Bool { lock.withLock { terminal || cancellationRequested } }
     var hasUnknownToolOutcome: Bool { lock.withLock { unknownToolOutcome } }
 
     func failWithUnknownToolOutcome(_ reason: String) {
@@ -188,6 +191,8 @@ struct DesktopRunContext: Sendable {
     let deviceCallId: String?
     let macUIAccess: MacUIAccess?
     let isDeviceToolTask: Bool
+    var canManageWatches = false
+    var restoringBackgroundID: UUID?
     /// 长程任务的轮数上限（设置里的「工具轮数」）；nil 用默认值。
     let toolRounds: Int?
     /// 单次任务的实际运行时长上限（分钟）；nil 用默认值。

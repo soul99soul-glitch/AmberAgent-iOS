@@ -32,6 +32,7 @@ import Foundation
     private var registryModified: Date?
     /// nil until the first read: sessions already ended or waiting when Amber starts do not fire.
     private var sessionStates: [String: TaskState]?
+    private var watchRevisions: [String: Date] = [:]
     private var firedSessions: Set<String> = []
     private var poll: Task<Void, Never>?
     private var isStarted = false
@@ -62,7 +63,10 @@ import Foundation
     }
 
     private func observeTasks() {
-        withObservationTracking { _ = scheduler.tasks } onChange: { [weak self] in
+        withObservationTracking {
+            _ = scheduler.tasks
+            _ = scheduler.taskWatches?.hasGatewayWatch
+        } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.isStarted else { return }
                 self.reconcile(); self.observeTasks()
@@ -78,7 +82,7 @@ import Foundation
         }
         for (id, watch) in folders where wanted[id] != watch.path { unwatch(id) }
         for (id, path) in wanted where folders[id] == nil { watch(id, path: path) }
-        let watchesRegistry = scheduler.tasks.contains { task in
+        let watchesRegistry = scheduler.taskWatches?.hasGatewayWatch == true || scheduler.tasks.contains { task in
             if task.enabled, case .agentSession = task.trigger { true } else { false }
         }
         if watchesRegistry && registrySource == nil { watchRegistry() }
@@ -201,6 +205,13 @@ import Foundation
         guard let data = try? Data(contentsOf: registryURL), let registry = try? GatewayJSON.decoder().decode(Registry.self, from: data) else { return }
         registryModified = modified
         let sessions = Array(registry.sessions.values)
+        if let watches = scheduler.taskWatches, watches.hasGatewayWatch {
+            let dates = Dictionary(sessions.filter { $0.host == "Synara" }.map { ($0.key, $0.updatedAt) },
+                                   uniquingKeysWith: max)
+            let changed = Set(dates.keys).union(watchRevisions.keys).filter { dates[$0] != watchRevisions[$0] }
+            watchRevisions = dates
+            watches.registryChanged(changed)
+        }
         defer { sessionStates = Dictionary(sessions.map { ($0.key, $0.state) }, uniquingKeysWith: { a, _ in a }) }
         guard let previous = sessionStates else { return }
         // The registry drops old sessions; so can the record of what they already fired.

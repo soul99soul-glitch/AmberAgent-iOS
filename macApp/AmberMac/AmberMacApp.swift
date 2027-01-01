@@ -27,9 +27,9 @@ struct AmberMacApp: App {
         #endif
         _workspace = State(initialValue: workspace)
         let mode = DesktopBackgroundMode { [weak workspace] in
-            if workspace?.cloudSelf?.hasActiveDeviceConnectors == true { return true }
+            if workspace?.cloudSelf?.hasActiveDeviceConnectors == true || workspace?.backgroundGenerations.isEmpty == false { return true }
             guard let scheduler = workspace?.scheduler else { return false }
-            return scheduler.enabledCount > 0 || !scheduler.running.isEmpty
+            return scheduler.enabledCount > 0 || !scheduler.running.isEmpty || scheduler.taskWatches?.hasActive == true
         }
         _backgroundMode = State(initialValue: mode)
         appDelegate.backgroundMode = mode

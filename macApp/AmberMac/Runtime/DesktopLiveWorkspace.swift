@@ -80,6 +80,19 @@ import Foundation
         scheduler.attachPlugins(plugins)
         scheduler.startObservingSystem()
         self.scheduler = scheduler
+        let key = "desktop.taskWatch.deviceID"
+        let deviceID = settings.defaults.string(forKey: key) ?? UUID().uuidString
+        settings.defaults.set(deviceID, forKey: key)
+        let source = DesktopSynaraWatchSource(deviceID: deviceID) { [weak self] in self?.gatewaySessions() ?? [] }
+        let watches = DesktopTaskWatches(directory: directory.appendingPathComponent("schedules"),
+                                         deviceID: deviceID, tasks: tasks, source: source)
+        watches.external = DesktopSynaraWatchMCP(manager: mcp, deviceID: deviceID)
+        attachTaskWatches(watches)
+        Task { [weak self] in
+            await self?.waitUntilLoaded()
+            await watches.restore()
+            await self?.restoreBackgroundTasks()
+        }
         let triggers = DesktopScheduleTriggers(scheduler: scheduler)
         Task { await scheduler.waitUntilLoaded(); triggers.start() }
         scheduleTriggers = triggers

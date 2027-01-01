@@ -111,6 +111,10 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
         await notificationRouter.receive(conversationID: id, autoDial: autoDial)?.value
     }
 
+    #if DEBUG
+    var testTerminationReply: ((Bool) -> Void)?
+    #endif
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let workspace else { return .terminateNow }
         guard !workspace.isTerminating else { return .terminateLater }
@@ -131,11 +135,12 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
                 workspace.stopMacDialogueWorkItem(workItemId, coordinator: coordinator)
             }
         }
-        workspace.agentTasks.cancelAll()
-        for server in workspace.mcp.store.servers { workspace.mcp.disconnect(id: server.id) }
+        workspace.scheduler?.taskWatches?.shutdown()
+        workspace.agentTasks.cancelAll(except: Set(workspace.scheduler?.taskWatches?.watches.map(\.id) ?? []).union(workspace.backgroundGenerations.keys))
         workspace.insights.cancelAll()
         workspace.stopAll()
         Task {
+            await workspace.suspendBackgroundForTermination()
             for task in dialogueTasks { await task.value }
             await workspace.mcp.shutdown()
             await workspace.imageGeneration.shutdown()
@@ -150,10 +155,15 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
             let saved = conversationsSaved && collaborationsSaved
             if !saved {
                 workspace.resumeAfterCancelledTermination()
+                workspace.scheduler?.taskWatches?.resumeAfterCancelledTermination()
+                await workspace.restoreBackgroundTasks()
                 workspace.errorMessage = "仍有会话未能保存，已取消退出。请检查磁盘空间或文件权限，并导出重要会话备份。"
                 workspace.gatewayControl?.start()
                 openMainWindow?()
             }
+            #if DEBUG
+            if let testTerminationReply { testTerminationReply(saved); return }
+            #endif
             sender.reply(toApplicationShouldTerminate: saved)
         }
         return .terminateLater

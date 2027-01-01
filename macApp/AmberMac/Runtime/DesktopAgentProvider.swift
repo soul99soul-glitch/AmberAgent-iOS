@@ -11,6 +11,9 @@ private extension DesktopRunContext {
 // Adapter only: the existing iOS engine owns every model/tool round.
 @MainActor final class DesktopAgentProvider: DesktopTextProvider {
     private let text: DesktopKMPProvider
+    #if DEBUG
+    var testTransport: (any IOSAgentTextProvider)?
+    #endif
     let tasks: DesktopAgentTasks
     private let files: DesktopWorkspaceFiles
     private let knowledge: DesktopKnowledgeStore
@@ -183,6 +186,7 @@ private extension DesktopRunContext {
                 residentTools.append(DesktopCloudHealthTools.detailToolName)
             }
             if context.canAskUser { residentTools.append("ask_user") }
+            if context.canManageWatches { residentTools.append(DesktopTaskWatchTool.name) }
             residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status", "generate_image"].contains($0) }
             if !context.isSpecialistBot {
                 residentTools.append("agent_soul_update")
@@ -210,6 +214,7 @@ private extension DesktopRunContext {
         let toolRounds = DesktopAgentRunLimits.rounds(context.toolRounds)
         let runMinutes = DesktopAgentRunLimits.clampedMinutes(context.runMinutes ?? DesktopAgentRunLimits.defaultMinutes)
         let generation = DesktopGeneration(cancellationCompletesAsynchronously: true)
+        generation.requiresAgentJournal = true
         // A follow-up supersedes only the current model request. The task and its tools stay alive.
         let interjections = context.liveInterjections ? IOSLiveInterjectionSignal() : nil
         if let interjections { generation.onSupplement = { interjections.signalModelBoundaryOnly() } }
@@ -223,16 +228,23 @@ private extension DesktopRunContext {
             timeout.fire()
             runTaskHandle.cancel()
         }
-        let task = Task {
+        let task = Task { [self] in
             defer { watchdog.cancel() }
             var runID: UUID?
             do {
                 try Task.checkCancellation()
-                let id = try await tasks.begin(conversationID: context.conversationID,
-                    title: context.taskTitle ?? "工具任务",
-                    responseID: responseID,
-                    route: context.deviceCallId.map(DesktopTaskRoute.call) ?? context.roundtripId.map(DesktopTaskRoute.roundtrip),
-                    independentPolicy: context.approvalPolicy.map { $0.followsMacProfile != true } ?? false, cancel: { generation.cancel() })
+                let id: UUID
+                if let restored = context.restoringBackgroundID {
+                    try await tasks.reopenBackground(restored, cancel: { generation.cancel() })
+                    id = restored
+                } else {
+                    id = try await tasks.begin(conversationID: context.conversationID,
+                        title: context.canManageWatches ? DesktopBackgroundWork.excerpt(context.taskTitle ?? "工具任务", limit: 100)
+                            : context.taskTitle ?? "工具任务", responseID: responseID,
+                        route: context.deviceCallId.map(DesktopTaskRoute.call) ?? context.roundtripId.map(DesktopTaskRoute.roundtrip),
+                        independentPolicy: context.approvalPolicy.map { $0.followsMacProfile != true } ?? false,
+                        cancel: { generation.cancel() })
+                }
                 runID = id
                 let latestUserMessage = messages.last(where: { $0.role == .user })
                 let turnArbiter = GenUiTurnArbiter(
@@ -248,15 +260,30 @@ private extension DesktopRunContext {
                     prompt: latestUserMessage?.plainDisplayText ?? "", responseID: responseID.uuidString.lowercased(),
                     genUiTurnArbiter: turnArbiter)
                 executor.automationChat = configuration
+                generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled] session in
+                    guard let self, let executor else { throw CancellationError() }
+                    var scoped = DesktopRunContext(conversationID: session, toolsEnabled: toolsEnabled,
+                        approvalPolicy: .background)
+                    scoped.restoringBackgroundID = id
+                    let available = self.toolDeclarations(scoped).filter { tool in
+                        declarations.contains { $0.name == tool.name }
+                    }
+                    let next = self.makeExecutor(id: id, context: scoped, declarations: available, exposure: exposure,
+                        prompt: executor.turnUserPrompt, taintState: executor.taintState)
+                    try executor.transfer(to: next)
+                }
                 if let access = context.macUIAccess, declarations.contains(where: { $0.name == DesktopMacUITools.snapshot }) {
                     let service = DesktopMacUIService(run: id, supportsImages: model.supportsImageInput,
                         verifyPeer: access.verifyPeer) { [tasks] in
-                        access.allowed() && tasks.records.contains(where: { $0.id == id && $0.status == .running })
+                        access.allowed() && tasks.records.contains(where: { $0.id == id && $0.status == .running && $0.background == nil })
                     }
-                    service.hasPending = access.hasPending
+                    service.hasPending = { [tasks] in
+                        tasks.records.contains { $0.id == id && $0.background == nil } && access.hasPending()
+                    }
                     service.markObservation = { [state = executor.taintState] in state.recordSource(DesktopMacUITools.snapshot) }
                     service.decision = access.verifyPeer == nil ? controlWorkspace?.settings.macDecision : nil
                     service.canPerform = { [tasks, policy = context.approvalPolicy, owner = context.conversationID] level in
+                        tasks.records.contains { $0.id == id && $0.background == nil } &&
                         tasks.autoApproves(DesktopMacUITools.act, policy: tasks.effectivePolicy(for: owner, policy: policy),
                                            hostRisk: level, localMacAction: access.verifyPeer == nil && policy == nil)
                     }
@@ -280,41 +307,42 @@ private extension DesktopRunContext {
                     consumeEmittedImmediateAck: context.consumeEmittedImmediateAck),
                     messages: input, budget: toolRounds)
                 let yielded = executor.macUI?.input.yielded == true
-                sink.update(result.messages, yielded: yielded, providerFailed: result.providerFailureMessage != nil)
+                sink.update(result.messages, yielded: yielded, providerFailed: result.providerFailureMessage != nil,
+                            watchHandoff: executor.watchHandoff)
                 let timeReason = timeout.fired ? DesktopAgentStopReason.timeLimit(minutes: runMinutes) : nil
                 if yielded {
-                    await tasks.finish(id, status: .cancelled, error: MacUIError.user_yielded.message)
+                    await tasks.finishProvider(id, status: .cancelled, error: MacUIError.user_yielded.message)
                     // Remote dialogue uses the explicit terminal reason to settle the phone's task.
                     generation.yield(context.isDeviceToolTask ? .failed(MacUIError.user_yielded.message) : .complete)
                 } else if result.toolOutcomeUnknown != nil || result.durabilityFailureMessage != nil {
-                    await tasks.finish(id, status: .outcomeUnknown, error: "工具结果需要核对，请查看原会话和任务记录；不会自动重放。")
+                    await tasks.finishProvider(id, status: .outcomeUnknown, error: "工具结果需要核对，请查看原会话和任务记录；不会自动重放。")
                     generation.failWithUnknownToolOutcome("工具执行结果需要核对，已保留任务记录；请检查后继续。")
                 } else if let reason = executor.macUI?.deliveryFailure, reason != .cancelled {
-                    await tasks.finish(id, status: .failed, error: reason.message)
+                    await tasks.finishProvider(id, status: .failed, error: reason.message)
                     generation.yield(.failed(reason.message))
                 } else if let timeReason {
-                    await tasks.finish(id, status: .failed, error: timeReason.record)
+                    await tasks.finishProvider(id, status: .failed, error: timeReason.record)
                     generation.yield(.failed(timeReason.banner))
                 } else if result.wasCancelled || Task.isCancelled {
-                    await tasks.finish(id, status: .cancelled)
+                    await tasks.finishProvider(id, status: .cancelled)
                     generation.yield(.cancelled)
                 } else if let failure = result.providerFailureMessage, DesktopContextBudget.isContextOverflow(failure) {
                     // In tool mode an overflow used to surface as the generic "任务已停止", which gives the user
                     // nothing to do. Name the cause and the two ways out.
-                    await tasks.finish(id, status: .failed, error: "上下文超出模型窗口。")
+                    await tasks.finishProvider(id, status: .failed, error: "上下文超出模型窗口。")
                     generation.yield(.failed(Self.overflowMessageForToolRun))
                 } else if let reason = Self.stopReason(result, rounds: toolRounds, authMode: configuration.authMode) {
-                    await tasks.finish(id, status: .failed, error: reason.record)
+                    await tasks.finishProvider(id, status: .failed, error: reason.record)
                     generation.yield(.failed(reason.banner))
                 } else {
-                    await tasks.finish(id, status: .completed)
+                    await tasks.finishProvider(id, status: .completed)
                     generation.yield(.complete)
                 }
             } catch is CancellationError {
-                if let runID { await tasks.finish(runID, status: .cancelled) }
+                if let runID { await tasks.finishProvider(runID, status: .cancelled) }
                 generation.yield(.cancelled)
             } catch {
-                if let runID { await tasks.finish(runID, status: .failed, error: "无法启动或保存工具任务。") }
+                if let runID { await tasks.finishProvider(runID, status: .failed, error: "无法启动或保存工具任务。") }
                 generation.yield(.failed("无法启动或保存工具任务，请检查配置与存储权限后重试。"))
             }
         }
@@ -368,6 +396,9 @@ private extension DesktopRunContext {
             pluginDeclarations: (plugins?.activeToolDeclarations ?? []) + (blocks?.declarations ?? []),
             disabledCorePlugins: plugins?.disabledCorePlugins ?? []
         ).filter { declaration in
+            if context.restoringBackgroundID != nil && ["history_search", "history_fetch", "media_playback"].contains(declaration.name) {
+                return false
+            }
             if DesktopMacUITools.contains(declaration.name) {
                 #if AMBER_MAC_PREVIEW
                 return false
@@ -422,6 +453,10 @@ private extension DesktopRunContext {
             declarations[index] = DesktopMacUITools.runDeclaration(active: true)
         }
         if context.storylineTool != nil { declarations.append(DesktopStorylineTool.declaration) }
+        if context.canManageWatches, context.toolsEnabled, !context.isSpecialistBot, !context.isDeviceToolTask,
+           !context.isRoundtripTurn, context.approvalPolicy == nil, scheduler?.taskWatches != nil {
+            declarations.append(DesktopTaskWatchTool.declaration)
+        }
         if context.canUseReplyTools { declarations += DesktopReplyTools.declarations }
         // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
         declarations = DesktopToolRegistry.filteredDeclarationsForRoundtrip(declarations, roundtripId: context.roundtripId)
@@ -438,7 +473,8 @@ private extension DesktopRunContext {
 
     private func makeExecutor(id: UUID, context: DesktopRunContext, declarations: [DesktopToolDeclaration],
         exposure: IosToolExposureBridge, sourceMessageIDs: [String] = [], prompt: String = "",
-        responseID: String = "", genUiTurnArbiter: GenUiTurnArbiter? = nil) -> DesktopAgentExecutor {
+        responseID: String = "", genUiTurnArbiter: GenUiTurnArbiter? = nil,
+        taintState: DesktopTurnTaintState? = nil) -> DesktopAgentExecutor {
         let executor = DesktopAgentExecutor(runID: id, owner: context.conversationID, tasks: tasks,
             files: files, knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure,
             sourceMessageIDs: sourceMessageIDs,
@@ -450,7 +486,7 @@ private extension DesktopRunContext {
             executeTodoTool: context.executeTodoTool, executeNoteTool: context.executeNoteTool,
             executeVoiceCall: context.executeVoiceCall, executeRelayTool: context.executeRelayTool,
             executeHealthTool: context.executeHealthTool, storylineTool: context.storylineTool,
-            resolveEgressTarget: context.resolveEgressTarget,
+            taintState: taintState, resolveEgressTarget: context.resolveEgressTarget,
             currentPairedDeviceIDs: context.currentPairedDeviceIDs,
             roundtripId: context.roundtripId,
             turnUserPrompt: prompt,
@@ -520,7 +556,12 @@ private extension DesktopRunContext {
         var transport = DesktopEngineTransport(magpie: wiring.magpie)
         transport.promptCaching = wiring.promptCaching
         transport.macUI = executor.macUI
-        let engine = IOSAgentToolEngine(provider: transport, executors: registry,
+        #if DEBUG
+        let provider: any IOSAgentTextProvider = testTransport ?? transport
+        #else
+        let provider = transport
+        #endif
+        let engine = IOSAgentToolEngine(provider: provider, executors: registry,
             configuration: .init(maxSteps: max(0, budget), honorApprovalPause: true), ledger: wiring.ledger,
             ledgerRunId: wiring.runID.uuidString,
             automationModel: { [weak controlWorkspace] input in
@@ -528,7 +569,7 @@ private extension DesktopRunContext {
             }, executorRebuilder: { _ in executor.executorRegistry() })
         let result = await engine.run(providerSetting: wiring.provider, messages: messages, params: wiring.params,
             toolExposureBridge: wiring.exposure, drainSteer: {
-                guard let drainSteer = wiring.drainSteer else { return [] }
+                guard await executor.watchHandoff == nil, let drainSteer = wiring.drainSteer else { return [] }
                 let turns = await drainSteer()
                 guard !turns.isEmpty else { return [] }
                 await wiring.ledger.macUI?.didDrainSteer()
@@ -538,6 +579,8 @@ private extension DesktopRunContext {
                 let snapshot = UncheckedUIMessageBox(values)
                 await MainActor.run { executor.imageMessages = snapshot }
                 guard await wiring.sink.checkpoint(values, persist: wiring.persistTurns) else { throw DesktopRuntimeError.message("工具会话保存失败，后续执行已停止。") }
+                if await executor.watchHandoff != nil { throw CancellationError() }
+                try await executor.tasks.backgroundBoundary(executor.runID, model: true)
                 // The shared engine handles voice termination only on iOS. Stop
                 // before the next provider call, after a durable checkpoint.
                 if executor.replyTools != nil, wiring.sink.endsWithVoice(values) {
@@ -564,6 +607,12 @@ private extension DesktopRunContext {
                 if macInput?.yielded != true { wiring.sink.update($0) }
             })
         executor.macUI?.finishMainRequest()
+        if executor.watchHandoff != nil, !Task.isCancelled, result.pendingApproval == nil,
+           result.durabilityFailureMessage == nil, result.toolOutcomeUnknown == nil,
+           result.wasCancelled || result.hitStepLimit {
+            return IOSAgentToolEngineResult(messages: result.messages, stepsExecuted: result.stepsExecuted,
+                                            pendingApproval: nil, hitStepLimit: false)
+        }
         if executor.replyTools != nil, !Task.isCancelled, (voiceFinished.fired && result.wasCancelled) || result.hitStepLimit,
            !result.guardStopped, result.durabilityFailureMessage == nil, result.toolOutcomeUnknown == nil,
            result.providerFailureMessage == nil, result.pendingApproval == nil,
@@ -797,13 +846,16 @@ final class DesktopEngineTranscript: @unchecked Sendable {
         inputCount = input.count; messages = input; self.responseID = responseID; self.generation = generation
     }
 
-    func update(_ messages: [UIMessage], yielded: Bool = false, providerFailed: Bool = false) {
+    func update(_ messages: [UIMessage], yielded: Bool = false, providerFailed: Bool = false, watchHandoff: String? = nil) {
         lock.lock(); defer { lock.unlock() }
         self.messages = messages
         do {
             let tail = messages.dropFirst(inputCount)
             firstAssistantIndex = tail.firstIndex { $0.role == .assistant }.map { $0 - tail.startIndex }
             projectedTurns = try projection(messages)
+            if let watchHandoff {
+                projectedTurns.append(DesktopMessage(role: .assistant, text: watchHandoff))
+            }
             if yielded {
                 if let last = projectedTurns.last, last.role == .assistant, last.tools.isEmpty {
                     if providerFailed || last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -965,7 +1017,21 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     weak var scheduler: DesktopScheduler?
     weak var controlWorkspace: DesktopWorkspace?
 
+    @MainActor private var backgroundExecutor: DesktopAgentExecutor?
+
+    // Keep the provider stream and ledger, but never reuse chat capabilities or history.
+    @MainActor func transfer(to next: DesktopAgentExecutor) throws {
+        next.skillScope = scopeLock.withLock { skillScope }
+        next.videoAttachments = videoAttachments
+        try next.refreshToolCatalog()
+        backgroundExecutor = next
+        macUI?.cancel()
+        macUI = nil
+    }
+
+    @MainActor var watchHandoff: String?
     private static let approvalFreeResidentTools: Set<String> = [
+        DesktopTaskWatchTool.name,
         "agent_soul_update", VoiceMessageTool.name, "quote_reply", "media_playback",
         DesktopMessageReactionTool.toolName,
         DesktopCurrentTime.toolName, CurrentLocationTool.name,
@@ -1053,6 +1119,16 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     }
 
     func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+        await tasks.waitForHandoff(runID)
+        if let scoped = await backgroundExecutor {
+            return await scoped.execute(tool: tool, isUserInitiated: isUserInitiated)
+        }
+        if let session = await tasks.backgroundSession(runID) {
+            guard session == owner, approvalPolicy == .background,
+                  await MainActor.run(body: { tasks.toolsEnabled && currentDeclarations.contains { $0.name == tool.toolName } }) else {
+                return .denied("后台任务不能使用此项前台能力。")
+            }
+        }
         let startTime = Date()
         // Resolve the permission classification and its exact package in one actor turn.
         let (resolvedPluginEffect, pathResult) = await MainActor.run {
@@ -1226,6 +1302,9 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
            DesktopCrossDevicePhase2ToolNames.roundtripBlockedToolNames.contains(tool.toolName) {
             return .denied("本轮为跨端来信自动回复，结果会由系统自动带回原对话，无需再次跨端发送。")
         }
+        do { try await tasks.backgroundBoundary(runID) }
+        catch { return .denied("后台任务已停止。") }
+        guard await watchHandoff == nil else { return .denied("本轮已交接，不再执行其他操作。") }
         guard scopeLock.withLock({ skillScope.permits(tool.toolName) }) else {
             return .denied("此工具不在本次已加载技能的allowed-tools范围内，尚未执行。")
         }
@@ -1291,7 +1370,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         // Each child goes through this same gate. Shell scripts also need their own approval.
         let wrapper = await MainActor.run { isIsolatedWrapper(tool.toolName) }
-        let approval = taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
+        let backgroundWrite = await tasks.backgroundSession(runID) != nil && (effect == .sideEffect || effect == .idempotent)
+        let approval = backgroundWrite || taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
             && !wrapper && !Self.approvalFreeResidentTools.contains(tool.toolName))
         let isFullAutonomousInteractive = interactive && effective.autoApproveHighRisk && !taintForcedApproval
         var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
@@ -1691,6 +1771,23 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 } onCancel: { Task { @MainActor [collaborations] in collaborations.cancel(runID) } }
                 guard let result else { throw DesktopRuntimeError.message("协作任务未返回记录。") }
                 output = try DesktopJSON.encode(result)
+            case DesktopTaskWatchTool.name:
+                guard await tasks.records.first(where: { $0.id == runID })?.background == nil,
+                      let controlWorkspace, !isSpecialistBot, approvalPolicy == nil,
+                      let input = try? JSONDecoder().decode(DesktopTaskWatchTool.Input.self, from: Data(tool.input.utf8)) else {
+                    return .denied("请在主聊提供有效的盯守参数。")
+                }
+                do {
+                    output = try await controlWorkspace.runTaskWatch(input, owner: owner, prompt: turnUserPrompt, runID: runID)
+                    if input.action == "start" {
+                        await MainActor.run { self.watchHandoff = "已转到后台盯守，可在右栏查看进展。" }
+                    }
+                } catch {
+                    if input.action == "start" {
+                        await MainActor.run { self.watchHandoff = "接管未确认，请先核对原任务回执。我没有重新派工。" }
+                    }
+                    throw error
+                }
             case "schedule_list", "schedule_create", "schedule_update":
                 guard let scheduler else { return .failed("定时任务在此会话不可用。") }
                 output = try await DesktopScheduleTools.perform(tool.toolName, arguments: args, scheduler: scheduler)

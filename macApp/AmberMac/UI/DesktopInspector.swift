@@ -703,7 +703,7 @@ struct DesktopInspectorActivityTab: View {
             schedules: schedules.map { $0.lastRun?.finishedAt ?? $0.lastRun?.startedAt ?? $0.createdAt }.max(),
             activity: groups.first?.items.first?.date)
         VStack(alignment: .leading, spacing: 14) {
-            if let error = workspace.agentTasks.errorMessage {
+            if let error = workspace.scheduler?.taskWatches?.errorMessage ?? workspace.agentTasks.errorMessage {
                 Text(error).foregroundStyle(DesktopTheme.danger).font(.callout)
             }
             ForEach(runs) { item in

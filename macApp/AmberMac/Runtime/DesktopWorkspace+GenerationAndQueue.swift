@@ -401,6 +401,7 @@ extension DesktopWorkspace {
     }
 
     func drainQueuedInstructions(owner: UUID, token: UUID) -> [DesktopMessage] {
+        if let id = backgroundTokens[token] { return agentTasks.backgroundNotes(id) }
         guard let active = activeTasks[token], active.conversationID == owner,
               !stoppingTaskIDs.contains(token) else { return [] }
         let pending = instructionQueue.filter {
@@ -836,7 +837,12 @@ extension DesktopWorkspace {
             }
             state.task = Task { [weak self] in
                 for await _ in run.signals {
-                    guard let self, self.activeTasks[token] != nil else { return }
+                    guard let self else { return }
+                    if let id = self.backgroundTokens[token] {
+                        await self.consumeBackground(run.drain(), id: id, token: token)
+                        continue
+                    }
+                    guard self.activeTasks[token] != nil else { return }
                     self.apply(run.drain(), for: conversationID, token: token)
                     // Coalesce token bursts into ~30 layout passes a second; drain() returns everything that arrived.
                     try? await Task.sleep(for: .milliseconds(self.transcriptIsUserScrolling ? 250
@@ -1377,6 +1383,7 @@ extension DesktopWorkspace {
     }
 
     func persistAgentTurns(_ turns: [DesktopMessage], owner: UUID, token: UUID) async -> Bool {
+        if let id = backgroundTokens[token] { return await agentTasks.checkpointBackground(id, turns: turns) }
         guard !isStorageReadOnlyLegacyFallback else { return false }
         guard let active = activeTasks[token], active.conversationID == owner,
               let current = conversations.first(where: { $0.id == owner }) else { return false }
@@ -1389,6 +1396,7 @@ extension DesktopWorkspace {
         persist(value)
         let writer = persistence
         await writer?.value
+        if let id = backgroundTokens[token] { return await agentTasks.checkpointBackground(id, turns: turns) }
         return activeTasks[token] != nil
             && conversations.contains(where: { $0.id == owner })
             && !unsavedConversationIDs.contains(owner)

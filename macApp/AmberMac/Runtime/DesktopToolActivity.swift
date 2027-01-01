@@ -167,6 +167,10 @@ struct DesktopToolActivity: Equatable {
             action = ("正在取消协作任务", "已取消协作任务")
         case "model_council_run":
             action = ("正在召开议会", "已召开议会"); detail = string("objective")
+        case DesktopTaskWatchTool.name:
+            action = ("正在核对后台任务", "已核对后台任务")
+        case "task_watch_action":
+            action = ("正在跟进委托", "已跟进委托"); detail = string("action")
         case "schedule_list":
             action = ("正在查看定时任务", "已查看定时任务")
         case "schedule_create":

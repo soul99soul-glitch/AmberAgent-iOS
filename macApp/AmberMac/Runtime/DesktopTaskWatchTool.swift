@@ -1,0 +1,130 @@
+import Foundation
+
+enum DesktopTaskWatchTool {
+    static let name = "task_watch"
+    static let declaration = DesktopToolDeclaration(name: name, description: """
+        用户已委托的普通耗时工作可自行调用 background 将当前轮转后台，接管后继续完成该工作。Synara 委托用 start。start 单独调用，接管后立即结束主聊，不轮询。
+        binding 填本轮委托原话、已确认的 Hub 和子线程网关会话键（如 codex:…）、原工作项、目标版本、回归项及观察秒数。已配对 Synara 外部 MCP 时传 mcpServerID 和 projectID，hubID/threadIDs 填真实线程 ID。
+        禁止虚构、重派或用消息正文充当验收。status 查进度，明确点名才 supplement，暂停/恢复/停止只管盯守。
+        多项时按 taskID 定向，歧义才询问。普通任务补充只进后台。Synara 外部 MCP 的补充须逐次批准，原任务审批和取消在来源处理。
+        """, parametersJSON: #"""
+        {"type":"object","properties":{"action":{"type":"string","enum":["background","start","status","pause","resume","stop","supplement"]},
+        "taskID":{"type":"string"},"text":{"type":"string"},
+        "binding":{"type":"object","properties":{"requirement":{"type":"string"},"hubID":{"type":"string"},
+        "mcpServerID":{"type":"string"},"projectID":{"type":"string"},"workItemID":{"type":"string"},"threadIDs":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},
+        "targetVersion":{"type":"string"},"regression":{"type":"string"},"observationSeconds":{"type":"integer","minimum":1,"maximum":86400}},
+        "required":["requirement","hubID","workItemID","threadIDs","targetVersion","regression","observationSeconds"],"additionalProperties":false}},
+        "required":["action"],"additionalProperties":false}
+        """#, needsApproval: false)
+
+    struct Input: Decodable {
+        let action: String
+        let taskID: UUID?
+        let text: String?
+        let binding: DesktopWatchBinding?
+    }
+}
+
+extension DesktopWorkspace {
+    func attachTaskWatches(_ watches: DesktopTaskWatches) {
+        guard let scheduler else { return }
+        scheduler.taskWatches = watches
+        watches.reschedule = { [weak scheduler] in scheduler?.watchScheduleChanged() }
+        watches.permitted = { [weak self] owner in
+            guard let self else { return false }
+            return !isTerminating && agentTasks.toolsEnabled && plugins.isCoreEnabled(.taskBoard)
+                && owner == resolvedMainConversationID && !isStorageReadOnlyLegacyFallback
+        }
+        watches.deliver = { [weak self, weak watches] item in
+            guard let self, let id = item.pendingNotice else { return false }
+            let title = Self.shortTaskTitle(from: item.binding.requirement)
+            return await postTaskBrief(id: id, owner: item.originConversationID, text: "「\(title)」\(item.summary)") {
+                watches?.watches.contains(item) == true
+            }
+        }
+        agentTasks.onBackgroundApproval = { [weak self] task, _ in
+            Task { await self?.deliverBackgroundResult(task.id) }
+        }
+        watches.flushBackground = { [weak self] in
+            guard let self else { return false }
+            let pending = agentTasks.records.filter { $0.background?.noticeID != nil && $0.background?.paused != true }
+            for item in pending { Task { await self.deliverBackgroundResult(item.id) } }
+            return !pending.isEmpty
+        }
+    }
+
+    func postTaskBrief(id: UUID, owner: UUID, text: String, valid: () -> Bool) async -> Bool {
+        await loadConversation(owner)?.value
+        guard !isTerminating, valid(),
+              !chatSyncBusy(owner), !isStorageReadOnlyLegacyFallback,
+              let index = conversations.firstIndex(where: { $0.id == owner }) else { return false }
+        if conversations[index].messages.contains(where: { $0.id == id }) {
+            if unsavedConversationIDs.contains(owner) { persist(conversations[index]) }
+            await persistence?.value
+            return !unsavedConversationIDs.contains(owner)
+        }
+        if hasOlderMessages(for: owner) {
+            guard let stored = try? await storage.load(owner) else { return false }
+            if stored.messages.contains(where: { $0.id == id }) { return true }
+        }
+        guard !isTerminating, valid(), !chatSyncBusy(owner),
+              let index = conversations.firstIndex(where: { $0.id == owner }) else { return false }
+        let message = DesktopMessage(id: id, role: .assistant, text: text, state: .complete)
+        conversations[index].messages.append(message)
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+        await persistence?.value
+        return !unsavedConversationIDs.contains(owner)
+    }
+
+    func runTaskWatch(_ input: DesktopTaskWatchTool.Input, owner: UUID, prompt: String, runID: UUID? = nil) async throws -> String {
+        guard let service = scheduler?.taskWatches, service.permitted(owner) else {
+            throw DesktopRuntimeError.message("盯守仅限本机主聊，请检查工具与任务看板权限。")
+        }
+        if input.action == "background" {
+            guard let runID, let record = agentTasks.records.first(where: { $0.id == runID }),
+                  let token = activeTasks.values.first(where: { $0.initialAssistantID == record.responseID })?.token
+            else { throw DesktopRuntimeError.message("找不到本轮前台任务。") }
+            let id = try await detachToBackground(token, fromTool: true)
+            return try DesktopJSON.encode(["taskID": id.uuidString, "status": "已转后台，继续原委托，无需重新派工。"])
+        }
+        let local = agentTasks.records.filter { task in
+            task.background?.origin == owner && (input.taskID == nil || task.id == input.taskID)
+                && ([.running, .waiting, .interrupted].contains(task.status) || task.background?.paused == true)
+        }
+        let selected = service.watches.filter {
+            $0.originConversationID == owner && (input.taskID == nil || input.taskID == $0.id)
+        }
+        var result: [DesktopTaskWatch]
+        if input.action == "start" {
+            guard let binding = input.binding, prompt.contains(binding.requirement) else {
+                throw DesktopRuntimeError.message("接管失败，缺少对应的本轮委托原话。未重派原任务。")
+            }
+            result = [try await service.start(binding, origin: owner)]
+        } else if input.action == "status" {
+            result = input.taskID != nil ? selected :
+                selected.filter { !$0.phase.terminal } + selected.filter { $0.phase.terminal }.prefix(8)
+        } else {
+            let live = selected.filter { !$0.phase.terminal }
+            guard let action = DesktopTaskWatches.Control(rawValue: input.action), live.count + local.count == 1 else {
+                throw DesktopRuntimeError.message("请用 status 查看并指定唯一的后台任务 ID。")
+            }
+            if let task = local.first {
+                try await controlBackground(task.id, action: action, text: input.text)
+                return try DesktopJSON.encode(["taskID": task.id.uuidString, "action": input.action])
+            }
+            guard let target = live.first else { throw DesktopRuntimeError.message("未找到盯守。") }
+            try service.control(action, id: target.id, text: input.text)
+            result = service.watches.filter { $0.id == target.id }
+        }
+        var rows = result.map { ["taskID": $0.id.uuidString, "requirement": $0.binding.requirement,
+                                  "workItemID": $0.binding.workItemID, "status": $0.summary,
+                                  "targetVersion": $0.binding.targetVersion, "regression": $0.binding.regression,
+                                  "supplement": $0.supplementID == nil ? "无待处理补充" : "已有补充"] }
+        if input.action == "status" {
+            rows += local.prefix(16).map { ["taskID": $0.id.uuidString, "requirement": $0.title,
+                                 "status": $0.background?.paused == true ? "已暂停" : $0.status.rawValue] }
+        }
+        return String(decoding: try JSONEncoder().encode(rows), as: UTF8.self)
+    }
+}

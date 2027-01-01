@@ -43,7 +43,7 @@ enum DesktopCorePlugin: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var governedToolNames: Set<String> {
         switch self {
-        case .taskBoard: ["schedule_list", "schedule_create", "schedule_update"]
+        case .taskBoard: [DesktopTaskWatchTool.name, "schedule_list", "schedule_create", "schedule_update"]
         case .knowledge: ["skills_list", "use_skill", "skill_enable", "skill_disable", "memory_tool"]
         case .collaborations: ["subagent_dispatch", "list_agents", "interrupt_agent", "model_council_run"]
         case .recipes: []

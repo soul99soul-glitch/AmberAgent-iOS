@@ -85,7 +85,7 @@ extension DesktopWorkspace {
         if allowMacUI, !disableTools, roundtripId == nil, relayHop == 0 {
             macUIAccess = MacUIAccess(hasPending: hasPendingSteer) { [weak self] in self?.agentTasks.toolsEnabled == true }
         }
-        return DesktopRunContext(
+        var context = DesktopRunContext(
             conversationID: conversationID,
             toolsEnabled: toolsEnabled,
             subagentsEnabled: subagentsEnabled,
@@ -154,5 +154,10 @@ extension DesktopWorkspace {
             onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? [],
             roundtripId: roundtripId
         )
+        context.canManageWatches = toolsEnabled && !disableTools && persistTurns != nil
+            && !isSpecialistBotSession && relayHop == 0 && roundtripId == nil
+            && storylineAnchor?.role == .user && storylineAnchor?.botRelay == nil
+            && conversationID == resolvedMainConversationID && plugins.isCoreEnabled(.taskBoard)
+        return context
     }
 }
