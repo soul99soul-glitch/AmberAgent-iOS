@@ -292,6 +292,67 @@ final class KMPProviderIntegrationTests: XCTestCase {
         return (workspace, files, task, root)
     }
 
+    func testComposerSteersStreamingRequestInPlaceWithToolsOff() async throws {
+        let (workspace, _, _, root) = try scheduledWorkspace(approval: .init(), modelID: "mock-interjection")
+        defer { try? FileManager.default.removeItem(at: root) }
+        workspace.agentTasks.toolsEnabled = false
+        workspace.agentTasks.subagentsEnabled = false
+        workspace.createConversation()
+        let inputs = ["steer-one", "steer-two", "steer-three"]
+        workspace.draft = inputs[0]
+        workspace.send()
+        let token = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)
+        for _ in 0..<250 where workspace.selectedConversation?.messages.last?.text != "partial" {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(workspace.selectedConversation?.messages.last?.text, "partial", workspace.errorMessage ?? "")
+        for text in inputs.dropFirst() {
+            workspace.draft = text
+            workspace.send()
+        }
+        XCTAssertEqual(workspace.selectedConversationActiveTasks.map(\.token), [token])
+        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.kind), [.supplement, .supplement])
+        for _ in 0..<250 where workspace.isGenerating { try await Task.sleep(for: .milliseconds(20)) }
+        _ = await workspace.flush()
+        XCTAssertFalse(workspace.isGenerating)
+        let messages = try XCTUnwrap(workspace.selectedConversation?.messages)
+        XCTAssertEqual(messages.map(\.text), inputs + ["steer-one,steer-two,steer-three"], workspace.errorMessage ?? "")
+        XCTAssertEqual(messages.map(\.role), [.user, .user, .user, .assistant])
+        XCTAssertEqual(Set(messages.map(\.id)).count, 4)
+        XCTAssertEqual(workspace.agentTasks.records.map(\.status), [.completed])
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+    }
+
+    func testComposerSupplementDuringToolApprovalReachesNextRequestOnce() async throws {
+        let (workspace, _, _, root) = try scheduledWorkspace(approval: .init(), modelID: "mock-interjection-tool")
+        defer { try? FileManager.default.removeItem(at: root) }
+        workspace.agentTasks.toolsEnabled = true
+        workspace.agentTasks.autoApprove = false
+        workspace.agentTasks.autoApproveHighRisk = false
+        workspace.createConversation()
+        workspace.draft = "steer-one"
+        workspace.send()
+        for _ in 0..<250 where !workspace.agentTasks.records.contains(where: { $0.status == .waiting }) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let task = try XCTUnwrap(workspace.agentTasks.records.first { $0.status == .waiting })
+        XCTAssertEqual(task.approval?.name, "workspace_file_write")
+        workspace.draft = "steer-two"
+        workspace.send()
+        XCTAssertEqual(workspace.selectedConversationActiveTasks.count, 1)
+        XCTAssertEqual(workspace.agentTasks.records.first?.status, .waiting)
+        workspace.agentTasks.decide(runID: task.id, allow: true)
+        for _ in 0..<250 where workspace.isGenerating { try await Task.sleep(for: .milliseconds(20)) }
+        _ = await workspace.flush()
+        XCTAssertFalse(workspace.isGenerating)
+        let messages = try XCTUnwrap(workspace.selectedConversation?.messages)
+        XCTAssertEqual(messages.filter { $0.role == .user }.map(\.text), ["steer-one", "steer-two"])
+        XCTAssertEqual(messages.flatMap(\.tools).map(\.id), ["scheduled-write-call"])
+        XCTAssertEqual(messages.last?.text, "steer-one,steer-two", workspace.errorMessage ?? "")
+        XCTAssertEqual(workspace.agentTasks.records.map(\.status), [.completed])
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+    }
+
     func testMacRunTaskExposesTerminalAndFilesAndWaitsForL3Approval() async throws {
         let extraTools = (1...41).map {
             DesktopToolDeclaration(name: "plugin__fixture__tool_\($0)", description: "Fixture tool",

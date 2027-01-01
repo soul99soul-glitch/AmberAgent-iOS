@@ -174,10 +174,15 @@ private struct DesktopTranscriptRows: RandomAccessCollection {
     typealias Element = (offset: Int, element: DesktopMessage, timestampLabel: String?, turnChanged: Bool)
     var prefix: [Element] = []
     var tail: Element?
+    var followups: [Element] = []
 
     var startIndex: Int { 0 }
-    var endIndex: Int { prefix.count + (tail == nil ? 0 : 1) }
-    subscript(index: Int) -> Element { index == prefix.count ? tail! : prefix[index] }
+    private var historyCount: Int { prefix.count + (tail == nil ? 0 : 1) }
+    var endIndex: Int { historyCount + followups.count }
+    subscript(index: Int) -> Element {
+        if index >= historyCount { return followups[index - historyCount] }
+        return index == prefix.count ? tail! : prefix[index]
+    }
 }
 
 @MainActor
@@ -689,7 +694,7 @@ struct DesktopTranscript: View {
     /// Rows keep their index in `conversation.messages`; multi-step assistant tool rounds coalesce into one row
     /// so progress updates in-place instead of emitting a separate row or card per tool round.
     private var visibleRows: DesktopTranscriptRows {
-        visibleRowsCache.rows(
+        var rows = visibleRowsCache.rows(
             owner: conversation.id,
             messages: conversation.messages,
             revision: workspace.transcriptRevision,
@@ -698,6 +703,10 @@ struct DesktopTranscript: View {
             activeOwnedGroups: workspace.activeOwnedMessageGroups(in: conversation.id),
             activeVoiceCallID: workspace.voiceCall.isActive ? workspace.voiceCall.activeCallID : nil
         )
+        rows.followups = workspace.pendingFollowupBubbles(in: conversation.id).enumerated().map { index, message in
+            (conversation.messages.count + index, message, nil, index == 0)
+        }
+        return rows
     }
 
     /// Re-picks the live rows only once the viewport nears the edge of the current window, so scrolling within it

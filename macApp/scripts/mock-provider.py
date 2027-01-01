@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import signal
 import threading
 import time
@@ -181,7 +182,21 @@ class ProviderHandler(BaseHTTPRequestHandler):
                 }, "tool_calls"))
             self.event("[DONE]")
             return
-        if body["model"] == "mock-scheduled-write":
+        if body["model"] in ("mock-interjection", "mock-interjection-tool"):
+            users = [m["content"] for m in body["messages"] if m["role"] == "user"]
+            # The quote_reply index repeats excerpts at the end of the last user message.
+            markers = re.findall(r"steer-(?:one|two|three)", json.dumps(users, ensure_ascii=False).partition("[引用索引")[0])
+            if body["model"] == "mock-interjection" and markers == ["steer-one"]:
+                self.event(chunk({"role": "assistant", "content": "partial"}))
+                time.sleep(3)
+                self.event(chunk({"content": " obsolete"}, "stop"))
+                self.event("[DONE]")
+                return
+            if body["model"] == "mock-interjection" or any(m["role"] == "tool" for m in body["messages"]):
+                self.event(chunk({"role": "assistant", "content": ",".join(markers)}, "stop"))
+                self.event("[DONE]")
+                return
+        if body["model"] in ("mock-scheduled-write", "mock-interjection-tool"):
             # One workspace write, then echo the tool result so tests can tell executed / denied apart.
             tool_outputs = [
                 message.get("content") for message in body.get("messages", [])

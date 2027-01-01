@@ -109,6 +109,8 @@ import XCTest
         let workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([conversation]),
             provider: primary, initialConversations: [conversation])
         workspace.statusProvider = auxiliary
+        // Isolate status generation from the simultaneous tool-mode immediate ack on this single-run spy.
+        workspace.agentTasks.toolsEnabled = false
         workspace.draft = "赵大哥赵大哥"
         workspace.send()
         let run = try XCTUnwrap(workspace.selectedConversationActiveTasks.first)

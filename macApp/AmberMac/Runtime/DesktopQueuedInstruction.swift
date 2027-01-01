@@ -24,6 +24,9 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
     var replyTo: DesktopReplyTo?
     var status: Status = .pending
 
+    // Quotes and media need the full request builder. Preserve FIFO through the normal continuation.
+    var canInjectLive: Bool { kind == .supplement && replyTo == nil && attachments.isEmpty }
+
     init(
         id: UUID = UUID(),
         conversationID: UUID,

@@ -238,45 +238,38 @@ struct DesktopComposer: View {
         .contentShape(RoundedRectangle(cornerRadius: 7))
     }
 
+    private var followupTask: DesktopWorkspace.ActiveGeneration? {
+        workspace.composerMode == .chat ? workspace.composerFollowupTask : nil
+    }
+
     private var placeholder: String {
-        if let supplement = workspace.selectedSupplementTask {
-            return "向任务「\(supplement.title)」补充说明（下次推理边界消费）…"
+        if let task = followupTask {
+            return "补充给「\(task.title)」…"
         }
         let targetName = workspace.activeSpecialistBot?.name
             ?? (workspace.agentSoul.isDefault ? "Amber" : workspace.agentSoul.displayName)
         switch workspace.composerMode {
         case .chat:
-            return workspace.isSelectedConversationAtConcurrencyLimit
-                ? "向 \(targetName) 发送新问题（超出并发上限时自动排队）…"
-                : "向 \(targetName) 发送消息…"
+            return "向 \(targetName) 发送消息…"
         case .council:
             return "写下要议会讨论的问题，主持人会安排席位…"
         }
     }
 
     private var sendHelpText: String {
-        if let supplement = workspace.selectedSupplementTask {
-            return "补充任务「\(supplement.title)」 \(shortcut.sendLabel) · 下次推理边界消费"
+        if let task = followupTask {
+            return "补充给「\(task.title)」 \(shortcut.sendLabel)"
         }
         if workspace.composerMode == .chat {
             return workspace.isSelectedConversationAtConcurrencyLimit
-                ? "加入并发排队 \(shortcut.sendLabel) · 空出槽位后自动执行"
+                ? "排队发送 \(shortcut.sendLabel)"
                 : "发送消息 \(shortcut.sendLabel)"
         }
         return "发起\(workspace.composerMode.title) \(shortcut.sendLabel)"
     }
 
     private var footerHintText: String {
-        if let supplement = workspace.selectedSupplementTask {
-            return "已选补充「\(supplement.title)」 · \(shortcut.sendLabel) 提交补充 · 点击取消恢复新问题"
-        }
-        if workspace.isSelectedConversationAtConcurrencyLimit {
-            return "并发已达上限（\(workspace.maxConcurrentTasks)） · \(shortcut.sendLabel) 排队新任务"
-        }
-        if workspace.isSelectedConversationGenerating {
-            return "\(shortcut.sendLabel) 发送新问题（点击任务「补充」可追加说明） · \(shortcut.newlineLabel) 换行"
-        }
-        return "\(shortcut.sendLabel) 发送 · \(shortcut.newlineLabel) 换行"
+        "\(sendHelpText) · \(shortcut.newlineLabel) 换行"
     }
 
     private func submit() {
@@ -449,6 +442,13 @@ struct DesktopComposer: View {
                         .help("正在保存…")
                         .accessibilityLabel("正在保存")
                 } else {
+                    if followupTask != nil && hasDraftInput {
+                        Button("独立发送") { workspace.sendIndependentTask() }
+                            .buttonStyle(DesktopQuietButtonStyle())
+                            .disabled(sendDisabled)
+                            .help(workspace.isSelectedConversationAtConcurrencyLimit ? "另开任务，空闲后执行" : "另开任务")
+                            .accessibilityIdentifier("send-independent-task")
+                    }
                     voiceCallButton
                     primarySendOrStopButton
                 }
@@ -550,7 +550,7 @@ struct DesktopComposer: View {
             .buttonStyle(DesktopPressButtonStyle())
             .disabled(sendDisabled)
             .help(sendHelpText)
-            .accessibilityLabel(workspace.selectedSupplementTask != nil ? "发送任务补充" : (workspace.composerMode == .chat ? "发送消息" : "发起\(workspace.composerMode.title)"))
+            .accessibilityLabel(followupTask != nil ? "发送任务补充" : (workspace.composerMode == .chat ? "发送消息" : "发起\(workspace.composerMode.title)"))
             .accessibilityIdentifier("send-message")
             .background {
                 if workspace.isSelectedConversationGenerating {
@@ -666,7 +666,7 @@ struct DesktopComposer: View {
                 Label("添加附件…", systemImage: "paperclip")
             }
             .disabled(!workspace.canAcceptAttachments || workspace.isReadingAttachments)
-            .help(workspace.selectedSupplementTask != nil ? "补充运行中任务仅支持纯文本" : "添加图片、PDF、文档或代码文件")
+            .help("添加图片、PDF、文档或代码文件")
             if !workspace.plugins.activeSlashCommands.isEmpty || workspace.isBoostAvailable {
                 Button {
                     optionsPresented = false
@@ -856,7 +856,6 @@ struct DesktopComposer: View {
     private var sendDisabled: Bool {
         workspace.isStorageReadOnlyLegacyFallback || workspace.isLoading || workspace.isLoadingSelectedConversation || workspace.selectedConversationUnavailable
             || workspace.isSelectedConversationMutatingBranch || workspace.isReadingAttachments
-            || (workspace.selectedSupplementTask != nil && (!workspace.pendingAttachments.isEmpty || workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             || (workspace.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && workspace.pendingAttachments.isEmpty)
     }
 
@@ -879,9 +878,9 @@ struct DesktopComposer: View {
             if newTaskCount > 0 && supplementCount > 0 {
                 return "排队任务 \(newTaskCount) · 待补充 \(supplementCount)"
             } else if newTaskCount > 0 {
-                return "排队等待执行 · \(newTaskCount)（并发上限 \(workspace.maxConcurrentTasks)）"
+                return "排队任务 · \(newTaskCount)"
             } else {
-                return "待补充指令 · \(supplementCount)（下次推理消费）"
+                return "待补充 · \(supplementCount)"
             }
         }()
         return HStack(spacing: 8) {
@@ -917,7 +916,7 @@ struct DesktopComposer: View {
                     ForEach(workspace.selectedQueuedMessages) { item in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text(item.kind == .newTask ? "新任务排队（超出并发上限）" : "补充任务\(item.targetTitle.map { " · \($0)" } ?? "")")
+                                Text(item.kind == .newTask ? "独立任务排队" : "补充\(item.targetTitle.map { " · \($0)" } ?? "")")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(item.kind == .newTask ? DesktopTheme.inkSecondary : DesktopTheme.accentInk)
                                 Spacer()
@@ -947,7 +946,7 @@ struct DesktopComposer: View {
                 }
             }
             if workspace.canStartNewTaskImmediately(in: workspace.selectedID ?? UUID())
-                && workspace.selectedQueuedMessages.contains(where: { $0.status == .pending }) {
+                && workspace.selectedQueuedMessages.contains(where: { $0.status == .pending && ($0.kind == .newTask || !workspace.isSelectedConversationGenerating) }) {
                 HStack {
                     Text("队列已保留，可发送或撤回。")
                         .foregroundStyle(.secondary)

@@ -34,6 +34,8 @@ import XCTest
         let defaults = UserDefaults(suiteName: "amber.queue.\(UUID().uuidString)")!
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
         settings.injectCurrentTimePerTurn = false
+        // Keep provider inputs verbatim for the order and exactly-once assertions.
+        settings.intelligentUIEnabled = false
         var config = settings.selectedProvider!
         config.modelID = "test-model"
         try settings.saveProvider(config, apiKey: "test-key")
@@ -44,6 +46,62 @@ import XCTest
             initialConversations: [first, second], agentTasks: tasks)
         workspace.draft = "initial"; workspace.send()
         return (workspace, provider, storage, first.id, second.id)
+    }
+
+    func testConsecutiveSendsStayOnOriginalRunAndProjectEachBubbleOnce() async throws {
+        let (workspace, provider, storage, owner, _) = try setup()
+        let token = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)
+        workspace.apply([.snapshot(text: "obsolete", reasoning: "")], for: owner, token: token)
+        for text in ["two", "three"] {
+            workspace.draft = text
+            workspace.send()
+        }
+        XCTAssertEqual(provider.runs.count, 1)
+        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.runID), [token, token])
+        let projected = workspace.pendingFollowupBubbles(in: owner)
+        XCTAssertEqual(projected.map(\.text), ["two", "three"])
+        XCTAssertEqual(workspace.lastLocalSendID, projected.last?.id)
+        let drain = try XCTUnwrap(provider.contexts[0].drainSteer)
+        let inputs = await drain()
+        XCTAssertEqual(inputs.map(\.id), projected.map(\.id))
+        XCTAssertEqual(workspace.pendingFollowupBubbles(in: owner).map(\.id), inputs.map(\.id))
+        let repeated = await drain()
+        XCTAssertTrue(repeated.isEmpty)
+        workspace.apply([.transcript(inputs)], for: owner, token: token)
+        XCTAssertTrue(workspace.pendingFollowupBubbles(in: owner).isEmpty)
+        let reply = DesktopMessage(id: provider.responseIDs[0], role: .assistant, text: "answer")
+        workspace.apply([.transcript(inputs + [reply]), .complete], for: owner, token: token)
+        _ = await workspace.flush()
+        XCTAssertEqual(storage.values.first { $0.id == owner }?.messages.map(\.text), ["initial", "two", "three", "answer"])
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+        XCTAssertEqual(provider.runs.count, 1)
+    }
+
+    func testFollowupTargetsLatestLocalRunOrExplicitSelectionWithinConversation() async throws {
+        let (workspace, provider, _, owner, other) = try setup(tools: true)
+        let first = try XCTUnwrap(workspace.composerFollowupTask?.token)
+        workspace.draft = "independent"; workspace.sendIndependentTask()
+        let second = try XCTUnwrap(workspace.composerFollowupTask?.token)
+        XCTAssertNotEqual(first, second)
+        workspace.draft = "for second"; workspace.send()
+        workspace.selectSupplementTarget(first)
+        workspace.draft = "for first"; workspace.send()
+        workspace.draft = "also second"; workspace.send()
+        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.runID), [second, first, second])
+        workspace.select(other)
+        XCTAssertNil(workspace.composerFollowupTask)
+        workspace.draft = "other"; workspace.send()
+        workspace.draft = "for other"; workspace.send()
+        XCTAssertEqual(provider.contexts.map(\.conversationID), [owner, owner, other])
+        XCTAssertEqual(workspace.pendingFollowupBubbles(in: other).map(\.text), ["for other"])
+        for (context, expected) in zip(provider.contexts, [["for first"], ["for second", "also second"], ["for other"]]) {
+            let inputs = await context.drainSteer?()
+            XCTAssertEqual(inputs?.map(\.text), expected)
+        }
+        workspace.stopAll()
+        _ = await workspace.flush()
+        XCTAssertTrue(workspace.instructionQueue.allSatisfy { $0.status == .pending })
+        XCTAssertEqual(workspace.instructionQueue.count, 4)
     }
 
     func testQueuedQuoteStaysWithItsSubmissionAndReturnsWhenWithdrawn() throws {
@@ -62,7 +120,7 @@ import XCTest
         XCTAssertEqual(workspace.draft, "补充")
     }
 
-    func testTextQueueStartsNewRequestAfterCompletionForOriginalOwner() async throws {
+    func testLateSupplementContinuesAfterCompletionForOriginalOwner() async throws {
         let (workspace, provider, storage, owner, other) = try setup()
         let tokenA = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)
         workspace.selectSupplementTarget(tokenA)
@@ -70,8 +128,7 @@ import XCTest
         XCTAssertEqual(workspace.selectedQueuedMessages.map(\.text), ["follow up"])
         XCTAssertEqual(workspace.selectedQueuedMessages.map(\.kind), [.supplement])
         XCTAssertEqual(provider.runs.count, 1)
-        let drained = await provider.contexts[0].drainSteer?()
-        XCTAssertTrue(drained?.isEmpty == true)
+        // The model may have already completed before the workspace sees the terminal event.
         workspace.select(other)
         provider.runs[0].yield(.snapshot(text: "done", reasoning: "")); provider.runs[0].yield(.complete)
         for _ in 0..<200 where provider.runs.count < 2 { await Task.yield() }
@@ -115,7 +172,7 @@ import XCTest
 
     func testStopPreservesPendingQueueAndWithdrawalAppendsToDraft() async throws {
         let (workspace, provider, _, _, _) = try setup(tools: true)
-        workspace.draft = "keep this"; workspace.queueInstruction()
+        workspace.draft = "keep this"; workspace.send()
         let id = try XCTUnwrap(workspace.selectedQueuedMessages.first?.id)
         let drain = try XCTUnwrap(provider.contexts[0].drainSteer)
         workspace.stop()
@@ -131,7 +188,7 @@ import XCTest
 
     func testFailedRunRetainsQueueForExplicitSendAndStaleRunCannotDrain() async throws {
         let (workspace, provider, _, _, _) = try setup(tools: true)
-        workspace.draft = "retry separately"; workspace.queueInstruction()
+        workspace.draft = "retry separately"; workspace.send()
         let oldDrain = try XCTUnwrap(provider.contexts[0].drainSteer)
         provider.runs[0].yield(.failed("offline"))
         for _ in 0..<100 where workspace.isGenerating { await Task.yield() }
@@ -186,7 +243,7 @@ import XCTest
         XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
     }
 
-    func testDeleteFailureRestoresQueueAndAttachmentQueueRejectionKeepsDraft() async throws {
+    func testDeleteFailureRestoresQueueAndWithdrawingAttachmentRestoresDraft() async throws {
         let (workspace, provider, storage, owner, _) = try setup()
         let tokenA = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)
         let document = DesktopImportedDocument(id: UUID(), name: "note.txt", sourceURL: nil, kind: .text,
@@ -195,10 +252,16 @@ import XCTest
         workspace.selectSupplementTarget(tokenA)
         workspace.draft = "attachment draft"
         workspace.send()
+        let deferred = try XCTUnwrap(workspace.selectedQueuedMessages.first)
+        XCTAssertEqual(deferred.kind, .supplement)
+        XCTAssertEqual(deferred.runID, tokenA)
+        XCTAssertEqual(deferred.attachments.count, 1)
+        let live = await provider.contexts[0].drainSteer?()
+        XCTAssertTrue(live?.isEmpty == true)
+        workspace.withdrawQueuedInstruction(deferred.id)
         XCTAssertEqual(workspace.draft, "attachment draft")
-        XCTAssertEqual(workspace.pendingAttachments.count, 1)
+        XCTAssertEqual(workspace.pendingAttachments, [document])
         XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
-        XCTAssertTrue(workspace.errorMessage?.contains("仅支持排队文本") == true)
         workspace.removeAttachment(document.id)
         workspace.send()
         storage.failDelete = true
@@ -209,18 +272,18 @@ import XCTest
         XCTAssertTrue(drained?.isEmpty == true)
     }
 
-    func testSameConversationConcurrentSendAnswersImmediatelyAndKeepsEachTaskInItsOwnSlot() async throws {
+    func testExplicitIndependentSendAnswersImmediatelyAndKeepsEachTaskInItsOwnSlot() async throws {
         let (workspace, provider, storage, owner, _) = try setup(tools: true)
         let tasksAfterA = workspace.selectedConversationActiveTasks
         XCTAssertEqual(tasksAfterA.count, 1)
         let tokenA = tasksAfterA[0].token
         let replyAID = provider.responseIDs[0]
 
-        // 1. While Task A is still running, sending a normal message B starts Task B immediately without waiting for A.
+        // 1. While Task A is still running, explicitly sending an independent message B starts Task B immediately without waiting for A.
         workspace.draft = "second independent question B"
-        workspace.send()
-        XCTAssertEqual(provider.runs.count, 2, "Normal message B must start immediately while A is running")
-        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty, "Normal message B must not be trapped in supplement queue")
+        workspace.sendIndependentTask()
+        XCTAssertEqual(provider.runs.count, 2, "Independent message B must start immediately while A is running")
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty, "Independent message B must not be trapped in supplement queue")
         XCTAssertEqual(workspace.selectedConversationActiveTasks.count, 2)
         let replyBID = provider.responseIDs[1]
         XCTAssertEqual(provider.inputs[1].filter { $0.role == .user }.map(\.text), ["initial", "second independent question B"])
@@ -278,9 +341,9 @@ import XCTest
         let (workspace, provider, _, owner, _) = try setup(tools: true)
         workspace.maxConcurrentTasks = 2
         workspace.draft = "task B"
-        workspace.send()
+        workspace.sendIndependentTask()
         workspace.draft = "task C"
-        workspace.send()
+        workspace.sendIndependentTask()
         let queued = try XCTUnwrap(workspace.selectedQueuedMessages.first)
         XCTAssertEqual(queued.kind, .newTask)
         XCTAssertEqual(provider.runs.count, 2)
@@ -313,7 +376,7 @@ import XCTest
 
         // Start Task B concurrently (reaches maxConcurrentTasks = 2).
         workspace.draft = "task B"
-        workspace.send()
+        workspace.sendIndependentTask()
         XCTAssertEqual(provider.runs.count, 2)
         let tokenB = try XCTUnwrap(workspace.selectedConversationActiveTasks.last?.token)
         let replyBID = provider.responseIDs[1]
@@ -321,7 +384,7 @@ import XCTest
 
         // Sending Task C while A and B are both running queues C as .newTask with pending status.
         workspace.draft = "task C queued by concurrency cap"
-        workspace.send()
+        workspace.sendIndependentTask()
         XCTAssertEqual(provider.runs.count, 2, "Task C must wait in queue when concurrency limit is reached")
         XCTAssertEqual(workspace.selectedQueuedMessages.count, 1)
         XCTAssertEqual(workspace.selectedQueuedMessages.first?.kind, .newTask)
@@ -381,7 +444,7 @@ import XCTest
         workspace.maxConcurrentTasks = 1
         let image = queuedImage()
         try workspace.addGeneratedImageAttachments([image], to: owner)
-        workspace.send()
+        workspace.sendIndependentTask()
         let queued = try XCTUnwrap(workspace.selectedQueuedMessages.first)
         XCTAssertEqual(queued.kind, .newTask)
         XCTAssertTrue(queued.text.isEmpty)
@@ -408,7 +471,7 @@ import XCTest
         try workspace.addGeneratedImageAttachments(images, to: owner)
         workspace.attachmentDraftAnchors[owner] = anchors
         workspace.draft = raw
-        workspace.send()
+        workspace.sendIndependentTask()
         let queued = try XCTUnwrap(workspace.selectedQueuedMessages.first)
         XCTAssertTrue(queued.text.contains("attachment://"))
         workspace.select(other)
@@ -420,7 +483,7 @@ import XCTest
         XCTAssertEqual(workspace.pendingAttachments, images)
         XCTAssertEqual(workspace.attachmentDraftAnchors[owner], anchors)
         XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
-        workspace.send()
+        workspace.sendIndependentTask()
         XCTAssertEqual(workspace.selectedQueuedMessages.first?.text, queued.text)
         XCTAssertEqual(workspace.selectedQueuedMessages.first?.attachments, queued.attachments)
         workspace.stopAll()

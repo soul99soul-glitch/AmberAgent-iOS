@@ -547,6 +547,7 @@ final class DesktopWorkspace {
         var ownedMessageIDs: [UUID]
         var onVoiceReplyFinished: ((DesktopMessage?) -> Void)?
         let usesTools: Bool
+        var acceptsComposerFollowups = false
         var task: Task<Void, Never>?
         var lastCheckpoint: Date
         var personaStatus: DesktopPersonaStatus?

@@ -317,7 +317,7 @@ extension DesktopWorkspace {
 
     var canAcceptAttachments: Bool {
         !isStorageReadOnlyLegacyFallback && !isLoading && !isLoadingSelectedConversation && !selectedConversationUnavailable
-            && selectedSupplementTask == nil && !isSelectedConversationMutatingBranch && !isManagingBackup
+            && !isSelectedConversationMutatingBranch && !isManagingBackup
     }
 
     /// Handles ⌘V / Paste from the given pasteboard when it carries file URLs or image data.
@@ -327,22 +327,12 @@ extension DesktopWorkspace {
     func pasteFromPasteboard(_ pasteboard: NSPasteboard = .general) -> Bool {
         let urls = DesktopPasteboardImport.fileURLs(from: pasteboard)
         if !urls.isEmpty {
-            guard canAcceptAttachments else {
-                if selectedSupplementTask != nil {
-                    recordError("补充运行中任务仅支持纯文本，请取消选中补充目标后再粘贴文件。", owner: selectedID)
-                }
-                return true
-            }
+            guard canAcceptAttachments else { return true }
             addAttachments(urls)
             return true
         }
         if let image = DesktopPasteboardImport.imagePayload(from: pasteboard) {
-            guard canAcceptAttachments else {
-                if selectedSupplementTask != nil {
-                    recordError("补充运行中任务仅支持纯文本，请取消选中补充目标后再粘贴图片。", owner: selectedID)
-                }
-                return true
-            }
+            guard canAcceptAttachments else { return true }
             addImageAttachment(data: image.data, name: image.name)
             return true
         }

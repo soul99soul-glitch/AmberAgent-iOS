@@ -274,15 +274,18 @@ import XCTest
         XCTAssertTrue(workspace.isConversationGenerating(firstID))
         XCTAssertTrue(workspace.isConversationGenerating(secondID))
 
-        // 3. 同一正在生成的会话B内，只有明确选中当前任务作为「补充」时才拦截图片粘贴并排队文本；
-        //    默认未选中补充时，允许直接发送新问题或粘贴附件开启新任务。
+        // 3. 选中任务后粘贴图片仍归会话 B，随补充一并保留。
         let activeTaskB = try XCTUnwrap(workspace.selectedConversationActiveTasks.first)
         workspace.selectSupplementTarget(activeTaskB.token)
         XCTAssertTrue(workspace.pasteFromPasteboard(pb))
-        XCTAssertEqual(workspace.errorMessage, "补充运行中任务仅支持纯文本，请取消选中补充目标后再粘贴图片。")
+        await waitForAttachments(workspace)
+        XCTAssertNil(workspace.errorMessage)
+        XCTAssertEqual(workspace.pendingAttachments.count, 1)
         workspace.draft = "会话B的排队追问"
         workspace.send()
-        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.text), ["会话B的排队追问"])
+        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.runID), [activeTaskB.token])
+        XCTAssertEqual(workspace.selectedQueuedMessages.first?.attachments.count, 1)
+        XCTAssertTrue(workspace.selectedQueuedMessages.first?.text.contains("会话B的排队追问") == true)
 
         // 4. 会话A的流式输出与工具调用只落入会话A，不串入当前选中的会话B
         let runA = try XCTUnwrap(provider.runs.first)

@@ -33,6 +33,7 @@ enum DesktopProviderEvent: Sendable {
 
 // The queue owns accepted events until the main actor claims them, including at Stop.
 final class DesktopGeneration: @unchecked Sendable {
+    @MainActor var onSupplement: (() -> Void)?
     let signals: AsyncStream<Void>
     private let signal: AsyncStream<Void>.Continuation
     private let lock = NSLock()
@@ -196,6 +197,7 @@ struct DesktopRunContext: Sendable {
     let taskTitle: String?
     let persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)?
     let drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])?
+    let liveInterjections: Bool
     /// Stored transcript plus the ids the active summary covers, for the read-only history tools.
     let historySnapshot: DesktopHistorySnapshotProvider?
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
@@ -224,6 +226,7 @@ struct DesktopRunContext: Sendable {
         isSpecialistBot: Bool = false, relayHop: Int = 0, taskTitle: String? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
+        liveInterjections: Bool = false,
         historySnapshot: DesktopHistorySnapshotProvider? = nil,
         executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)? = nil,
         replyTools: DesktopReplyTools? = nil,
@@ -250,6 +253,7 @@ struct DesktopRunContext: Sendable {
         self.taskTitle = taskTitle
         self.persistTurns = persistTurns
         self.drainSteer = drainSteer; self.historySnapshot = historySnapshot
+        self.liveInterjections = liveInterjections
         self.replyTools = replyTools
         self.executeBotTool = executeBotTool; self.applyLocalReaction = applyLocalReaction
         self.executeTodoTool = executeTodoTool; self.executeNoteTool = executeNoteTool

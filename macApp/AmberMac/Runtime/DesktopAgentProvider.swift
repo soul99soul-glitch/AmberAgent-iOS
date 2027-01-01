@@ -210,6 +210,9 @@ private extension DesktopRunContext {
         let toolRounds = DesktopAgentRunLimits.rounds(context.toolRounds)
         let runMinutes = DesktopAgentRunLimits.clampedMinutes(context.runMinutes ?? DesktopAgentRunLimits.defaultMinutes)
         let generation = DesktopGeneration(cancellationCompletesAsynchronously: true)
+        // A follow-up supersedes only the current model request. The task and its tools stay alive.
+        let interjections = context.liveInterjections ? IOSLiveInterjectionSignal() : nil
+        if let interjections { generation.onSupplement = { interjections.signalModelBoundaryOnly() } }
         let timeout = DesktopRunSignal()
         let runTaskHandle = DesktopTaskHandle()
         // 长程任务的墙钟兜底：到点只取消执行任务（不走 generation.cancel()，否则下面的
@@ -273,6 +276,7 @@ private extension DesktopRunContext {
                     executor: executor, sink: sink, ledger: ledger, runID: id,
                     promptCaching: DesktopEnginePromptCaching.appliesCaching(configuration: configuration),
                     persistTurns: persistTurns, drainSteer: context.drainSteer,
+                    interjections: interjections,
                     consumeEmittedImmediateAck: context.consumeEmittedImmediateAck),
                     messages: input, budget: toolRounds)
                 let yielded = executor.macUI?.input.yielded == true
@@ -503,6 +507,7 @@ private extension DesktopRunContext {
         let promptCaching: Bool
         let persistTurns: @MainActor @Sendable ([DesktopMessage]) async -> Bool
         let drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])?
+        let interjections: IOSLiveInterjectionSignal?
         let consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)?
     }
 
@@ -529,7 +534,7 @@ private extension DesktopRunContext {
                 await wiring.ledger.macUI?.didDrainSteer()
                 // The workspace retains leased entries until the next durable checkpoint acknowledges their IDs.
                 return (try? DesktopProviderBridge.shared.messages(json: DesktopJSON.encode(turns))) ?? []
-            }, consumeEmittedImmediateAck: wiring.consumeEmittedImmediateAck, prepareRequestMessages: { values in
+            }, interjections: wiring.interjections, consumeEmittedImmediateAck: wiring.consumeEmittedImmediateAck, prepareRequestMessages: { values in
                 let snapshot = UncheckedUIMessageBox(values)
                 await MainActor.run { executor.imageMessages = snapshot }
                 guard await wiring.sink.checkpoint(values, persist: wiring.persistTurns) else { throw DesktopRuntimeError.message("工具会话保存失败，后续执行已停止。") }

@@ -97,6 +97,7 @@ extension DesktopWorkspace {
             relayHop: relayHop,
             taskTitle: taskTitle,
             persistTurns: persistTurns, drainSteer: drainSteer,
+            liveInterjections: drainSteer != nil && !disableTools && roundtripId == nil,
             historySnapshot: historySnapshotProvider(for: conversationID),
             executeBotTool: { [weak self] toolName, argsJSON, senderConvID, hop in
                 guard let self else {

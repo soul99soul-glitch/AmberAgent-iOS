@@ -62,6 +62,27 @@ extension DesktopWorkspace {
         selectedSupplementRunID.flatMap { activeTasks[$0] }
     }
 
+    // Match mobile focus: explicit selection first, otherwise the newest local chat turn.
+    var composerFollowupTask: ActiveGeneration? {
+        guard !generatingTaskIDs.isEmpty else { return nil }
+        return selectedSupplementTask ?? selectedConversationActiveTasks.last {
+            $0.acceptsComposerFollowups && !stoppingTaskIDs.contains($0.token)
+        }
+    }
+
+    // Show the user's input immediately without putting a pending message in saved or provider history.
+    // The canonical transcript takes over the same ID when the engine consumes it.
+    func pendingFollowupBubbles(in owner: UUID) -> [DesktopMessage] {
+        instructionQueue.compactMap { item in
+            guard item.conversationID == owner, item.kind == .supplement,
+                  let active = activeTasks[item.runID], !active.ownedMessageIDs.contains(item.id) else { return nil }
+            let text = item.originalDraft?.text ?? item.text
+            let names = item.attachments.map(\.name).joined(separator: "、")
+            return DesktopMessage(id: item.id, role: .user, text: [text, names].filter { !$0.isEmpty }.joined(separator: "\n"),
+                                  replyTo: item.replyTo)
+        }
+    }
+
     func selectSupplementTarget(_ runID: UUID?, in conversationID: UUID? = nil) {
         let owner = conversationID ?? runID.flatMap { activeTasks[$0]?.conversationID } ?? selectedID
         guard let owner else { return }
@@ -134,6 +155,10 @@ extension DesktopWorkspace {
         send(widgetAction: nil)
     }
 
+    func sendIndependentTask() {
+        send(widgetAction: nil, independent: true)
+    }
+
     func sendWidgetAction(_ prompt: String, owner: UUID) {
         let widgetSettings = DesktopGenerativeUiRequestPolicy.widgetSettings(enabled: settings.intelligentUIEnabled)
         guard widgetSettings.enabled, widgetSettings.enableActions,
@@ -157,21 +182,20 @@ extension DesktopWorkspace {
         send(widgetAction: prompt)
     }
 
-    private func send(widgetAction: String?) {
+    private func send(widgetAction: String?, independent: Bool = false) {
         guard allowConversationWrite() else { return }
         if let selectedID, hasBackgroundWriter(selectedID) {
             errorMessage = "后台任务正在这条会话中运行，请等它结束后再发送。"; return
         }
-        // Only when the user explicitly selects a running task does Send act as a supplement to that task.
         let composerSend = widgetAction == nil
-        if composerSend, let supplementTask = selectedSupplementTask {
-            queueInstruction(for: supplementTask.token)
-            return
-        }
         guard !isLoading, !isSelectedConversationMutatingBranch,
               !isManagingBackup, !selectedConversationUnavailable else { return }
         if composerSend, isReadingAttachments {
             errorMessage = "附件正在读取，请稍候再发送。"
+            return
+        }
+        if composerSend, !independent, let task = composerFollowupTask {
+            queueInstruction(for: task.token)
             return
         }
         let rawDraft = widgetAction ?? draft
@@ -251,6 +275,7 @@ extension DesktopWorkspace {
     }
 
     private func clearComposerAfterSend(in owner: UUID) {
+        supplementTargets[owner] = nil
         pendingReplyDrafts[owner] = nil
         draft = ""
         pendingAttachments = []
@@ -269,27 +294,28 @@ extension DesktopWorkspace {
               let active = activeTasks[targetRunID],
               active.conversationID == owner,
               !stoppingTaskIDs.contains(targetRunID) else { return false }
-        guard pendingAttachments.isEmpty, !isReadingAttachments else {
-            recordError("生成中仅支持排队文本。请保留附件，停止当前生成后再发送。", owner: owner)
-            return false
-        }
+        guard !isReadingAttachments else { return false }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        instructionQueue.append(
-            DesktopQueuedInstruction(
-                id: UUID(),
-                conversationID: owner,
-                runID: active.token,
-                kind: .supplement,
-                targetTitle: active.title,
-                text: text,
-                replyTo: pendingReplyDrafts[owner],
-                status: .pending
-            )
+        guard !text.isEmpty || !pendingAttachments.isEmpty else { return false }
+        let anchors = attachmentDraftAnchors[owner] ?? [:]
+        let submission = DesktopMessageAttachment.composeSubmission(draft: draft, documents: pendingAttachments, anchors: anchors)
+        if !submission.attachments.isEmpty {
+            do { _ = try requestConfiguration(submission: submission.attachments) }
+            catch { recordError(error.localizedDescription, owner: owner); return false }
+        }
+        let item = DesktopQueuedInstruction(
+            conversationID: owner, runID: active.token, targetTitle: active.title,
+            text: submission.text, attachments: submission.attachments,
+            originalDraft: pendingAttachments.isEmpty ? nil : .init(text: draft, documents: pendingAttachments, anchors: anchors),
+            replyTo: pendingReplyDrafts[owner]
         )
-        pendingReplyDrafts[owner] = nil
-        draft = ""
-        drafts[owner] = nil
+        instructionQueue.append(item)
+        clearComposerAfterSend(in: owner)
+        bubbleArrivals.insert(.local(owner, item.id), localSend: true)
+        lastLocalSendID = item.id
+        if instructionQueue.first(where: { $0.runID == active.token && $0.status == .pending })?.canInjectLive == true {
+            active.run.onSupplement?()
+        }
         if let conversation = conversations.first(where: { $0.id == owner }) {
             active.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: insights.currentTopic(conversation.messages, owner: conversation.id),
                                          latest: text, isAddition: true)
@@ -306,7 +332,6 @@ extension DesktopWorkspace {
                 }
             }
         }
-        supplementTargets[owner] = nil
         return true
     }
 
@@ -377,10 +402,10 @@ extension DesktopWorkspace {
 
     func drainQueuedInstructions(owner: UUID, token: UUID) -> [DesktopMessage] {
         guard let active = activeTasks[token], active.conversationID == owner,
-              active.usesTools, !stoppingTaskIDs.contains(token) else { return [] }
+              !stoppingTaskIDs.contains(token) else { return [] }
         let pending = instructionQueue.filter {
             $0.conversationID == owner && $0.kind == .supplement && $0.runID == token && $0.status == .pending
-        }.prefix { $0.replyTo == nil }
+        }.prefix(while: \.canInjectLive)
         guard !pending.isEmpty else { return [] }
         do {
             let messages = try pending.map(queuedMessage)
@@ -774,6 +799,10 @@ extension DesktopWorkspace {
                 prefixIDs: prefixIDs,
                 ownedMessageIDs: [replyID],
                 usesTools: usesTools,
+                acceptsComposerFollowups: resolvedUserMessage != nil && resolvedUserMessage?.botRelay == nil
+                    && !isPluginWake && !resolvedIsVoiceDelegation && voiceCallID == nil
+                    && autoGreetContinuityId == nil && roundtripId == nil && transientUserPrompt == nil
+                    && !generativeUiRepairAttempted,
                 task: nil,
                 lastCheckpoint: Date(),
                 immediateAckEnabled: immediateAckEnabled,

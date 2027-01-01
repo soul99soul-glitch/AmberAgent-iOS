@@ -322,7 +322,7 @@ final class DesktopGenerativeUIWave1Tests: XCTestCase {
         workspace.send()
         let first = try XCTUnwrap(workspace.activeTasks(in: owner).first)
         workspace.draft = concurrentUser
-        workspace.send()
+        workspace.sendIndependentTask()
         let second = try XCTUnwrap(workspace.activeTasks(in: owner).last)
         XCTAssertNotEqual(first.token, second.token)
 
