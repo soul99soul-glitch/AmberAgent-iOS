@@ -717,6 +717,11 @@ final class DesktopSettings {
         else { return failure("unsupported") }
         let id = arguments["id"] as? String
         let key = arguments["key"] as? String
+        if domain == "extensions" {
+            guard (arguments["id"] == nil || id != nil), (arguments["key"] == nil || key != nil),
+                  arguments.keys.allSatisfy({ ["domain", "action", "id", "key", "value", "values"].contains($0) })
+            else { return failure("invalid_request") }
+        }
         if domain == "proactive", let cloud = cloudSelf, cloud.connection != nil, cloud.proactiveSummary == nil {
             await cloud.refreshProactiveSummary()
         }
@@ -742,6 +747,9 @@ final class DesktopSettings {
             catch { return failure("failed") }
         }
         guard action != "delete" else { return failure("unsupported") }
+        if domain == "extensions", id == nil || current.values["transport"] as? String == "stdio" {
+            return try await mcp.manageStdio(action: action, id: id, patch: patch)
+        }
         if domain == "jev" {
             guard patch.keys.allSatisfy({ ["apiStyle", "endpoint"].contains($0) }) else { return failure("unsupported") }
             let decision = settings.macDecision
@@ -994,15 +1002,20 @@ final class DesktopSettings {
                 } else if let plugin = plugins.plugins.first(where: { $0.id == id }) {
                     f.bind("enabled", plugin.enabled) { try plugins.setPluginEnabled(id, enabled: $0) }
                 } else if let uuid = UUID(uuidString: id), let server = mcp.store.servers.first(where: { $0.id == uuid }) {
-                    f.bind("enabled", server.enabled) {
-                        try mcp.store.setEnabled(id: uuid, enabled: $0)
-                        if !$0 { mcp.disconnect(id: uuid) }
+                    if server.transport == .stdio {
+                        f.values = mcp.stdioValues(server)
+                    } else {
+                        f.bind("enabled", server.enabled) {
+                            try mcp.store.setEnabled(id: uuid, enabled: $0)
+                            if !$0 { mcp.disconnect(id: uuid) }
+                        }
                     }
                 }
             } else {
                 f.values["core"] = DesktopCorePlugin.allCases.map(\.rawValue)
                 f.values["plugins"] = plugins.plugins.map(\.id)
                 f.values["mcp"] = mcp.store.servers.map { $0.id.uuidString }
+                f.values["writable"] = DesktopMCPConfig.createFields
             }
             bindExtensionConfig(&f, id: id)
         case "sync":

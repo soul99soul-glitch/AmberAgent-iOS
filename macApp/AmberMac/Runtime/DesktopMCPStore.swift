@@ -71,9 +71,11 @@ final class DesktopMCPStore {
         }
     }
 
+    func credentialsAvailable(id: UUID) -> Bool { !missingCredentials.contains(id) }
+
     func runtimeServer(id: UUID) throws -> DesktopMCPServer {
         guard let server = servers.first(where: { $0.id == id }) else { throw DesktopRuntimeError.message("MCP 服务已被移除。") }
-        guard !missingCredentials.contains(id) else { throw DesktopRuntimeError.message("无法读取此 MCP 服务的凭据，请重新保存请求头或环境变量。") }
+        guard credentialsAvailable(id: id) else { throw DesktopRuntimeError.message("无法读取此 MCP 服务的凭据，请重新保存请求头或环境变量。") }
         guard server.enabled else { throw DesktopRuntimeError.message("此 MCP 服务已停用。") }
         try server.validate()
         return server
@@ -85,10 +87,7 @@ final class DesktopMCPStore {
         guard !servers.contains(where: { $0.id != server.id && $0.name == server.name }) else {
             throw DesktopRuntimeError.message("已有同名 MCP 服务，请使用其他名称。")
         }
-        if server.headers.values.contains(where: DesktopHistoryRedaction.isPlaceholderCredential)
-            || server.environment.values.contains(where: DesktopHistoryRedaction.isPlaceholderCredential) {
-            throw DesktopRuntimeError.message("不能将脱敏占位符保存为凭据。")
-        }
+        try validateCredentials(server)
         var next = servers
         if let index = next.firstIndex(where: { $0.id == server.id }) { next[index] = server }
         else { next.append(server) }
@@ -140,6 +139,18 @@ final class DesktopMCPStore {
               let entries = object["mcpServers"] as? [String: [String: Any]], !entries.isEmpty else {
             throw DesktopRuntimeError.message("配置需要包含非空的 mcpServers 对象。")
         }
+        _ = try importServers(entries)
+    }
+
+    private func validateCredentials(_ server: DesktopMCPServer) throws {
+        if server.headers.values.contains(where: DesktopHistoryRedaction.isPlaceholderCredential)
+            || server.environment.values.contains(where: DesktopHistoryRedaction.isPlaceholderCredential) {
+            throw DesktopRuntimeError.message("不能将脱敏占位符保存为凭据。")
+        }
+    }
+
+    func importServers(_ entries: [String: [String: Any]]) throws -> [DesktopMCPServer] {
+        try requireWritable()
         var incoming: [DesktopMCPServer] = []
         for (name, entry) in entries.sorted(by: { $0.key < $1.key }) {
             func field<Value>(_ key: String, default fallback: Value) throws -> Value {
@@ -167,6 +178,7 @@ final class DesktopMCPStore {
             }
             server.enabled = try field("enabled", default: true)
             try server.validate()
+            try validateCredentials(server)
             guard !servers.contains(where: { $0.name == name }) else { throw DesktopRuntimeError.message("已有同名 MCP 服务：\(name)。") }
             incoming.append(server)
         }
@@ -179,6 +191,7 @@ final class DesktopMCPStore {
                 saved.append(server.id)
             }
             try persist(servers + incoming)
+            return incoming
         } catch {
             for id in saved { try? credentials.delete(id: id) }
             throw error

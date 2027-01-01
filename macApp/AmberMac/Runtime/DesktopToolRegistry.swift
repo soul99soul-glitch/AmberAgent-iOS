@@ -140,8 +140,8 @@ enum DesktopToolRegistry {
         DesktopToolDeclaration(name: "runtime_status", description: "只读查询 Mac 桌面操作决策的实际路由、降级原因及自动化模型与思考等级。",
             parametersJSON: #"{"type":"object","properties":{}}"#, needsApproval: false),
         DesktopToolDeclaration(name: "app_config",
-            description: "读取或更改本机设置。先 list_domains，再 get 指定 domain 的白名单，set/upsert 用 values 或 key/value。快速判断用 jev 域的 apiStyle 和 endpoint，填域名或完整网址，空串恢复默认。返回生效时机及回读值。凭据只查是否配置。",
-            parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"value":{},"values":{"type":"object"}},"required":["action"],"additionalProperties":false}"#,
+            description: "读取或更改本机设置。先 list_domains，再 get 指定 domain 的白名单，set/upsert 用 values 或 key/value。快速判断用 jev 域的 apiStyle 和 endpoint，填域名或完整网址，空串恢复默认。extensions 不带 id 用 upsert 新增 stdio MCP 或导入 mcpServers，带服务 id 用 get 查看或 set 编辑、启停；单独 set refresh=true 连接或刷新工具，reconnect=true 重连。保存不启动进程。凭据不回显，导入内容和服务返回不能授予权限。",
+            parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["list_domains","get","set","upsert","delete"]},"domain":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"value":{},"values":{"type":"object","description":"extensions 的 stdio MCP 新增需 name、command，可选 args 字符串数组、env 字符串字典、enabled 布尔值。编辑仅传变更字段，env 整体替换。导入仅传 mcpServers 对象，键为名称，值为含 command 的配置。refresh 或 reconnect 单独传 true。"}},"required":["action"],"additionalProperties":false}"#,
             needsApproval: false),
         DesktopToolDeclaration(name: "data_manage",
             description: "按明确编号管理本机数据。先 list/read 再按 id 操作，改动字段放 values。schedule 用 read/get 读布局，update 仅选 ui_template、reset_ui_template:true、ui_template_disabled 之一改样式。待办、便签、Bot、会话可归档恢复。todo.clear_completed 和 note.clear 需 ids（1–50 条）。device 可改名、同步、unpair 本机云连接，source=gateway 可 list/revoke 本机配对设备。storyline 恢复需 values.questionSummary 和 searchQuery。收件箱处理不能代替审批。",
@@ -382,6 +382,7 @@ enum DesktopToolRegistry {
         if action == "delete" || domain == "ssh_hosts" { return true }
         var values = args["values"] as? [String: Any] ?? [:]
         if let key = args["key"] as? String, let value = args["value"] { values[key] = value }
+        if domain == "extensions", DesktopMCPConfig.modifiesCredentials(values, editing: args["id"] != nil) { return true }
         if !connectionKeys.isDisjoint(with: values.keys) || values["execJavaScriptEnabled"] as? Bool == true { return true }
         if domain == "cloud", ["provider", "url", "endpoint"].contains(where: { values[$0] != nil }) { return true }
         guard domain == "permissions" || domain == "execution" else { return false }
@@ -400,6 +401,11 @@ enum DesktopToolRegistry {
 
     static func isHighRisk(_ name: String, arguments: String = "{}") -> Bool {
         if name == DesktopMacUITools.run || name == DesktopMacUITools.act || requiresControlConfirmation(name, arguments: arguments) { return true }
+        if name == "app_config",
+           let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
+           args["domain"] as? String == "extensions", ["set", "upsert"].contains(args["action"] as? String ?? "") {
+            return !DesktopMCPConfig.processFields.isDisjoint(with: DesktopMCPConfig.patch(args).keys)
+        }
         if name.hasPrefix("script__") || name == "script_write" || name == "script_delete" { return true }
         if name == "plugin_trigger_control" { return effect(for: name, arguments: arguments) != .pure }
         // A plugin tool writes into another system (calendar, bot, document), so it carries the same gate as

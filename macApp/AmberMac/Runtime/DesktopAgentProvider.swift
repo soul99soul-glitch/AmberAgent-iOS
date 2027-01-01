@@ -540,7 +540,8 @@ private extension DesktopRunContext {
                     throw CancellationError()
                 }
                 guard let service = await executor.macUI else {
-                    return DesktopVoiceTurn.request(values, index: executor.replyTools?.indexText)
+                    return DesktopVoiceTurn.request(values.map { DesktopEngineTranscript.history($0, forModel: true) },
+                                                    index: executor.replyTools?.indexText)
                 }
                 try await service.checkClosingTurn()
                 let latest = await service.frame?.id
@@ -849,9 +850,15 @@ final class DesktopEngineTranscript: @unchecked Sendable {
 
     // Never persist model-only pixels, AX labels or user input in the canonical or display transcript.
     static func history(_ message: UIMessage, keepingSnapshot: String? = nil, forModel: Bool = false, live: MacUILiveOutput? = nil) -> UIMessage {
-        guard message.parts.contains(where: { ($0 as? UIMessagePart.Tool).map { DesktopMacUITools.contains($0.toolName) } == true }) else { return message }
+        guard message.parts.contains(where: { ($0 as? UIMessagePart.Tool).map { $0.toolName == "app_config" || DesktopMacUITools.contains($0.toolName) } == true }) else { return message }
         let parts = message.parts.map { part -> UIMessagePart in
-            guard let tool = part as? UIMessagePart.Tool, DesktopMacUITools.contains(tool.toolName) else { return part }
+            guard let tool = part as? UIMessagePart.Tool else { return part }
+            if tool.toolName == "app_config" {
+                let safe = DesktopMCPConfig.publicArguments(tool.input)
+                guard safe != tool.input else { return part }
+                return PromptTranscript.shared.doCopyTool(tool: tool, input: safe, output: tool.output)
+            }
+            guard DesktopMacUITools.contains(tool.toolName) else { return part }
             let text = (tool.output.first as? UIMessagePart.Text)?.text ?? ""
             let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
             let failure = (json?["code"] as? String).flatMap(MacUIError.init(rawValue:))
@@ -1308,7 +1315,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         } else if allowCrossDeviceUnattended {
             autoApproved = true
         } else if approval && !singleApproval && !egressApproval {
-            autoApproved = await MainActor.run { tasks.autoApproves(tool.toolName, policy: effective, hostRisk: macPlan?.level, localMacAction: localMacAction) }
+            autoApproved = await MainActor.run {
+                tasks.autoApproves(tool.toolName, arguments: tool.input, policy: effective,
+                                   hostRisk: macPlan?.level, localMacAction: localMacAction)
+            }
         } else {
             autoApproved = false
         }
@@ -1402,6 +1412,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                         await MainActor.run { pendingBlockVersions[tool.toolCallId] = DesktopBlockStack.frames }
                     }
                     var preview = macPlan == nil ? tool.input : "{}"
+                    if tool.toolName == "app_config" { preview = DesktopMCPConfig.publicArguments(tool.input) }
                     var endpointTarget: DesktopMacUIDecision.EndpointTarget?
                     if tool.toolName == "app_config", let controlWorkspace,
                        let proposal = await controlWorkspace.settings.macDecision.approvalPreview(tool.input) {

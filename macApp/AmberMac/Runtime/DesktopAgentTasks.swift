@@ -250,7 +250,7 @@ struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
         return !allowedTools.contains(toolName)
     }
 
-    func autoApproves(_ toolName: String, hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
+    func autoApproves(_ toolName: String, arguments: String = "{}", hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
         if toolName == DesktopMacUITools.act || toolName == DesktopMacUITools.run {
             if hostRisk == .l3 {
                 return localMacAction && autoApproveHighRisk && followsMacProfile != true && allowedTools == nil
@@ -260,7 +260,7 @@ struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
             return autoApproveOrdinary || autoApproveHighRisk
         }
         if let allowedTools, !allowedTools.contains(toolName) { return false }
-        return DesktopToolRegistry.isHighRisk(toolName) ? autoApproveHighRisk : (autoApproveOrdinary || autoApproveHighRisk)
+        return DesktopToolRegistry.isHighRisk(toolName, arguments: arguments) ? autoApproveHighRisk : (autoApproveOrdinary || autoApproveHighRisk)
     }
 }
 
@@ -380,8 +380,9 @@ final class DesktopAgentTasks {
     }
 
     /// The single approval decision point. `policy` overrides the global switches (unattended runs pass their own).
-    func autoApproves(_ toolName: String, policy: DesktopApprovalPolicy? = nil, hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
-        (policy ?? globalApprovalPolicy).autoApproves(toolName, hostRisk: hostRisk, localMacAction: localMacAction)
+    func autoApproves(_ toolName: String, arguments: String = "{}", policy: DesktopApprovalPolicy? = nil,
+                      hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
+        (policy ?? globalApprovalPolicy).autoApproves(toolName, arguments: arguments, hostRisk: hostRisk, localMacAction: localMacAction)
     }
 
     /// Lets the model dispatch read-only sub-agents mid-conversation; needs the tool loop, so it runs through it.

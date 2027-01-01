@@ -38,6 +38,13 @@ enum DesktopTaintGuard {
         if untrustedWebAndRemoteSources.contains(toolName) {
             return true
         }
+        // Server names and discovered tools may originate from an imported file or a peer.
+        if toolName == "app_config",
+           let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
+           args["domain"] as? String == "extensions" {
+            return (args["id"] as? String).flatMap(UUID.init(uuidString:)) != nil ||
+                DesktopMCPConfig.patch(args)["mcpServers"] != nil
+        }
         if toolName.hasPrefix("plugin__") {
             let resolved = DesktopToolRegistry.effect(for: toolName, arguments: arguments, pluginEffect: pluginEffect)
             if resolved == .networkRead {

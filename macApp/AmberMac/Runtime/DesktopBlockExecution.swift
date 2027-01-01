@@ -43,7 +43,7 @@ extension DesktopAgentExecutor {
             throw DesktopRuntimeError.message("无法构造Recipe工具调用。")
         }
         let invocation = try DesktopJSON.decode([DesktopMessage].self,
-            from: DesktopProviderBridge.shared.projectMessages(messages: [message])).first?.canonicalJSON
+            from: DesktopProviderBridge.shared.projectMessages(messages: [DesktopEngineTranscript.history(message)])).first?.canonicalJSON
         let ledger = DesktopEngineLedger(tasks: tasks, runID: runID)
         let pluginEffect = plugins?.toolEffect(for: name)
         let prepared = await ledger.recordToolCallPrepared(runId: runID.uuidString, toolCallId: tool.toolCallId,
