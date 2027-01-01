@@ -69,6 +69,37 @@ import SwiftUI
         XCTAssertEqual(tree.masks, [f.region])
     }
 
+    func testNamedDisplayKeepsSelectorAndVerifiesOnlySameElementValueChanges() throws {
+        let run = UUID()
+        let root = MacAX.application(91)
+        let target = demo()
+        func display(_ text: String, pid: pid_t = 92, truncated: Bool = false) throws -> MacUIFrame {
+            var node = MacUINode(role: "AXStaticText")
+            node.readLabel { ["AXDescription": "编辑字段", "AXValue": text][$0] }
+            var tree = MacUITree<MacAX>()
+            tree.truncated = truncated
+            tree.rows.append(.init(ref: "e1", parent: nil, node: node, element: MacAX.application(pid)))
+            return MacUIFrame(run: run, scope: try .init("{}"), windows: [target], window: target,
+                              display: nil, layout: [:], region: target.frame, tree: tree, root: root, focus: nil)
+        }
+        let before = try display("6 × 7")
+        let after = try display("42")
+        XCTAssertEqual(after.lines, #"e1 statictext "编辑字段" value="42""#)
+        XCTAssertEqual(after.tree.rows.first?.node.label, "编辑字段")
+        XCTAssertNotEqual(before.fingerprint, after.fingerprint)
+        XCTAssertTrue(after.hasDisplayChange(since: before))
+        XCTAssertFalse(after.hasDisplayChange(since: after))
+        XCTAssertFalse(try display("42", pid: 93).hasDisplayChange(since: before))
+        XCTAssertFalse(try display("42", truncated: true).hasDisplayChange(since: before))
+        XCTAssertFalse(try display("12:34").hasDisplayChange(since: before))
+        let secret = try display("sk-abcdefghijklmnopqrstuv")
+        XCTAssertFalse(secret.lines.contains("abcdef"))
+        XCTAssertFalse(secret.hasDisplayChange(since: before))
+        var password = MacUINode(role: "AXStaticText")
+        password.readLabel { ["AXTitle": "密码", "AXValue": "123456"][$0] }
+        XCTAssertNil(password.displayValue)
+    }
+
     func testFlowBindingCompletionAndSlots() async throws {
         let f = try sample()
         let flow = try DesktopMacUIFlow(#"{"goal":"test","bundle_id":"demo","steps":[{"action":"click","target":{"label":"发送","role":"button"}}],"completion":{"kind":"selected","label":"发送"}}"#, active: false)

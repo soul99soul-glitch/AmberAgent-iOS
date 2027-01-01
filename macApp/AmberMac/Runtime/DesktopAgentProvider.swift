@@ -1153,8 +1153,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 if case .window(let action) = plan, let frame = service.frame {
                     try service.checkStrategy(action, frame: frame)
                 }
+                let prior = service.frame
                 try await service.performStep(plan, approved: approved, automatic: automatic)
-                return .filled(try service.receipt("dispatched"))
+                let verified = prior.map { service.frame?.hasDisplayChange(since: $0) == true } ?? false
+                return .filled(try service.receipt("dispatched", verified: verified))
             }
             guard case .window(let wait) = try service.prepare(raw), let condition = wait.request.condition else { throw MacUIError.invalid_args }
             try await service.waitUntil(condition, window: wait.window)

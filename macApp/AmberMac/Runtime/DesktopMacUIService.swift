@@ -101,18 +101,31 @@ struct MacUINode: Sendable, Equatable {
     var actionsKnown = true
     var selected = false
     var incomplete = false
+    var displayValue: String?
 
-    mutating func readLabel(_ read: (String) -> String?) {
-        guard !hidden, !secure, role != kAXWindowRole else { return }
+    var showsClock: Bool {
+        (displayValue ?? label).range(of: #"^\d{1,2}:\d\d(:\d\d)?$"#, options: .regularExpression) != nil
+    }
+
+    var labelAttributes: [String] {
+        guard !hidden, !secure, role != kAXWindowRole else { return [] }
         var attributes = [kAXTitleAttribute, kAXDescriptionAttribute]
         if !editable && ["AXStaticText", "AXHeading", "AXMenuItem", "AXLink"].contains(role) {
             attributes.append(kAXValueAttribute)
         }
-        for attribute in attributes {
-            if let text = read(attribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                label = String(DesktopHistoryRedaction.redact(text).prefix(120))
-                break
+        return attributes
+    }
+
+    mutating func readLabel(_ read: (String) -> String?) {
+        for attribute in labelAttributes {
+            if !label.isEmpty {
+                guard attribute == kAXValueAttribute, role == kAXStaticTextRole || role == "AXHeading",
+                      MacUITextSlot.safe(label) else { continue }
             }
+            guard let text = read(attribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+            let safe = String(DesktopHistoryRedaction.redact(text).prefix(120))
+            if label.isEmpty { label = safe }
+            else if safe != label { displayValue = safe }
         }
     }
 
@@ -141,13 +154,14 @@ struct MacUITree<Element: Hashable & Sendable>: Sendable {
             guard depth <= 16, seen.count < 800, !expired() else { result.truncated = true; return }
             guard seen.insert(element).inserted else { return }
             let node = inspect(element)
-            if node.incomplete { result.truncated = true; result.blockImage = true; return }
             guard !node.hidden else { return }
             if node.secure {
                 if let rect = node.bounds { result.masks.append(rect) } else { result.blockImage = true }
                 if node.focused { result.blockImage = true }
                 return
             }
+            // Missing AX evidence prevents capture, but does not prove a secret was found.
+            if node.incomplete { result.truncated = true; return }
             if ["AXList","AXOutline","AXTable","AXRow","AXScrollArea"].contains(node.role),
                let bounds = node.bounds, !region.intersects(bounds) { return }
             var ancestor = parent
@@ -201,6 +215,13 @@ struct MacAX: @unchecked Sendable, Hashable {
             guard let children = values as? [AXUIElement] else { incomplete = true; return [] }
             return children.map(Self.init)
         case .noValue, .attributeUnsupported: return []
+        case .illegalArgument:
+            // On an empty AXChildren array, even index zero can be out of range.
+            var count = 0
+            if AXUIElementGetAttributeValueCount(raw, kAXChildrenAttribute as CFString, &count) != .success || count != 0 {
+                incomplete = true
+            }
+            return []
         default: incomplete = true; return []
         }
     }
@@ -309,6 +330,7 @@ struct MacUIFrame: @unchecked Sendable {
             var text = (n.focused ? "*" : "") + (changed.contains(row.ref) ? "+" : "") + row.ref
             text += " " + n.role.dropFirst(n.role.hasPrefix("AX") ? 2 : 0).lowercased()
             if !n.label.isEmpty { text += " " + String(reflecting: n.label) }
+            if let value = n.displayValue { text += " value=" + String(reflecting: value) }
             if let r = n.bounds?.intersection(region), !r.isEmpty {
                 let values = [r.minX - region.minX, r.minY - region.minY, r.width, r.height]
                 text += " @(" + values.map { String(format: "%.0f", $0) }.joined(separator: ",") + ")"

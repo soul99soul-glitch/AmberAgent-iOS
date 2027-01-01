@@ -450,6 +450,32 @@ extension DesktopMacUITests {
         }
     }
 
+    func testIncompleteNodeIsNotEvidenceOfRedaction() {
+        let window = MacUINode(role: "AXWindow")
+        XCTAssertTrue(window.labelAttributes.isEmpty)
+        XCTAssertEqual(MacAX.application(getpid()).attributes(window.labelAttributes)?.count, 0)
+        let box = CGRect(x: 0, y: 0, width: 100, height: 40)
+        func read(_ node: MacUINode) -> MacUITree<Int> {
+            MacUITree.read(root: 0, region: box, inspect: {
+                $0 == 1 ? node : MacUINode(role: "AXStaticText", label: "42")
+            }, children: { $0 == 0 ? [1, 2] : [] })
+        }
+        for role in ["AXButton", ""] {
+            let tree = read(MacUINode(role: role, incomplete: true))
+            XCTAssertEqual(tree.rows.map(\.element), [2])
+            XCTAssertTrue(tree.truncated)
+            XCTAssertTrue(tree.masks.isEmpty)
+            XCTAssertFalse(tree.blockImage)
+        }
+        var secure = MacUINode(role: "AXTextField", bounds: box, secure: true, incomplete: true)
+        XCTAssertEqual(read(secure).masks, [box])
+        secure.focused = true
+        XCTAssertTrue(read(secure).blockImage)
+        secure.focused = false
+        secure.bounds = nil
+        XCTAssertTrue(read(secure).blockImage)
+    }
+
     func testDeepStaticAXValueIsReadOnlyForNonEditableNonSecureText() {
         let tree = MacUITree<Int>.read(root: 0, region: .zero, inspect: { i in
             var node = MacUINode(role: i == 15 ? "AXStaticText" : "AXGroup")

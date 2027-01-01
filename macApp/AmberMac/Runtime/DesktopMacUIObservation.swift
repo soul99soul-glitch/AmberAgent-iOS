@@ -62,6 +62,23 @@ struct MacUILiveOutput: Sendable {
     let image: String?
 }
 
+extension MacUIFrame {
+    // A single action has no goal predicate. Verify only an observed change
+    // to the same named display, never a focus shift or a newly appearing row.
+    func hasDisplayChange(since prior: MacUIFrame) -> Bool {
+        guard let window, window == prior.window, root == prior.root,
+              maskCoverage == "complete", prior.maskCoverage == "complete",
+              !tree.trimmed, !prior.tree.trimmed else { return false }
+        return tree.rows.contains { row in
+            guard let value = row.node.displayValue, !value.contains(DesktopHistoryRedaction.mask),
+                  !row.node.showsClock,
+                  let old = prior.tree.rows.first(where: { $0.element == row.element })?.node,
+                  let before = old.displayValue, !old.showsClock, !before.contains(DesktopHistoryRedaction.mask) else { return false }
+            return old.role == row.node.role && old.label == row.node.label && before != value
+        }
+    }
+}
+
 extension DesktopMacUIService {
     fileprivate func thumbnail(_ previous: MacUIFrame) async throws -> [UInt8] {
         guard isCurrent(previous) else { throw MacUIError.target_changed }

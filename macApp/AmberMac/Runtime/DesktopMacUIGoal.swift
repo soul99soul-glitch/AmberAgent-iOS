@@ -28,8 +28,8 @@ extension MacUIFrame {
         tree.rows.compactMap { row -> String? in
             let node = row.node
             guard !["AXScrollBar","AXStatusItem","AXClock","AXProgressIndicator"].contains(node.role),
-                  node.label.range(of: #"^\d{1,2}:\d\d(:\d\d)?$"#, options: .regularExpression) == nil else { return nil }
-            return "\(node.role)|\(node.label)|\(node.selected)|\(node.enabled)|\(node.focused)"
+                  !node.showsClock else { return nil }
+            return "\(node.role)|\(node.label)|\(node.displayValue ?? "")|\(node.selected)|\(node.enabled)|\(node.focused)"
         }.joined(separator: "\n")
     }
 

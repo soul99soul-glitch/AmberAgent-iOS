@@ -17,17 +17,24 @@ extension MacAX {
     }
 
     // nil means the query failed. Unsupported attributes are simply absent.
-    func attributes(_ names: [String]) -> [String: AnyObject]? {
+    func attributes(_ names: [String], inspecting: Bool = false) -> [String: AnyObject]? {
+        guard !names.isEmpty else { return [:] }
         var array: CFArray?
         let status = AXUIElementCopyMultipleAttributeValues(raw, names as CFArray, [], &array)
         var result: [String: AnyObject] = [:]
+        func isAbsent(_ key: String, _ error: AXError) -> Bool {
+            if [.attributeUnsupported, .noValue, .notImplemented].contains(error) { return true }
+            // Calculator toolbar buttons return AXError.failure for AXSubrole. Only
+            // tolerate that optional field on a known button during observation.
+            return inspecting && error == .failure && key == kAXSubroleAttribute &&
+                result[kAXRoleAttribute] as? String == kAXButtonRole
+        }
         if status == .notImplemented || status == .attributeUnsupported {
             for key in names {
                 var v: CFTypeRef?
                 switch AXUIElementCopyAttributeValue(raw, key as CFString, &v) {
                 case .success: result[key] = v
-                case .attributeUnsupported, .noValue, .notImplemented: continue
-                default: return nil
+                case let error: if !isAbsent(key, error) { return nil }
                 }
             }
             return result
@@ -37,7 +44,7 @@ extension MacAX {
             if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
                 var error = AXError.success
                 guard AXValueGetValue(value as! AXValue, .axError, &error),
-                      [.attributeUnsupported, .noValue, .notImplemented].contains(error) else { return nil }
+                      isAbsent(key, error) else { return nil }
             } else { result[key] = value }
         }
         return result
@@ -48,7 +55,7 @@ extension MacAX {
         let fields = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent", "AXHidden",
                       kAXPositionAttribute, kAXSizeAttribute, kAXFocusedAttribute, kAXEnabledAttribute,
                       "AXEditable", kAXSelectedAttribute]
-        guard let values = attributes(fields), let role = values[kAXRoleAttribute] as? String else {
+        guard let values = attributes(fields, inspecting: true), let role = values[kAXRoleAttribute] as? String else {
             return MacUINode(role: "", actionsKnown: false, incomplete: true)
         }
         var node = MacUINode(role: role)
@@ -73,9 +80,7 @@ extension MacAX {
             AXUIElementIsAttributeSettable(raw, kAXSelectedTextAttribute as CFString, &writable)
             node.editable = writable.boolValue
         }
-        var labels = [kAXTitleAttribute, kAXDescriptionAttribute]
-        if !node.editable && ["AXStaticText","AXHeading","AXMenuItem","AXLink"].contains(role) { labels.append(kAXValueAttribute) }
-        if let text = attributes(labels) { node.readLabel { text[$0] as? String } }
+        if let text = attributes(node.labelAttributes) { node.readLabel { text[$0] as? String } }
         else { node.incomplete = true }
         if role == "AXButton", node.label.isEmpty, promotionDepth > 0 {
             node.label = descendantTitle(depth: promotionDepth) ?? ""
