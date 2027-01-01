@@ -193,6 +193,7 @@ enum VideoReading {
         var transcript_excerpt: String?
         var visual_notes: String?
         var highlights: [Highlight]? = []
+        var asr_source: VideoASR.Source?
         var evidence: [String] = []
         var limitations: [String] = []
         var outline: [Anchor]?

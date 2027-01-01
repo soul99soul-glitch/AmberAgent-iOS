@@ -412,6 +412,15 @@ struct DesktopVoiceSettingsView: View {
                 }
             }
 
+            Picker("音视频转写", selection: Binding(
+                get: { settings.voiceSettings.mediaAsrMode },
+                set: { settings.voiceSettings.mediaAsrMode = $0 }
+            )) {
+                ForEach(MediaASRMode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+
             Picker("语音识别", selection: Binding(
                 get: { settings.voiceSettings.asrMode },
                 set: { mode in
@@ -1008,7 +1017,7 @@ private struct DesktopTinyASRSettings: View {
                     }
                 }
                 if let error = downloads.error { Text(error).foregroundStyle(.secondary) }
-                Text("未配置云端转写时使用。")
+                Text("本机识别按上方「音视频转写」的选择启用。")
                     .foregroundStyle(.secondary)
                     .task { await downloads.refresh(using: cli) }
             } else {

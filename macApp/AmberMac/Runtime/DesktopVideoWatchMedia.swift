@@ -132,7 +132,9 @@ extension DesktopVideoWatchService {
         func localSubtitles() async -> String? {
             guard let ffmpeg = binaries.ffmpeg,
                   let data = try? await command(ffmpeg, ["-nostdin", "-protocol_whitelist", "file", "-i", url.path,
-                                                         "-map", "0:s:0", "-f", "srt", "pipe:1"]) else { return nil }
+                                                         "-map", "0:s:0", "-f", "srt", "pipe:1"]) else {
+                return try? await OutboundMedia.embeddedSubtitles(AVURLAsset(url: url))
+            }
             let text = parseSubtitles(data)
             return text.isEmpty ? nil : text
         }
@@ -150,6 +152,7 @@ extension DesktopVideoWatchService {
         func localASRAudio(_ input: URL) async throws -> URL {
             guard ["webm", "opus", "ogg", "mka"].contains(input.pathExtension.lowercased()),
                   let ffmpeg = binaries.ffmpeg else { return input }
+            if let existing = try? outputFile("normalized") { return existing }
             try await encodeAudio(input, to: folder.appendingPathComponent("normalized.m4a"), ffmpeg: ffmpeg, range: nil)
             return try outputFile("normalized")
         }

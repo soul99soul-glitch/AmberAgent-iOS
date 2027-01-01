@@ -62,11 +62,17 @@ final class IOSSettingsWiringTests: XCTestCase {
             XCTAssertEqual(saved["effective"] as? String, "immediate")
             XCTAssertEqual(IOSSharedSettingsStore(userDefaults: defaults).voiceSettings.companionNearFieldMode, mode)
         }
+        XCTAssertEqual(settings.voiceSettings.mediaAsrMode, .onlineFirst)
+        let media = try await set("voice_tts", ["mediaAsrMode": "local_only"])
+        XCTAssertEqual(media["ok"] as? Bool, true)
+        XCTAssertEqual(media["effective"] as? String, "immediate")
+        XCTAssertEqual(IOSSharedSettingsStore(userDefaults: defaults).voiceSettings.mediaAsrMode, .localOnly)
         let voice = try await set("voice_tts", ["asrMode": "qwen_audio_4_asr", "callInterruptMode": "push_to_talk", "showLiveTranscriptInCall": false,
                                                "customVocabulary": ["Amber", "琥珀"]])
         XCTAssertEqual(voice["ok"] as? Bool, true)
         XCTAssertEqual(voice["effective"] as? String, "next_call")
         let read = try await rt.appConfig("get", ["domain": "voice_tts"], pending, gateway: gateway)
+        XCTAssertEqual((read["values"] as? [String: Any])?["mediaAsrMode"] as? String, "local_only")
         XCTAssertEqual((read["values"] as? [String: Any])?["asrMode"] as? String, "qwen_audio_4_asr")
         XCTAssertEqual(IOSSharedSettingsStore(userDefaults: defaults).voiceSettings.asrMode, .qwenAudio4ASR)
         XCTAssertEqual(settings.voiceSettings.callInterruptMode, .pushToTalk)

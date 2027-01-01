@@ -33,7 +33,7 @@ import Foundation
         let webDAV = DesktopWebDAVManager()
         let searchSettings = DesktopSearchSettings()
         let imageGeneration = DesktopImageGeneration(settings: settings, files: files, enabled: true)
-        let text = DesktopKMPProvider()
+        let text = DesktopKMPProvider(settings: settings)
         let collaborations = DesktopCollaborations(settings: settings, provider: text,
             directory: directory.appendingPathComponent("collaborations", isDirectory: true), notifications: notifications)
         let calendarService = DesktopEventKitCalendarService()

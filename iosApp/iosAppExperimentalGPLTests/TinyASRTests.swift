@@ -9,14 +9,18 @@ final class TinyASRTests: XCTestCase {
     func testWatchVideoCloudFirstAndOfflineFallback() async throws {
         var calls = [String]()
         func resolve(cloud: Bool, wav: Data?, installed: Bool, fail: Bool = false) async throws -> String {
-            try await IOSWatchVideo.preferredTranscript(wav: wav, hasCloud: cloud, hasOffline: installed) { _ in
+            let result = try await VideoASR.transcribe(mode: .onlineFirst) { source in
+                guard source == .whisper, cloud, wav != nil else { return nil }
                 calls.append("cloud")
                 if fail { throw URLError(.timedOut) }
                 return " cloud "
             } offline: {
+                guard installed else { return nil }
                 calls.append("offline")
                 return "local"
             }
+            guard let result else { throw TinyASRError(VideoASR.unavailable(.onlineFirst)) }
+            return result.text
         }
         let success = try await resolve(cloud: true, wav: Data([1]), installed: true)
         XCTAssertEqual(success, "cloud")
@@ -29,7 +33,7 @@ final class TinyASRTests: XCTestCase {
             _ = try await resolve(cloud: false, wav: nil, installed: false)
             XCTFail("No implicit model installation")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("tinyasr download"))
+            XCTAssertTrue(error.localizedDescription.contains("在线转写") && error.localizedDescription.contains("TinyASR"))
         }
         XCTAssertEqual(calls, ["cloud", "cloud", "offline", "offline", "offline"])
     }

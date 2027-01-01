@@ -27,7 +27,7 @@ struct OutboundMedia: Sendable {
     @MainActor
     static func prepare(
         _ messages: [UIMessage], model: Model, provider: ProviderSetting?,
-        modalities: [Modality]? = nil
+        modalities: [Modality]? = nil, localOnly: Bool = false
     ) async throws -> [UIMessage] {
         guard messages.contains(where: { $0.parts.contains { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio } })
         else { return messages }
@@ -38,7 +38,7 @@ struct OutboundMedia: Sendable {
         let official = openAI.flatMap { URL(string: $0.baseUrl)?.host?.lowercased() } == "api.openai.com"
         let responses = login || openAI?.useResponseApi == true ||
             model.modelId.split(separator: "/").last?.lowercased().hasPrefix("muse-spark") == true
-        let allowed = !(provider is ProviderSetting.Claude)
+        let allowed = !localOnly && !(provider is ProviderSetting.Claude)
         let projection = OutboundMedia(
             video: allowed && inputs.contains("VIDEO") && (!official || responses),
             audio: allowed && openAI?.authMode != .chatgptSiwc && inputs.contains("AUDIO"),
@@ -228,7 +228,7 @@ struct OutboundMedia: Sendable {
     #endif
 
     static func inspectVideo(source: String, mime: String, start: Int?, end: Int?, frames: Bool, audio: Bool)
-        async throws -> (seconds: Double, samples: [Sample], wav: Data?) {
+        async throws -> (seconds: Double, samples: [Sample], wav: Data?, subtitles: String?) {
         let media = OutboundMedia(video: true, audio: audio, extractFrames: frames, convertAudio: true)
         let resolved = IOSConversationBlobResolver.resolvedFileURL(from: source)?.absoluteString ?? source
         #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
@@ -249,15 +249,69 @@ struct OutboundMedia: Sendable {
         guard focus != .invalid, until > from else { throw MediaError("音视频时间范围无效。") }
         let range = CMTimeRange(start: CMTime(seconds: from, preferredTimescale: 600),
                                 duration: CMTime(seconds: until - from, preferredTimescale: 600))
-        let wav = audio ? try? await media.wavData(asset, range: section == nil ? nil : range) : nil
+        let subtitles = try? await embeddedSubtitles(asset, range: range)
+        let wav = audio && subtitles == nil ? try? await media.wavData(asset, range: section == nil ? nil : range) : nil
         try Task.checkCancellation()
         var samples: [Sample] = []
         if frames && until > from {
             samples = (try? await media.sampleFrames(asset, start: from, seconds: min(60, until - from))) ?? []
         }
         try Task.checkCancellation()
-        return (seconds, samples, wav)
+        return (seconds, samples, wav, subtitles)
     }
+
+    // MP4/MOV timed text starts with a big-endian byte count. Ignore trailing style boxes.
+    static func embeddedSubtitles(_ asset: AVAsset, range: CMTimeRange? = nil) async throws -> String? {
+        guard let track = try await asset.loadTracks(withMediaType: .subtitle).first,
+              try await track.load(.formatDescriptions).first?.mediaSubType.rawValue == kCMSubtitleFormatType_3GText
+        else { return nil }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        if let range { reader.timeRange = range }
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        guard reader.startReading() else { return nil }
+        var lines = [String]()
+        var bytes = 0
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            let time = sample.presentationTimeStamp.seconds
+            guard (0...31_536_000).contains(time), let block = sample.dataBuffer, block.dataLength >= 2 else { continue }
+            var count: UInt16 = 0
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: 2, destination: &count) == noErr else { return nil }
+            let length = Int(count.bigEndian)
+            guard length > 0, length <= block.dataLength - 2 else { continue }
+            var data = Data(count: length)
+            guard data.withUnsafeMutableBytes({ CMBlockBufferCopyDataBytes(block, atOffset: 2, dataLength: length,
+                    destination: $0.baseAddress!) }) == noErr else { return nil }
+            let utf16 = data.starts(with: [0xfe, 0xff]) || data.starts(with: [0xff, 0xfe])
+            guard let text = String(data: data, encoding: utf16 ? .utf16 : .utf8)?
+                .split(whereSeparator: \.isWhitespace).joined(separator: " "), !text.isEmpty else { continue }
+            lines.append(String(format: "[%02d:%02d] ", Int(time) / 60, Int(time) % 60) + text)
+            bytes += length + 12
+            if bytes >= 4 * 1024 * 1024 { break }
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    #if os(macOS)
+    // 150 seconds of mono PCM16 at 16 kHz is ~6.4 MB after Base64, below the 10 MB limit.
+    static func transcribeWindows(_ file: URL, recognize: @Sendable (Data, Int) async throws -> String) async throws -> String {
+        let asset = AVURLAsset(url: file)
+        let seconds = try await asset.load(.duration).seconds
+        guard seconds.isFinite, seconds > 0, seconds <= 31_536_000 else { throw MediaError("无法读取音轨时长。") }
+        let media = OutboundMedia(video: false, audio: true, extractFrames: false, convertAudio: true)
+        var lines = [String]()
+        for start in stride(from: 0, to: Int(ceil(seconds)), by: 150) {
+            try Task.checkCancellation()
+            let range = CMTimeRange(start: CMTime(seconds: Double(start), preferredTimescale: 16000),
+                                    duration: CMTime(seconds: min(150, seconds - Double(start)), preferredTimescale: 16000))
+            guard let wav = try await media.wavData(asset, range: range) else { throw MediaError("无法读取音轨。") }
+            lines.append(try await recognize(wav, start))
+        }
+        return lines.joined(separator: "\n")
+    }
+    #endif
 
     private func wavAudio(_ asset: AVAsset) async throws -> UIMessagePart.Audio? {
         guard let wav = try await wavData(asset) else { return nil }

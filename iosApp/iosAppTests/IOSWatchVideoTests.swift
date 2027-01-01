@@ -9,6 +9,24 @@ import SwiftUI
 final class IOSWatchVideoTests: XCTestCase {
     private typealias Video = IOSWatchVideo
 
+    func testLocalOnlyKeepsAudioOutOfModelAndPublicLinkOffMac() async throws {
+        let model = Model(modelId: "audio", displayName: "audio", id: KotlinUuid.companion.random(),
+            type: .chat, customHeaders: [], customBodies: [], inputModalities: [.text, .audio],
+            outputModalities: [.text], abilities: [.tool], tools: [], contextWindowTokens: nil, providerOverwrite: nil)
+        let audio = UIMessagePart.Audio(url: "data:audio/wav;base64,AAAA", fileName: "test.wav", mime: "audio/wav", metadata: nil)
+        let message = IOSChatForegroundFixtures.makeMessage(role: .user, parts: [audio])
+        let normal = try await ChatViewModel.prepareOutboundMediaAttachments([message], model: model, provider: nil)
+        XCTAssertTrue(normal[0].parts.contains { $0 is UIMessagePart.Audio })
+        let projected = try await ChatViewModel.prepareOutboundMediaAttachments([message], model: model,
+            provider: nil, localOnly: true)
+        XCTAssertFalse(projected[0].parts.contains { $0 is UIMessagePart.Audio })
+        XCTAssertTrue(message.parts.contains { $0 is UIMessagePart.Audio })
+        let url = try XCTUnwrap(URL(string: "https://youtu.be/example"))
+        let result = await Video.link(.init(url: url.absoluteString), url: url, client: nil,
+            collabEnabled: true, localOnly: true, prefetch: { _ in nil }) { _ in XCTFail("Unexpected relay") }
+        XCTAssertTrue(result.limitations.contains { $0.contains("仅本机") })
+    }
+
     func testProductionCatalogExposesAnalysisIndependentlyOfPlayback() throws {
         let suite = "video-catalog-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -525,6 +543,49 @@ extension IOSWatchVideoTests {
                                        collabEnabled: true, prefetch: { _ in info }, progress: { _ in })
         XCTAssertEqual(focused.transcript_excerpt, "[02:05] 通关口令红色")
         XCTAssertEqual(Video.Request(focus_end_sec: 30, focus: "time:1-2").selection, .invalid)
+    }
+
+    func testInlineASRChunksWAVAt150SecondsAndRestoresOffsets() async throws {
+        let url = URL.temporaryDirectory.appending(path: "\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000))
+        buffer.frameLength = 16000
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            for second in 0..<180 {
+                buffer.floatChannelData?[0].update(repeating: second < 150 ? 0 : 0.5, count: 16000)
+                try file.write(from: buffer)
+            }
+        }
+        let media = try await OutboundMedia.inspectVideo(source: url.absoluteString, mime: "audio/wav",
+            start: nil, end: nil, frames: false, audio: true)
+        let wav = try XCTUnwrap(media.wav)
+        for source in [VideoASR.Source.dashscope, .gemini] {
+            let client = VideoASR.Client(source: source, url: url, headers: [:], model: "fixture")
+            let text = try await Video.transcribeWAV(wav, source: source, offset: 60) { chunk, start in
+                let length = (start == 60 ? 150 : 30) * 32_000
+                XCTAssertEqual(chunk.count, length + 44)
+                let riffSize = chunk.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
+                let dataSize = chunk.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self) }
+                XCTAssertEqual(riffSize.littleEndian, UInt32(length + 36))
+                XCTAssertEqual(dataSize.littleEndian, UInt32(length))
+                let expected = start == 60 ? wav.dropFirst(44).prefix(length) : wav.suffix(length)
+                XCTAssertEqual(chunk.dropFirst(44), expected)
+                let body = try XCTUnwrap(client.request(chunk).httpBody)
+                XCTAssertLessThan(body.count, 10_000_000)
+                let response = source == .dashscope
+                    ? #"{"sentences":[{"begin_time":1000,"text":"语音"}]}"#
+                    : #"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"语音"}]}}]}"#
+                return try client.transcript(Data(response.utf8), offset: start)
+            }
+            XCTAssertEqual(text, source == .dashscope ? "[01:01] 语音\n[03:31] 语音" : "[01:00] 语音\n[03:30] 语音")
+        }
+        let whole = try await Video.transcribeWAV(wav, source: .whisper, offset: 0) { audio, _ in
+            XCTAssertEqual(audio, wav)
+            return "完整"
+        }
+        XCTAssertEqual(whole, "完整")
     }
 
     func testWavUsesOnlySelectedSecondOfLongAudio() async throws {

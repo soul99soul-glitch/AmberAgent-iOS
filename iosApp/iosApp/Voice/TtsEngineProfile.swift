@@ -514,6 +514,20 @@ struct IOSCodexVoiceAccountSummary: Equatable, Sendable {
     }
 }
 
+enum MediaASRMode: String, Codable, CaseIterable, Sendable {
+    case onlineFirst = "online_first"
+    case localFirst = "local_first"
+    case localOnly = "local_only"
+
+    var label: String {
+        switch self {
+        case .onlineFirst: "在线优先"
+        case .localFirst: "本机优先"
+        case .localOnly: "仅本机"
+        }
+    }
+}
+
 /// Versioned iOS voice & TTS preferences (contains zero plaintext secrets).
 struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var activeTtsProfileId: String = TtsEngineProfile.systemProfileId
@@ -526,6 +540,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
     var dashScopeVoice = DashScopeVoiceOptions()
     var companionNearFieldMode: CompanionNearFieldMode = .nearFieldGate
     var callInterruptMode: IOSVoiceCallInterruptMode = .auto
+    var mediaAsrMode: MediaASRMode = .onlineFirst
     var asrMode: IOSVoiceASRMode = .onDevicePreferred
     var cloudAsrBaseUrl: String = ""
     var cloudAsrModel: String = "whisper-1"
@@ -543,7 +558,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         case geminiLiveVoice
         case geminiLiveModel, dashScopeVoice
         case callInterruptMode, companionNearFieldMode
-        case asrMode
+        case asrMode, mediaAsrMode
         case cloudAsrBaseUrl
         case cloudAsrModel
         case cloudAsrLinkedProviderId
@@ -599,6 +614,7 @@ struct IOSVoiceSettings: Codable, Equatable, Sendable {
         geminiLiveModel = (try? container.decodeIfPresent(GeminiLiveModel.self, forKey: .geminiLiveModel)) ?? .standard
         companionNearFieldMode = (try? container.decode(CompanionNearFieldMode.self, forKey: .companionNearFieldMode)) ?? .nearFieldGate
         callInterruptMode = try container.decodeIfPresent(IOSVoiceCallInterruptMode.self, forKey: .callInterruptMode) ?? .auto
+        mediaAsrMode = try container.decodeIfPresent(MediaASRMode.self, forKey: .mediaAsrMode) ?? .onlineFirst
         asrMode = try container.decodeIfPresent(IOSVoiceASRMode.self, forKey: .asrMode) ?? .onDevicePreferred
         cloudAsrBaseUrl = try container.decodeIfPresent(String.self, forKey: .cloudAsrBaseUrl) ?? ""
         cloudAsrModel = try container.decodeIfPresent(String.self, forKey: .cloudAsrModel) ?? "whisper-1"

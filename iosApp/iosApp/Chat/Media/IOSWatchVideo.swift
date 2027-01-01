@@ -238,6 +238,7 @@ enum IOSWatchVideo {
             report.excerpt = nil
             if text.isEmpty {
                 report.evidence.removeAll { $0 == "subtitles" || $0 == "asr" }
+                report.asr_source = nil
                 report.ok = report.evidence.contains("frames") && report.visual_notes?.isEmpty == false
                 report.limitations.append("没有能定位到指定区间的字幕或转写。")
             }
@@ -248,7 +249,7 @@ enum IOSWatchVideo {
 
     @MainActor
     static func link(_ request: Request, url: URL, client: MacGatewayClient?, collabEnabled: Bool,
-                     conversationId: String? = nil, call: Call = Call(), prefetch: (URL) async -> Report?, progress: (Stage) -> Void) async -> Report {
+                     conversationId: String? = nil, call: Call = Call(), localOnly: Bool = false, prefetch: (URL) async -> Report?, progress: (Stage) -> Void) async -> Report {
         let kind = source(url)
         var site = Report(source: kind, executor: "ios_site_only")
         if kind == "bilibili", let info = await prefetch(url) {
@@ -262,6 +263,11 @@ enum IOSWatchVideo {
                           limitations: ["无法定位该章节或时间，请复制目录中的 time: 起止范围，勿同时指定秒数。"],
                           outline: site.outline)
         default: break
+        }
+        // The public-link RPC cannot restrict the paired Mac's ASR provider.
+        if localOnly {
+            site.limitations.append("仅本机模式不交给电脑转写。可上传本机音视频附件，或切换转写模式。")
+            return site
         }
         do {
             try Task.checkCancellation()
@@ -332,7 +338,7 @@ enum IOSWatchVideo {
             let client = gateway.client
             let result = try await call.perform {
                 await link(request, url: url, client: client, collabEnabled: gateway.collabEnabled,
-                           conversationId: conversationId, call: call, prefetch: {
+                           conversationId: conversationId, call: call, localOnly: runtime.sharedSettings.voiceSettings.mediaAsrMode == .localOnly, prefetch: {
                     await IOSBiliSubtitles.load($0, ref: request.source_ref, conversationId: conversationId)
                 }, progress: progress)
             }
@@ -374,20 +380,28 @@ extension IOSWatchVideo {
         }
     }
 
-    #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
-    @MainActor
-    static func preferredTranscript(wav: Data?, hasCloud: Bool, hasOffline: Bool,
-                                    cloud: (Data) async throws -> String, offline: () async throws -> String) async throws -> String {
+    // inspectVideo produces a canonical 44-byte WAV header followed by 16 kHz mono PCM16.
+    static func transcribeWAV(_ wav: Data, source: VideoASR.Source, offset: Int,
+                              recognize: @Sendable (Data, Int) async throws -> String) async throws -> String {
+        let header = 44, bytesPerSecond = 32_000, chunkSize = 150 * bytesPerSecond
         try Task.checkCancellation()
-        if hasCloud, let wav, let text = try? await cloud(wav).trimmingCharacters(in: .whitespacesAndNewlines),
-           !text.isEmpty { return text }
-        try Task.checkCancellation()
-        guard hasOffline else {
-            throw TinyASRError((hasCloud ? "云端未能转写。" : "") + TinyASRError.missing.message)
+        guard source == .dashscope || source == .gemini, wav.count > header + chunkSize else {
+            return try await recognize(wav, offset)
         }
-        return try await offline()
+        var lines = [String]()
+        for start in stride(from: header, to: wav.count, by: chunkSize) {
+            try Task.checkCancellation()
+            let end = min(start + chunkSize, wav.count)
+            let length = UInt32(end - start)
+            var chunk = wav.prefix(header)
+            withUnsafeBytes(of: (length + 36).littleEndian) { chunk.replaceSubrange(4..<8, with: $0) }
+            withUnsafeBytes(of: length.littleEndian) { chunk.replaceSubrange(40..<44, with: $0) }
+            chunk.append(wav[start..<end])
+            let text = try await recognize(chunk, offset + (start - header) / bytesPerSecond)
+            if !text.isEmpty { lines.append(text) }
+        }
+        return lines.joined(separator: "\n")
     }
-    #endif
 
     @MainActor
     static func local(_ request: Request, id: String, conversationId: String?, messages: [UIMessage], settings: IOSSharedSettingsStore,
@@ -409,20 +423,16 @@ extension IOSWatchVideo {
         else if let file = IOSConversationBlobResolver.resolvedFileURL(from: clip.url) ?? URL(string: clip.url) {
             version = VideoReading.Scope.fileVersion(file)
         } else { version = nil }
-        let config = settings.resolvedCloudAsrConfiguration(allowChatProviderFallback: false)
-        let hasASR = config.apiKey?.isEmpty == false && !config.baseUrl.isEmpty
+        let mode = settings.voiceSettings.mediaAsrMode
+        var cacheDevice = "ios_local_" + mode.rawValue
         #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
         let languages = await TinyASRModels.shared.installed()
-        let canTranscribe = hasASR || !languages.isEmpty
-        let cacheDevice = hasASR ? "ios_local" : "ios_offline_" + languages.joined(separator: "_")
-        #else
-        let canTranscribe = hasASR
-        let cacheDevice = "ios_local"
+        cacheDevice += "_" + languages.joined(separator: "_")
         #endif
         let scope = VideoReading.Scope(device: cacheDevice, conversation: conversationId,
             source: version.map { ["watch_video", "attachment", id, String(describing: request.selection)] + $0 } ?? [])
-        let frames = !clip.audio && request.include_frames != false && (request.needsFrames || !canTranscribe)
-        let cached = canTranscribe ? await VideoReadingCache.shared.get(request.source_ref, scope: scope) : nil
+        let frames = !clip.audio && request.include_frames != false && request.needsFrames
+        let cached = await VideoReadingCache.shared.get(request.source_ref, scope: scope)
         if var cached, !frames {
             cached.source_ref = request.source_ref
             cached = selected(cached, focus: .overview, question: request.question)
@@ -431,12 +441,11 @@ extension IOSWatchVideo {
             }
             return cached
         }
-        if canTranscribe || frames { progress(canTranscribe ? .audio : .frames) }
+        progress(cached == nil ? .subtitles : .frames)
         guard let media = try? await OutboundMedia.inspectVideo(source: clip.url, mime: clip.mime,
-            start: interval.start, end: interval.end, frames: frames, audio: hasASR && cached == nil) else {
+            start: interval.start, end: interval.end, frames: frames, audio: mode != .localOnly && cached == nil) else {
             #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
             result.limitations = ["无法读取附件，请检查文件和时间范围。"]
-            if !canTranscribe { result.limitations.append(TinyASRError.missing.message) }
             #else
             result.limitations = ["无法读取音视频附件，请检查时间范围、文件是否可用且不超过 15 MiB。"]
             #endif
@@ -448,36 +457,41 @@ extension IOSWatchVideo {
         if let note = request.selection.limitation(duration: result.duration) { result.limitations.append(note) }
         if let cached {
             result.transcript_excerpt = cached.transcript_excerpt
-            result.evidence.append("asr")
+            result.evidence += cached.evidence.filter { $0 == "asr" || $0 == "subtitles" }
+            result.asr_source = cached.asr_source
             result.source_ref = request.source_ref
             result.ok = true
+        } else if let subtitles = media.subtitles {
+            result.transcript_excerpt = subtitles
+            result.evidence.append("subtitles")
+            result.ok = true
         } else {
-            func cloud(_ wav: Data) async throws -> String {
-                try await CloudWhisperASRService.transcribe(wavData: wav, baseUrl: config.baseUrl,
-                    apiKey: config.apiKey, model: config.model, language: "", session: .shared)
-            }
-            #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
-            do {
-                result.transcript_excerpt = try await preferredTranscript(wav: media.wav, hasCloud: hasASR,
-                    hasOffline: !languages.isEmpty, cloud: cloud) {
-                    try await OutboundMedia.offlineTranscript(source: clip.url, mime: clip.mime,
-                        range: request.selection.extraction(duration: nil))
+            progress(.audio)
+            let transcript = try? await VideoASR.transcribe(mode: mode, online: { source in
+                guard let wav = media.wav, let client = VideoASR.client(source, settings: settings) else { return nil }
+                let offset = request.selection.extraction(duration: nil)?.lowerBound ?? 0
+                return try await transcribeWAV(wav, source: source, offset: offset) { chunk, start in
+                    try await client.recognize(chunk, offset: start)
                 }
-            } catch {
-                result.limitations.append(error.localizedDescription)
-            }
-            #else
-            if let wav = media.wav, !Task.isCancelled,
-               let text = try? await cloud(wav).trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                result.transcript_excerpt = text
-            } else {
-                result.limitations.append(!hasASR ? "尚未配置云端语音转写。" :
-                    media.seconds > 180 ? "音轨超过 3 分钟，请剪短后转写。" : "未找到音轨或转写失败。")
-            }
-            #endif
-            if result.transcript_excerpt != nil {
+            }, offline: {
+                #if ENABLE_EXPERIMENTAL_TERMINAL_RUNTIMES
+                guard !languages.isEmpty else { return nil }
+                return try await OutboundMedia.offlineTranscript(source: clip.url, mime: clip.mime,
+                    range: request.selection.extraction(duration: nil))
+                #else
+                return nil
+                #endif
+            })
+            if let transcript {
+                result.transcript_excerpt = transcript.text
+                result.asr_source = transcript.source
                 result.evidence.append("asr")
                 result.ok = true
+            } else if !Task.isCancelled {
+                if mode != .localOnly && media.wav == nil && media.seconds > 180 {
+                    result.limitations.append("在线转写限附件 15 MiB、音轨 180 秒，请剪短或指定时间段。")
+                }
+                result.limitations.append(VideoASR.unavailable(mode))
             }
         }
         if !clip.audio && request.include_frames != false && (request.needsFrames || !result.ok) && !Task.isCancelled {

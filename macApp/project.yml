@@ -59,6 +59,7 @@ targets:
       - path: ../iosApp/iosApp/Chat/Media/ChatGeneratedImageURL.swift
       - path: ../iosApp/iosApp/Chat/Media/OutboundMedia.swift
       - path: ../iosApp/iosApp/Chat/Media/VideoReading.swift
+      - path: ../iosApp/iosApp/Chat/Media/VideoASR.swift
       - path: ../iosApp/iosApp/Chat/Media/PageReading.swift
       - path: ../iosApp/iosApp/IOSCodexProviderResolver.swift
       - path: ../iosApp/iosApp/IOSGrokOAuthClient.swift
@@ -231,6 +232,7 @@ targets:
       - path: ../iosApp/iosApp/Chat/Media/OutboundMedia.swift
       - path: ../iosApp/iosApp/Chat/Media/PageReading.swift
       - path: ../iosApp/iosApp/Chat/Media/VideoReading.swift
+      - path: ../iosApp/iosApp/Chat/Media/VideoASR.swift
       - path: ../iosApp/iosApp/AgentRuntime/ToolEngine/IOSAgentToolContracts.swift
       - path: ../docs/skills/amber-manual
         type: folder

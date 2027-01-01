@@ -555,7 +555,8 @@ extension ChatViewModel {
         return try await Self.prepareOutboundMediaAttachments(
             imageHandledMessages,
             model: model,
-            provider: ChatProviderConfiguration.provider(for: model, providers: settings.providers)
+            provider: ChatProviderConfiguration.provider(for: model, providers: settings.providers),
+            localOnly: sharedSettings.voiceSettings.mediaAsrMode == .localOnly
         )
     }
 
@@ -566,10 +567,10 @@ extension ChatViewModel {
     static func prepareOutboundMediaAttachments(
         _ messages: [UIMessage],
         model: Model,
-        provider: ProviderSetting?
+        provider: ProviderSetting?, localOnly: Bool = false
     ) async throws -> [UIMessage] {
         try await OutboundMedia.prepare(messages, model: model, provider: provider,
-                                        modalities: resolvedModalities(for: model))
+                                        modalities: resolvedModalities(for: model), localOnly: localOnly)
     }
 
 #if DEBUG

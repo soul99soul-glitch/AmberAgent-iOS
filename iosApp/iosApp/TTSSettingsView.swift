@@ -721,6 +721,21 @@ struct TTSSettingsView: View {
                     TTSSettingsDivider()
                 }
 
+                TTSMenuRow(title: "音视频转写", value: voiceSettings.mediaAsrMode.label) {
+                    ForEach(MediaASRMode.allCases, id: \.self) { mode in
+                        Button {
+                            sharedSettings.voiceSettings.mediaAsrMode = mode
+                        } label: {
+                            if voiceSettings.mediaAsrMode == mode {
+                                Label(mode.label, systemImage: "checkmark")
+                            } else {
+                                Text(mode.label)
+                            }
+                        }
+                    }
+                }
+                TTSSettingsDivider()
+
                 TTSMenuRow(
                     title: "语音识别",
                     value: voiceSettings.asrMode.shortLabel

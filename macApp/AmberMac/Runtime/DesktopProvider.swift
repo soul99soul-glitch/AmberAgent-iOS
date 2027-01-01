@@ -4,6 +4,9 @@ import Foundation
 @MainActor final class DesktopKMPProvider: DesktopTextProvider {
     private let openAI = OpenAIKmpProvider()
     private let claude = ClaudeKmpProvider()
+    private let settings: DesktopSettings?
+
+    init(settings: DesktopSettings? = nil) { self.settings = settings }
 
     func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
         try DesktopJSON.decode(DesktopMessage.self, from: DesktopProviderBridge.shared.userMessage(
@@ -85,7 +88,8 @@ import Foundation
             let accumulator = DesktopKMPAccumulator(messages: input, model: params.model, responseID: responseID, run: run)
             let task = Task {
                 do {
-                    let preparedInput = try await Self.prepareInput(input, model: params.model, provider: provider)
+                    let preparedInput = try await Self.prepareInput(input, model: params.model, provider: provider,
+                        localOnly: self.settings?.voiceSettings.mediaAsrMode == .localOnly)
                     try Task.checkCancellation()
                     try await IOSGeminiClient(provider: google).streamText(messages: preparedInput, params: params) {
                         accumulator.append($0)
@@ -114,15 +118,16 @@ import Foundation
         return run
     }
 
-    static func prepareInput(_ messages: [UIMessage], model: Model, provider: ProviderSetting) async throws -> [UIMessage] {
+    static func prepareInput(_ messages: [UIMessage], model: Model, provider: ProviderSetting, localOnly: Bool = false) async throws -> [UIMessage] {
         // KMP messages are immutable. The background preview pass creates request-only copies.
-        nonisolated(unsafe) let input = try await OutboundMedia.prepare(messages, model: model, provider: provider)
+        nonisolated(unsafe) let input = try await OutboundMedia.prepare(messages, model: model, provider: provider, localOnly: localOnly)
         return try await OutboundMedia.generatedImages(input, model: model)
     }
 
     private func startKMP(provider: ProviderSetting, messages: [UIMessage], params: TextGenerationParams,
         responseID: UUID, run: DesktopGeneration, magpie: DesktopMagpieRoutes? = nil) async throws {
-        let input = try await Self.prepareInput(messages, model: params.model, provider: provider)
+        let input = try await Self.prepareInput(messages, model: params.model, provider: provider,
+            localOnly: settings?.voiceSettings.mediaAsrMode == .localOnly)
         try Task.checkCancellation()
         // Kotlin invokes these callbacks on its own threads; they must not inherit MainActor isolation.
         let accumulator = DesktopKMPAccumulator(messages: input, model: params.model, responseID: responseID, run: run)

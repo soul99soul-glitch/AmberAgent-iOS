@@ -260,11 +260,12 @@ private extension DesktopRunContext {
                     executor.macUI = service
                 }
                 defer { executor.macUI?.cancel() }
+                let localOnly = controlWorkspace?.settings.voiceSettings.mediaAsrMode == .localOnly
                 if context.toolsEnabled && model.supportsToolCall != false {
-                    input = Self.projectWatchAttachments(input, executor: executor, direct: DesktopAuxiliaryRouting.canSendVideoDirectly(configuration),
-                                                         directAudio: DesktopAuxiliaryRouting.canSendAudioDirectly(configuration))
+                    input = Self.projectWatchAttachments(input, executor: executor, direct: !localOnly && DesktopAuxiliaryRouting.canSendVideoDirectly(configuration),
+                                                         directAudio: !localOnly && DesktopAuxiliaryRouting.canSendAudioDirectly(configuration))
                 }
-                let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider)
+                let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider, localOnly: localOnly)
                 try Task.checkCancellation()
                 let sink = DesktopEngineTranscript(input: input, responseID: responseID, generation: generation)
                 let ledger = DesktopEngineLedger(tasks: tasks, runID: id, macUI: executor.macUI)

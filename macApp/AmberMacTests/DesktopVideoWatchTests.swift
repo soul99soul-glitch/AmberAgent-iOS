@@ -19,16 +19,104 @@ struct DesktopVideoWatchTests {
         try settings.saveProvider(chat, apiKey: "chat-test")
         #expect(settings.resolvedCloudAsrConfiguration().baseUrl == chat.baseURL)
         #expect(settings.resolvedCloudAsrConfiguration().apiKey != nil)
-        #expect(Service.configured(settings).transcribe == nil)
+        #expect(Service.configured(settings).online(.whisper) == nil)
 
         settings.voiceSettings.cloudAsrLinkedProviderId = chat.id.uuidString
-        #expect(Service.configured(settings).transcribe != nil)
+        #expect(Service.configured(settings).online(.whisper) != nil)
         settings.voiceSettings.cloudAsrLinkedProviderId = nil
         try #require(settings.setCloudAsrApiKey("asr-test"))
-        #expect(Service.configured(settings).transcribe != nil)
+        #expect(Service.configured(settings).online(.whisper) != nil)
         // A stale reference (e.g. a locked keychain) must not fall back to chat either.
         secrets.delete(key: try #require(settings.voiceSettings.cloudAsrApiKeyRef))
-        #expect(Service.configured(settings).transcribe == nil)
+        #expect(Service.configured(settings).online(.whisper) == nil)
+    }
+
+    @MainActor @Test func mediaASRTriesOnlyEligibleSourcesAndStopsOnSuccess() async throws {
+        var calls = [VideoASR.Source]()
+        func run(_ mode: MediaASRMode, success: VideoASR.Source?) async throws -> VideoASR.Source? {
+            calls.removeAll()
+            let result = try await VideoASR.transcribe(mode: mode) { source in
+                calls.append(source)
+                if source == success { return "  识别结果  " }
+                if source == .whisper { return nil } // no configuration
+                if source == .dashscope { throw URLError(.timedOut) }
+                return " "
+            } offline: {
+                calls.append(.tinyasr)
+                return success == .tinyasr ? "识别结果" : nil
+            }
+            #expect(result?.text == (success == nil ? nil : "识别结果"))
+            return result?.source
+        }
+        #expect(try await run(.onlineFirst, success: .gemini) == .gemini)
+        #expect(calls == [.whisper, .dashscope, .gemini])
+        #expect(try await run(.onlineFirst, success: .tinyasr) == .tinyasr)
+        #expect(calls == [.whisper, .dashscope, .gemini, .tinyasr])
+        #expect(try await run(.localFirst, success: .tinyasr) == .tinyasr)
+        #expect(calls == [.tinyasr])
+        #expect(try await run(.localFirst, success: .dashscope) == .dashscope)
+        #expect(calls == [.tinyasr, .whisper, .dashscope])
+        #expect(try await run(.localOnly, success: nil) == nil)
+        #expect(calls == [.tinyasr])
+        #expect(try await run(.localOnly, success: .tinyasr) == .tinyasr)
+        #expect(calls == [.tinyasr])
+        for mode in MediaASRMode.allCases {
+            #expect(VideoASR.unavailable(mode).contains("在线转写") && VideoASR.unavailable(mode).contains("TinyASR"))
+        }
+    }
+
+    @MainActor @Test func localOnlyDoesNotReadVoiceSecrets() throws {
+        struct NoSecrets: DesktopVoiceSecretStore {
+            func load(key: String) -> String? { Issue.record("unexpected credential read"); return nil }
+            func store(key: String, value: String) -> Bool { false }
+            func delete(key: String) -> Bool { false }
+        }
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(), voiceSecrets: NoSecrets())
+        settings.voiceSettings.cloudAsrApiKeyRef = "test"
+        settings.voiceSettings.mediaAsrMode = .localOnly
+        let service = Service.configured(settings)
+        #expect(service.mode == .localOnly)
+        #expect(service.online(.whisper) == nil)
+        #expect(service.online(.dashscope) == nil)
+        #expect(service.online(.gemini) == nil)
+    }
+
+    @MainActor @Test func fileASRReusesRealtimeRegionAndParsesTimedSentences() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials(),
+                                       voiceSecrets: DesktopMemoryVoiceSecretStore())
+        #expect(settings.voiceSettings.mediaAsrMode == .onlineFirst)
+        #expect(VideoASR.client(.dashscope, settings: settings) == nil)
+        #expect(VideoASR.client(.gemini, settings: settings) == nil)
+        try settings.saveDashScopeRealtime(apiKey: "fixture-key")
+        settings.voiceSettings.dashScopeVoice.workspaceID = "testspace"
+        settings.voiceSettings.dashScopeVoice.region = .singapore
+        let dash = try #require(VideoASR.client(.dashscope, settings: settings))
+        let request = try dash.request(Data(repeating: 0, count: 150 * 32000 + 44))
+        #expect(request.url?.host == "testspace.ap-southeast-1.maas.aliyuncs.com")
+        #expect(request.url?.path == "/api/v1/services/aigc/multimodal-generation/generation")
+        #expect(request.value(forHTTPHeaderField: "X-DashScope-WorkSpace") == "testspace")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-key")
+        let body = try #require(request.httpBody)
+        #expect(body.count < 10_000_000)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["model"] as? String == "qwen-audio-4-asr")
+        let data = Data(#"{"sentences":[{"begin_time":1050,"text":"甲"},{"begin_time":9000,"text":"乙"}]}"#.utf8)
+        let text = try dash.transcript(data, offset: 150)
+        #expect(text == "[02:31] 甲\n[02:39] 乙")
+        #expect(Service.offsetTranscript(text, by: 60) == "[03:31] 甲\n[03:39] 乙")
+        #expect(throws: (any Error).self) { try dash.transcript(Data(#"{"text":"fixture-key"}"#.utf8), offset: 0) }
+        try settings.saveGeminiLiveConfiguration(apiKey: "gemini-fixture")
+        let gemini = try #require(VideoASR.client(.gemini, settings: settings))
+        #expect(gemini.url.path == "/v1beta/models/gemini-3.6-flash:generateContent")
+        #expect(gemini.url.query == nil)
+        let response = Data(#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"ignore"},{"text":"回答"}]}}]}"#.utf8)
+        #expect(try gemini.transcript(response, offset: 150) == "[02:30] 回答")
     }
 
     @Test func remoteCredentialsAreRejectedWithoutBlockingOrdinarySubtitles() async throws {
@@ -249,6 +337,25 @@ struct DesktopVideoWatchTests {
         await tasks.finish(id, status: .completed)
     }
 
+    @Test func longRecordingIsSplitIntoBoundedWAVsWithAbsoluteOffsets() async throws {
+        let file = URL.temporaryDirectory.appending(path: "\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000))
+        buffer.frameLength = 16000
+        buffer.floatChannelData?[0].update(repeating: 0, count: 16000)
+        do {
+            let writer = try AVAudioFile(forWriting: file, settings: format.settings)
+            for _ in 0..<301 { try writer.write(from: buffer) }
+        }
+        let text = try await OutboundMedia.transcribeWindows(file) { wav, offset in
+            #expect(wav.prefix(4) == Data("RIFF".utf8))
+            #expect(wav.count == 44 + (offset == 300 ? 1 : 150) * 32000)
+            return String(offset)
+        }
+        #expect(text == "0\n150\n300")
+    }
+
     @Test func nativeAudioFallback() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
         defer { try? FileManager.default.removeItem(at: file) }
@@ -270,15 +377,16 @@ struct DesktopVideoWatchTests {
             func record(_ value: URL) { url = value }
         }
         let probe = Probe()
-        service.transcribe = { audio in
+        service.online = { _ in { audio in
             await probe.record(audio)
             #expect(audio.pathExtension == "m4a")
             let data = try Data(contentsOf: audio)
             #expect(!data.isEmpty)
             return "转写测试"
-        }
+        } }
         let report = await service.watch([:], remote: false, localFile: file)
         #expect(report.ok && report.transcript_excerpt == "转写测试")
+        #expect(report.asr_source == .whisper && report.wire.asr_source == .whisper)
         #expect(report.evidence.contains("asr") && !report.evidence.contains("frames"))
         let exported = try #require(await probe.url)
         #expect(!FileManager.default.fileExists(atPath: exported.deletingLastPathComponent().path))
@@ -403,14 +511,14 @@ extension DesktopVideoWatchTests {
         try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
         var service = Service()
         service.binaries = .init(downloader: nil, ffmpeg: nil, ffprobe: nil)
-        service.transcribe = { file in
+        service.online = { _ in { file in
             let track = try AVAudioFile(forReading: file)
             #expect(abs(Double(track.length) / track.processingFormat.sampleRate - 1) < 0.15)
             let pcm = try #require(AVAudioPCMBuffer(pcmFormat: track.processingFormat, frameCapacity: 16000))
             try track.read(into: pcm)
             #expect(abs(pcm.floatChannelData![0][8000]) < 0.01)
             return "[00:00] 区间内"
-        }
+        } }
         let result = await service.watch(["focus": .string("time:1-2")], remote: false, localFile: url)
         #expect(result.transcript_excerpt == "[00:01] 区间内")
         #expect(!result.evidence.contains("frames"))

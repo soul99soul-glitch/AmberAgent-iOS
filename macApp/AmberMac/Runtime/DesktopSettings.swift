@@ -900,6 +900,11 @@ final class DesktopSettings {
             f.bind("customVocabulary", s.voiceSettings.customVocabulary.map(DesktopHistoryRedaction.redact), valid: {
                 $0.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && DesktopHistoryRedaction.redact($0) == $0 }
             }) { s.voiceSettings.customVocabulary = $0 }
+            let mediaModes = MediaASRMode.allCases.map(\.rawValue)
+            f.values["mediaAsrModes"] = mediaModes
+            f.bind("mediaAsrMode", s.voiceSettings.mediaAsrMode.rawValue, valid: mediaModes.contains) { raw in
+                if let mode = MediaASRMode(rawValue: raw) { s.voiceSettings.mediaAsrMode = mode }
+            }
             let asrModes = IOSVoiceASRMode.selectableCases(current: s.voiceSettings.asrMode).map(\.rawValue)
             f.values["asrModes"] = asrModes
             f.bind("asrMode", s.voiceSettings.asrMode.rawValue, valid: asrModes.contains) { raw in
