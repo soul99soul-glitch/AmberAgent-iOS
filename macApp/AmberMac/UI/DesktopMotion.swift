@@ -87,6 +87,10 @@ struct DesktopBubbleEntrance: ViewModifier {
         self.part = part
     }
 
+    static func initialOffset(for part: DesktopBubbleArrivals.Part, reduceMotion: Bool) -> CGFloat {
+        reduceMotion || part == .status ? 0 : 6
+    }
+
     func body(content: Content) -> some View {
         if let ticket {
             content.modifier(DesktopActiveBubbleEntrance(ticket: ticket, part: part))
@@ -109,13 +113,18 @@ private struct DesktopActiveBubbleEntrance: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        let startY = DesktopBubbleEntrance.initialOffset(for: part, reduceMotion: reduceMotion)
+        let entering = !visible && startY > 0
         content
-            .opacity(ticket.localSend || part == .status || visible ? 1 : 0)
-            .offset(y: !visible && !reduceMotion && ticket.localSend ? 5 : 0)
+            // Move only the rendered bubble. The scroll follower sees its final frame throughout.
+            .opacity(entering ? 0.38 : 1)
+            .offset(y: entering ? startY : 0)
             .onAppear {
                 guard !visible else { return }
                 guard ticket.claim(part) else { visible = true; return }
-                withAnimation(.easeOut(duration: reduceMotion ? 0.1 : 0.22)) { visible = true }
+                withAnimation(entering ? .easeOut(duration: 0.38) : nil) {
+                    visible = true
+                }
             }
     }
 }

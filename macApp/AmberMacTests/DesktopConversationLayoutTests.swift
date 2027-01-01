@@ -343,6 +343,10 @@ final class DesktopConversationLayoutTests: XCTestCase {
         let sent = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, user.id)])
         let answer = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, reply.id)])
         XCTAssertTrue(sent.localSend)
+        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 0), reduceMotion: false), 6)
+        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 1), reduceMotion: true), 0)
+        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .status, reduceMotion: false), 0)
+        XCTAssertNil(workspace.bubbleArrivals[.local(owner, original.rowIdentity)])
         // Withhold the first provider event until every sample has been taken.
         let start = ContinuousClock.now
         var samples = 0
@@ -380,7 +384,11 @@ final class DesktopConversationLayoutTests: XCTestCase {
         add(attachment)
         workspace.selectedID = nil
         workspace.selectedID = owner
-        XCTAssertNil(workspace.bubbleArrivals[.local(owner, reply.id)])
+        // Reopen within the arrival window. Neither the send nor either completed
+        // segment should animate again when the lazy stack recreates their views.
+        for message in [original, user, reply] {
+            XCTAssertNil(workspace.bubbleArrivals[.local(owner, message.rowIdentity)])
+        }
     }
 
     @MainActor func testTerminalInsertionDoesNotRearmOnReplayOrAfterExpiry() throws {
