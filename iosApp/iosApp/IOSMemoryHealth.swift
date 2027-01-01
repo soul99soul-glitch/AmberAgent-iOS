@@ -19,6 +19,14 @@ struct IOSMemoryPromptUsage: Codable, Equatable, Sendable {
     let residentTruncated: Bool?
 }
 
+/// Each upload may assemble twice. Only the chosen pass can publish usage,
+/// once we know whether the user carrying the dynamic envelope survived fitting.
+@MainActor
+final class IOSMemoryPromptCapture {
+    @TaskLocal static var current: IOSMemoryPromptCapture?
+    var commit: (([UIMessage]) -> Void)?
+}
+
 struct IOSMemoryRecallObservation: Codable {
     let feature: String
     let action: String

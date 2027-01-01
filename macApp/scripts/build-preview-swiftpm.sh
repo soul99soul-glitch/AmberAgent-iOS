@@ -40,7 +40,7 @@ for folder in [project/'AmberMac'/'Runtime', project/'AmberMac'/'UI', project/'P
         if source.name not in excluded: shutil.copy2(source, sources/source.name)
 for source in (repo/'iosApp'/'SharedJev').glob('*.swift'):
     shutil.copy2(source, sources/source.name)
-for name in ['ChatTurnGuidance.swift', 'PersonaStatusOwner.swift', 'SubAgentPixelSpriteLibrary.swift', 'IOSMcpClient.swift', 'IOSCredentialRedactor.swift', 'IOSWebDAVClient.swift', 'IOSSyncBackupError.swift',
+for name in ['ResidentMemoryBudget.swift', 'ChatTurnGuidance.swift', 'PersonaStatusOwner.swift', 'SubAgentPixelSpriteLibrary.swift', 'IOSMcpClient.swift', 'IOSCredentialRedactor.swift', 'IOSWebDAVClient.swift', 'IOSSyncBackupError.swift',
     'IOSCodexOAuthClient.swift', 'IOSImageGenerationModels.swift', 'IOSImageGenerationRepository.swift',
     'Chat/Media/ChatGeneratedImageURL.swift', 'Infrastructure/Networking/IOSPublicURLPolicy.swift', 'IOSWebMountPublicDNS.swift',
     'IOSIntelligentUIProtocol.swift', 'IOSIntelligentUIComponents.swift', 'IOSIntelligentUIStudy.swift',

@@ -23,6 +23,12 @@ final class ResidentMemoryBudget {
         locked = defaults.bool(forKey: Self.lockKey)
     }
 
+    static func parseCustom(_ input: String) -> Int? {
+        guard let value = Int(input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              range.contains(value) else { return nil }
+        return value
+    }
+
     func set(_ chars: Int) {
         guard Self.range.contains(chars) else { return }
         defaults.set(chars, forKey: Self.valueKey)
@@ -61,8 +67,7 @@ struct ResidentMemoryBudgetControls: View {
     @State private var editing = false
 
     private var validChars: Int? {
-        guard let value = Int(custom), ResidentMemoryBudget.range.contains(value) else { return nil }
-        return value
+        ResidentMemoryBudget.parseCustom(custom)
     }
 
     var body: some View {

@@ -23,7 +23,9 @@ enum ChatMemoryContextBuilder {
     struct RecallResult {
         let prompt: String?
         let records: [MemoryRecord]
-        var truncated = false
+        var contentTruncated = false
+        var omittedCoreIDs: Set<Int32> = []
+        var truncated: Bool { contentTruncated || !omittedCoreIDs.isEmpty }
         var ids: [Int32] { records.map(\.id) }
     }
 
@@ -106,10 +108,11 @@ enum ChatMemoryContextBuilder {
         \(lines.joined(separator: "\n"))
         </core-memory>
         """
-        let truncated = selected.count < eligible.count || selected.contains {
+        let omitted = selected.count == eligible.count ? Set<Int32>() : Set(eligible.map(\.id)).subtracting(selected.map(\.id))
+        let truncated = selected.contains {
             $0.promptContent(currentDeviceId: nil).trimmingCharacters(in: .whitespacesAndNewlines).count > 500
         }
-        return RecallResult(prompt: prompt, records: selected, truncated: truncated)
+        return RecallResult(prompt: prompt, records: selected, contentTruncated: truncated, omittedCoreIDs: omitted)
     }
 
     /// Jev Phase 1: consumes an externally ordered, already-filtered selection
@@ -785,22 +788,27 @@ struct ChatRuntimeContextBuilder {
             if allowsGlobalMemory, let override = memoryRecallOverride, !override.ids.isEmpty {
                 let overrideIds = Set(override.ids)
                 let nonOverlappingCore = candidateCore.records.filter { !overrideIds.contains($0.id) }
-                staticCoreResult = nonOverlappingCore.count == candidateCore.records.count
-                    ? candidateCore
-                    : ChatMemoryContextBuilder.staticCoreMemoryResult(
+                if nonOverlappingCore.count == candidateCore.records.count {
+                    staticCoreResult = candidateCore
+                } else {
+                    var rebuilt = ChatMemoryContextBuilder.staticCoreMemoryResult(
                         records: nonOverlappingCore,
                         runtime: sharedSettings.agentRuntime
                     )
+                    rebuilt.omittedCoreIDs.formUnion(candidateCore.omittedCoreIDs)
+                    staticCoreResult = rebuilt
+                }
             } else {
                 staticCoreResult = candidateCore
             }
         } else {
             staticCoreResult = ChatMemoryContextBuilder.RecallResult(prompt: nil, records: [])
         }
+        var coreMessageID: KotlinUuid?
         if let corePrompt = staticCoreResult.prompt, !corePrompt.isEmpty {
-            staticSystemSections.append(
-                Self.systemMessageWithMemoryMetadata(corePrompt, ids: staticCoreResult.ids, sectionName: "coreMemory")
-            )
+            let core = Self.systemMessageWithMemoryMetadata(corePrompt, ids: staticCoreResult.ids, sectionName: "coreMemory")
+            coreMessageID = core.id
+            staticSystemSections.append(core)
         }
 
         // Preserve any caller-supplied static system fragments (e.g. orchestrationContext, imageGen, crossDeviceRoundtrip).
@@ -814,6 +822,7 @@ struct ChatRuntimeContextBuilder {
         // Layer 5: Dynamic per-turn envelope folded into latest real `user` message (leading text part).
         var dynamicSections: [String] = []
         var dynamicMemoryIds: [Int32] = []
+        var recordUsage: (([UIMessage]) -> Void)?
 
         if VoiceCallRuntimeRegistry.shared.isActive(forConversationId: conversationId) {
             dynamicSections.append(VoiceCallPromptPolicy.spokenStylePrompt)
@@ -848,17 +857,29 @@ struct ChatRuntimeContextBuilder {
                 messages: conversationMessages,
                 runtime: runtime,
                 store: memoryPersistence.experiences,
-                selectedMemoryCount: staticCoreResult.ids.count + recallResult.ids.count,
+                selectedMemoryCount: recallResult.ids.count,
                 availableChars: maxChars - (recallResult.prompt?.count ?? 0) - 4
             )
             let memoryBlock = [wikiIndex, recallResult.prompt, experience]
                 .compactMap { $0 }
                 .joined(separator: "\n\n")
-            memoryPersistence.health.recordPrompt(
-                residentChars: coreChars + (wikiIndex?.count ?? 0),
-                totalChars: coreChars + memoryBlock.count, budget: budget,
-                truncated: staticCoreResult.truncated || navigation?.truncated == true
-            )
+            let carrierID = conversationMessages.last(where: { $0.role == .user })?.id
+            let wikiChars = wikiIndex?.count ?? 0
+            let dynamicChars = memoryBlock.count
+            let navigationTruncated = navigation?.truncated == true
+            let coreTruncated = staticCoreResult.truncated
+            let truncatedWithRecall = staticCoreResult.contentTruncated ||
+                !staticCoreResult.omittedCoreIDs.isSubset(of: recallResult.ids)
+            recordUsage = { [health = memoryPersistence.health] retained in
+                let hasCore = coreMessageID.map { id in retained.contains { $0.id == id } } ?? false
+                let hasEnvelope = carrierID.map { id in retained.contains { $0.id == id && $0.role == .user } } ?? false
+                let keptCore = hasCore ? coreChars : 0
+                health.recordPrompt(
+                    residentChars: keptCore + (hasEnvelope ? wikiChars : 0),
+                    totalChars: keptCore + (hasEnvelope ? dynamicChars : 0), budget: budget,
+                    truncated: hasEnvelope ? (truncatedWithRecall || navigationTruncated) : (hasCore && coreTruncated)
+                )
+            }
             if !memoryBlock.isEmpty {
                 dynamicSections.append(memoryBlock)
                 dynamicMemoryIds.append(contentsOf: recallResult.ids)
@@ -906,6 +927,11 @@ struct ChatRuntimeContextBuilder {
             memoryIds: dynamicMemoryIds
         )
         let assembled = staticSystemSections + foldedConversation
+        if let capture = IOSMemoryPromptCapture.current {
+            capture.commit = recordUsage
+        } else {
+            recordUsage?(assembled)
+        }
         return coalesceSystemMessages ? Self.coalescingSystemMessages(assembled) : assembled
     }
 

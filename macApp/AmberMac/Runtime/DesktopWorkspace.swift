@@ -1922,8 +1922,8 @@ final class DesktopWorkspace {
         let triggeringUser = triggeringIndex.map { preparedHistory[$0] }
 
         // Audience-isolated, query-independent, deterministically ID-sorted static Core Memory snapshot.
-        let coreSnapshot = knowledgeEnabled && specialistBots.find(conversationID: conversationID) == nil
-            ? try knowledge.staticCoreMemorySnapshot(allowGlobalMemory: true, includeLocalOnly: true, now: nowMs,
+        let coreSnapshot = specialistBots.loadFailure == nil && specialistBots.find(conversationID: conversationID) == nil
+            ? try knowledge.staticCoreMemorySnapshot(allowGlobalMemory: knowledgeEnabled, includeLocalOnly: true, now: nowMs,
                                                      maxChars: settings.residentBudget.value)
             : DesktopKnowledgeStore.StaticCoreMemorySnapshot(version: 0, recordIDs: [], prompt: "")
 

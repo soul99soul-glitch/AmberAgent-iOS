@@ -250,6 +250,67 @@ final class DesktopSoulPromptV2Phase1Tests: XCTestCase {
         XCTAssertEqual(syncMutations, 0)
     }
 
+    func testStaticCoreDoesNotConsumeDynamicSlots() throws {
+        let root = temporaryDirectory()
+        let suite = "amber.budget.slots.\(UUID())"
+        let (workspace, _, knowledge, _, config, defaults) = try makeFixture(root: root, suiteName: suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        for i in 1...24 {
+            var row = DesktopMemoryRecord(content: "常驻样本第\(i)条", scope: .core, kind: .user)
+            row.pinned = true
+            _ = try knowledge.saveMemory(row)
+        }
+        _ = try knowledge.saveMemory(DesktopMemoryRecord(content: "Nebula 项目计划", kind: .project))
+        let request = try workspace.requestMessages([DesktopMessage(role: .user, text: "Nebula")],
+            conversationID: XCTUnwrap(workspace.conversations.first?.id), configuration: config, rendererVersion: .v2)
+        let system = try XCTUnwrap(request.first(where: { $0.role == .system })?.text)
+        let user = try XCTUnwrap(request.last(where: { $0.role == .user })?.text)
+        XCTAssertEqual(system.components(separatedBy: "常驻样本第").count - 1, 24)
+        XCTAssertFalse(system.contains("Nebula 项目计划"))
+        XCTAssertTrue(user.contains("Nebula 项目计划"))
+        XCTAssertFalse(user.contains("常驻样本第"))
+    }
+
+    func testDisabledKnowledgeClearsOnlyMainCoreUsage() throws {
+        let root = temporaryDirectory()
+        let suite = "amber.budget.disabled.\(UUID())"
+        let (workspace, _, knowledge, _, config, defaults) = try makeFixture(root: root, suiteName: suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let owner = try XCTUnwrap(workspace.conversations.first?.id)
+        _ = try knowledge.saveMemory(DesktopMemoryRecord(content: String(repeating: "核", count: 510), scope: .core))
+        func assemble(_ id: UUID) throws -> String {
+            try workspace.requestMessages([DesktopMessage(role: .user, text: "测试")],
+                conversationID: id, configuration: config, rendererVersion: .v2).map(\.text).joined()
+        }
+        XCTAssertTrue(try assemble(owner).contains("<core-memory-data"))
+        let prior = try XCTUnwrap(knowledge.lastCoreUsage)
+        XCTAssertGreaterThan(prior.chars, 0)
+        XCTAssertTrue(prior.truncated)
+        let bot = try workspace.createSpecialistBot(name: "审校", rolePrompt: "检查措辞", selectImmediately: false)
+        workspace.plugins.setCoreEnabled(.knowledge, enabled: false)
+        XCTAssertFalse(try assemble(bot.conversationID).contains("<core-memory-data"))
+        XCTAssertEqual(knowledge.lastCoreUsage, prior)
+        XCTAssertFalse(try assemble(owner).contains("<core-memory-data"))
+        XCTAssertEqual(knowledge.lastCoreUsage, .init(chars: 0, truncated: false))
+    }
+
+    #if !SWIFT_PACKAGE
+    func testSwiftPMIncludesSharedResidentBudget() throws {
+        let scripts = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts")
+        for name in ["test-runtime.sh", "build-preview-swiftpm.sh"] {
+            let source = try String(contentsOf: scripts.appendingPathComponent(name), encoding: .utf8)
+            XCTAssertTrue(source.contains("ResidentMemoryBudget.swift"), name)
+        }
+    }
+    #endif
+
     func testResidentBudgetFromAppConfigThroughRequest() async throws {
         let root = temporaryDirectory()
         let suite = "amber.resident.\(UUID())"

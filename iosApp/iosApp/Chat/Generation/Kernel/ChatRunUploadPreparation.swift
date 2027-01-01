@@ -72,10 +72,14 @@ final class ChatRunUploadPreparation {
     private func messagesByInjectingRuntimeContext(
         _ messages: [UIMessage],
         memoryRecallOverride: ChatMemoryContextBuilder.RecallResult?,
-        recordRuleHits: Bool
+        recordRuleHits: Bool,
+        capture: IOSMemoryPromptCapture
     ) -> [UIMessage] {
-        var result = bindings.messagesByInjectingRuntimeContextForRun?(messages, mcpEnabled(), memoryRecallOverride, recordRuleHits)
-            ?? bindings.messagesByInjectingRuntimeContext(messages)
+        capture.commit = nil
+        var result = IOSMemoryPromptCapture.$current.withValue(capture) {
+            bindings.messagesByInjectingRuntimeContextForRun?(messages, mcpEnabled(), memoryRecallOverride, recordRuleHits)
+                ?? bindings.messagesByInjectingRuntimeContext(messages)
+        }
         if let roundtripPrompt = crossDeviceRoundtripSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
            !roundtripPrompt.isEmpty {
             let section = PromptTranscript.shared.sectionMessage(
@@ -225,10 +229,11 @@ final class ChatRunUploadPreparation {
 
         // 注入开销估算基于 canonical 输入（无投影），保证压缩预算口径与
         // 原行为一致（等价于 Phase 1 之前 Host 的估算方式）。
+        let memoryUsage = IOSMemoryPromptCapture()
         let runtimeBaseline = messagesByInjectingRuntimeContext(
             baselineInputMessages,
             memoryRecallOverride: fallbackMemoryRecallResult,
-            recordRuleHits: false
+            recordRuleHits: false, capture: memoryUsage
         )
         let transcriptCapabilities = PromptTranscriptCapabilities.companion.resolve(
             setting: provider,
@@ -354,7 +359,7 @@ final class ChatRunUploadPreparation {
             runtimeInjectedMessages = messagesByInjectingRuntimeContext(
                 projectedMessages,
                 memoryRecallOverride: memoryRecallOverride,
-                recordRuleHits: true
+                recordRuleHits: true, capture: memoryUsage
             )
         }
         if effectiveParams.tools.contains(where: { $0.name == IOSQuoteReply.name }),
@@ -437,6 +442,7 @@ final class ChatRunUploadPreparation {
             ? finalizedUploadMessages
             : ChatRuntimeContextBuilder.coalescingSystemMessages(finalizedUploadMessages)
         // 召回标记(P2-b):不 force,去抖生效(CG-C :2049-2050)。
+        memoryUsage.commit?(finalizedUploadMessages)
         bindings.recordMemoryUsage(selectedMemoryIds, false)
         try await onPreparedUpload(provider, effectiveParams, finalUploadMessages)
         completedFastFirstUpload = true

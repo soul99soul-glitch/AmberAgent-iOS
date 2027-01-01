@@ -38,6 +38,181 @@ final class IOSEditableToolTests: XCTestCase {
         await runtime.execute(.init(kind: .advanced, toolCall: request.toolCall), context: request)
     }
 
+    func testCustomResidentBudgetTrimsOnlyOuterWhitespace() {
+        XCTAssertEqual(ResidentMemoryBudget.parseCustom(" \n8000 \t"), 8000)
+        XCTAssertNil(ResidentMemoryBudget.parseCustom("8 000"))
+        XCTAssertNil(ResidentMemoryBudget.parseCustom(" 12001 "))
+    }
+
+    func testApprovalRechecksResidentBudgetLock() async throws {
+        let suite = "budget.approval.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let rt = try runtime(phoneDefaults: defaults)
+        let request = pending("app_config", ["domain": "memory", "action": "set", "values": ["residentBudget": 8000]],
+                              managed: false, daily: false)
+        guard case .waitingForApproval(.mcp) = await execute(rt, request) else { return XCTFail("未进入审批") }
+        rt.sharedSettings.residentBudget.locked = true
+        let messages = await rt.finishMcpApproval(pending: request, allow: true)
+        let tool = try XCTUnwrap(messages.flatMap { $0.getTools() }.first { $0.toolCallId == request.toolCall.toolCallId })
+        let output = try XCTUnwrap(tool.output.first as? UIMessagePart.Text)
+        XCTAssertEqual(ChatToolCallParsing.jsonObject(output.text)?["status"] as? String, "locked")
+        XCTAssertEqual(rt.sharedSettings.residentBudget.value, 4000)
+    }
+
+    private func withBudgetFixture(core: Int = 0, topics: Int = 0, facts: [MemoryRecord] = [],
+                                   maxItems: Int = 24,
+                                   test: (ChatRuntimeContextBuilder, IOSMemoryPersistence) async throws -> Void) async throws {
+        let suite = "budget.fixture.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = IosMemoryFactory.shared.snapshotRecords()
+        defer {
+            IosMemoryFactory.shared.replaceAll(records: original)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let rt = try runtime(root: root, phoneDefaults: defaults)
+        rt.sharedSettings.setMemoryRuntimeEnabled(core: true, shortTerm: true, longTerm: true)
+        let args: [String: Any] = ["domain": "memory", "values": ["maxItems": maxItems]]
+        let result = try await rt.appConfig("set", args, pending("app_config", args), gateway: MacGatewayStore(defaults: defaults))
+        XCTAssertEqual(result["ok"] as? Bool, true)
+        let store = IOSMemoryPersistence(fileURL: root.appendingPathComponent("memories.json"))
+        store.load()
+        let prior = IosMemoryFactory.shared.snapshotRecords()
+        var records = facts
+        for index in 0..<(core + topics) {
+            let isTopic = index >= core
+            records.append(MemoryRecord(id: Int32(index + 1), content: "常驻样本第\(index + 1)条", scope: .core,
+                kind: isTopic ? .topic : .user, assistantId: "__global__", sourceConversationId: nil, sourceMessageIds: [],
+                supersedesIds: [], expiresAt: nil, confidence: 1, pinned: index == 0 && !isTopic, archived: false,
+                createdAt: 1, updatedAt: 2, lastUsedAt: nil, topicTitle: isTopic ? "归档导航使用说明第\(index)章" : nil,
+                memberIds: [], lastReinforcedAt: nil))
+        }
+        IosMemoryFactory.shared.replaceAll(records: records)
+        XCTAssertTrue(store.persist(previousRecords: prior))
+        let builder = ChatRuntimeContextBuilder(sharedSettings: rt.sharedSettings, mcpTools: [],
+            miniAppRepository: IOSMiniAppRepository(baseDirectory: root), miniAppRuntimeEnabled: false,
+            memoryStore: store, promptRendererVersion: .v2)
+        try await test(builder, store)
+    }
+
+    func testResidentUsageWithoutUserOmitsNavigation() async throws {
+        try await withBudgetFixture(core: 1, topics: 120) { builder, store in
+            let messages = builder.injectingRuntimeContext(into: [.companion.assistant(prompt: "工具已完成")])
+            let core = try XCTUnwrap(builder.staticCoreMemoryResult().prompt)
+            XCTAssertTrue(messages.contains { $0.toText().contains(core) })
+            XCTAssertFalse(messages.contains { $0.toText().contains("<memory-wiki-index>") })
+            XCTAssertEqual(store.health.latestPrompt?.residentChars, core.count)
+            XCTAssertEqual(store.health.latestPrompt?.residentTruncated, false)
+        }
+    }
+
+    func testResidentUsageWaitsForFinalUploadAndFollowsCarrier() async throws {
+        try await withBudgetFixture(core: 1, topics: 120) { builder, store in
+            let harness = IOSChatForegroundHarness(toolNames: [])
+            let core = try XCTUnwrap(builder.staticCoreMemoryResult().prompt)
+            let messages = [UIMessage.companion.user(prompt: "检查"), UIMessage.companion.assistant(prompt: "完成")]
+            var passes = 0
+            harness.bindings.messagesByInjectingRuntimeContextForRun = { input, _, override, _ in
+                passes += 1
+                return builder.injectingRuntimeContext(into: input, coalesceSystemMessages: false, memoryRecallOverride: override)
+            }
+            harness.bindings.prepareImageAttachments = { input, _, _, _ in
+                XCTAssertNil(store.health.latestPrompt, "首遍估算不能写入体检")
+                XCTAssertTrue(input.contains { $0.toText().contains("<memory-wiki-index>") })
+                // Attachment expansion after the first estimate forces the real final fitter to drop this user.
+                var expanded = input
+                let i = try XCTUnwrap(expanded.lastIndex { $0.role == .user })
+                let user = expanded[i]
+                expanded[i] = user.doCopy(id: user.id, role: user.role,
+                    parts: user.parts + [UIMessagePart.Text(text: String(repeating: "x", count: 900_000), metadata: nil)],
+                    annotations: user.annotations, createdAt: user.createdAt, finishedAt: user.finishedAt,
+                    modelId: user.modelId, usage: user.usage, translation: user.translation)
+                return expanded
+            }
+            let prep = ChatRunUploadPreparation(runId: "budget-fit", conversationId: nil,
+                settings: builder.sharedSettings.snapshot, toolExposureBridge: harness.toolExposureBridge,
+                mcpEnabled: { false }, bindings: harness.bindings, isCurrentRun: { true }, onPreparedUpload: { _, _, _ in })
+            let result = try await prep.prepareUploadMessages(messages, provider: harness.providerSetting, params: harness.params)
+            XCTAssertEqual(passes, 1)
+            XCTAssertFalse(result.contains { $0.id == messages[0].id })
+            XCTAssertTrue(result.contains { $0.toText().contains(core) })
+            XCTAssertEqual(store.health.latestPrompt?.residentChars, core.count)
+            XCTAssertEqual(store.health.latestPrompt?.totalMemoryPromptChars, core.count)
+            XCTAssertEqual(store.health.latestPrompt?.residentTruncated, false)
+        }
+    }
+
+    func testResidentJevDedupRetainsOnlyUncoveredOmissions() async throws {
+        try await withBudgetFixture(core: 13, maxItems: 1) { builder, store in
+            let user = UIMessage.companion.user(prompt: "检查")
+            let first = builder.memoryRecallResult(for: [user])
+            XCTAssertEqual(first.ids, [1])
+            let partial = builder.injectingRuntimeContext(into: [user], memoryRecallOverride: first)
+            XCTAssertTrue(partial.last?.toText().contains("常驻样本第1条") == true)
+            XCTAssertFalse(partial.contains { $0.toText().contains("常驻样本第13条") })
+            XCTAssertEqual(store.health.latestPrompt?.residentTruncated, true)
+            let covered = ChatMemoryContextBuilder.contextPromptResult(
+                records: store.records.filter { [1, 13].contains($0.id) }, runtime: nil)
+            XCTAssertEqual(Set(covered.ids), [1, 13])
+            _ = builder.injectingRuntimeContext(into: [user], memoryRecallOverride: covered)
+            XCTAssertEqual(store.health.latestPrompt?.residentTruncated, false)
+        }
+    }
+
+    private func saveBudgetExperience(_ store: IOSMemoryPersistence) throws {
+        let source = IOSAgentTaskEvidence(sourceMessageId: "u", completionMessageId: "a", task: "检查 alpha 主机",
+            toolCallId: "ssh1", toolName: "terminal_execute", observation: "alpha 主机需要指定端口 2222 才能连接。")
+        let candidate = IOSAgentExperienceCandidate(content: source.observation, toolCallId: source.toolCallId,
+            quote: source.observation, context: "alpha", expiresInDays: 1)
+        try store.experiences.save([candidate], evidence: [source], conversationId: "c",
+                                   now: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    func testResidentCoreDoesNotConsumeExperienceSlots() async throws {
+        try await withBudgetFixture(core: 12, maxItems: 12) { builder, store in
+            try saveBudgetExperience(store)
+            XCTAssertEqual(builder.staticCoreMemoryResult().ids.count, 12)
+            let messages = builder.injectingRuntimeContext(into: [.companion.user(prompt: "检查 alpha 主机")])
+            XCTAssertTrue(messages.last?.toText().contains("alpha 主机需要指定端口 2222") == true)
+        }
+    }
+
+    func testResident8000PreservesFactsProfileAndExperience() async throws {
+        func fact(_ id: Int32, _ text: String, _ kind: MemoryKind) -> MemoryRecord {
+            MemoryRecord(id: id, content: text, scope: .longTerm, kind: kind, assistantId: "__long_term__",
+                sourceConversationId: nil, sourceMessageIds: [], supersedesIds: [], expiresAt: nil,
+                confidence: 1, pinned: false, archived: false, createdAt: 1, updatedAt: 2, lastUsedAt: nil,
+                topicTitle: nil, memberIds: [], lastReinforcedAt: nil)
+        }
+        let facts = [fact(201, "偏好中文", .user), fact(202, "alpha 项目清单", .project)]
+        try await withBudgetFixture(core: 1, topics: 130, facts: facts) { builder, store in
+            XCTAssertTrue(store.saveProfile(IOSMemoryProfile(items: [.init(text: "偏好使用中文回答", memoryIds: [201])],
+                sourceVersions: ["201": 2], generatedAt: 3)))
+            try saveBudgetExperience(store)
+            @MainActor func assemble(_ budget: Int) throws -> String {
+                builder.sharedSettings.residentBudget.set(budget)
+                let messages = builder.injectingRuntimeContext(into: [.companion.user(prompt: "检查 alpha 主机")])
+                let text = try XCTUnwrap(messages.last?.toText())
+                let start = try XCTUnwrap(text.range(of: "<memory-wiki-index>"))
+                let end = try XCTUnwrap(text.range(of: "</memory-wiki-index>"))
+                let actual = text[start.lowerBound..<end.upperBound].count + (try XCTUnwrap(builder.staticCoreMemoryResult().prompt)).count
+                XCTAssertEqual(store.health.latestPrompt?.residentChars, actual)
+                XCTAssertLessThanOrEqual(actual, budget)
+                if budget == 8000 { XCTAssertGreaterThan(actual, 4000) }
+                let dynamic = String(text[end.upperBound...])
+                for expected in ["<memory-context>", "alpha 项目清单", "<user-profile>", "偏好使用中文回答",
+                                 "<task-experiences>", "alpha 主机需要指定端口 2222"] {
+                    XCTAssertTrue(dynamic.contains(expected), expected)
+                }
+                return dynamic
+            }
+            let standard = try assemble(4000)
+            XCTAssertEqual(try assemble(8000), standard)
+        }
+    }
+
     func testResidentBudgetToolAndPrompt() async throws {
         let suite = "budget.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

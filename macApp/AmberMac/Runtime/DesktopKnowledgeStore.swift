@@ -779,10 +779,12 @@ final class DesktopKnowledgeStore {
         memories = next
     }
 
-    func recall(query: String, limit: Int = 24, now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000), deviceSearch: Bool = false, agentId: String = "global") -> [DesktopMemoryRecord] {
+    func recall(query: String, limit: Int = 24, now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000), deviceSearch: Bool = false, agentId: String = "global",
+                excludingIDs: Set<Int> = []) -> [DesktopMemoryRecord] {
         let tokens = Set(Self.recallTokens(query))
         let hasQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return memories.filter { $0.agentId == agentId && !$0.archived && ($0.expiresAt.map { $0 > now } ?? true) }.filter { record in
+            guard !excludingIDs.contains(record.id) else { return false }
             if !deviceSearch, !hasQuery || Self.alwaysEligible(record) { return true }
             guard !tokens.isDisjoint(with: Self.recallTokens((record.topicTitle ?? "") + " " + record.content)) else { return false }
             return !deviceSearch || Self.isSyncEligible(record)
@@ -816,10 +818,12 @@ final class DesktopKnowledgeStore {
         now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000),
         maxChars: Int
     ) throws -> StaticCoreMemorySnapshot {
-        try ready()
         guard allowGlobalMemory else {
+            let empty = CoreUsage(chars: 0, truncated: false)
+            if lastCoreUsage != empty { lastCoreUsage = empty }
             return StaticCoreMemorySnapshot(version: coreMemoryVersion, recordIDs: [], prompt: "")
         }
+        try ready()
         let eligible = memories.filter { record in
             guard !record.archived, !record.deleted, record.kind != .topic else { return false }
             guard Self.isStaticCore(record) else { return false }
@@ -866,7 +870,7 @@ final class DesktopKnowledgeStore {
         var selected: [DesktopMemoryRecord] = []
         var lines: [String] = []
         var count = 0
-        for record in recall(query: query, now: now, agentId: agentId) where !excludingIDs.contains(record.id) {
+        for record in recall(query: query, now: now, agentId: agentId, excludingIDs: excludingIDs) {
             let date = record.createdAt > 0 ? " recorded=\(Date(timeIntervalSince1970: Double(record.createdAt) / 1_000).formatted(.iso8601.year().month().day().dateSeparator(.dash)))" : ""
             let source = sourceLabel(record).map { "[来自 \($0) 分身] " } ?? ""
             let body = record.kind == .topic ? "\(record.topicTitle ?? "主题")：\(record.content)（含 \(record.memberIds.count) 条）" : record.content
