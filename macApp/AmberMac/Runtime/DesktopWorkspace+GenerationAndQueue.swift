@@ -80,7 +80,9 @@ extension DesktopWorkspace {
             if let active = activeTasks[item.runID] {
                 guard !active.ownedMessageIDs.contains(item.id) else { return nil }
             } else {
-                guard item.status == .pending, readySupplementRuns[owner]?.contains(item.runID) == true else { return nil }
+                // Keep unconsumed pending supplement bubbles visible in the transcript even if the
+                // target run failed or stopped, so an already-sent user bubble never vanishes silently.
+                guard item.status == .pending else { return nil }
             }
             let text = item.originalDraft?.text ?? item.text
             let names = item.attachments.map(\.name).joined(separator: "、")
@@ -261,6 +263,10 @@ extension DesktopWorkspace {
                         status: .pending
                     )
                 )
+                let transitionID = Self.transitionStatusRowID(for: id)
+                if id == selectedID, bubbleArrivals[.local(id, transitionID)] == nil {
+                    bubbleArrivals.insert(.local(id, transitionID))
+                }
                 if composerSend { clearComposerAfterSend(in: id) }
                 return
             }
@@ -339,6 +345,9 @@ extension DesktopWorkspace {
         instructionQueue.append(item)
         clearComposerAfterSend(in: owner)
         bubbleArrivals.insert(.local(owner, item.id), localSend: true)
+        if owner == selectedID, bubbleArrivals[.local(owner, active.detachedStatusRowID)] == nil {
+            bubbleArrivals.insert(.local(owner, active.detachedStatusRowID))
+        }
         lastLocalSendID = item.id
         if liveSupplements(owner: owner, token: active.token).last?.id == item.id {
             wakeForSupplement(item, active: active)
@@ -369,6 +378,9 @@ extension DesktopWorkspace {
         )
         instructionQueue.append(item)
         bubbleArrivals.insert(.local(owner, item.id), localSend: true)
+        if owner == selectedID, bubbleArrivals[.local(owner, active.detachedStatusRowID)] == nil {
+            bubbleArrivals.insert(.local(owner, active.detachedStatusRowID))
+        }
         lastLocalSendID = item.id
         if liveSupplements(owner: owner, token: active.token).last?.id == item.id {
             wakeForSupplement(item, active: active)
@@ -427,21 +439,13 @@ extension DesktopWorkspace {
             }
             // Always use `detachedStatusRowID` for synthetic trailing rows so they NEVER collide with
             // an existing assistant row's `rowIdentity` still mounted above pending follow-ups.
-            let statusRowID = active.detachedStatusRowID
-            if owner == selectedID, bubbleArrivals[.local(owner, statusRowID)] == nil {
-                bubbleArrivals.insert(.local(owner, statusRowID))
-            }
-            let row = DesktopMessage(id: statusRowID, role: .assistant, text: "", state: .streaming)
+            let row = DesktopMessage(id: active.detachedStatusRowID, role: .assistant, text: "", state: .streaming)
             return (row, active, fallback)
         }
         let hasReadyTransition = readySupplementRuns[owner]?.isEmpty == false
             || (queuedRequestTasks[owner] != nil && instructionQueue.contains { $0.conversationID == owner && $0.status == .pending })
         if hasReadyTransition {
-            let id = Self.transitionStatusRowID(for: owner)
-            if owner == selectedID, bubbleArrivals[.local(owner, id)] == nil {
-                bubbleArrivals.insert(.local(owner, id))
-            }
-            let row = DesktopMessage(id: id, role: .assistant, text: "", state: .streaming)
+            let row = DesktopMessage(id: Self.transitionStatusRowID(for: owner), role: .assistant, text: "", state: .streaming)
             return (row, nil, "正在衔接下一轮…")
         }
         let hasWaitingQueuedNewTask = instructionQueue.contains {
@@ -454,11 +458,7 @@ extension DesktopWorkspace {
         let waitingForCapacity = hasRunningWorkHoldingSlot
             && (!canStartQueuedNewTask(in: owner) || activeTasks.count >= max(1, maxTotalConcurrentTasks))
         if hasWaitingQueuedNewTask, foregroundTasks.isEmpty, waitingForCapacity {
-            let id = Self.transitionStatusRowID(for: owner)
-            if owner == selectedID, bubbleArrivals[.local(owner, id)] == nil {
-                bubbleArrivals.insert(.local(owner, id))
-            }
-            let row = DesktopMessage(id: id, role: .assistant, text: "", state: .streaming)
+            let row = DesktopMessage(id: Self.transitionStatusRowID(for: owner), role: .assistant, text: "", state: .streaming)
             return (row, nil, "已排队，等待上一项完成…")
         }
         return nil
@@ -1527,6 +1527,10 @@ extension DesktopWorkspace {
             }
             if continueSupplements {
                 readySupplementRuns[conversationID, default: []].append(completedToken)
+                let transitionID = Self.transitionStatusRowID(for: conversationID)
+                if conversationID == selectedID, bubbleArrivals[.local(conversationID, transitionID)] == nil {
+                    bubbleArrivals.insert(.local(conversationID, transitionID))
+                }
             }
             let hasQueuedWork = !readySupplementRuns.isEmpty || instructionQueue.contains {
                 $0.kind == .newTask && $0.status == .pending
@@ -1657,6 +1661,10 @@ extension DesktopWorkspace {
                 active.trailingStatusRowID = last.id
             } else {
                 active.assistantID = nil
+                if active.conversationID == selectedID,
+                   bubbleArrivals[.local(active.conversationID, active.detachedStatusRowID)] == nil {
+                    bubbleArrivals.insert(.local(active.conversationID, active.detachedStatusRowID))
+                }
                 // Reuse initialAssistantID when no assistant turn has claimed it yet so the live
                 // trailing status row shares the exact identity the incoming assistant will take.
                 let initialOccupied = incoming.contains { $0.id == active.initialAssistantID }
@@ -1771,6 +1779,10 @@ extension DesktopWorkspace {
         for task in tasks where !stoppingTaskIDs.contains(task.token) {
             stopTask(task.token)
         }
+        // Conversation-level stop cancels any follow-up auto-dequeue scheduled synchronously by `.cancelled`.
+        readySupplementRuns[owner] = nil
+        queuedRequestTasks[owner]?.task.cancel()
+        queuedRequestTasks[owner] = nil
     }
 
     func stopAll() {

@@ -1155,4 +1155,170 @@ import XCTest
             XCTFail("最后一个事件应为 .cancelled，实际为 \(String(describing: drained.last))")
         }
     }
+
+    /// Pass 2 P1-4 (`stop()`): Stopping while a `.newTask` is queued must NOT leave a fake pulsing waiting row.
+    func testPass2_QueuedNewTaskAfterStopDoesNotSpinWaitingStatus() async throws {
+        let transport = ControlledTransport([
+            .init(ttftMs: 25, chunks: ["第一项任务运行中"], holdBeforeFinishMs: 3000)
+        ])
+        let (workspace, root, suite, _, _) = try makeIsolatedWorkspace(
+            messageCount: 0, memoryCount: 0, transport: transport, toolsEnabled: true
+        )
+        defer {
+            workspace.stopAll()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let owner = try XCTUnwrap(workspace.selectedID)
+        workspace.maxConcurrentTasks = 1
+        workspace.maxTotalConcurrentTasks = 1
+
+        workspace.draft = "先跑第一项"
+        workspace.send()
+        workspace.draft = "排队第二项"
+        workspace.sendIndependentTask()
+        XCTAssertEqual(workspace.instructionQueue.count, 1)
+
+        workspace.stop()
+        for _ in 0..<150 where workspace.isGenerating {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: false),
+                     "用户点停止且无运行中任务后，队列残留 .newTask 不得继续渲染脉冲态『等待上一项完成』")
+    }
+
+    /// Pass 2 P2-1: Completed assistant message with empty text but non-nil `scheduledSurface` must NOT be dropped.
+    func testPass2_ScheduledSurfaceCompletedRowPreservedWhenHiddenToolsAndThinking() throws {
+        let u1 = DesktopMessage(role: .user, text: "看日报")
+        let msgID = UUID()
+        let surfaceObj: [String: Any] = [
+            "v": 2,
+            "mode": "native",
+            "root": "root",
+            "surfaceId": "sched-s1",
+            "revision": 1,
+            "sourceMessageId": msgID.uuidString,
+            "nodes": [
+                "root": ["type": "Stack", "children": ["headline"]],
+                "headline": ["type": "Text", "bind": "/data/focus"]
+            ],
+            "data": ["focus": "每日简报"],
+            "fallback": "每日简报"
+        ]
+        let surfaceJSON = String(decoding: try JSONSerialization.data(withJSONObject: surfaceObj), as: UTF8.self)
+        let payloadObj: [String: Any] = [
+            "role": "assistant",
+            "parts": [[
+                "type": "text",
+                "text": "",
+                "metadata": [
+                    "amber.schedule.run": "run-1",
+                    GenUINativeSurface.metadataKey: surfaceJSON
+                ]
+            ]]
+        ]
+        let canonical = String(decoding: try JSONSerialization.data(withJSONObject: payloadObj), as: UTF8.self)
+        let scheduled = DesktopMessage(id: msgID, role: .assistant, text: "", state: .complete, canonicalJSON: canonical)
+        XCTAssertNotNil(scheduled.scheduledSurface, "应正确解析 scheduledSurface")
+        let projected = DesktopTranscriptTurnGrouping.projectRows(
+            messages: [u1, scheduled],
+            hidesToolCalls: true,
+            hidesThinking: true
+        )
+        XCTAssertEqual(projected.map(\.element.role), [.user, .assistant],
+                       "含 scheduledSurface 的完成态消息绝不能被误判为空行过滤掉")
+    }
+
+    /// Pass 2 P2-4: (a) Immediate ack before primary model body arrives must NOT block mid-stream steering;
+    /// (b) When an active run fails, an already-shown pending supplement bubble must NOT vanish from the transcript.
+    func testPass2_ImmediateAckAllowsPreBodySteeringAndFailedRunKeepsFollowupBubble() async throws {
+        // (a) Immediate ack in streaming mode before primary body must still fire `onSupplement`.
+        do {
+            let transport = ControlledTransport([
+                .init(ttftMs: 4000, chunks: ["不会到达"]),
+                .init(ttftMs: 30, chunks: ["收到纠偏后的回复。"])
+            ])
+            let (workspace, root, suite, _, _) = try makeIsolatedWorkspace(
+                messageCount: 0, memoryCount: 0, transport: transport, toolsEnabled: true
+            )
+            defer {
+                workspace.stopAll()
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: root)
+            }
+            let owner = try XCTUnwrap(workspace.selectedID)
+            workspace.settings.replyDeliveryMode = .streaming
+            workspace.draft = "帮我查一件事"
+            workspace.send()
+            let token = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)
+            var supplementWokeCount = 0
+            let originalWake = workspace.activeTasks[token]?.run.onSupplement
+            workspace.activeTasks[token]?.run.onSupplement = {
+                supplementWokeCount += 1
+                originalWake?()
+            }
+            // Simulate immediate ack written to reply.text BEFORE primary model's first body arrives.
+            workspace.applyPublishedImmediateAck("好的，我这就去看看。", conversationID: owner, token: token, isAddition: false)
+            XCTAssertFalse(workspace.activeTasks[token]?.hasMainVisibleBodyArrived ?? true)
+
+            workspace.draft = "等等，先别查那个了"
+            workspace.send()
+            XCTAssertEqual(supplementWokeCount, 1,
+                           "主模型首字到达前的 immediateAck 绝不能锁死流式纠偏中断")
+        }
+
+        // (b) When an active run fails WITHOUT consuming a pending supplement (e.g. non-tool run fails),
+        // the already-shown pending supplement bubble stays visible in the transcript instead of vanishing.
+        do {
+            let root = URL.temporaryDirectory.appendingPathComponent("amber-fail-sup-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let suite = "amber.fail.sup.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer {
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: root)
+            }
+            let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+            var config = DesktopProviderConfiguration(name: "FailStub", kind: .openAI, baseURL: "http://127.0.0.1:1/v1", modelID: "gpt-5.4")
+            config.models[0].contextWindowTokens = 128_000
+            try settings.saveProvider(config, apiKey: "k")
+            settings.selectModel(config.models[0].id)
+            final class ManualFailProvider: DesktopTextProvider {
+                var lastRun: DesktopGeneration?
+                func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage {
+                    DesktopMessage(id: id, role: .user, text: text)
+                }
+                func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+                    let run = DesktopGeneration()
+                    lastRun = run
+                    return run
+                }
+            }
+            let stub = ManualFailProvider()
+            let conv = DesktopConversation(title: "失败保留追问", messages: [])
+            let workspace = DesktopWorkspace(
+                settings: settings,
+                storage: DesktopMemoryConversationStorage([conv]),
+                provider: stub,
+                initialConversations: [conv]
+            )
+            defer { workspace.stopAll() }
+            let owner = try XCTUnwrap(workspace.selectedID)
+            workspace.draft = "执行一个会失败的任务"
+            workspace.send()
+            workspace.draft = "已经发出的追问气泡"
+            workspace.send()
+            XCTAssertEqual(workspace.pendingFollowupBubbles(in: owner).map(\.text), ["已经发出的追问气泡"])
+
+            stub.lastRun?.yield(.failed("upstream 503 unavailable"))
+            for _ in 0..<150 where workspace.isGenerating {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(workspace.selectedConversation?.messages.last?.state, .failed)
+            XCTAssertEqual(workspace.pendingFollowupBubbles(in: owner).map(\.text), ["已经发出的追问气泡"],
+                           "运行失败后，已展示在对话流里的追问气泡绝不能突然消失")
+            XCTAssertNil(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: true),
+                         "无运行任务且未进入自动衔接时，失败后尾部不得残留假脉冲状态行")
+        }
+    }
 }
