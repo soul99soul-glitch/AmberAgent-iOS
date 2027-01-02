@@ -124,6 +124,8 @@ final class DesktopWorkDecisionStore {
     private(set) var deferredApprovalIDs: Set<String> = []
     private(set) var errorMessage: String?
 
+    @ObservationIgnored private var answerWaiters: [String: [CheckedContinuation<String?, Never>]] = [:]
+
     private let file: URL?
     private let clock: () -> Date
 
@@ -222,9 +224,10 @@ final class DesktopWorkDecisionStore {
         affectedPart: String? = nil,
         continuingPart: String? = nil
     ) -> RaiseOutcome {
-        let cleanQuestion = DesktopBackgroundWork.excerpt(question.trimmingCharacters(in: .whitespacesAndNewlines), limit: 400)
-        let key = Self.canonicalKey(taskID: taskID, workItemID: workItemID, explicitKey: explicitKey, question: cleanQuestion)
-        if let prior = answeredDecision(taskID: taskID, workItemID: workItemID, explicitKey: explicitKey, question: cleanQuestion) {
+        let fullQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanQuestion = DesktopBackgroundWork.excerpt(fullQuestion, limit: 400)
+        let key = Self.canonicalKey(taskID: taskID, workItemID: workItemID, explicitKey: explicitKey, question: fullQuestion)
+        if let prior = answeredDecision(taskID: taskID, workItemID: workItemID, explicitKey: explicitKey, question: fullQuestion) {
             return .alreadyAnswered(prior)
         }
         if let existingIndex = reminders.firstIndex(where: { $0.decisionKey == key && $0.isActive }) {
@@ -297,6 +300,38 @@ final class DesktopWorkDecisionStore {
         deferredApprovalIDs.contains(id)
     }
 
+    func hasWaiter(for decisionKey: String) -> Bool {
+        !(answerWaiters[decisionKey]?.isEmpty ?? true)
+    }
+
+    func canProceedDependentPart(decisionKey: String) -> Bool {
+        answered[decisionKey] != nil
+    }
+
+    /// Real async wait gate for a dependent branch of a non-blocking decision.
+    /// Independent branches continue running while any dependent branch awaits `waitForAnswer(decisionKey:)`.
+    func waitForAnswer(decisionKey: String) async -> String? {
+        if let hit = answered[decisionKey] { return hit.answer }
+        guard reminders.contains(where: { $0.decisionKey == decisionKey && $0.isActive }) else { return nil }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if let hit = answered[decisionKey] {
+                    continuation.resume(returning: hit.answer)
+                } else if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                } else {
+                    answerWaiters[decisionKey, default: []].append(continuation)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let waiting = self.answerWaiters.removeValue(forKey: decisionKey) ?? []
+                waiting.forEach { $0.resume(returning: nil) }
+            }
+        }
+    }
+
     @discardableResult
     func recordAnswer(
         decisionKey: String,
@@ -307,10 +342,12 @@ final class DesktopWorkDecisionStore {
         approvalID: String? = nil,
         question: String = ""
     ) -> DesktopAnsweredDecision {
-        let cleanAnswer = DesktopBackgroundWork.excerpt(answer.trimmingCharacters(in: .whitespacesAndNewlines), limit: 1000)
+        let cleanAnswer = DesktopBackgroundWork.excerpt(answer.trimmingCharacters(in: .whitespacesAndNewlines), limit: 4000)
         let now = clock()
         let existingReminder = reminders.first { $0.decisionKey == decisionKey }
-        let resolvedQuestion = question.isEmpty ? (existingReminder?.question ?? "") : DesktopBackgroundWork.excerpt(question, limit: 400)
+        let fullQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedQuestion = fullQuestion.isEmpty ? (existingReminder?.question ?? "") : DesktopBackgroundWork.excerpt(fullQuestion, limit: 400)
+        let hashQuestion = fullQuestion.isEmpty ? (existingReminder?.question ?? "") : fullQuestion
         let resolvedWorkItem = Self.normalizedToken(workItemID) ?? existingReminder?.workItemID
         let resolvedTaskID = taskID ?? existingReminder?.taskID
         let resolvedApprovalID = Self.normalizedToken(approvalID) ?? existingReminder?.approvalID
@@ -326,14 +363,20 @@ final class DesktopWorkDecisionStore {
             answeredByDeviceID: deviceID
         )
         answered[decisionKey] = entry
-        if let resolvedWorkItem, !resolvedQuestion.isEmpty {
-            let workItemKey = Self.canonicalKey(taskID: nil, workItemID: resolvedWorkItem, explicitKey: nil, question: resolvedQuestion)
+        var resumedKeys = [decisionKey]
+        if let resolvedWorkItem, !hashQuestion.isEmpty {
+            let workItemKey = Self.canonicalKey(taskID: nil, workItemID: resolvedWorkItem, explicitKey: nil, question: hashQuestion)
             answered[workItemKey] = entry
+            resumedKeys.append(workItemKey)
         }
         reminders.removeAll { $0.decisionKey == decisionKey || (resolvedApprovalID != nil && $0.approvalID == resolvedApprovalID) }
         if let resolvedApprovalID { deferredApprovalIDs.remove(resolvedApprovalID) }
         trimAnsweredIfNeeded()
         persist()
+        for key in resumedKeys {
+            let waiting = answerWaiters.removeValue(forKey: key) ?? []
+            waiting.forEach { $0.resume(returning: cleanAnswer) }
+        }
         return entry
     }
 
@@ -348,7 +391,7 @@ final class DesktopWorkDecisionStore {
     ) {
         deferredApprovalIDs.remove(approval.id)
         guard allow, let question = approval.question,
-              let cleanAnswer = Self.cleanOptional(answer, limit: 1000) else { return }
+              let cleanAnswer = Self.cleanOptional(answer, limit: 4000) else { return }
         let primaryKey = Self.canonicalKey(
             taskID: taskID,
             workItemID: workItemID,
@@ -365,17 +408,25 @@ final class DesktopWorkDecisionStore {
             question: question.question
         )
         if let explicit = question.decisionKey {
+            var extraKeys: [String] = []
             let taskOnlyKey = Self.canonicalKey(taskID: taskID, workItemID: nil, explicitKey: explicit, question: question.question)
             if answered[taskOnlyKey] == nil {
                 answered[taskOnlyKey] = answered[primaryKey]
+                extraKeys.append(taskOnlyKey)
             }
             if let workItemID = Self.normalizedToken(workItemID) {
                 let workItemExplicitKey = Self.canonicalKey(taskID: nil, workItemID: workItemID, explicitKey: explicit, question: question.question)
                 if answered[workItemExplicitKey] == nil {
                     answered[workItemExplicitKey] = answered[primaryKey]
+                    extraKeys.append(workItemExplicitKey)
                 }
             }
+            trimAnsweredIfNeeded()
             persist()
+            for key in extraKeys {
+                let waiting = answerWaiters.removeValue(forKey: key) ?? []
+                waiting.forEach { $0.resume(returning: cleanAnswer) }
+            }
         }
     }
 
@@ -389,18 +440,47 @@ final class DesktopWorkDecisionStore {
         return nil
     }
 
+    func clearReminder(id: UUID) {
+        let removedKeys = reminders.filter { $0.id == id }.map(\.decisionKey)
+        guard !removedKeys.isEmpty else { return }
+        reminders.removeAll { $0.id == id }
+        persist()
+        for key in removedKeys {
+            let waiting = answerWaiters.removeValue(forKey: key) ?? []
+            waiting.forEach { $0.resume(returning: nil) }
+        }
+    }
+
     func clearReminders(for taskID: UUID) {
-        let before = reminders.count
+        let removedKeys = reminders.filter { $0.taskID == taskID }.map(\.decisionKey)
+        guard !removedKeys.isEmpty else { return }
         reminders.removeAll { $0.taskID == taskID }
-        if reminders.count != before { persist() }
+        persist()
+        for key in removedKeys {
+            let waiting = answerWaiters.removeValue(forKey: key) ?? []
+            waiting.forEach { $0.resume(returning: nil) }
+        }
     }
 
     private func trimAnsweredIfNeeded() {
-        guard answered.count > Self.maxAnsweredEntries else { return }
-        let kept = answered.values
-            .sorted { $0.answeredAt.timeIntervalSince($1.answeredAt) > 0 }
-            .prefix(Self.maxAnsweredEntries)
-        answered = Dictionary(uniqueKeysWithValues: kept.map { ($0.decisionKey, $0) })
+        var uniqueByPrimary: [String: DesktopAnsweredDecision] = [:]
+        for entry in answered.values {
+            if let existing = uniqueByPrimary[entry.decisionKey] {
+                if entry.answeredAt.timeIntervalSince(existing.answeredAt) > 0 {
+                    uniqueByPrimary[entry.decisionKey] = entry
+                }
+            } else {
+                uniqueByPrimary[entry.decisionKey] = entry
+            }
+        }
+        guard uniqueByPrimary.count > Self.maxAnsweredEntries || answered.count > Self.maxAnsweredEntries * 3 else { return }
+        let keptPrimaryKeys = Set(
+            uniqueByPrimary.values
+                .sorted { $0.answeredAt.timeIntervalSince($1.answeredAt) > 0 }
+                .prefix(Self.maxAnsweredEntries)
+                .map(\.decisionKey)
+        )
+        answered = answered.filter { keptPrimaryKeys.contains($0.value.decisionKey) }
     }
 
     private static func cleanOptional(_ value: String?, limit: Int) -> String? {
@@ -420,12 +500,14 @@ struct DesktopContinuousWorkItem: Identifiable, Equatable {
         case foreground
         case dialogue
         case collaboration
+        case standalone
     }
 
     struct Capabilities: Equatable, Sendable {
         let canSupplement: Bool
         let supplementPlaceholder: String
         let canPauseResume: Bool
+        let canStop: Bool
         /// True when stopping only stops local watching and preserves the original task (Synara watch).
         let stopsWatchOnly: Bool
         let stopActionTitle: String
@@ -545,6 +627,7 @@ enum DesktopContinuousWorkProjector {
                     canSupplement: true,
                     supplementPlaceholder: watch.binding.mcpServerID == nil ? "补充到这项盯守（不会重派原任务）" : "发送补充给原 Synara 委托（需逐次批准）",
                     canPauseResume: true,
+                    canStop: true,
                     stopsWatchOnly: true,
                     stopActionTitle: "停止盯守",
                     stopActionHelp: "仅停止本机盯守，不取消原任务；取消原任务请在 Synara 来源端操作",
@@ -579,7 +662,7 @@ enum DesktopContinuousWorkProjector {
             } else if run.workItem != nil {
                 kind = .dialogue
             } else {
-                kind = .background
+                kind = .standalone
             }
 
             let isPaused = record?.background?.paused == true
@@ -639,6 +722,7 @@ enum DesktopContinuousWorkProjector {
                     canSupplement: canSupplement,
                     supplementPlaceholder: supplementPlaceholder,
                     canPauseResume: canPauseResume,
+                    canStop: true,
                     stopsWatchOnly: false,
                     stopActionTitle: "取消原任务",
                     stopActionHelp: "停止并取消这项执行中的原任务",
@@ -703,6 +787,7 @@ enum DesktopContinuousWorkProjector {
                     canSupplement: false,
                     supplementPlaceholder: "",
                     canPauseResume: false,
+                    canStop: true,
                     stopsWatchOnly: false,
                     stopActionTitle: "取消原任务",
                     stopActionHelp: "停止并取消这项协作任务",
@@ -837,8 +922,9 @@ enum DesktopContinuousWorkProjector {
 
         let progressLabel: String?
         if let states = watch.activeThreadStates, !states.isEmpty {
-            let finished = states.values.filter { $0 == "finished" }.count
-            progressLabel = "\(finished)/\(states.count) 子线程"
+            let allThreads = Set(watch.binding.threadIDs).union(states.keys)
+            let finished = allThreads.filter { states[$0] == "finished" }.count
+            progressLabel = "\(finished)/\(allThreads.count) 子线程"
         } else {
             progressLabel = nil
         }
@@ -882,6 +968,19 @@ enum DesktopContinuousWorkProjector {
         }
     }
 
+    private static func hasRealContinuingEvidence(
+        run: DesktopInspectorRun,
+        decision: DesktopWorkDecisionReminder
+    ) -> Bool {
+        guard decision.isPending,
+              decision.approvalID == nil,
+              let continuing = decision.continuingPart, !continuing.isEmpty else { return false }
+        if let record = run.record {
+            return record.status == .running && record.approval == nil && record.background?.paused != true
+        }
+        return run.token != nil
+    }
+
     private static func runStage(
         run: DesktopInspectorRun,
         steps: [DesktopTaskStep],
@@ -891,7 +990,7 @@ enum DesktopContinuousWorkProjector {
         if let inactive = run.inactiveLabel { return inactive }
         if formalTask != nil { return "等待审批" }
         if let decision, decision.isPending {
-            return decision.continuingPart != nil ? "局部等待拍板 · 其余推进中" : "等待拍板"
+            return hasRealContinuingEvidence(run: run, decision: decision) ? "局部等待拍板 · 其余推进中" : "等待拍板"
         }
         if let active = steps.last(where: { $0.status == "running" }) {
             return active.title
@@ -910,7 +1009,8 @@ enum DesktopContinuousWorkProjector {
             .last(where: { !$0.isEmpty }) {
             return String(checkpoint.prefix(120))
         }
-        if let decision, decision.isPending, let continuing = decision.continuingPart, !continuing.isEmpty {
+        if let decision, hasRealContinuingEvidence(run: run, decision: decision),
+           let continuing = decision.continuingPart {
             return continuing.hasPrefix("其余") ? continuing : "其余继续：\(continuing)"
         }
         if let running = steps.last(where: { $0.status == "running" }) {
@@ -988,30 +1088,84 @@ extension DesktopWorkspace {
         )
     }
 
-    /// Answers a decision reminder: resolves `ask_user` if approval-backed, or delivers the choice as a targeted
-    /// supplement to the original task, and records the answer in `workDecisions` for cross-device deduplication.
-    func answerWorkDecision(_ reminder: DesktopWorkDecisionReminder, answer: String) async {
+    enum DecisionDeliveryOutcome: Equatable, Sendable {
+        case delivered
+        case queuedForApproval
+        case alreadyResolved
+    }
+
+    /// Answers a decision reminder:
+    /// - Approval-backed (`ask_user`): exclusively routes through `agentTasks.decide` and NEVER falls through to non-blocking
+    ///   supplement injection when the approval was already resolved on another device.
+    /// - Non-blocking reminder: delivers to the target task BEFORE marking answered so failed deliveries keep the reminder for retry.
+    @discardableResult
+    func answerWorkDecision(_ reminder: DesktopWorkDecisionReminder, answer: String) async throws -> DecisionDeliveryOutcome {
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let actorDevice = cloudSelf?.connection?.deviceId ?? localExecutionDeviceName
-        if let approvalID = reminder.approvalID,
-           let task = agentTasks.records.first(where: { $0.id == reminder.taskID && $0.status == .waiting && $0.approval?.id == approvalID }) {
-            let applied = await agentTasks.decide(runID: task.id, toolID: approvalID, allow: true, answer: trimmed)?.value ?? false
-            if applied {
-                _ = workDecisions.recordAnswer(
-                    decisionKey: reminder.decisionKey,
-                    answer: trimmed,
-                    deviceID: actorDevice,
-                    taskID: reminder.taskID,
-                    workItemID: reminder.workItemID,
-                    approvalID: approvalID,
-                    question: reminder.question
-                )
-            }
-            cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
-            return
+        guard !trimmed.isEmpty else {
+            throw DesktopRuntimeError.message("请输入决策内容。")
         }
 
+        if let approvalID = reminder.approvalID {
+            guard let task = agentTasks.records.first(where: {
+                $0.id == reminder.taskID && $0.status == .waiting && $0.approval?.id == approvalID
+            }) else {
+                // Stale approval card (already resolved on another device or run ended): never overwrite or supplement.
+                return .alreadyResolved
+            }
+            let applied = await agentTasks.decide(runID: task.id, toolID: approvalID, allow: true, answer: trimmed)?.value ?? false
+            cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
+            if applied {
+                return .delivered
+            }
+            if let error = agentTasks.errorMessage, !error.isEmpty {
+                throw DesktopRuntimeError.message(error)
+            }
+            return .alreadyResolved
+        }
+
+        // Non-blocking decision reminder: re-verify it is still active and unanswered before delivering.
+        if workDecisions.answeredDecision(forKey: reminder.decisionKey) != nil
+            || workDecisions.answeredDecision(
+                taskID: reminder.taskID,
+                workItemID: reminder.workItemID,
+                explicitKey: nil,
+                question: reminder.question
+            ) != nil {
+            workDecisions.clearReminder(id: reminder.id)
+            return .alreadyResolved
+        }
+        guard workDecisions.reminders.contains(where: { $0.id == reminder.id && $0.isActive }) else {
+            return .alreadyResolved
+        }
+
+        let item = continuousWorkItems(for: nil).first(where: {
+            $0.taskID == reminder.taskID || ($0.workItemID != nil && $0.workItemID == reminder.workItemID)
+        })
+        let hasLocalWaiter = workDecisions.hasWaiter(for: reminder.decisionKey)
+        let noteText = "决策确认（\(reminder.question)）：\(trimmed)"
+        let outcome: DecisionDeliveryOutcome
+
+        if let item {
+            if item.kind == .watch && item.watch?.binding.mcpServerID == nil {
+                guard hasLocalWaiter else {
+                    throw DesktopRuntimeError.message("只读盯守暂无法将决策回传原任务，请在来源端确认或先配对 Synara 外部协作。")
+                }
+                outcome = .delivered
+            } else if item.capabilities.canSupplement {
+                try await supplementWorkItem(item, text: noteText)
+                outcome = (item.kind == .watch && item.watch?.binding.mcpServerID != nil) ? .queuedForApproval : .delivered
+            } else if hasLocalWaiter {
+                outcome = .delivered
+            } else {
+                throw DesktopRuntimeError.message("当前任务暂不支持接收补充，决策尚未送达。")
+            }
+        } else if hasLocalWaiter {
+            outcome = .delivered
+        } else {
+            throw DesktopRuntimeError.message("目标任务已结束，决策未能送达。")
+        }
+
+        let actorDevice = cloudSelf?.connection?.deviceId ?? localExecutionDeviceName
         _ = workDecisions.recordAnswer(
             decisionKey: reminder.decisionKey,
             answer: trimmed,
@@ -1021,14 +1175,8 @@ extension DesktopWorkspace {
             approvalID: nil,
             question: reminder.question
         )
-
-        let noteText = "决策确认（\(reminder.question)）：\(trimmed)"
-        if let item = continuousWorkItems(for: nil).first(where: {
-            $0.taskID == reminder.taskID || ($0.workItemID != nil && $0.workItemID == reminder.workItemID)
-        }), item.capabilities.canSupplement {
-            try? await supplementWorkItem(item, text: noteText)
-        }
         cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
+        return outcome
     }
 
     func deferWorkDecision(_ reminder: DesktopWorkDecisionReminder) {
@@ -1061,21 +1209,17 @@ extension DesktopWorkspace {
             guard let id = item.taskID else { throw DesktopRuntimeError.message("找不到目标后台任务。") }
             try await controlBackground(id, action: .supplement, text: trimmed)
         case .foreground:
-            guard let token = item.token, let active = activeTasks[token] else {
+            guard let token = item.token else {
                 throw DesktopRuntimeError.message("当前任务已结束，无法补充。")
             }
-            select(active.conversationID)
-            cloudDialoguePresented = false
-            selectSupplementTarget(token, in: active.conversationID)
-            let previousDraft = draft
-            draft = trimmed
-            send()
-            if draft == trimmed { draft = previousDraft }
+            try enqueueDirectForegroundSupplement(text: trimmed, for: token)
         case .dialogue:
             guard let workItemID = item.workItemID else { throw DesktopRuntimeError.message("找不到对应的跨端工作项。") }
             changeDialogueTask(workItemID, followup: trimmed)
         case .collaboration:
             throw DesktopRuntimeError.message("协作议会暂不支持中途文字补充。")
+        case .standalone:
+            throw DesktopRuntimeError.message("当前运行任务暂不支持中途文字补充。")
         }
         cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
     }
@@ -1112,6 +1256,10 @@ extension DesktopWorkspace {
             if let id = item.taskID { workDecisions.clearReminders(for: id) }
         case .collaboration:
             if let id = item.collaborationRunID { collaborations.cancel(id) }
+        case .standalone:
+            guard let id = item.taskID else { throw DesktopRuntimeError.message("找不到目标运行任务。") }
+            agentTasks.cancel(id)
+            workDecisions.clearReminders(for: id)
         }
         cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
     }

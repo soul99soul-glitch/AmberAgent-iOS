@@ -134,7 +134,10 @@ struct DesktopWorkspaceView: View {
                         DesktopComposer(
                             workspace: workspace,
                             focusRequest: composerFocusRequest,
-                            onOpenCollaborations: { collaborationsPresented = true },
+                            onOpenCollaborations: { runID in
+                                collaborationToOpen = runID
+                                collaborationsPresented = true
+                            },
                             onOpenPersona: { agentSoulPresented = true },
                             onOpenCommandPalette: { commandPalettePresented = true }
                         )
@@ -1233,8 +1236,9 @@ struct DesktopWorkspaceView: View {
                 inspectorPresented = false
                 botEditorMode = .create
             },
-            onOpenCollaborations: {
+            onOpenCollaborations: { runID in
                 inspectorPresented = false
+                collaborationToOpen = runID
                 collaborationsPresented = true
             },
             avatarHandoffActive: isHandoff, activityRequest: activityRequest)

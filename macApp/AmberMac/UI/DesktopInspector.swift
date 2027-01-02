@@ -90,7 +90,7 @@ struct DesktopInspector: View {
     var onOpenNotesWall: () -> Void = {}
     var onOpenSearchSettings: () -> Void = {}
     var onCreateSpecialistBot: () -> Void = {}
-    var onOpenCollaborations: () -> Void = {}
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
     var avatarHandoffActive = false
     var activityRequest = 0
     var initialTab: DesktopInspectorTab? = nil
@@ -118,7 +118,7 @@ struct DesktopInspector: View {
         onOpenNotesWall: @escaping () -> Void = {},
         onOpenSearchSettings: @escaping () -> Void = {},
         onCreateSpecialistBot: @escaping () -> Void = {},
-        onOpenCollaborations: @escaping () -> Void = {},
+        onOpenCollaborations: @escaping (UUID?) -> Void = { _ in },
         avatarHandoffActive: Bool = false,
         activityRequest: Int = 0,
         initialTab: DesktopInspectorTab? = nil
@@ -206,9 +206,10 @@ struct DesktopInspector: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 14)
 
+            let hasActivePendingDecision = workspace.continuousWorkItems().contains(where: \.isWaitingDecision)
             DesktopInspectorTabBar(
                 selected: selectedTab,
-                activityDot: workspace.notesWallUnreadCount > 0 || !pendingIDs.isEmpty || workspace.workDecisions.reminders.contains(where: \.isPending),
+                activityDot: workspace.notesWallUnreadCount > 0 || !pendingIDs.isEmpty || hasActivePendingDecision,
                 onSelect: selectTab
             )
             .padding(.horizontal, 16)
@@ -640,7 +641,7 @@ struct DesktopInspectorActivityTab: View {
     let onOpenScheduleBoard: () -> Void
     let onOpenNotesWall: () -> Void
     let onFocusComposer: () -> Void
-    var onOpenCollaborations: () -> Void = {}
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
     @Environment(\.colorScheme) private var scheme
 
     private struct TimelineEntry: Identifiable {

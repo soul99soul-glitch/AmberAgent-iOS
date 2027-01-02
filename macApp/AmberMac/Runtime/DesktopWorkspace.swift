@@ -319,7 +319,7 @@ final class DesktopWorkspace {
     func boardWriterRequest() -> (DesktopProviderConfiguration, String)? { try? requestConfiguration(.title) }
 
     /// Amber scheduled tasks, their runs and delegated work.
-    func boardItems(now: Date = Date()) -> [AmberControl.BoardItem] {
+    func boardItems(now: Date = Date(), includePrivateDetails: Bool = false) -> [AmberControl.BoardItem] {
         guard let scheduler else { return [] }
         let live = scheduledRunTaskConversations.map { taskID, conversation in
             DesktopBoard.LiveRun(taskID: taskID, sessionKey: gatewayReporter?.sessionKey(forConversation: conversation),
@@ -337,7 +337,8 @@ final class DesktopWorkspace {
             now: now,
             backgroundRuns: backgroundRuns,
             watches: watches,
-            decisions: workDecisions.reminders
+            decisions: workDecisions.reminders,
+            includePrivateDetails: includePrivateDetails
         )
     }
     /// Active main column surface: conversation transcript, task board, or an Obsidian-style plugin workspace view.
@@ -766,11 +767,18 @@ final class DesktopWorkspace {
             files: self.files
         )
         dispatcher.workspace = self
-        self.agentTasks.onApprovalResolved = { [weak self] record, approval, allow, answer, actorDeviceID in
+        self.agentTasks.onApprovalResolved = { [weak self] record, approval, allow, answer, actorDeviceID, isRemote in
             guard let self else { return }
             let workItemID = self.dialogueWorkItemByConversation[record.conversationID]
                 ?? self.scheduler?.taskWatches?.watches.first(where: { $0.id == record.id })?.binding.workItemID
-            let resolvedActor = actorDeviceID ?? self.cloudSelf?.connection?.deviceId ?? self.localExecutionDeviceName
+            let resolvedActor: String
+            if let actor = actorDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines), !actor.isEmpty {
+                resolvedActor = actor
+            } else if isRemote {
+                resolvedActor = "remote:unknown"
+            } else {
+                resolvedActor = self.cloudSelf?.connection?.deviceId ?? self.localExecutionDeviceName
+            }
             self.workDecisions.recordApprovalResolution(
                 taskID: record.id,
                 workItemID: workItemID,
@@ -780,6 +788,10 @@ final class DesktopWorkspace {
                 actorDeviceID: resolvedActor
             )
             self.cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
+        }
+        self.agentTasks.onTaskFinished = { [weak self] runID, status in
+            guard let self, status != .interrupted else { return }
+            self.workDecisions.clearReminders(for: runID)
         }
         self.agentTasks.answeredDecisionLookup = { [weak self] runID, explicitKey, question in
             guard let self else { return nil }

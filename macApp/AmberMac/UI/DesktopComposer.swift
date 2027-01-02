@@ -32,7 +32,7 @@ struct DesktopComposer: View {
     @Bindable var workspace: DesktopWorkspace
     var focusRequest: Int = 0
     var workBarInitialCollapsed: Bool = true
-    var onOpenCollaborations: () -> Void = {}
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
     var onOpenPersona: () -> Void = {}
     var onOpenCommandPalette: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
@@ -733,7 +733,7 @@ struct DesktopComposer: View {
                 }
             }
             Divider()
-            Button("协作详细设置…", systemImage: "slider.horizontal.3") { onOpenCollaborations() }
+            Button("协作详细设置…", systemImage: "slider.horizontal.3") { onOpenCollaborations(nil) }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: workspace.composerMode.symbol).font(.system(size: 11.5))

@@ -61,6 +61,9 @@ extension DesktopWorkspace {
             for item in pending { Task { await self.deliverBackgroundResult(item.id) } }
             return !pending.isEmpty
         }
+        watches.onWatchFinished = { [weak self] id in
+            self?.workDecisions.clearReminders(for: id)
+        }
     }
 
     func postTaskBrief(id: UUID, owner: UUID, text: String, valid: () -> Bool) async -> Bool {
@@ -135,9 +138,41 @@ extension DesktopWorkspace {
                 selected.filter { !$0.phase.terminal } + selected.filter { $0.phase.terminal }.prefix(8)
         } else if input.action == "decision" {
             let live = selected.filter { !$0.phase.terminal }
-            let targetTaskID = input.taskID ?? live.first?.id ?? local.first?.id ?? runID
-            guard let targetTaskID, let rawQ = input.question?.trimmingCharacters(in: .whitespacesAndNewlines), !rawQ.isEmpty else {
-                throw DesktopRuntimeError.message("发出决策提醒需要提供 taskID 与 question。")
+            let currentRun: DesktopAgentTask? = runID.flatMap { rid in
+                agentTasks.records.first {
+                    $0.id == rid
+                        && ($0.conversationID == owner || $0.background?.origin == owner)
+                        && [.running, .waiting].contains($0.status)
+                }
+            }
+            let targetTaskID: UUID
+            if let requested = input.taskID {
+                let ownedWatch = live.first { $0.id == requested }
+                let ownedLocal = local.first { $0.id == requested }
+                let ownedCurrent = currentRun?.id == requested ? currentRun : nil
+                guard ownedWatch != nil || ownedLocal != nil || ownedCurrent != nil else {
+                    throw DesktopRuntimeError.message("找不到属于当前会话的进行中任务，无法读取或发出决策提醒。")
+                }
+                targetTaskID = requested
+            } else {
+                var candidateIDs: [UUID] = []
+                for id in live.map(\.id) + local.map(\.id) where !candidateIDs.contains(id) {
+                    candidateIDs.append(id)
+                }
+                if candidateIDs.count > 1 {
+                    throw DesktopRuntimeError.message("当前有多个进行中的任务，请用 status 核对后指定唯一 taskID。")
+                } else if let single = candidateIDs.first {
+                    targetTaskID = single
+                } else if let current = currentRun {
+                    targetTaskID = current.id
+                } else {
+                    throw DesktopRuntimeError.message("当前会话没有进行中的目标任务，请先提供有效的 taskID。")
+                }
+            }
+            guard let rawQ = input.question?.trimmingCharacters(in: .whitespacesAndNewlines), !rawQ.isEmpty,
+                  let rawRecommendation = input.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRecommendation.isEmpty,
+                  let rawRationale = input.rationale?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRationale.isEmpty else {
+                throw DesktopRuntimeError.message("发出决策提醒必须提供非空的 question、recommendation 与 rationale。")
             }
             let workItemID = live.first(where: { $0.id == targetTaskID })?.binding.workItemID
             let outcome = workDecisions.raise(
@@ -146,8 +181,8 @@ extension DesktopWorkspace {
                 explicitKey: input.decisionKey,
                 question: rawQ,
                 options: input.options ?? [],
-                recommendation: input.recommendation,
-                rationale: input.rationale,
+                recommendation: rawRecommendation,
+                rationale: rawRationale,
                 affectedPart: input.affectedPart,
                 continuingPart: input.continuingPart
             )

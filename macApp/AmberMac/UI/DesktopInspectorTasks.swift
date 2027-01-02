@@ -24,7 +24,7 @@ enum DesktopActivityModule: Int, Hashable {
 struct DesktopInspectorContinuousWorkSection: View {
     @Bindable var workspace: DesktopWorkspace
     let focus: () -> Void
-    var onOpenCollaborations: () -> Void = {}
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
 
     var body: some View {
         let items = workspace.continuousWorkItems()
@@ -59,7 +59,7 @@ struct DesktopInspectorContinuousWorkCard: View {
     let item: DesktopContinuousWorkItem
     let workspace: DesktopWorkspace
     let focus: () -> Void
-    var onOpenCollaborations: () -> Void = {}
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
 
     @State private var supplementing = false
     @State private var addition = ""
@@ -153,6 +153,7 @@ struct DesktopInspectorContinuousWorkCard: View {
                     Divider()
                         .padding(.vertical, 1)
                     DesktopWorkDecisionCard(reminder: decision, workspace: workspace, compact: true)
+                        .id(decision.id)
                 } else if decision.isDeferred {
                     HStack(spacing: 6) {
                         Text("已暂缓：\(decision.question)")
@@ -211,6 +212,11 @@ struct DesktopInspectorContinuousWorkCard: View {
         }
         .padding(12)
         .desktopGlass(cornerRadius: 14, highlighted: item.needsImmediateAttention)
+        .onChange(of: item.id) { _, _ in
+            supplementing = false
+            addition = ""
+            actionError = nil
+        }
     }
 
     private func submitSupplement() {

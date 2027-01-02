@@ -456,7 +456,10 @@ final class DesktopAgentTasks {
     @ObservationIgnored var onUnattendedApproval: (@MainActor (UUID, DesktopToolApproval?) -> Void)?
     @ObservationIgnored var onUnattendedApprovalDecision: (@MainActor (UUID, String, Bool, String?) -> Void)?
     /// Fires whenever any approval or `ask_user` decision is applied (local or cross-device), for answered-decision dedup.
-    @ObservationIgnored var onApprovalResolved: (@MainActor (DesktopAgentTask, DesktopToolApproval, Bool, String?, String?) -> Void)?
+    /// Final Bool parameter is `isRemote` (`true` when resolved via cloud/gateway/notification rather than local Mac UI).
+    @ObservationIgnored var onApprovalResolved: (@MainActor (DesktopAgentTask, DesktopToolApproval, Bool, String?, String?, Bool) -> Void)?
+    /// Fires when a task reaches a terminal non-interrupted state so orphaned decision reminders can be cleared.
+    @ObservationIgnored var onTaskFinished: (@MainActor (UUID, DesktopAgentStatus) -> Void)?
     /// Looks up a previously answered decision (local or cross-device) so `ask_user` never re-prompts the same question.
     @ObservationIgnored var answeredDecisionLookup: (@MainActor (_ runID: UUID, _ explicitKey: String?, _ question: String) -> String?)?
 
@@ -580,7 +583,7 @@ final class DesktopAgentTasks {
         guard !invalidated.contains(runID) else { throw CancellationError() }
         endpointTargets[runID] = endpointTarget.map { (approval.id, $0) }
         publish(record)
-        if record.route != nil || unattendedConversations[record.conversationID] != nil || record.background != nil || independentRuns.contains(record.id) {
+        if record.route != nil || unattendedConversations[record.conversationID] != nil {
             reportingBridge?.reportApproval(record)
         }
         if let name = unattendedConversations[record.conversationID] {
@@ -653,7 +656,7 @@ final class DesktopAgentTasks {
                 publish(record)
                 notifications?.clearApproval(runID: runID)
                 if !fromCloud { reportingBridge?.handleUnattendedApprovalDecision(runID: runID, toolCallId: approval.id, allow: allow, answer: answer) }
-                onApprovalResolved?(record, approval, allow, answer, actorDeviceID)
+                onApprovalResolved?(record, approval, allow, answer, actorDeviceID, !localUI)
                 if unattendedConversations[record.conversationID] != nil {
                     onUnattendedApproval?(record.conversationID, nil)
                     if !fromCloud { onUnattendedApprovalDecision?(runID, approval.id, allow, answer) }
@@ -731,6 +734,9 @@ final class DesktopAgentTasks {
         approvalAnswers[runID] = nil
         localMacDecisions[runID] = nil
         endpointTargets[runID] = nil
+        if status != .interrupted {
+            onTaskFinished?(runID, status)
+        }
     }
 
     func cancel(_ runID: UUID) {

@@ -333,6 +333,35 @@ extension DesktopWorkspace {
         return true
     }
 
+    /// Enqueues a plain-text targeted supplement for an active foreground generation without touching
+    /// the composer's unsent `draft`, `pendingAttachments`, `pendingReplyDrafts`, or `selectedID`.
+    func enqueueDirectForegroundSupplement(text: String, for targetRunID: UUID) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let active = activeTasks[targetRunID],
+              backgroundTokens[targetRunID] == nil,
+              !stoppingTaskIDs.contains(targetRunID) else {
+            throw DesktopRuntimeError.message("当前任务正在停止或已结束，无法定向补充。")
+        }
+        let owner = active.conversationID
+        let item = DesktopQueuedInstruction(
+            conversationID: owner,
+            runID: active.token,
+            targetTitle: active.title,
+            text: trimmed,
+            attachments: [],
+            directComposerInput: true,
+            originalDraft: nil,
+            replyTo: nil
+        )
+        instructionQueue.append(item)
+        bubbleArrivals.insert(.local(owner, item.id), localSend: true)
+        lastLocalSendID = item.id
+        if liveSupplements(owner: owner, token: active.token).last?.id == item.id {
+            wakeForSupplement(item, active: active)
+        }
+    }
+
     private func liveSupplements(owner: UUID, token: UUID) -> ArraySlice<DesktopQueuedInstruction> {
         instructionQueue.filter {
             $0.conversationID == owner && $0.kind == .supplement && $0.runID == token && $0.status == .pending

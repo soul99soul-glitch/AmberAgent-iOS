@@ -87,6 +87,7 @@ struct DesktopWorkDecisionCard: View {
 
     @State private var customAnswer = ""
     @State private var submitting = false
+    @State private var errorMessage: String?
 
     private var orderedOptions: [String] {
         guard let rec = reminder.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -201,6 +202,16 @@ struct DesktopWorkDecisionCard: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("work-decision-defer")
             }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.danger)
+            }
+        }
+        .onChange(of: reminder.id) { _, _ in
+            customAnswer = ""
+            errorMessage = nil
         }
         .accessibilityIdentifier("work-decision-card")
     }
@@ -209,9 +220,15 @@ struct DesktopWorkDecisionCard: View {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !submitting else { return }
         submitting = true
+        errorMessage = nil
         Task {
-            await workspace.answerWorkDecision(reminder, answer: trimmed)
-            customAnswer = ""
+            do {
+                _ = try await workspace.answerWorkDecision(reminder, answer: trimmed)
+                customAnswer = ""
+                errorMessage = nil
+            } catch {
+                errorMessage = error.localizedDescription
+            }
             submitting = false
         }
     }
@@ -222,7 +239,7 @@ struct DesktopContinuousWorkActionMenu: View {
     let item: DesktopContinuousWorkItem
     let workspace: DesktopWorkspace
     var onStartSupplement: () -> Void
-    var onOpenCollaborations: () -> Void = {}
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
     var onError: (String?) -> Void = { _ in }
 
     var body: some View {
@@ -247,16 +264,20 @@ struct DesktopContinuousWorkActionMenu: View {
                 }
             }
             if item.capabilities.canOpenDetail {
-                Button("查看详情", systemImage: "rectangle.stack", action: onOpenCollaborations)
-            }
-            Divider()
-            if item.capabilities.stopsWatchOnly {
-                Button("停止盯守（保留原任务）", systemImage: "eye.slash") {
-                    run { try await workspace.stopWorkItem(item) }
+                Button("查看详情", systemImage: "rectangle.stack") {
+                    onOpenCollaborations(item.collaborationRunID)
                 }
-            } else {
-                Button("取消原任务", systemImage: "stop.circle", role: .destructive) {
-                    run { try await workspace.stopWorkItem(item) }
+            }
+            if item.capabilities.canStop {
+                Divider()
+                if item.capabilities.stopsWatchOnly {
+                    Button("停止盯守（保留原任务）", systemImage: "eye.slash") {
+                        run { try await workspace.stopWorkItem(item) }
+                    }
+                } else {
+                    Button("取消原任务", systemImage: "stop.circle", role: .destructive) {
+                        run { try await workspace.stopWorkItem(item) }
+                    }
                 }
             }
         } label: {
@@ -291,12 +312,12 @@ struct DesktopContinuousWorkActionMenu: View {
 /// - Coexists with `DesktopVoiceCallTalkBar` and disappears completely when idle.
 struct DesktopWorkBar: View {
     @Bindable var workspace: DesktopWorkspace
-    var onOpenCollaborations: () -> Void = {}
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
     var initialCollapsed: Bool = true
 
     @State private var isCollapsed: Bool
     @State private var supplementTargetID: String?
-    @State private var supplementDraft = ""
+    @State private var supplementDrafts: [String: String] = [:]
     @State private var actionError: String?
     @State private var submittingQuickDecision = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -306,7 +327,7 @@ struct DesktopWorkBar: View {
 
     init(
         workspace: DesktopWorkspace,
-        onOpenCollaborations: @escaping () -> Void = {},
+        onOpenCollaborations: @escaping (UUID?) -> Void = { _ in },
         initialCollapsed: Bool = true
     ) {
         self.workspace = workspace
@@ -351,9 +372,10 @@ struct DesktopWorkBar: View {
             .animation(barAnimation, value: isCollapsed)
             .animation(barAnimation, value: currentItems.map(\.id))
             .onChange(of: currentItems.map(\.id)) { _, ids in
-                if let target = supplementTargetID, !ids.contains(target) {
+                let activeSet = Set(ids)
+                supplementDrafts = supplementDrafts.filter { activeSet.contains($0.key) }
+                if let target = supplementTargetID, !activeSet.contains(target) {
                     supplementTargetID = nil
-                    supplementDraft = ""
                 }
             }
             .accessibilityIdentifier("desktop-continuous-work-bar")
@@ -503,6 +525,7 @@ struct DesktopWorkBar: View {
                     compact: true,
                     onCollapse: { withAnimation(barAnimation) { isCollapsed = true } }
                 )
+                .id(decision.id)
                 .padding(.horizontal, 4)
                 .padding(.top, 2)
 
@@ -544,8 +567,13 @@ struct DesktopWorkBar: View {
             // Inline targeted supplement input when opened from a row's 「…」 menu
             if let targetID = supplementTargetID,
                let target = items.first(where: { $0.id == targetID && $0.capabilities.canSupplement }) {
+                let draftBinding = Binding<String>(
+                    get: { supplementDrafts[targetID] ?? "" },
+                    set: { supplementDrafts[targetID] = $0 }
+                )
+                let currentText = supplementDrafts[targetID] ?? ""
                 HStack(spacing: 6) {
-                    TextField("补充给「\(target.title)」…", text: $supplementDraft)
+                    TextField("补充给「\(target.title)」…", text: draftBinding)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .padding(.horizontal, 9)
@@ -563,20 +591,21 @@ struct DesktopWorkBar: View {
                         .padding(.horizontal, 10)
                         .frame(height: 25)
                         .background(
-                            supplementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? DesktopTheme.inkTertiary : DesktopTheme.ink,
+                            currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? DesktopTheme.inkTertiary : DesktopTheme.ink,
                             in: Capsule(style: .circular)
                         )
                         .buttonStyle(DesktopPressButtonStyle())
-                        .disabled(supplementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     Button("取消") {
+                        supplementDrafts.removeValue(forKey: targetID)
                         supplementTargetID = nil
-                        supplementDraft = ""
                     }
                     .font(.system(size: 11.5))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .buttonStyle(.plain)
                 }
+                .id(targetID)
                 .padding(.top, 2)
             }
 
@@ -637,7 +666,6 @@ struct DesktopWorkBar: View {
                 workspace: workspace,
                 onStartSupplement: {
                     supplementTargetID = item.id
-                    supplementDraft = ""
                     actionError = nil
                 },
                 onOpenCollaborations: onOpenCollaborations,
@@ -659,19 +687,30 @@ struct DesktopWorkBar: View {
     private func submitQuickDecision(_ decision: DesktopWorkDecisionReminder, answer: String) {
         guard !submittingQuickDecision else { return }
         submittingQuickDecision = true
+        actionError = nil
         Task {
-            await workspace.answerWorkDecision(decision, answer: answer)
+            do {
+                _ = try await workspace.answerWorkDecision(decision, answer: answer)
+            } catch {
+                actionError = error.localizedDescription
+                withAnimation(barAnimation) { isCollapsed = false }
+            }
             submittingQuickDecision = false
         }
     }
 
     private func sendSupplement(for item: DesktopContinuousWorkItem) {
-        let text = supplementDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let currentTarget = items.first(where: { $0.id == item.id && $0.capabilities.canSupplement }) else {
+            actionError = "目标任务已变化，请重新选择后再补充。"
+            supplementTargetID = nil
+            return
+        }
+        let text = (supplementDrafts[currentTarget.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         Task {
             do {
-                try await workspace.supplementWorkItem(item, text: text)
-                supplementDraft = ""
+                try await workspace.supplementWorkItem(currentTarget, text: text)
+                supplementDrafts.removeValue(forKey: currentTarget.id)
                 supplementTargetID = nil
                 actionError = nil
             } catch {

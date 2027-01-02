@@ -201,6 +201,7 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
     @ObservationIgnored private var withdrawing: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var delivering = Set<UUID>()
     @ObservationIgnored var deliver: ((DesktopTaskWatch) async -> Bool)?
+    @ObservationIgnored var onWatchFinished: (@MainActor (UUID) -> Void)?
     @ObservationIgnored var flushBackground: (() -> Bool)?
     @ObservationIgnored private var retryBrief: Date?
     func scheduleBrief() {
@@ -379,6 +380,9 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
             external?.cancel(item.id)
             snapshots[item.id] = nil
             withdrawApproval(item.id)
+        }
+        if finished || discardUnconfirmed {
+            onWatchFinished?(item.id)
         }
         if finished {
             Task { await tasks.finish(item.id, status: item.phase == .verified ? .completed : .cancelled) }
