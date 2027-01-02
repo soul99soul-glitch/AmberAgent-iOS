@@ -145,6 +145,7 @@ private extension DesktopRunContext {
 
     func start(configuration: DesktopProviderConfiguration, apiKey: String,
         messages: [DesktopMessage], responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
+        guard context.autonomous == nil else { throw CancellationError() }
         guard context.engineEnabled else { return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID) }
         guard let persistTurns = context.persistTurns else { throw DesktopRuntimeError.message("工具任务必须关联可保存的会话。") }
         guard let model = configuration.selectedModel else { throw DesktopRuntimeError.message("请先选择模型。") }
@@ -260,6 +261,7 @@ private extension DesktopRunContext {
                     prompt: latestUserMessage?.plainDisplayText ?? "", responseID: responseID.uuidString.lowercased(),
                     genUiTurnArbiter: turnArbiter)
                 executor.automationChat = configuration
+                executor.generation = generation
                 generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled] session in
                     guard let self, let executor else { throw CancellationError() }
                     var scoped = DesktopRunContext(conversationID: session, toolsEnabled: toolsEnabled,
@@ -270,6 +272,7 @@ private extension DesktopRunContext {
                     }
                     let next = self.makeExecutor(id: id, context: scoped, declarations: available, exposure: exposure,
                         prompt: executor.turnUserPrompt, taintState: executor.taintState)
+                    next.generation = executor.generation
                     try executor.transfer(to: next)
                 }
                 if let access = context.macUIAccess, declarations.contains(where: { $0.name == DesktopMacUITools.snapshot }) {
@@ -387,6 +390,7 @@ private extension DesktopRunContext {
     }
 
     private func toolDeclarations(_ context: DesktopRunContext) -> [DesktopToolDeclaration] {
+        if context.autonomous != nil { return context.toolsEnabled ? DesktopToolRegistry.autonomousReads : [] }
         // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
         let scheduling = scheduler != nil && context.approvalPolicy == nil
         var declarations = DesktopToolRegistry.agentDeclarations(
@@ -443,6 +447,12 @@ private extension DesktopRunContext {
             }
             return !context.isSpecialistBot || declaration.name != "agent_soul_update"
         }
+        if context.toolsEnabled, context.persistTurns != nil, context.localChat,
+           !context.isRoundtripTurn, !context.isSpecialistBot, !context.isDeviceToolTask,
+           context.approvalPolicy == nil, context.relayHop == 0,
+           let budget = controlWorkspace?.autonomy?.budgetTool(owner: context.conversationID) {
+            declarations.append(budget)
+        }
         if let card = context.genUIPolicy.scheduledCard,
            let index = declarations.firstIndex(where: { $0.name == GenUINativeSurface.renderNativeToolName }) {
             declarations[index] = DesktopToolDeclaration(name: GenUINativeSurface.renderNativeToolName,
@@ -474,11 +484,14 @@ private extension DesktopRunContext {
     private func makeExecutor(id: UUID, context: DesktopRunContext, declarations: [DesktopToolDeclaration],
         exposure: IosToolExposureBridge, sourceMessageIDs: [String] = [], prompt: String = "",
         responseID: String = "", genUiTurnArbiter: GenUiTurnArbiter? = nil,
-        taintState: DesktopTurnTaintState? = nil) -> DesktopAgentExecutor {
+        taintState: DesktopTurnTaintState? = nil,
+        session: DesktopAutonomySession? = nil) -> DesktopAgentExecutor {
         let executor = DesktopAgentExecutor(runID: id, owner: context.conversationID, tasks: tasks,
             files: files, knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure,
             sourceMessageIDs: sourceMessageIDs,
-            collaborations: collaborations, searchSettings: searchSettings, plugins: plugins, blocks: context.toolsEnabled ? blocks : nil,
+            collaborations: collaborations, searchSettings: searchSettings, plugins: context.autonomous == nil ? plugins : nil,
+            blocks: context.toolsEnabled && context.autonomous == nil ? blocks : nil,
+            autonomous: context.autonomous, session: session,
             approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
             isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
             replyTools: context.canUseReplyTools ? context.replyTools : nil,
@@ -493,6 +506,7 @@ private extension DesktopRunContext {
             assistantResponseID: responseID,
             genUIPolicy: context.genUIPolicy,
             genUiTurnArbiter: genUiTurnArbiter)
+        if context.autonomous != nil { return executor }
         executor.videoSettings = controlWorkspace?.settings
         if context.approvalPolicy == nil {
             executor.scheduler = scheduler
@@ -565,7 +579,8 @@ private extension DesktopRunContext {
             configuration: .init(maxSteps: max(0, budget), honorApprovalPause: true), ledger: wiring.ledger,
             ledgerRunId: wiring.runID.uuidString,
             automationModel: { [weak controlWorkspace] input in
-                controlWorkspace?.automationRoute(macUI: executor.macUI, messages: input.messages, chat: executor.automationChat)
+                guard wiring.sink.allowsAutomationRoute else { return nil }
+                return controlWorkspace?.automationRoute(macUI: executor.macUI, messages: input.messages, chat: executor.automationChat)
             }, executorRebuilder: { _ in executor.executorRegistry() })
         let result = await engine.run(providerSetting: wiring.provider, messages: messages, params: wiring.params,
             toolExposureBridge: wiring.exposure, drainSteer: {
@@ -587,16 +602,21 @@ private extension DesktopRunContext {
                     voiceFinished.fire()
                     throw CancellationError()
                 }
-                guard let service = await executor.macUI else {
-                    return DesktopVoiceTurn.request(values.map { DesktopEngineTranscript.history($0, forModel: true) },
-                                                    index: executor.replyTools?.indexText)
-                }
-                try await service.checkClosingTurn()
-                let latest = await service.frame?.id
-                if latest != nil { try await service.checkModelDelivery() }
-                let live = try await service.liveOutput()
+                let service = await executor.macUI
+                try await service?.checkClosingTurn()
+                let latest = await service?.frame?.id
+                if latest != nil { try await service?.checkModelDelivery() }
+                let live = try await service?.liveOutput()
                 let request = values.map { DesktopEngineTranscript.history($0, keepingSnapshot: latest, forModel: true, live: live) }
-                return DesktopVoiceTurn.request(request, index: executor.replyTools?.indexText)
+                var projection = DesktopVoiceTurn.request(request, index: executor.replyTools?.indexText)
+                // This projection never becomes the engine history, the durable
+                // task, or input to a later automation model.
+                if values.last(where: { $0.role != .system })?.role == .user,
+                   let context = await wiring.sink.initialLocalContext(count: values.count) {
+                    let note = DesktopMessage(role: .system, text: context)
+                    projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([note])), at: 0)
+                }
+                return projection
             }, onAssistantTurnCompleted: {
                 await wiring.ledger.macUI?.finishMainRequest()
                 return await wiring.sink.checkpoint($0, persist: wiring.persistTurns)
@@ -894,6 +914,14 @@ final class DesktopEngineTranscript: @unchecked Sendable {
         } catch { generation.yield(.failed("工具消息无法读取，原始任务记录已保留。")) }
     }
 
+    @MainActor var allowsAutomationRoute: Bool { generation.permitsAutonomyOutput == nil }
+
+    @MainActor func initialLocalContext(count: Int) async -> String? {
+        guard count == inputCount, let prepare = generation.prepareAutonomyContext else { return nil }
+        generation.prepareAutonomyContext = nil
+        return await prepare()
+    }
+
     func checkpoint(_ values: [UIMessage], persist: @MainActor @Sendable ([DesktopMessage]) async -> Bool) async -> Bool {
         do {
             let turns = try projection(values)
@@ -968,6 +996,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     @MainActor var macUI: DesktopMacUIService?
     // Capture the actual chat route, including vision fallback, for continuations and runtime_status.
     @MainActor var automationChat: DesktopProviderConfiguration?
+    @MainActor weak var generation: DesktopGeneration?
     let runID: UUID
     let owner: UUID
     let tasks: DesktopAgentTasks
@@ -977,6 +1006,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     let declarations: [DesktopToolDeclaration]
     let exposure: IosToolExposureBridge
     let sourceMessageIDs: [String]
+    let autonomous: AutonomousRun?
+    let session: DesktopAutonomySession?
     let collaborations: DesktopCollaborations
     let searchSettings: DesktopSearchSettings
     let plugins: DesktopPluginStore?
@@ -1056,7 +1087,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     init(runID: UUID, owner: UUID, tasks: DesktopAgentTasks, files: DesktopWorkspaceFiles,
         knowledge: DesktopKnowledgeStore, mcp: DesktopMCPManager, declarations: [DesktopToolDeclaration],
         exposure: IosToolExposureBridge, sourceMessageIDs: [String], collaborations: DesktopCollaborations,
-        searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, blocks: DesktopBlockCatalog? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
+        searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, blocks: DesktopBlockCatalog? = nil,
+        autonomous: AutonomousRun? = nil, session: DesktopAutonomySession? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
         historySnapshot: DesktopHistorySnapshotProvider? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0,
         replyTools: DesktopReplyTools? = nil,
@@ -1076,6 +1108,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         assistantResponseID: String = "",
         genUIPolicy: DesktopGenUIRunPolicy = .disabled,
         genUiTurnArbiter: GenUiTurnArbiter? = nil) {
+        self.autonomous = autonomous
+        self.session = session
         self.approvalPolicy = approvalPolicy
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
@@ -1107,11 +1141,14 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     }
 
     @MainActor func executorRegistry() -> [String: any IOSToolExecutor] {
-        Dictionary(uniqueKeysWithValues: exposure.fullToolDeclarations().map { ($0.name, self as any IOSToolExecutor) })
+        let tools = exposure.fullToolDeclarations().filter { tool in
+            autonomous == nil || (tool.name != "tool_search" && declarations.contains { $0.name == tool.name })
+        }
+        return Dictionary(uniqueKeysWithValues: tools.map { ($0.name, self as any IOSToolExecutor) })
     }
 
     func permitsNested(_ name: String) -> Bool {
-        name != "generate_image" && !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
+        autonomous == nil && name != "autonomy_budget" && name != "generate_image" && !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
     }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
@@ -1119,6 +1156,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     }
 
     func execute(tool: UIMessagePart.Tool, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+        if let autonomous {
+            guard let session, session.run == autonomous, !isUserInitiated else { return .denied("blocked") }
+            return await session.execute(.init(tool))
+        }
         await tasks.waitForHandoff(runID)
         if let scoped = await backgroundExecutor {
             return await scoped.execute(tool: tool, isUserInitiated: isUserInitiated)
@@ -1304,6 +1345,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         }
         do { try await tasks.backgroundBoundary(runID) }
         catch { return .denied("后台任务已停止。") }
+        guard await generation?.permitsOutput([]) != false else { return .denied("接续已失效，工具未执行。") }
         guard await watchHandoff == nil else { return .denied("本轮已交接，不再执行其他操作。") }
         guard scopeLock.withLock({ skillScope.permits(tool.toolName) }) else {
             return .denied("此工具不在本次已加载技能的allowed-tools范围内，尚未执行。")
@@ -1516,6 +1558,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         do {
             try Task.checkCancellation()
             try await checkBlockAccess(name: tool.toolName)
+            guard await generation?.permitsOutput([]) != false else { return .denied("接续已失效，工具未执行。") }
             if let macPlan, let service = await macUI {
                 let localApproval = await tasks.approvedMacUIHere(runID, call: tool.toolCallId)
                 return await Self.executeMac(service, name: tool.toolName, raw: tool.input, plan: macPlan,
@@ -1538,6 +1581,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             case "runtime_status":
                 guard let controlWorkspace else { return .denied("此操作仅限本机主助手。") }
                 output = try await MainActor.run { try controlWorkspace.automationRuntimeStatus(chat: self.automationChat) }
+            case "autonomy_budget":
+                guard let controlWorkspace, declarations.contains(where: { $0.name == "autonomy_budget" }),
+                      let autonomy = await controlWorkspace.autonomy else { return .denied("此操作仅限本机主聊。") }
+                output = try await autonomy.changeBudget(tool.input, owner: owner, runID: runID)
             case "app_config", "data_manage":
                 guard let controlWorkspace, !isSpecialistBot, approvalPolicy == nil else {
                     return .denied("此操作仅限本机主助手。")
@@ -2018,5 +2065,213 @@ extension DesktopWorkspace {
         }
         let bytes = try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
         return DesktopControlOutput.sanitize(String(decoding: bytes, as: UTF8.self))
+    }
+}
+
+extension DesktopAgentProvider {
+    func runAutonomous(_ session: DesktopAutonomySession, owner: UUID, configuration: DesktopProviderConfiguration,
+                       apiKey: String, persona: String, transport: (any IOSAgentTextProvider)? = nil) async throws -> AutonomousDecision {
+        guard var model = configuration.selectedModel, configuration.kind != .gemini,
+              model.customBody?.isEmpty != false, model.customHeaders.isEmpty,
+              let id = UUID(uuidString: session.run.runId) else { throw CocoaError(.coderInvalidValue) }
+        let bridge = DesktopProviderBridge.shared
+        let endpoint: String
+        if configuration.usesMagpie {
+            // Pin the approved primary. No probes, backup or tunnel failover.
+            guard let primary = try DesktopMagpieRoutes.normalized(configuration).lanPrimaryURL else { throw CancellationError() }
+            endpoint = primary
+        } else { endpoint = configuration.baseURL }
+        let provider = try bridge.configurationWithAuth(kind: configuration.kind.rawValue, id: configuration.id.uuidString,
+            name: configuration.name, baseUrl: endpoint, apiKey: apiKey, authMode: configuration.authMode.rawValue)
+        let system = [DesktopMessage(role: .system, text: try session.prompt(persona: persona))]
+        if let cap = session.store.state.locks?["outputTokens"] {
+            model.maxOutputTokens = min(model.maxOutputTokens ?? cap, cap)
+        }
+        let context = DesktopRunContext(conversationID: owner, toolsEnabled: !session.names.isEmpty, autonomous: session.run)
+        let catalog = toolDeclarations(context).filter { session.names.contains($0.name) }
+        let tools = try bridge.declarations(json: Self.schemaJSON(catalog))
+        let ledger = DesktopAutonomyLedger(session, model: model.modelID, provider: configuration.id)
+        let route = AutonomousTransport(base: transport ?? DesktopEngineTransport(), ledger: ledger,
+            window: model.effectiveContextWindowTokens ?? .max, reasoning: model.reasoning.isEnabled)
+        func attempt(event: Bool) async throws -> IOSAgentToolEngineResult {
+            try await session.check()
+            let exposed = session.mayRead ? tools : []
+            let exposure = IosToolExposureBridge(tools: exposed)
+            exposure.exposeToolNames(names: exposed.map(\.name))
+            let executor = makeExecutor(id: id, context: context, declarations: catalog, exposure: exposure, session: session)
+            let params = try bridge.paramsFromJSON(json: DesktopJSON.encode(model)).replacingTools(exposed)
+            var limits = IOSAgentToolEngine.Configuration(maxSteps: session.roundLimit - session.offset, honorApprovalPause: false)
+            limits.summarizeLoopGuardStop = false
+            let engine = IOSAgentToolEngine(provider: route, executors: executor.executorRegistry(),
+                configuration: limits, ledger: ledger, ledgerRunId: session.run.runId, automationModel: nil,
+                executorRebuilder: { _ in executor.executorRegistry() })
+            let input = try bridge.messages(json: DesktopJSON.encode(system))
+            let request = AutonomousTransport.Packet(provider: provider, messages: input, params: params)
+            let result = await request.run(engine, executor: executor, session: session, event: event)
+            session.transmission?.cancel()
+            await session.transmission?.value
+            session.transmission = nil
+            return result
+        }
+        var result = try await attempt(event: false)
+        if result.providerFailureMessage != nil, session.rejectedSystem, session.round == 1,
+           !result.wasCancelled, !result.hitOutputLimit, session.round < session.roundLimit {
+            session.offset = session.round
+            result = try await attempt(event: true)
+        }
+        guard !result.wasCancelled, !result.hitStepLimit, !result.hitOutputLimit, result.pendingApproval == nil,
+              !result.guardStopped, !result.yielded, result.durabilityFailureMessage == nil,
+              result.toolOutcomeUnknown == nil, result.providerFailureMessage == nil,
+              let last = result.messages.last, last.role == .assistant, last.getTools().isEmpty else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        let text = last.parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined()
+        return try AutonomousDecision.parse(text, review: session.intent != nil, now: session.now)
+    }
+}
+
+/// Keep the shared engine's round boundary and cancellation handling. Strip
+/// bridge-added discovery *before* the engine records the final snapshot.
+private struct AutonomousTransport: IOSAgentTextProvider, IOSAgentStreamingProvider {
+    let base: any IOSAgentTextProvider
+    let ledger: DesktopAutonomyLedger
+    let window: Int
+    let reasoning: Bool
+
+    func prepareRequest(providerSetting: ProviderSetting, params: TextGenerationParams) async throws -> (ProviderSetting, TextGenerationParams) {
+        var clean = params.replacingTools(params.tools.filter { $0.name != "tool_search" })
+        let input = IosRunRequestSnapshotJsonBridge.shared.encodeToolCatalog(tools: clean.tools).utf8.count + 128
+        let cap = await MainActor.run {
+            let state = ledger.session.store.state
+            return min(state.limit("dailyTokens") - state.tokens, state.limit("runTokens") - (state.activeRun?.tokens ?? 0))
+                - ledger.session.inputBytes - input
+        }
+        guard cap > 0 else { throw CocoaError(.coderInvalidValue) }
+        if cap < Int(clean.maxTokens?.int32Value ?? .max) {
+            clean = TextGenerationParams(model: clean.model, temperature: clean.temperature, topP: clean.topP,
+                maxTokens: KotlinInt(int: Int32(cap)), tools: clean.tools, reasoningLevel: clean.reasoningLevel,
+                customHeaders: clean.customHeaders, customBody: clean.customBody)
+        }
+        try await ledger.session.beginWait()
+        let ready = try await IOSAgentProviderStep(provider: base).prepareStepRequest(providerSetting: providerSetting, params: clean)
+        try await ledger.session.endWait()
+        guard ready.params.customBody.isEmpty, ready.params.maxTokens?.int32Value == clean.maxTokens?.int32Value,
+              ready.params.tools.map(\.name) == clean.tools.map(\.name),
+              ready.providerSetting.id == providerSetting.id else { throw CocoaError(.coderInvalidValue) }
+        return (ready.providerSetting, ready.params)
+    }
+
+    func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
+        throw CancellationError() // Never bypass the request snapshot.
+    }
+
+    func streamText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams,
+        onChunk: @escaping @Sendable (MessageChunk) -> Void, onComplete: @escaping @Sendable () -> Void,
+        onError: @escaping @Sendable (KotlinThrowable) -> Void) -> Kotlinx_coroutines_coreJob? {
+        let packet = Packet(provider: providerSetting, messages: messages, params: params)
+        Task { @MainActor in
+            let session = ledger.session
+            guard session.current else { onError(KotlinThrowable(message: "cancelled")); return }
+            session.transmission = Task {
+                do {
+                    let chunk = try await send(packet)
+                    onChunk(chunk)
+                    onComplete()
+                } catch {
+                    onError(KotlinThrowable(message: "autonomous_request_blocked"))
+                }
+            }
+        }
+        return nil
+    }
+
+    // The engine owns each request until it returns. Its awaited batch callback is
+    // the only place that changes this attempt's tool catalog.
+    struct Packet: @unchecked Sendable {
+        let provider: ProviderSetting
+        let messages: [UIMessage]
+        let params: TextGenerationParams
+
+        func run(_ engine: IOSAgentToolEngine, executor: DesktopAgentExecutor,
+                 session: DesktopAutonomySession, event: Bool) async -> IOSAgentToolEngineResult {
+            await engine.run(providerSetting: provider, messages: messages, params: params,
+                toolExposureBridge: executor.exposure, refreshToolExposure: {
+                    session.afterBatch()
+                    if !session.mayRead { executor.exposure.replaceFullCatalog(tools: [], recipeSearchInfo: [:]) }
+                }, prepareRequestMessages: { messages in
+                    try await session.check()
+                    var projection = messages
+                    if event {
+                        let marker = DesktopMessage(role: .user, text: "[宿主事件] 自主运行窗口已开启。没有用户新指令。")
+                        projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([marker])), at: 1)
+                    }
+                    if messages.count > 1 {
+                        let usage = await session.usageHint()
+                        projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([
+                            DesktopMessage(role: .system, text: usage)
+                        ])), at: 1)
+                    }
+                    let bytes = IosRunRequestSnapshotJsonBridge.shared.encodeMessages(messages: projection).utf8.count
+                    await MainActor.run { session.inputBytes = bytes }
+                    return projection
+                }, preemptToolBatch: { tools in await session.preempt(tools.map(DesktopAutonomySession.Call.init)) })
+        }
+    }
+
+    @MainActor private func send(_ p: Packet) async throws -> MessageChunk {
+        let session = ledger.session
+        try await session.check()
+        guard let snapshot = ledger.snapshot, snapshot == IOSRunRequestSnapshot.make(roundIndex: snapshot.roundIndex,
+            providerSetting: p.provider, messages: p.messages, params: p.params) else { throw CancellationError() }
+        let bridge = IosRunRequestSnapshotJsonBridge.shared
+        let input = bridge.encodeMessages(messages: p.messages).utf8.count +
+            bridge.encodeToolCatalog(tools: p.params.tools).utf8.count + 128
+        let hold = Int(p.params.maxTokens?.int32Value ?? Int32(session.budget.outputTokens))
+        let size = input + min(hold, max(0, window - input))
+        guard input < window else { throw CocoaError(.coderInvalidValue) }
+        let round = session.round
+        try session.store.dispatch(session.run, digest: snapshot.requestDigest, upperBound: size, now: session.now)
+        let streaming = (base as? any IOSAgentStreamingProvider)?.supportsStreaming(providerSetting: p.provider) == true
+        let request = IOSAgentProviderStep.PreparedStepRequest(providerSetting: p.provider, params: p.params,
+            mode: streaming ? .streaming : .blocking)
+        let chunk: MessageChunk
+        try session.beginWait()
+        do {
+            chunk = try await IOSAgentProviderStep(provider: base).streamStep(request: request, messages: p.messages,
+                citationTracker: nil, onAssistantStage: nil, onAssistantText: nil, onAssistantReasoning: nil,
+                onAssistantMessageSnapshot: nil)
+        } catch {
+            try? session.endWait()
+            let cause = (error as? StreamStepFailure)?.underlying ?? error
+            if round == 1, p.messages.allSatisfy({ $0.role == .system }) {
+                session.rejectedSystem = (error as? StreamStepFailure)?.assistant == nil && Self.requiresEvent(cause)
+            }
+            session.unknown = cause is URLError || cause is CancellationError
+            throw error
+        }
+        try session.endWait()
+        let usage = chunk.usage ?? chunk.choices.first?.message?.usage
+        let tokens = usage.map { max(Int($0.totalTokens), Int($0.promptTokens) + Int($0.completionTokens)) }
+        try session.store.settle(session.run, index: round, usage: tokens, reasoning: reasoning)
+        try await session.check()
+        let state = session.store.state
+        guard chunk.choices.count == 1, state.tokens <= state.limit("dailyTokens"),
+              (state.activeRun?.tokens ?? 0) <= state.limit("runTokens") else { throw CocoaError(.coderInvalidValue) }
+        if let reply = chunk.choices.first?.message, !reply.getTools().isEmpty {
+            let available = min(window, state.limit("dailyTokens") - state.tokens,
+                                state.limit("runTokens") - (state.activeRun?.tokens ?? 0))
+            session.allowReplyBytes(available - input - bridge.encodeMessages(messages: [reply]).utf8.count)
+        }
+        return chunk
+    }
+
+    static func requiresEvent(_ error: Error) -> Bool {
+        guard !(error is URLError), !(error is CancellationError) else { return false }
+        let text = error.localizedDescription.lowercased()
+        guard !["401", "403", "429", "quota", "limit", "billing", "timeout", "unauthorized", "authentication",
+                "insufficient", "timed out"].contains(where: text.contains) else { return false }
+        return ["at least one user message", "at least one non-system message", "user message is required",
+                "must start with a user message", "messages must contain at least one message",
+                "messages: at least one message is required"].contains(where: text.contains)
     }
 }

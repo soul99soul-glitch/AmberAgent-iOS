@@ -489,6 +489,15 @@ final class DesktopSettings {
 
     func apiKey(for id: UUID) throws -> String { try credentials.load(id: id) }
 
+    // A random generation, never the key or a fingerprint of it.
+    func credentialGeneration(for id: UUID) -> String {
+        defaults.string(forKey: "desktop.provider.credentialGeneration." + id.uuidString) ?? ""
+    }
+
+    private func rotateCredentialGeneration(_ id: UUID) {
+        defaults.set(UUID().uuidString, forKey: "desktop.provider.credentialGeneration." + id.uuidString)
+    }
+
     func saveProvider(_ config: DesktopProviderConfiguration, apiKey: String,
                       editing original: DesktopProviderConfiguration? = nil) throws {
         var value = try validatedProvider(config)
@@ -504,7 +513,10 @@ final class DesktopSettings {
         guard Set(otherIDs).isDisjoint(with: value.models.map(\.id)) else {
             throw DesktopRuntimeError.message("模型标识重复，请重新添加该模型。")
         }
-        try credentials.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), id: value.id)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let changed = providers.contains { $0.id == value.id } && (try? credentials.load(id: value.id)) != key
+        try credentials.save(key, id: value.id)
+        if changed { rotateCredentialGeneration(value.id) }
         if let index = providers.firstIndex(where: { $0.id == value.id }) { providers[index] = value }
         else { providers.append(value) }
         repairSelection()
@@ -581,6 +593,7 @@ final class DesktopSettings {
 
     func deleteProvider(_ id: UUID) throws {
         try credentials.delete(id: id)
+        rotateCredentialGeneration(id)
         providers.removeAll { $0.id == id }
         if selectedProviderID == id { selectedProviderID = providers.first?.id }
         repairSelection()

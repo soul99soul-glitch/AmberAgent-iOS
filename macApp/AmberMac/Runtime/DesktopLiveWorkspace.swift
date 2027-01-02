@@ -93,6 +93,9 @@ import Foundation
             await watches.restore()
             await self?.restoreBackgroundTasks()
         }
+        autonomy = DesktopAutonomy(workspace: self, directory: directory.appendingPathComponent("schedules"))
+        scheduler.autonomy = autonomy
+        autonomy?.reconcile()
         let triggers = DesktopScheduleTriggers(scheduler: scheduler)
         Task { await scheduler.waitUntilLoaded(); triggers.start() }
         scheduleTriggers = triggers

@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import GatewayCore
 
 typealias DesktopHistorySnapshotProvider = @MainActor @Sendable () async throws
     -> (messages: [DesktopMessage], coveredIDs: Set<UUID>)
@@ -125,7 +126,7 @@ enum DesktopHistoryTools {
     }
 
     /// Parse each field before joining it to neighboring text or cutting a snippet through a credential.
-    private static func redactField(_ field: String) -> String {
+    static func redactField(_ field: String) -> String {
         var masked = false
         let json = IOSCredentialRedactor.redact(field) { _, _ in masked = true }
         let safe = IOSCredentialRedactor.redactCredentials(masked ? json : field)
@@ -133,7 +134,7 @@ enum DesktopHistoryTools {
         return DesktopHistoryRedaction.redact(safe)
     }
 
-    private static func snippet(_ text: String, matching needle: String) -> String? {
+    static func snippet(_ text: String, matching needle: String) -> String? {
         guard let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
         let limit = maxSnippetCharacters
         guard text.count > limit else { return text }
@@ -201,5 +202,63 @@ enum DesktopHistoryRedaction {
             return true
         }
         return false
+    }
+}
+
+extension DesktopChatSyncMessage {
+    /// A sync row is evidence only after the host has independently verified
+    /// its availability. The key matches incoming(local:) exactly.
+    var autonomySourceKey: String? {
+        guard conversationKey == "primary", botId == nil, let origin = originDeviceId,
+              !origin.isEmpty, !clientMessageId.isEmpty, attachmentPlaceholders.isEmpty, toolSummary == nil,
+              role == "user" || role == "assistant",
+              (scope == nil && messageKind == nil) ||
+                (scope == "chat" && messageKind == (role == "user" ? "user_direct" : "final")) else { return nil }
+        return "chat.sync:\(origin.utf8.count):\(origin):\(clientMessageId)"
+    }
+}
+
+struct AutonomousEvidence: Sendable {
+    let ref: AutonomousSource
+    let text: String
+    var stale = false
+}
+
+extension DesktopHistoryTools {
+    /// Only project visible ordinary text. The sync DTO already knows the boundary
+    /// between imported document text, hidden tool turns and the displayed reply.
+    static func safeAutonomyText(_ text: String) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !DesktopSyncText.containsMedia(text) &&
+        !MemorySyncContract.isSensitiveMemoryContent(text) && redactField(text) == text &&
+        !text.localizedCaseInsensitiveContains("<think")
+    }
+
+    static func autonomousHistory(_ messages: [DesktopMessage], owner: UUID, covered: Set<UUID>,
+        verifiedSync: [UUID: DesktopChatSyncMessage] = [:]) -> [AutonomousEvidence] {
+        let local = Set(messages.ordinaryChat.map(\.id))
+        return messages.compactMap { m in
+            guard m.state == .complete, !m.isHiddenFromTimeline, !m.hasScheduledCard, !m.isCrossDeviceCard,
+                  !m.isVoiceCallSummary, m.botRelay == nil, m.tools.isEmpty, !m.hasTrailingHiddenTool,
+                  !IOSIntelligentUIPayloadDetector.mayContainTaskUI(in: m.text) else { return nil }
+            let body: String
+            var device: String?
+            if local.contains(m.id) {
+                guard m.unsupportedPartCount == 0, m.images.isEmpty, m.audios.isEmpty, m.videos.isEmpty,
+                      m.parts.allSatisfy({ $0.kind == .text }),
+                      !m.text.contains("\n\n[原始文件："), !m.text.contains("\n\n--- ") else { return nil }
+                body = m.role == .assistant ? stripAssistantBubbleSplitMarkers(text: m.text) : m.text
+            } else {
+                guard let dto = verifiedSync[m.id], let key = dto.autonomySourceKey,
+                      m.remoteResultID == key, m.id == DesktopChatSyncMessage.stableID(key),
+                      dto.role == m.role.rawValue, dto.text == m.text else { return nil }
+                body = dto.text
+                device = dto.originDeviceId
+            }
+            guard !body.isEmpty, !DesktopSyncText.containsMedia(body), !MemorySyncContract.isSensitiveMemoryContent(body) else { return nil }
+            let ref = AutonomousSource(kind: "history", id: m.id.uuidString, conversation: owner,
+                version: AutonomousSource.digest(body), role: m.role.rawValue,
+                category: m.role == .user ? "user_statement" : "assistant_expression", device: device)
+            return .init(ref: ref, text: redactField(body), stale: covered.contains(m.id))
+        }
     }
 }

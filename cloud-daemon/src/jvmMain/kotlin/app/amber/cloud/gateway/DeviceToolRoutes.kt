@@ -58,6 +58,20 @@ private val PEER_TOOLS_BY_PLATFORM = mapOf(
 )
 private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds", "conversationId")
 
+// No free-form prompt, conversation, credentials, attachments or prefetched material.
+@Serializable
+data class AutonomyCall(val workKey: String, val callId: String, val tool: String, val url: String? = null) {
+    val arguments get() = buildJsonObject { url?.let { put("url", it) } }
+
+    fun valid() = workKey.matches(Regex("[0-9a-f]{64}")) && UUID_V4_REGEX.matches(callId) &&
+        when (tool) {
+            "device_status" -> url == null
+            DeviceToolMailbox.VIDEO_WATCH_TOOL -> url != null &&
+                Regex("""https://(youtu\.be/[a-zA-Z0-9_-]{11}|www\.bilibili\.com/video/BV[a-zA-Z0-9]{10})""").matches(url)
+            else -> false
+        }
+}
+
 /**
  * P3 device self-service & cross-device call endpoints:
  * - `GET /v2/devices/capabilities`
@@ -67,7 +81,8 @@ private val ALLOWED_PEER_REQUEST_KEYS = setOf("tool", "arguments", "waitSeconds"
  * - `POST /v2/devices/self/calls/{callId}/result`
  * - `POST /v2/devices/{targetDeviceId}/calls`
  * - `GET /v2/devices/calls/{callId}`
- * - `POST /v2/devices/calls/{callId}/cancel` (initiator of video.watch only)
+ * - `POST /v2/devices/{targetDeviceId}/autonomy-calls`
+ * - `POST /v2/devices/calls/{callId}/cancel` (initiator of silent RPC only)
  * - `POST /v2/devices/screen-peek`
  *
  * Device identity is derived exclusively from the Bearer token.
@@ -415,6 +430,29 @@ internal fun Application.configureDeviceToolRoutes(
             }
         }
 
+        // Dedicated route so an older server cannot ignore an unfamiliar claim field and execute anyway.
+        post("/v2/devices/{targetDeviceId}/autonomy-calls") {
+            val requester = call.authenticateDevice() ?: return@post
+            val target = call.parameters["targetDeviceId"].orEmpty()
+            val bytes = call.receiveChannel().readBoundedBody(1024)
+                ?: return@post call.respondError(413, "call_payload_too_large")
+            val request = runCatching { Json.decodeFromString<AutonomyCall>(bytes.decodeToString(throwOnInvalidSequence = true)) }
+                .getOrNull()?.takeIf { it.valid() } ?: return@post call.respondError(400, "invalid_autonomy_call")
+            val paired = runCatching { state.loadDevicesStrict() }
+                .getOrElse { return@post call.respondError(500, "device_store_unavailable") }
+            if (target == requester.id || requester.nodeRole == "viewer" || paired.none { it.id == target && it.nodeRole != "viewer" }) {
+                return@post call.respondError(403, "executor_device_required")
+            }
+            val response = mailbox.invokeFromClient(requester, target, request.tool, request.arguments, 0,
+                pairedDevices = paired, autonomy = request)
+            if (response.callId.isEmpty()) {
+                return@post call.respondError(409, response.error?.code ?: "not_admitted")
+            }
+            state.recordAudit("autonomy-call", mapOf("requester" to requester.id, "target" to target,
+                "tool" to request.tool, "callId" to response.callId))
+            call.respondText(clientCallJson.encodeToString(response), ContentType.Application.Json)
+        }
+
         // §2.1 Client-initiated cross-device tool call.
         post("/v2/devices/{targetDeviceId}/calls") {
             val requester = call.authenticateDevice() ?: return@post
@@ -603,7 +641,7 @@ internal fun Application.configureDeviceToolRoutes(
         post("/v2/devices/calls/{callId}/cancel") {
             val requester = call.authenticateDevice() ?: return@post
             val callId = call.parameters["callId"].orEmpty().trim()
-            val response = mailbox.cancelClientVideoCall(requester, callId)
+            val response = mailbox.cancelClientSilentCall(requester, callId)
                 ?: return@post call.respondError(404, "call_not_found")
             call.respondText(clientCallJson.encodeToString(response), ContentType.Application.Json, HttpStatusCode.OK)
         }

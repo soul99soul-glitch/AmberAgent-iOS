@@ -118,7 +118,7 @@ struct DesktopNotesWallView: View {
         }) {
             if let entry = projection.findById(selectedNoteID) {
                 DesktopNoteDetailSheet(
-                    entry: entry, session: workspace.cloudSelf?.dialogueSession,
+                    entry: entry, workspace: workspace, session: workspace.cloudSelf?.dialogueSession,
                     fontFamily: workspace.settings.messageFontFamily,
                     fontSize: workspace.settings.messageFontSize,
                     onContinueInChat: {
@@ -452,8 +452,9 @@ private struct StickyGridCardView: View {
 
 // MARK: - Full Markdown Detail Sheet
 
-private struct DesktopNoteDetailSheet: View {
+struct DesktopNoteDetailSheet: View {
     let entry: DesktopNotesWallEntry
+    let workspace: DesktopWorkspace
     let session: DesktopCloudDialogueSession?
     let fontFamily: DesktopMessageFontFamily
     let fontSize: Double
@@ -548,6 +549,14 @@ private struct DesktopNoteDetailSheet: View {
 
                 Spacer()
 
+                #if !AMBER_MAC_PREVIEW && canImport(Shared)
+                if !entry.isCloudCard, let autonomy = workspace.autonomy, autonomy.canRespondToContact(entry.rawId) {
+                    Menu("反馈") {
+                        Button("不再提醒这件事") { save { try autonomy.respondToContact(entry.rawId, feedback: .declined) } }
+                        Button("已经解决") { save { try autonomy.respondToContact(entry.rawId, feedback: .resolved) } }
+                    }.fixedSize()
+                }
+                #endif
                 Button("归档") { save(onArchive) }
                     .buttonStyle(.desktopActionPill)
             }

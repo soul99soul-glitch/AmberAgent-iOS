@@ -88,6 +88,7 @@ extension DesktopWorkspace {
         var context = DesktopRunContext(
             conversationID: conversationID,
             toolsEnabled: toolsEnabled,
+            localChat: allowMacUI && !disableTools && storylineAnchor?.ordinaryChatKind == "user_direct",
             subagentsEnabled: subagentsEnabled,
             macUIAccess: macUIAccess,
             genUIPolicy: genUIPolicy,

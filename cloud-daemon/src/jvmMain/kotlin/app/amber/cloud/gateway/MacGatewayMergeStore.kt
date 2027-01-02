@@ -170,6 +170,9 @@ class MacGatewayMergeStore(
         connection.execSQL("PRAGMA journal_mode = WAL")
         connection.execSQL("PRAGMA synchronous = NORMAL")
         connection.execSQL("PRAGMA busy_timeout = 5000")
+        // A timed-out silent RPC may have run. Never recycle its key when receipts expire.
+        connection.execSQL("""CREATE TABLE IF NOT EXISTS autonomy_claim(
+            work_key TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE)""")
         connection.execSQL(
             """
             CREATE TABLE IF NOT EXISTS device_approvals (

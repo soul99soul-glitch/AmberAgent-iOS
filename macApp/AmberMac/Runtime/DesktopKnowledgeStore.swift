@@ -1036,3 +1036,23 @@ final class DesktopKnowledgeStore {
         return tokens.filter { $0.count > 1 && !stopwords.contains($0) }
     }
 }
+
+extension DesktopKnowledgeStore {
+    func autonomousMemories(owner: UUID, now: Int64, history: [AutonomousEvidence]) -> [AutonomousEvidence] {
+        let replaced = Set(memories.filter { !$0.deleted }.flatMap(\.supersedesIds))
+        let sources = Dictionary(history.filter { $0.ref.device == nil }.map { ($0.ref.id.lowercased(), $0.ref.version) },
+                                 uniquingKeysWith: { first, _ in first })
+        return memories.compactMap { row in
+            guard row.scope != .shortTerm, row.assistantId == row.scope.assistantID, row.kind != .topic,
+                  row.memberIds.isEmpty, !row.archived, !row.deleted, !row.localOnly, !replaced.contains(row.id),
+                  row.originDeviceId == nil, (row.expiresAt ?? .max) > now,
+                  row.sourceConversationId.flatMap(UUID.init(uuidString:)) == owner, !row.sourceMessageIds.isEmpty,
+                  Self.isSyncEligible(row), DesktopHistoryTools.redactField(row.content) == row.content else { return nil }
+            let versions = row.sourceMessageIds.compactMap { sources[$0.lowercased()] }
+            guard versions.count == row.sourceMessageIds.count else { return nil }
+            let version = AutonomousSource.digest("\(row.updatedAt):\(row.content):\(versions.joined())")
+            return .init(ref: .init(kind: "memory", id: String(row.id), conversation: owner,
+                version: version, role: "memory", category: "recollection"), text: row.content)
+        }
+    }
+}

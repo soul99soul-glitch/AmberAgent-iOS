@@ -41,6 +41,9 @@ import Observation
     var isPaused: Bool {
         didSet {
             guard isPaused != oldValue else { return }
+            #if !AMBER_MAC_PREVIEW && canImport(Shared)
+            if isPaused { autonomy?.interrupt() }
+            #endif
             defaults.set(isPaused, forKey: Self.pausedKey)
             if !isPaused { recomputeAll(); tick() } else { queued.removeAll(); pendingHooks.removeAll() }
             rescheduleTimer()
@@ -69,6 +72,11 @@ import Observation
     @ObservationIgnored private weak var plugins: DesktopPluginStore?
     @ObservationIgnored private var eventRuns: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingHooks: [(key: String, turn: DesktopPluginTurn?, automatic: Bool, metadata: DesktopPluginEventMetadata?)] = []
+    #if !AMBER_MAC_PREVIEW && canImport(Shared)
+    @ObservationIgnored weak var autonomy: DesktopAutonomy?
+    var hasScheduledWork: Bool { activeCount > 0 || !queued.isEmpty }
+    func autonomyChanged() { rescheduleTimer() }
+    #endif
     private var activeCount: Int { running.count + eventRuns.count }
     var pluginNow: Date { clock() }
     var pluginCalendar: Calendar { calendar() }
@@ -274,6 +282,9 @@ import Observation
     /// Evaluate every task against the clock. Safe to call any time; runs at most once per due slot.
     func tick() {
         if isLoaded { taskWatches?.tick() }
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        if isLoaded, isPaused, let autonomy { autonomy.store.expire(autonomy.now) }
+        #endif
         guard isLoaded, !isPaused else { rescheduleTimer(); return }
         let now = clock(), calendar = calendar()
         for task in tasks {
@@ -294,6 +305,9 @@ import Observation
             }
         }
         drainEvents()
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        autonomy?.tick()
+        #endif
         rescheduleTimer()
     }
 
@@ -305,7 +319,12 @@ import Observation
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         let center = NotificationCenter.default
         let wake = workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+            MainActor.assumeIsolated {
+                #if !AMBER_MAC_PREVIEW && canImport(Shared)
+                self?.autonomy?.wake()
+                #endif
+                self?.tick()
+            }
         }
         let clock = center.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.systemClockChanged() }
@@ -320,6 +339,12 @@ import Observation
             }
         }
         observers = [(workspaceCenter, wake), (center, clock), (center, zone), (center, active)]
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        let sleep = workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.autonomy?.suspend() }
+        }
+        observers.append((workspaceCenter, sleep))
+        #endif
     }
 
     private func recomputeAll() {
@@ -342,6 +367,9 @@ import Observation
                 if let next = state.nextRun, plugins.enabledEvent(key) != nil { dates.append(next) }
             }
         }
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        if let next = autonomy?.nextDate { dates.append(next) }
+        #endif
         guard let next = dates.min() else { timer = nil; return }
         let delay = max(0, next.timeIntervalSince(clock()))
         timer = Task { [weak self] in

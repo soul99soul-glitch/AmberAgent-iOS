@@ -203,6 +203,9 @@ extension DesktopWorkspace {
         let currentAttachments = composerSend ? pendingAttachments : []
         let currentAnchors = composerSend ? selectedID.flatMap { attachmentDraftAnchors[$0] } ?? [:] : [:]
         guard !text.isEmpty || !currentAttachments.isEmpty else { return }
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        autonomy?.interrupt()
+        #endif
         do {
             let request = try requestConfiguration(submission: composerSend ? nil : [], chatText: composerSend ? text : nil)
             if selectedID == nil { createConversation() }
@@ -268,6 +271,7 @@ extension DesktopWorkspace {
                 configuration: request.0,
                 apiKey: request.1,
                 triggerUserMessageID: message.id,
+                directComposerInput: composerSend,
                 taskTitle: taskTitle,
                 statusInput: rawDraft
             )
@@ -446,7 +450,8 @@ extension DesktopWorkspace {
                         conversationID: owner,
                         configuration: request.0,
                         apiKey: request.1,
-                        triggerUserMessageID: messages.last?.id
+                        triggerUserMessageID: messages.last?.id,
+                        directComposerInput: pendingSupplements.last?.originalDraft != nil
                     )
                 } catch {
                     recordError("排队指令尚未发送，已保留在队列中。\(error.localizedDescription)", owner: owner)
@@ -483,7 +488,8 @@ extension DesktopWorkspace {
                 conversationID: owner,
                 configuration: request.0,
                 apiKey: request.1,
-                triggerUserMessageID: messages.last?.id
+                triggerUserMessageID: messages.last?.id,
+                directComposerInput: pending.last?.originalDraft != nil
             )
         } catch { recordError("排队指令尚未发送，已保留在队列中。\(error.localizedDescription)", owner: owner) }
     }
@@ -519,6 +525,7 @@ extension DesktopWorkspace {
                     configuration: request.0,
                     apiKey: request.1,
                     triggerUserMessageID: userMessage.id,
+                    directComposerInput: item.originalDraft != nil,
                     taskTitle: item.targetTitle
                 )
             } catch {
@@ -545,6 +552,7 @@ extension DesktopWorkspace {
         apiKey: String,
         preparedResponseID: UUID? = nil,
         triggerUserMessageID: UUID? = nil,
+        directComposerInput: Bool = false,
         taskTitle: String? = nil,
         statusInput: String? = nil,
         voiceCallID: String? = nil,
@@ -822,6 +830,29 @@ extension DesktopWorkspace {
                 roundtripRepairOriginalAssistantIDs: roundtripRepairOriginalAssistantIDs
             )
             state.replyTools = replyTools
+            #if !AMBER_MAC_PREVIEW && canImport(Shared)
+            if directComposerInput, apiKey.isEmpty, run.requiresAgentJournal,
+               !isPluginWake, !isSpecialistBotForPlanning, !resolvedIsVoiceDelegation, voiceCallID == nil,
+               transientUserPrompt == nil, roundtripId == nil, autoGreetContinuityId == nil,
+               !generativeUiRepairAttempted, let user = resolvedUserMessage, triggerUserMessageID == user.id,
+               user.ordinaryChatKind == "user_direct", autonomy?.permits(.continuation) == true {
+                run.prepareAutonomyContext = { [weak self] in
+                    guard let self else { return nil }
+                    // The initial engine checkpoint has no assistant turns yet.
+                    // Wait for the originating user message's own durable write.
+                    await self.persistence?.value
+                    guard !Task.isCancelled, self.activeTasks[token]?.userMessageID == user.id,
+                          self.pendingConversationWrites[conversationID] == nil,
+                          !self.stoppingTaskIDs.contains(token), self.backgroundTokens[token] == nil,
+                          let current = self.conversations.first(where: { $0.id == conversationID })?.messages
+                            .first(where: { $0.id == user.id }), current.text == user.text,
+                          let offer = self.autonomy?.continuation(owner: conversationID, user: current, model: configuration)
+                    else { return nil }
+                    self.activeTasks[token]?.run.permitsAutonomyOutput = offer.permits
+                    return offer.text
+                }
+            }
+            #endif
             var immediateAckLaunch: (history: [DesktopMessage], latest: String)?
             if !isPluginWake && specialistBots.find(conversationID: conversationID) == nil && !generativeUiRepairAttempted {
                 state.personaStatus = makePersonaStatus(configuration: configuration, apiKey: apiKey)
@@ -945,6 +976,19 @@ extension DesktopWorkspace {
               var active = activeTasks[resolvedToken],
               active.conversationID == conversationID,
               let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        var events = events
+        if !active.run.permitsOutput(events) {
+            active.run.cancel()
+            // A late revocation also invalidates earlier persisted snapshots.
+            // Replace only this run's projections, leaving user supplements intact.
+            let owned = Set(active.ownedMessageIDs)
+            for i in conversations[index].messages.indices {
+                let row = conversations[index].messages[i]
+                guard owned.contains(row.id), row.role != .user else { continue }
+                conversations[index].messages[i] = DesktopMessage(id: row.id, role: row.role, text: "", state: .cancelled)
+            }
+            events = [.cancelled]
+        }
         bubbleArrivals[.local(conversationID, active.initialAssistantID)]?.updated = .now
         var terminal: DesktopMessageState?
         var failureMessage: String?
@@ -1383,7 +1427,11 @@ extension DesktopWorkspace {
     }
 
     func persistAgentTurns(_ turns: [DesktopMessage], owner: UUID, token: UUID) async -> Bool {
-        if let id = backgroundTokens[token] { return await agentTasks.checkpointBackground(id, turns: turns) }
+        func saveBackground(_ id: UUID) async -> Bool {
+            guard let run = backgroundGenerations[id], run.permitsOutput([.transcript(turns)]) else { return false }
+            return await agentTasks.checkpointBackground(id, turns: turns)
+        }
+        if let id = backgroundTokens[token] { return await saveBackground(id) }
         guard !isStorageReadOnlyLegacyFallback else { return false }
         guard let active = activeTasks[token], active.conversationID == owner,
               let current = conversations.first(where: { $0.id == owner }) else { return false }
@@ -1392,11 +1440,15 @@ extension DesktopWorkspace {
         let hasPrefixMatch = current.messages.prefix(active.prefixIDs.count).map(\.id) == active.prefixIDs
         guard hasOwnedSlot || hasPrefixMatch else { return false }
         apply([.transcript(turns)], for: owner, token: token, checkpoint: false)
-        guard let value = conversations.first(where: { $0.id == owner }) else { return false }
+        guard activeTasks[token] != nil, let value = conversations.first(where: { $0.id == owner }) else { return false }
         persist(value)
         let writer = persistence
         await writer?.value
-        if let id = backgroundTokens[token] { return await agentTasks.checkpointBackground(id, turns: turns) }
+        if let id = backgroundTokens[token] { return await saveBackground(id) }
+        guard active.run.permitsOutput([]) else {
+            apply([.cancelled], for: owner, token: token)
+            return false
+        }
         return activeTasks[token] != nil
             && conversations.contains(where: { $0.id == owner })
             && !unsavedConversationIDs.contains(owner)
@@ -1464,6 +1516,9 @@ extension DesktopWorkspace {
 
     func beginTermination() {
         isTerminating = true
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        autonomy?.interrupt()
+        #endif
         voiceCall.endCall()
     }
 

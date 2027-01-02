@@ -252,6 +252,9 @@ final class DesktopWorkspace {
     }
     let titles = DesktopTitleGeneration()
     /// Set by the live app; previews and tests run without one.
+    #if !AMBER_MAC_PREVIEW && canImport(Shared)
+    var autonomy: DesktopAutonomy?
+    #endif
     var scheduler: DesktopScheduler?
     var scheduleTriggers: DesktopScheduleTriggers?
     var gateway: DesktopGateway?
@@ -1004,6 +1007,9 @@ final class DesktopWorkspace {
             await persistence?.value
         } catch { errorMessage = "读取会话列表失败。原始文件已保留，请重试启动或检查文件权限。" }
         isLoading = false
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        autonomy?.reconcile()
+        #endif
     }
 
     @discardableResult

@@ -143,6 +143,93 @@ class CrossDeviceTaskProgressTest {
     }
 
     @Test
+    fun autonomyClaimIsUniqueAcrossTargetsAndSurvivesLostDeliveryAndRestart() = Fixture().use { f ->
+        f.server {
+            val devices = state.loadDevicesStrict()
+            val targets = devices.filter { it.id != phone.deviceId }
+            val mailbox = state.deviceToolMailbox
+            for (device in targets) {
+                mailbox.updateCapabilities(device, DeviceCapabilitiesRequest(protocol = DeviceToolMailbox.PROTOCOL_VERSION,
+                    tools = listOf("device_status"), consent = mapOf("deviceStatus" to true))).getOrThrow()
+                mailbox.registerSseConnection(device.id)
+            }
+            suspend fun compete(device: PairedDevice, caller: PairedDevice) =
+                mailbox.invokeFromClient(caller, device.id, "device_status", buildJsonObject {}, 0, pairedDevices = devices,
+                    autonomy = AutonomyCall("a".repeat(64), java.util.UUID.randomUUID().toString(), "device_status"))
+            val responses = coroutineScope {
+                targets.mapIndexed { i, device ->
+                    async(kotlinx.coroutines.Dispatchers.Default) { compete(device, if (i == 0) origin else targets[0]) }
+                }.map { it.await() }
+            }
+            val winner = responses.single { it.status == "pending" }
+            assertEquals("already_claimed", responses.single { it != winner }.error?.code)
+            val delivered = targets.mapNotNull { mailbox.deliverSseCall(it.id, winner.callId) }.single()
+            assertEquals(winner.callId, delivered.callId)
+            for (device in targets) {
+                assertNull(mailbox.deliverSseCall(device.id, winner.callId))
+                assertTrue(mailbox.pollCalls(device, 0).isEmpty())
+            }
+            time += 2 * TASK_RETENTION_MS
+            mailbox.expireStaleCalls()
+            restart()
+            enableVideo()
+            val url = "https://youtu.be/abcdefghijk"
+            val next = AutonomyCall("a".repeat(64), java.util.UUID.randomUUID().toString(), "video.watch", url)
+            val reply = state.deviceToolMailbox.invokeFromClient(origin, mac.deviceId, next.tool, next.arguments, 0,
+                pairedDevices = state.loadDevicesStrict(), autonomy = next)
+            assertEquals("already_claimed", reply.error?.code)
+            assertTrue(state.deviceToolMailbox.pollCalls(executor, 0).isEmpty())
+        }
+    }
+
+    @Test
+    fun autonomyOnlyRequesterCanStopQueuedWorkAndStopDoesNotReleaseClaim() = Fixture().use { f ->
+        f.server {
+            val mailbox = state.deviceToolMailbox
+            mailbox.updateCapabilities(executor, DeviceCapabilitiesRequest(protocol = DeviceToolMailbox.PROTOCOL_VERSION,
+                tools = listOf("device_status"), consent = mapOf("deviceStatus" to true))).getOrThrow()
+            mailbox.registerSseConnection(mac.deviceId)
+            val path = "devices/${mac.deviceId}/autonomy-calls"
+            val id = java.util.UUID.randomUUID().toString()
+            val body = """{"workKey":"${"b".repeat(64)}","callId":"$id","tool":"device_status"}"""
+            assertEquals("pending", request(path, body).text("status"))
+            request("devices/calls/$id/cancel", "{}", other.token, 404)
+            val cancelled = request("devices/calls/$id/cancel", "{}")
+            assertEquals("call_cancelled", cancelled.getValue("error").jsonObject.text("code"))
+            assertTrue(cancelled.getValue("originToolOnly").jsonPrimitive.boolean)
+            assertNull(mailbox.deliverSseCall(mac.deviceId, id))
+            val duplicate = request(path, body.replace(id, java.util.UUID.randomUUID().toString()), code = 409)
+            assertEquals("already_claimed", duplicate.text("error"))
+            assertTrue(mailbox.pollCalls(executor, 0).isEmpty())
+        }
+    }
+
+    @Test
+    fun autonomyRouteRejectsExtraContentAndReturnsOnlyTheInitiatorsReceipt() = Fixture().use { f ->
+        f.server {
+            val path = "devices/${mac.deviceId}/autonomy-calls"
+            val id = java.util.UUID.randomUUID().toString()
+            val body = """"workKey":"${"f".repeat(64)}","callId":"$id","tool":"video.watch","url":"https://youtu.be/abcdefghijk""""
+            request(path, """{$body,"notes":"PRIVATE"}""", code = 400)
+            request(path, "{${body.replace("abcdefghijk", "abcdefghijk?question=PRIVATE")}}", code = 400)
+            request(path, "{$body}", code = 409)
+            enableVideo()
+            val reply = request(path, "{$body}")
+            assertEquals(id, reply.text("callId"))
+            assertEquals("pending", reply.text("status"))
+            val item = state.deviceToolMailbox.pollCalls(executor, 0).single()
+            assertEquals(setOf("url"), item.args.keys)
+            assertNull(item.originConversationId)
+            request("devices/self/calls/$id/result", """{"status":"ok","result":{"ok":true}}""", mac.token)
+            request("devices/calls/$id", token = other.token, code = 404)
+            assertEquals("completed", request("devices/calls/$id").text("status"))
+            assertEquals("already_claimed", request(path, "{$body}", code = 409).text("error"))
+            assertTrue(state.deviceToolMailbox.pollCalls(executor, 0).isEmpty())
+            assertNoVideoTask()
+        }
+    }
+
+    @Test
     fun videoWatchPollsPastThirtySecondsAndReturnsOnlyToCaller() = Fixture().use { f ->
         f.server {
             collab = true

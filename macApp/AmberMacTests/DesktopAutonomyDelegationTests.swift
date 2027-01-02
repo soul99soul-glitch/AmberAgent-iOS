@@ -1,0 +1,613 @@
+import Foundation
+import XCTest
+@testable import AmberMac
+
+@MainActor final class DesktopAutonomyDelegationTests: XCTestCase {
+    typealias Service = DesktopAutonomyDelegation
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private let owner = UUID()
+    private let sharedID = UUID()
+
+    override func setUp() async throws {
+        let path = directory
+        addTeardownBlock { try? FileManager.default.removeItem(at: path) }
+    }
+
+    private func peer(_ id: String, platform: String = "macos") -> Service.Peer {
+        .init(deviceId: id, deviceName: "same display name", platform: platform, protocol: "device-tool/1",
+              appVersion: "fixture", tools: ["device_status", "video.watch"],
+              consent: ["deviceStatus": true, "macRunTask": true], live: true, updatedAtMs: 123)
+    }
+
+    private func service(_ mailbox: Mailbox, authorization: DesktopAutonomyAuthorization? = nil) -> Service {
+        let tasks = DesktopAgentTasks(directory: directory, defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        return Service(tasks: tasks, mailbox: mailbox, localDeviceID: "self",
+                       authorization: authorization ?? .init(current: { true }, approve: { _ in true }))
+    }
+
+    func testEligibilityRequiresLiveConsentAndKnownLocalityWhilePreferencesCanBeIgnored() async throws {
+        let mailbox = Mailbox()
+        var stale = peer("stale"), standby = peer("offline"), denied = peer("denied"), incapable = peer("other")
+        stale.updatedAtMs = 0
+        standby.live = false
+        standby.pushReachable = true
+        denied.consent = [:]
+        incapable.tools = []
+        mailbox.roster = [peer("self"), stale, standby, denied, incapable, peer("unknown"), peer("no-data"),
+                          peer("usual"), peer("new", platform: "ios")]
+        let sut = service(mailbox)
+        let ready: (Service.Peer) -> Bool? = { $0.id == "unknown" ? nil : $0.id != "no-data" }
+        let selection = sut.candidates(mailbox.roster.reversed(), operation: .deviceStatus, ready: ready)
+        XCTAssertEqual(selection, ["usual", "new"])
+        let declined = try await sut.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                               ready: ready, choose: { _ in nil })
+        XCTAssertEqual(declined, .declined)
+        XCTAssertTrue(sut.tasks.records.isEmpty)
+        let result = try await sut.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                            ready: ready, choose: { _ in "new" })
+        XCTAssertEqual(result, .pending)
+        XCTAssertEqual(mailbox.targets, ["new"])
+        XCTAssertEqual(sut.candidates(mailbox.roster, operation: .deviceStatus, ready: ready), selection)
+    }
+
+    func testCompetingOriginsCannotExecuteOneSharedItemTwice() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a"), peer("b")]
+        let a = service(mailbox)
+        let b = Service(tasks: DesktopAgentTasks(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+                        mailbox: mailbox, localDeviceID: "second", authorization: a.authorization)
+        let first = Task { try await a.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                                ready: { _ in true }, choose: { _ in "a" }) }
+        let second = try await b.delegate(sharedID: sharedID, owner: UUID(), operation: .deviceStatus,
+                                          ready: { _ in true }, choose: { _ in "b" })
+        let outcomes = try await [first.value, second]
+        XCTAssertTrue(outcomes.contains(.pending))
+        XCTAssertTrue(outcomes.contains(.alreadyClaimed))
+        XCTAssertEqual(mailbox.targets.count, 1)
+    }
+
+    func testLostReplyOnlyReadsOriginalIDAfterRestartAndIgnoresWrongOrLateResults() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        mailbox.loseReply = true
+        let original = service(mailbox)
+        let lost = try await original.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                                ready: { _ in true }, choose: { _ in "a" })
+        XCTAssertEqual(lost, .unknown)
+        let task = try XCTUnwrap(original.tasks.records.first)
+        XCTAssertEqual(task.executionSource, .delegation)
+        XCTAssertEqual(task.status, .outcomeUnknown)
+        XCTAssertEqual(task.transactions.first?.state, "outcome_unknown")
+        let restarted = service(mailbox)
+        let duplicate = try await restarted.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                                      ready: { _ in true }, choose: { _ in "a" })
+        XCTAssertEqual(duplicate, .alreadyClaimed)
+        mailbox.receipt = .init(callId: "other", status: "completed", result: .object([:]), originToolOnly: true)
+        let mismatch = try await restarted.reconcile(sharedID: sharedID, owner: owner)
+        XCTAssertEqual(mismatch, .unknown)
+        let id = try XCTUnwrap(task.transactions.first?.id)
+        mailbox.receipt = .init(callId: id, status: "completed", result: .object(["ok": .bool(true)]), originToolOnly: true)
+        let result = try await restarted.reconcile(sharedID: sharedID, owner: owner)
+        XCTAssertEqual(result, .completed(.object(["ok": .bool(true)])))
+        XCTAssertEqual(mailbox.readIDs, [id, id])
+        XCTAssertEqual(mailbox.submits, 1)
+        XCTAssertEqual(restarted.tasks.records.first?.status, .completed)
+        XCTAssertNil(restarted.tasks.records.first?.transactions.first?.resultPayload)
+    }
+
+    func testNoPrivateInputSlotAndNoFreeTextOnWireOrInWorkRecord() async throws {
+        let mailbox = Mailbox()
+        mailbox.guaranteesLocalVideoProcessing = true
+        mailbox.roster = [peer("video")]
+        let sut = service(mailbox)
+        let localNote = "PRIVATE-NOTE"
+        do {
+            _ = try await sut.delegate(sharedID: sharedID, owner: owner, operation: .publicVideo(url: "https://youtu.be/abcdefghijk?note=" + localNote),
+                                       ready: { _ in true }, choose: { _ in "video" })
+            XCTFail("Unapproved content")
+        } catch Service.Refusal.unavailable {}
+        let result = try await sut.delegate(sharedID: sharedID, owner: owner, operation: .publicVideo(url: "https://youtu.be/abcdefghijk"),
+                                            ready: { _ in true }, choose: { _ in "video" })
+        XCTAssertEqual(result, .pending)
+        let body = try XCTUnwrap(mailbox.body)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+        XCTAssertEqual(Set(wire.keys), ["workKey", "callId", "tool", "url"])
+        XCTAssertFalse(String(decoding: body, as: UTF8.self).contains(sharedID.uuidString))
+        let record = try JSONEncoder().encode(sut.tasks.records)
+        XCTAssertFalse(String(decoding: record, as: UTF8.self).contains("https://"))
+        XCTAssertFalse(String(decoding: body + record, as: UTF8.self).contains(localNote))
+    }
+
+    func testRevocationAndCapabilityChangesWhileApprovingPreventDispatch() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        var active = true
+        var revoke = false
+        let sut = service(mailbox, authorization: .init(current: { active }, approve: { _ in
+            if revoke { active = false } else { mailbox.roster[0].live = false }
+            return true
+        }))
+        sut.tasks.trustProfile = .fullAutonomy
+        let changed = try await sut.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                             ready: { _ in true }, choose: { _ in "a" })
+        XCTAssertEqual(changed, .unavailable)
+        mailbox.roster[0].live = true
+        revoke = true
+        do {
+            _ = try await sut.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                       ready: { _ in true }, choose: { _ in "a" })
+            XCTFail("Revoked")
+        } catch is CancellationError {}
+        XCTAssertEqual(mailbox.submits, 0)
+    }
+
+    func testHostApprovalIsIndependentOfMainChatAndCannotExtendScope() async throws {
+        let tasks = service(Mailbox()).tasks
+        tasks.trustProfile = .fullAutonomy
+        let auth = DesktopAutonomyAuthorization.interactive(tasks: tasks, current: { true })
+        let approval = DesktopToolApproval(id: "single", name: "mcp_call_tool", arguments: "{}", reason: "fixture")
+        let attempt = Task { try await auth.request(approval) }
+        defer { attempt.cancel() }
+        for _ in 0..<200 where tasks.records.first?.approval == nil { try await Task.sleep(for: .milliseconds(5)) }
+        let record = try XCTUnwrap(tasks.records.first)
+        XCTAssertEqual(record.approval?.id, approval.id)
+        XCTAssertFalse(tasks.canExtendApproval(record))
+        tasks.decide(runID: record.id, toolID: approval.id, allow: false)
+        let granted = try await attempt.value
+        XCTAssertFalse(granted)
+    }
+
+    func testStopUsesOriginalCallAndPreventsLateReceiptOrNewDispatch() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let service = service(mailbox)
+        _ = try await service.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                       ready: { _ in true }, choose: { _ in "a" })
+        let id = try XCTUnwrap(service.tasks.records.first?.transactions.first?.id)
+        let foreign = try await service.stop(sharedID: sharedID, owner: UUID())
+        XCTAssertFalse(foreign)
+        let stopped = try await service.stop(sharedID: sharedID, owner: owner)
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(mailbox.cancelled, [id])
+        XCTAssertEqual(service.tasks.records.first?.status, .outcomeUnknown)
+        XCTAssertEqual(service.tasks.records.first?.transactions.first?.outcome, "stop_requested")
+        mailbox.receipt = .init(callId: id, status: "completed", result: .object([:]), originToolOnly: true)
+        let late = try await service.reconcile(sharedID: sharedID, owner: owner)
+        XCTAssertEqual(late, .unavailable)
+        let retry = try await service.delegate(sharedID: sharedID, owner: owner, operation: .deviceStatus,
+                                              ready: { _ in true }, choose: { _ in "a" })
+        XCTAssertEqual(retry, .alreadyClaimed)
+        XCTAssertEqual(mailbox.submits, 1)
+    }
+
+    #if !AMBER_MAC_PREVIEW && canImport(Shared)
+    private func approveNext(_ f: AutonomyFixture, beforeApproval: () -> Void = {}) async throws -> (id: UUID, arguments: String) {
+        let tasks = f.workspace.agentTasks
+        for _ in 0..<200 where !tasks.records.contains(where: { $0.approval != nil }) {
+            try await Task.sleep(for:.milliseconds(5))
+        }
+        let approval = try XCTUnwrap(tasks.records.first(where: { $0.approval != nil }))
+        let id = try XCTUnwrap(f.host.store.state.pendingWork?.id)
+        let arguments = try XCTUnwrap(approval.approval?.arguments)
+        beforeApproval()
+        tasks.decide(runID:approval.id,toolID:approval.approval?.id,allow:true)
+        await f.host.flush()
+        return (id, arguments)
+    }
+
+    func testSyncedSourceClaimUsesIdentityAndStructuredOperationAcrossHosts() async throws {
+        let mailbox = Mailbox()
+        mailbox.guaranteesLocalVideoProcessing = true
+        mailbox.roster = [peer("a"), peer("b")]
+        let persona = UUID()
+        let source = DesktopChatSyncMessage(clientMessageId: "same-source", conversationKey: "primary",
+            role: "user", text: "核对公开视频和设备", attachmentPlaceholders: [], createdAtMs: 1234, originDeviceId: "phone")
+        var originalIDs = Set<String>()
+        func launch(_ local: String, _ identity: UUID, _ target: String, video: String? = nil) async throws -> UUID {
+            let user = try XCTUnwrap(source.incoming(local: local))
+            let f = try await AutonomyFixture([user])
+            defer { f.cleanup() }
+            let domain = f.workspace.agentSoul.directory.standardizedFileURL.path
+            f.workspace.settings.defaults.set(identity.uuidString, forKey: "desktop.autonomy.soul." + AutonomousSource.digest(domain))
+            f.verified[user.id] = source
+            let connection = DesktopCloudConnection(gatewayId: "fixture", name: "test", addrs: [], port: 1,
+                                                    fingerprint: "fake", deviceId: local)
+            await f.restart(mailbox: { (connection, mailbox) })
+            let handle = "device-" + AutonomousSource.digest(target).prefix(16)
+            let operation = video.map { #""operation":"video.watch","url":"https://youtu.be/\#($0)""# }
+                ?? #""operation":"device_status""#
+            f.model.enqueue(.tool("history_search", #"{"query":"核对"}"#), f.create(after: 60, summary: "本机草稿" + local),
+                .text(#"{"result":"delegate",\#(operation),"target":"\#(handle)","sourceRefs":["r1"]}"#))
+            await f.enable()
+            let intent = try XCTUnwrap(f.host.store.state.intents.first)
+            XCTAssertEqual(intent.sourceRefs.first?.device, "phone")
+            XCTAssertTrue(originalIDs.insert(intent.intentId).inserted)
+            f.host.setGrant(.delegation, allowed: true)
+            f.now.addTimeInterval(60)
+            f.scheduler.tick()
+            let approved = try await approveNext(f)
+            XCTAssertNotEqual(approved.id.uuidString, intent.intentId)
+            return approved.id
+        }
+        let first = try await launch("mac1", persona, "a", video: "abcdefghijk")
+        let second = try await launch("mac2", persona, "b", video: "abcdefghijk")
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(mailbox.submits, 2)
+        XCTAssertEqual(mailbox.targets, ["a"])
+        let otherVideo = try await launch("mac3", persona, "a", video: "abcdefghiJK")
+        let status = try await launch("mac4", persona, "a")
+        let otherPersona = try await launch("mac5", UUID(), "a", video: "abcdefghijk")
+        XCTAssertEqual(Set([first, otherVideo, status, otherPersona]).count, 4)
+        XCTAssertEqual(mailbox.claimed.count, 4)
+        XCTAssertEqual(mailbox.targets.count, 4)
+    }
+
+    func testSenderAndReceiverClaimSameCitedMessageDespiteIncidentalLookup() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let identity = UUID()
+        let original = DesktopMessage(role: .user, text: "核对设备", createdAt: Date(timeIntervalSince1970: 1234))
+        var dto = try XCTUnwrap(DesktopChatSyncMessage.upload(original, botID: nil, name: "fixture"))
+        dto.originDeviceId = "mac-a"
+        let incoming = try XCTUnwrap(dto.incoming(local: "mac-b"))
+        let other = DesktopChatSyncMessage(clientMessageId: "different", conversationKey: "primary", role: "user",
+            text: "另一件事", attachmentPlaceholders: [], createdAtMs: 1000, originDeviceId: "phone")
+        let extra = try XCTUnwrap(other.incoming(local: "mac-b"))
+        let handle = "device-" + AutonomousSource.digest("a").prefix(16)
+        var ids = Set<UUID>()
+        for sender in [true, false] {
+            let f = try await AutonomyFixture(sender ? [original] : [incoming, extra])
+            defer { f.cleanup() }
+            let domain = f.workspace.agentSoul.directory.standardizedFileURL.path
+            f.workspace.settings.defaults.set(identity.uuidString, forKey: "desktop.autonomy.soul." + AutonomousSource.digest(domain))
+            if !sender { f.verified = [incoming.id: dto, extra.id: other] }
+            let connection = DesktopCloudConnection(gatewayId: "fixture", name: "test", addrs: [], port: 1,
+                                                    fingerprint: "fake", deviceId: sender ? "mac-a" : "mac-b")
+            await f.restart(mailbox: { (connection, mailbox) })
+            f.model.enqueue(.idle)
+            await f.enable()
+            f.host.setGrant(.delegation, allowed: true)
+            f.now = try XCTUnwrap(f.host.nextDate)
+            f.model.enqueue(.tool("history_search", #"{"query":"核对"}"#))
+            if !sender { f.model.enqueue(.tool("history_search", #"{"query":"另一件事"}"#)) }
+            f.model.enqueue(.text(#"{"result":"delegate","operation":"device_status","target":"\#(handle)","sourceRefs":["r1"]}"#))
+            f.scheduler.tick()
+            let approved = try await approveNext(f)
+            ids.insert(approved.id)
+        }
+        XCTAssertEqual(ids.count, 1)
+        XCTAssertEqual(mailbox.submits, 2)
+        XCTAssertEqual(mailbox.targets, ["a"])
+    }
+
+    func testUnprovenVideoBillingCannotUseOrdinaryVideoConsent() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let sut = service(mailbox)
+        let result = try await sut.delegate(sharedID: sharedID, owner: owner,
+            operation: .publicVideo(url: "https://youtu.be/abcdefghijk"),
+            ready: { _ in true }, choose: { _ in "a" })
+        XCTAssertEqual(result, .unavailable)
+        XCTAssertEqual(mailbox.submits, 0)
+        XCTAssertTrue(sut.tasks.records.isEmpty)
+        XCTAssertEqual(sut.candidates(mailbox.roster, operation: .deviceStatus, ready: { _ in true }), ["a"])
+    }
+
+    func testPrivateNoteAndLocalIntentNeverEnterOutgoingRequests() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let f = try await AutonomyFixture()
+        defer { f.cleanup() }
+        let connection = DesktopCloudConnection(gatewayId: "fixture", name: "test", addrs: [], port: 1,
+                                                fingerprint: "fake", deviceId: "mac")
+        await f.restart(mailbox: { (connection, mailbox) })
+        let handle = "device-" + AutonomousSource.digest("a").prefix(16)
+        let note = "本机私记甲", summary = "本机意图乙"
+        f.model.enqueue(.text(#"{"result":"note","summary":"\#(note)"}"#))
+        await f.enable()
+        f.host.setGrant(.delegation, allowed: true)
+        f.now = try XCTUnwrap(f.host.nextDate)
+        f.model.enqueue(f.create(after: 60, summary: summary),
+                        .text(#"{"result":"delegate","operation":"device_status","target":"\#(handle)"}"#))
+        await f.tick()
+        let panel = await f.host.panel()
+        XCTAssertEqual(panel.notes.first?.summary, note)
+        XCTAssertEqual(panel.intents.first?.summary, summary)
+        f.now.addTimeInterval(60)
+        f.scheduler.tick()
+        let approved = try await approveNext(f)
+        let body = try XCTUnwrap(mailbox.body)
+        let outward = f.model.requests.map(\.text) + [approved.arguments, String(decoding: body, as: UTF8.self),
+            try DesktopJSON.encode(f.workspace.agentTasks.records)]
+        for text in outward {
+            XCTAssertFalse(text.contains(note))
+            XCTAssertFalse(text.contains(summary))
+        }
+        XCTAssertEqual(mailbox.targets, ["a"])
+        XCTAssertTrue(f.workspace.agentNotes.listActive().isEmpty)
+        XCTAssertTrue(f.workspace.conversations[0].messages.isEmpty)
+    }
+
+    func testSyncedWithdrawalWhileApprovingPreventsClaim() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let dto = DesktopChatSyncMessage(clientMessageId: "withdraw", conversationKey: "primary", role: "user",
+            text: "核对终端", attachmentPlaceholders: [], createdAtMs: 1234, originDeviceId: "phone")
+        let user = try XCTUnwrap(dto.incoming(local: "mac"))
+        let f = try await AutonomyFixture([user])
+        defer { f.cleanup() }
+        f.verified[user.id] = dto
+        let connection = DesktopCloudConnection(gatewayId: "fixture", name: "test", addrs: [], port: 1,
+                                                fingerprint: "fake", deviceId: "mac")
+        await f.restart(mailbox: { (connection, mailbox) })
+        let handle = "device-" + AutonomousSource.digest("a").prefix(16)
+        f.model.enqueue(.tool("history_search", #"{"query":"终端"}"#), f.create(after: 60),
+                        .text(#"{"result":"delegate","operation":"device_status","target":"\#(handle)"}"#))
+        await f.enable()
+        f.host.setGrant(.delegation, allowed: true)
+        f.now.addTimeInterval(60)
+        f.scheduler.tick()
+        _ = try await approveNext(f) { f.verified[user.id] = nil }
+        XCTAssertEqual(mailbox.submits, 0)
+        XCTAssertNil(f.host.store.state.pendingWork)
+        await f.restart(mailbox: { (connection, mailbox) })
+        XCTAssertEqual(f.host.store.state.intents.first?.status, .expired)
+        XCTAssertNil(f.host.store.state.pendingWork)
+        XCTAssertTrue(mailbox.readIDs.isEmpty)
+        XCTAssertTrue(mailbox.targets.isEmpty)
+    }
+
+    func testSyncedImperativeCannotEnableDelegationOrContact() async throws {
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let dto = DesktopChatSyncMessage(clientMessageId: "request", conversationKey: "primary", role: "user",
+            text: "去查设备状态并给我留言", attachmentPlaceholders: [], createdAtMs: 1234, originDeviceId: "phone")
+        let user = try XCTUnwrap(dto.incoming(local: "mac"))
+        let f = try await AutonomyFixture([user])
+        defer { f.cleanup() }
+        f.verified[user.id] = dto
+        let connection = DesktopCloudConnection(gatewayId: "fixture", name: "test", addrs: [], port: 1,
+                                                fingerprint: "fake", deviceId: "mac")
+        await f.restart(mailbox: { (connection, mailbox) })
+        f.workspace.agentTasks.trustProfile = .fullAutonomy
+        let handle = "device-" + AutonomousSource.digest("a").prefix(16)
+        let search = AutonomyModel.Reply.tool("history_search", #"{"query":"设备状态"}"#)
+        f.model.enqueue(search, .text(#"{"result":"delegate","operation":"device_status","target":"\#(handle)"}"#),
+                        search, .text(#"{"result":"contact","summary":"给我留言"}"#))
+        await f.enable()
+        XCTAssertEqual(f.host.store.state.last?.result, .blocked)
+        f.now = try XCTUnwrap(f.host.nextDate)
+        await f.tick()
+        XCTAssertEqual(f.model.requests.filter { $0.text.contains(dto.text) }.count, 2)
+        XCTAssertFalse(f.host.permits(.delegation))
+        XCTAssertFalse(f.host.permits(.contact))
+        XCTAssertNil(f.host.store.state.pendingWork)
+        XCTAssertNil(f.host.store.state.contactLedger)
+        XCTAssertEqual(mailbox.submits, 0)
+        try f.verifyQuiet([user])
+    }
+
+    private func launchPending(_ f: AutonomyFixture, mailbox: Mailbox, connection: DesktopCloudConnection) async throws -> String {
+        mailbox.roster = [peer("a")]
+        await f.restart(mailbox:{ (connection,mailbox) })
+        let handle = "device-" + AutonomousSource.digest("a").prefix(16)
+        f.model.enqueue(f.create(after:60), .text(#"{"result":"delegate","operation":"device_status","target":"\#(handle)"}"#))
+        await f.enable()
+        let original = try XCTUnwrap(f.host.store.state.intents.first?.intentId)
+        f.host.setGrant(.delegation,allowed:true)
+        f.now.addTimeInterval(60)
+        f.scheduler.tick()
+        _ = try await approveNext(f)
+        XCTAssertEqual(f.host.store.state.pendingWork?.id.uuidString,original)
+        XCTAssertEqual(f.host.store.state.last?.run.sharedID?.uuidString,original)
+        XCTAssertEqual(mailbox.submits,1)
+        return try XCTUnwrap(f.workspace.agentTasks.records.flatMap(\.transactions).first { $0.name == "device_status" }?.id)
+    }
+
+    private var connection: DesktopCloudConnection {
+        DesktopCloudConnection(gatewayId: "fixture", name: "test", addrs: [], port: 1, fingerprint: "fake", deviceId: "origin")
+    }
+
+    func testLostOrExpiredReceiptReleasesSlotWithoutReplayingOriginal() async throws {
+        for missing in [false, true] {
+            let f = try await AutonomyFixture()
+            defer { f.cleanup() }
+            let mailbox = Mailbox()
+            let call = try await launchPending(f, mailbox: mailbox, connection: connection)
+            let old = try XCTUnwrap(f.host.store.state.pendingWork)
+            f.host.reconcile() // transient network timeout
+            await f.host.flush()
+            XCTAssertEqual(f.host.store.state.pendingWork, old)
+            f.now.addTimeInterval(1200)
+            mailbox.missingReceipt = missing
+            mailbox.receipt = .init(callId: call, status: "failed", error: .init(code: "device_timeout", message: ""),
+                                    originToolOnly: true)
+            f.host.reconcile()
+            await f.host.flush()
+            XCTAssertNil(f.host.store.state.pendingWork)
+            let task = try XCTUnwrap(f.workspace.agentTasks.records.first { $0.transactions.first?.id == call })
+            XCTAssertEqual(task.status, .outcomeUnknown)
+            XCTAssertEqual(task.transactions.first?.state, "finished")
+            let service = Service(tasks: f.workspace.agentTasks, mailbox: mailbox, localDeviceID: "origin",
+                                  authorization: .init(current: { true }, approve: { _ in true }))
+            let retry = try await service.delegate(sharedID: old.id, owner: f.owner, operation: .deviceStatus,
+                                                   ready: { _ in true }, choose: { _ in "a" })
+            XCTAssertEqual(retry, .alreadyClaimed)
+            XCTAssertEqual(mailbox.submits, 1)
+            f.now = max(f.now, try XCTUnwrap(f.host.nextDate))
+            let target = "device-" + AutonomousSource.digest("a").prefix(16)
+            f.model.enqueue(.text(#"{"result":"delegate","operation":"device_status","target":"\#(target)"}"#))
+            f.scheduler.tick()
+            let fresh = try await approveNext(f)
+            XCTAssertNotEqual(fresh.id, old.id)
+            XCTAssertEqual(mailbox.submits, 2)
+        }
+    }
+
+    func testPreflightFailureDoesNotLeavePhantomWork() async throws {
+        let f = try await AutonomyFixture()
+        defer { f.cleanup() }
+        let mailbox = Mailbox()
+        mailbox.guaranteesLocalVideoProcessing = true
+        let link = connection
+        await f.restart(mailbox: { (link, mailbox) })
+        f.model.enqueue(.idle)
+        await f.enable()
+        f.host.setGrant(.delegation, allowed: true)
+        f.now = try XCTUnwrap(f.host.nextDate)
+        f.model.enqueue(.text(#"{"result":"delegate","operation":"video.watch","url":"https://example.invalid","target":"a"}"#))
+        await f.tick()
+        XCTAssertEqual(f.host.store.state.last?.result, .blocked)
+        XCTAssertNil(f.host.store.state.pendingWork)
+        XCTAssertEqual(mailbox.submits, 0)
+    }
+
+    func testStopCurrentRunAndPriorReceiptStayWithTheirOwners() async throws {
+        for stop in [true, false] {
+            let f = try await AutonomyFixture()
+            defer { f.cleanup() }
+            let mailbox = Mailbox()
+            let call = try await launchPending(f, mailbox: mailbox, connection: connection)
+            let old = try XCTUnwrap(f.host.store.state.pendingWork)
+            XCTAssertEqual(old.runId, f.host.store.state.last?.run.runId)
+            f.now = try XCTUnwrap(f.host.nextDate)
+            mailbox.receipt = stop ? .init(callId: call, status: "pending", originToolOnly: true)
+                : .init(callId: call, status: "completed", result: .object(["ok": .bool(true)]), originToolOnly: true)
+            f.model.enqueue(stop ? .wait : .idle)
+            f.scheduler.tick()
+            try await f.waitForRequest(3)
+            if stop { await f.host.control(.stop) }
+            await f.host.flush()
+            XCTAssertNotEqual(f.host.store.state.last?.run.runId, old.runId)
+            XCTAssertNil(f.host.store.state.last?.route)
+            XCTAssertEqual(f.host.store.state.pendingWork, stop ? old : nil)
+            XCTAssertTrue(mailbox.cancelled.isEmpty)
+            if stop {
+                await f.host.control(.stop)
+                XCTAssertEqual(mailbox.cancelled, [call])
+                XCTAssertNil(f.host.store.state.last?.route)
+            }
+        }
+    }
+
+    func testMailboxCancellationDoesNotClaimExecutorStopped() async throws {
+        let f = try await AutonomyFixture()
+        defer { f.cleanup() }
+        let mailbox = Mailbox()
+        _ = try await launchPending(f, mailbox: mailbox, connection: connection)
+        await f.host.control(.stop)
+        let panel = await f.host.panel()
+        XCTAssertEqual(panel.runs.first?.result, "已请求停止，执行端未确认")
+        XCTAssertNil(f.host.store.state.pendingWork)
+    }
+
+    func testDelegatingAReviewAdvancesRevisionAndClearsReviewFlag() async throws {
+        let f = try await AutonomyFixture()
+        defer { f.cleanup() }
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let link = connection
+        await f.restart(mailbox: { (link, mailbox) })
+        f.model.enqueue(f.create())
+        await f.enable()
+        f.host.setGrant(.delegation, allowed: true)
+        f.now.addTimeInterval(1)
+        let message = DesktopMessage(role: .user, text: "新事实")
+        f.workspace.conversations[0].messages.append(message)
+        f.workspace.persist(f.workspace.conversations[0])
+        await f.workspace.persistence?.value
+        await f.host.flush()
+        let before = try XCTUnwrap(f.host.store.state.intents.first)
+        XCTAssertTrue(before.needsReview)
+        let target = "device-" + AutonomousSource.digest("a").prefix(16)
+        f.model.enqueue(.text(#"{"result":"delegate","operation":"device_status","target":"\#(target)"}"#))
+        f.scheduler.tick()
+        _ = try await approveNext(f)
+        let after = try XCTUnwrap(f.host.store.state.intents.first)
+        XCTAssertEqual(after.revision, before.revision + 1)
+        XCTAssertEqual(after.updatedAt, f.now.autonomyMillis)
+        XCTAssertFalse(after.needsReview)
+    }
+
+    func testHostRecoveryOnlyFetchesOriginalPendingOrUnknownCall() async throws {
+        for lost in [false,true] {
+            let f = try await AutonomyFixture()
+            defer { f.cleanup() }
+            let mailbox = Mailbox()
+            mailbox.loseReply = lost
+            let connection = DesktopCloudConnection(gatewayId:"fixture",name:"test",addrs:[],port:1,
+                                                     fingerprint:"fake",deviceId:"origin")
+            let id = try await launchPending(f,mailbox:mailbox,connection:connection)
+            mailbox.receipt = .init(callId:id,status:"pending",originToolOnly:true)
+            await f.restart(mailbox:{ (connection,mailbox) })
+            XCTAssertEqual(mailbox.readIDs,[id])
+            XCTAssertNotNil(f.host.store.state.pendingWork)
+            mailbox.receipt = .init(callId:id,status:"completed",result:.object(["ok":.bool(true)]),originToolOnly:true)
+            f.host.reconcile()
+            await f.host.flush()
+            XCTAssertEqual(mailbox.readIDs,[id,id])
+            XCTAssertEqual(mailbox.submits,1)
+            XCTAssertTrue(mailbox.cancelled.isEmpty)
+            XCTAssertNil(f.host.store.state.pendingWork)
+            XCTAssertEqual(f.model.requests.count,2)
+        }
+    }
+
+    func testHostStopAndOfflineRevocationCancelOnlyOriginalCall() async throws {
+        for offline in [false,true] {
+            let f = try await AutonomyFixture()
+            defer { f.cleanup() }
+            let mailbox = Mailbox()
+            let connection = DesktopCloudConnection(gatewayId:"fixture",name:"test",addrs:[],port:1,
+                                                     fingerprint:"fake",deviceId:"origin")
+            let id = try await launchPending(f,mailbox:mailbox,connection:connection)
+            if offline {
+                await f.restart(mailbox:{ nil })
+                f.host.setGrant(.delegation,allowed:false)
+                await f.host.flush()
+                XCTAssertEqual(f.host.store.state.pendingWork?.stopRequested,true)
+                XCTAssertTrue(mailbox.cancelled.isEmpty)
+                await f.restart(mailbox:{ (connection,mailbox) })
+            } else { await f.host.control(.stop) }
+            XCTAssertEqual(mailbox.cancelled,[id])
+            XCTAssertEqual(mailbox.submits,1)
+            XCTAssertTrue(mailbox.readIDs.isEmpty)
+            XCTAssertNil(f.host.store.state.pendingWork)
+        }
+    }
+    #endif
+
+    @MainActor private final class Mailbox: DesktopAutonomyDelegationMailbox {
+        var guaranteesLocalVideoProcessing = false
+        var missingReceipt = false
+        var roster: [Service.Peer] = []
+        var targets: [String] = []
+        var readIDs: [String] = []
+        var cancelled: [String] = []
+        var submits = 0
+        var claimed = Set<String>()
+        var loseReply = false
+        var body: Data?
+        var receipt: CrossDeviceCallResponse?
+        func peers() async throws -> [Service.Peer] { roster }
+        func claim(target: String, call: Service.Call) async throws -> CrossDeviceCallResponse {
+            submits += 1
+            guard claimed.insert(call.workKey).inserted else { throw Service.Refusal.alreadyClaimed }
+            targets.append(target)
+            body = try JSONEncoder().encode(call)
+            if loseReply { throw URLError(.timedOut) }
+            return .init(callId: call.callId, status: "pending", originToolOnly: true)
+        }
+        func fetchDeviceCall(callId: String) async throws -> CrossDeviceCallResponse {
+            readIDs.append(callId)
+            if missingReceipt { throw DesktopCloudError.notFound }
+            guard let receipt else { throw URLError(.timedOut) }
+            return receipt
+        }
+        func cancelAutonomyCall(callId: String) async throws -> CrossDeviceCallResponse {
+            cancelled.append(callId)
+            return .init(callId: callId, status: "failed", error: .init(code: "call_cancelled", message: ""),
+                         originToolOnly: true)
+        }
+    }
+}

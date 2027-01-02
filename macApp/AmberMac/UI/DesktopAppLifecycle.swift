@@ -141,6 +141,9 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
         workspace.stopAll()
         Task {
             await workspace.suspendBackgroundForTermination()
+            #if !AMBER_MAC_PREVIEW && canImport(Shared)
+            await workspace.autonomy?.flush()
+            #endif
             for task in dialogueTasks { await task.value }
             await workspace.mcp.shutdown()
             await workspace.imageGeneration.shutdown()

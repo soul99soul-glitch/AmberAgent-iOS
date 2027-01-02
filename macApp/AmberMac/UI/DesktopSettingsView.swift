@@ -156,6 +156,11 @@ struct DesktopSettingsView: View {
         .confirmationDialog("移除这个服务商？", isPresented: $confirmsDelete, titleVisibility: .visible) {
             Button("移除服务商", role: .destructive) { deleteProvider() }
         } message: { Text("API Key 和登录凭证也会从钥匙串移除。已有会话会保留。") }
+        #if !AMBER_MAC_PREVIEW && canImport(Shared)
+        .onChange(of: login.isBusy || siwcLogin.isBusy) { _, busy in
+            if !busy { syncWorkspace?.autonomy?.reconcile() }
+        }
+        #endif
         .onChange(of: siwcLogin.isBusy) { _, busy in
             if !busy { siwcLoggingOut = false }
         }
@@ -945,6 +950,9 @@ struct DesktopSettingsView: View {
             }
             if let backgroundMode {
                 Section("后台运行") {
+                    #if !AMBER_MAC_PREVIEW && canImport(Shared)
+                    if let autonomy = syncWorkspace?.autonomy { DesktopAutonomyControls(autonomy: autonomy) }
+                    #endif
                     Toggle("关闭窗口后继续在菜单栏运行", isOn: Binding(get: { backgroundMode.keepRunningOnClose },
                         set: { backgroundMode.setKeepsRunning($0) }))
                     Toggle("启动时静默后台运行（不弹出主窗口）", isOn: Binding(get: { backgroundMode.silentLaunch },
@@ -1675,3 +1683,146 @@ struct DesktopMacUIDecisionSection: View {
         catch { self.error = error.localizedDescription }
     }
 }
+
+#if !AMBER_MAC_PREVIEW && canImport(Shared)
+private struct DesktopAutonomyControls: View {
+    let autonomy: DesktopAutonomy
+    @State private var confirming = false
+    @State private var panelVisible = false
+    @State private var panel = AutonomyPanelSnapshot(paused: false)
+    @State private var field = "dailyRuns"
+    @State private var value = AutonomyBudget().dailyRuns
+
+    private var suggestion: Int? {
+        field == "contactCooldownMinutes" ? AutonomyState.suggestedContactMinutes : autonomy.store.state.budget.values[field]
+    }
+
+    var body: some View {
+        Toggle("本机自主运行", isOn: Binding(get: { autonomy.enabled }, set: { enabled in
+            if enabled { confirming = true }
+            else { Task { await autonomy.control(.disable) } }
+        }))
+        .disabled(autonomy.store.error != nil)
+        .confirmationDialog("允许主助手在这台 Mac 上静默运行？", isPresented: $confirming) {
+            Button("确认使用已有权益并开启") { Task { await autonomy.enable() } }
+        } message: {
+            Text("允许将人设、主聊正文和可追溯记忆按需交给 \(autonomy.destinationLabel ?? "主聊天模型") 处理。请确认该模型无需额外付费。用量建议可临时超出或调整。你可以锁定限制，反馈可用于本机场景试用，随时可撤回。留言与接续另行授权。")
+        }
+        if autonomy.enabled || autonomy.store.state.binding != nil {
+            HStack {
+                Button("自主活动…") { panelVisible = true }
+                if autonomy.running || autonomy.store.state.pendingWork != nil {
+                    Button(autonomy.running ? "停止本次" : "停止协作") { Task { await autonomy.control(.stop) } }
+                }
+            }
+            .sheet(isPresented: $panelVisible) {
+                VStack {
+                    DesktopAutonomyPanelView(snapshot: panel,
+                        onPause: { Task { await autonomy.control(.disable); panel = await autonomy.panel() } },
+                        onClear: { Task { await autonomy.control(.clear); panel = await autonomy.panel() } },
+                        onForget: { item in Task { await autonomy.forget(item); panel = await autonomy.panel() } },
+                        onRollback: { id in Task {
+                            await autonomy.rollback(id: id)
+                            panel = await autonomy.panel()
+                        } })
+                    Button("完成") { panelVisible = false }.keyboardShortcut(.defaultAction).padding(.bottom)
+                }.frame(width: 510, height: 560)
+                .task(id: autonomy.store.state.serial) { panel = await autonomy.panel() }
+            }
+        }
+        if autonomy.enabled {
+            DisclosureGroup("自主运行权限") {
+                ForEach(AutonomyGrant.allCases, id: \.self) { grant in
+                    Toggle(grant.title, isOn: Binding(get: { autonomy.permits(grant) },
+                        set: { autonomy.setGrant(grant, allowed: $0) }))
+                        .disabled(grant == .continuation && !autonomy.canConfirmLocalChat)
+                    if grant == .continuation {
+                        Text("接续限本机 Ollama 或 LM Studio。使用云模型或转发服务时请保持关闭。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if autonomy.permits(.drafts) {
+                DesktopAutonomyInboxBinding(autonomy: autonomy)
+            }
+            DisclosureGroup("用量建议与用户锁定") {
+                Picker("项目", selection: $field) {
+                    ForEach(AutonomyBudget.fields.map(\.key), id: \.self) { key in
+                        Text(AutonomyBudget.fields.first { $0.key == key }?.title ?? key).tag(key)
+                    }
+                    ForEach(AutonomyState.contactLockLabels.keys.sorted(), id: \.self) { key in
+                        Text(AutonomyState.contactLockLabels[key] ?? key).tag(key)
+                    }
+                }
+                LabeledContent("建议", value: suggestion.map(String.init) ?? "未设")
+                if let locked = autonomy.store.state.locks?[field] {
+                    LabeledContent("用户锁定", value: "\(locked)")
+                    Button("解除此项锁定") { autonomy.setLimit(field, value: nil) }
+                } else {
+                    TextField("限制值", value: $value, format: .number)
+                    Button(field == "cooldownMinutes" || field == "contactCooldownMinutes" ? "锁定最短间隔" : "锁定上限") {
+                        autonomy.setLimit(field, value: value)
+                    }.disabled(value < 0)
+                }
+                Text("建议可临时超出。锁定后立即停止当前运行，助手不能更改锁定值。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.onChange(of: field, initial: true) {
+                value = suggestion ?? 0
+            }
+        }
+        if let audit = autonomy.store.state.lastBudget, audit.identityId == autonomy.store.state.binding?.identityId {
+            DisclosureGroup("自主预算调整记录") {
+                ForEach(autonomy.store.state.audit.reversed().filter { $0.identityId == audit.identityId && $0.habit == nil }, id: \.policyVersion) { item in
+                    Text(Date(autonomyMillis: item.time).formatted() + " · " + item.before.changes(to: item.after))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Button("恢复上次调整前的预算") { Task { await autonomy.rollback() } }
+        }
+        if let message = autonomy.store.error ?? autonomy.message {
+            Text(message).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct DesktopAutonomyInboxBinding: View {
+    let autonomy: DesktopAutonomy
+    @State private var server: UUID?
+    @State private var integration = ""
+    @State private var project = ""
+    @State private var thread = ""
+
+    var body: some View {
+        DisclosureGroup("开发需求接收端") {
+            if let inbox = autonomy.inbox {
+                LabeledContent("本次运行期间绑定", value: inbox.threadID)
+                Button("解除绑定") { autonomy.bindInbox(nil) }
+            } else if autonomy.intakeServers.isEmpty {
+                Text("没有已配置的 Synara MCP 接收端，仅保存本机草稿。").foregroundStyle(.secondary)
+            } else {
+                Picker("Synara MCP", selection: $server) {
+                    Text("仅本机草稿").tag(nil as UUID?)
+                    ForEach(autonomy.intakeServers) { Text($0.name).tag(Optional($0.id)) }
+                }
+                if let server {
+                    TextField("集成 ID", text: $integration)
+                    TextField("项目 ID", text: $project)
+                    TextField("收件线程 ID", text: $thread)
+                    Button("绑定到本次退出，提交前确认") {
+                        autonomy.bindInbox(.init(serverID: server, integrationID: integration, projectID: project, threadID: thread))
+                    }.disabled([integration, project, thread].contains { $0.isEmpty || $0.contains(where: \.isWhitespace) })
+                }
+            }
+        }
+    }
+}
+
+private extension AutonomyBudget {
+    func changes(to next: Self) -> String {
+        return Self.fields.compactMap { _, name, path in
+            let old = self[keyPath: path], new = next[keyPath: path]
+            return old == new ? nil : "\(name) \(old) → \(new)"
+        }.joined(separator: "，")
+    }
+}
+#endif

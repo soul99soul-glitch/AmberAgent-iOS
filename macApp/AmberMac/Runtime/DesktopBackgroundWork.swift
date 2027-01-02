@@ -92,6 +92,7 @@ extension DesktopWorkspace {
         active.conversationID == resolvedMainConversationID && active.voiceCallID == nil &&
             active.roundtripId == nil && active.autoGreetContinuityId == nil && !active.isPluginWake &&
             active.acceptsComposerFollowups && active.userMessageID != nil && !active.generativeUiRepairAttempted &&
+            active.run.permitsAutonomyOutput == nil &&
             !active.run.isStoppingOrFinished && !stoppingTaskIDs.contains(active.token) &&
             !isTerminating && !isStorageReadOnlyLegacyFallback && !instructionQueue.contains { $0.runID == active.token }
     }
@@ -221,6 +222,12 @@ extension DesktopWorkspace {
 
     func consumeBackground(_ events: [DesktopProviderEvent], id: UUID, token: UUID) async {
         guard let stream = backgroundGenerations[id] else { return }
+        var events = events
+        if !stream.permitsOutput(events) {
+            stream.cancel()
+            backgroundResults[id] = nil
+            events = [.cancelled]
+        }
         for event in events {
             switch event {
             case let .snapshot(text, reasoning, _, _, tools):
@@ -238,8 +245,10 @@ extension DesktopWorkspace {
                 let status: DesktopAgentStatus
                 var error: String?
                 let record = agentTasks.records.first { $0.id == id }
+                let cached = backgroundResults.removeValue(forKey: id) ?? []
+                let permitted = stream.permitsOutput([.transcript(cached)])
                 switch event {
-                case .complete: status = .completed
+                case .complete: status = permitted ? .completed : .cancelled
                 case .failed(let reason):
                     status = stream.hasUnknownToolOutcome ? .outcomeUnknown : .failed
                     error = DesktopBackgroundWork.redact(reason)
@@ -251,7 +260,7 @@ extension DesktopWorkspace {
                         error = "已达任务时限。"
                     } else { status = .cancelled }
                 }
-                let output = DesktopBackgroundWork.output(backgroundResults.removeValue(forKey: id) ?? [])
+                let output = permitted ? DesktopBackgroundWork.output(cached) : nil
                 backgroundDeadlines.removeValue(forKey: id)?.cancel()
                 await agentTasks.finish(id, status: status, error: error, result: output)
                 backgroundGenerations[id] = nil

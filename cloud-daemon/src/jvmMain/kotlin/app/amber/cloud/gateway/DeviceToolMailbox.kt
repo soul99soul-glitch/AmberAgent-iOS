@@ -241,6 +241,7 @@ class DeviceToolMailbox(
         val macTaskWorkerId: String? = null,
         var state: DeviceCallState = if (tool == SCREEN_RECORD_TOOL) DeviceCallState.AWAITING_APPROVAL else DeviceCallState.QUEUED,
         var deliveredViaSse: Boolean = false,
+        val autonomous: Boolean = false,
         var terminalAtMs: Long? = null,
         var submittedStatus: String? = null,
         var submittedResult: JsonElement? = null,
@@ -249,7 +250,8 @@ class DeviceToolMailbox(
         val completion: CompletableDeferred<DeviceInvokeOutcome> = CompletableDeferred(),
     ) {
         val policy get() = RPC_POLICIES[tool]
-        val taskRequester get() = requester.takeUnless { policy?.originToolOnly == true }
+        val originToolOnly get() = autonomous || policy?.originToolOnly == true
+        val taskRequester get() = requester.takeUnless { originToolOnly }
 
         fun toPollItem(): DeviceCallPollItem = DeviceCallPollItem(
             callId = callId,
@@ -651,7 +653,8 @@ class DeviceToolMailbox(
                 !(record.state == DeviceCallState.DELIVERED && record.deliveredViaSse))
         ) return@synchronized null
         record.state = DeviceCallState.DELIVERED
-        record.deliveredViaSse = true
+        // An interrupted autonomous delivery is unknown. No second delivery on SSE reconnect.
+        record.deliveredViaSse = !record.autonomous
         record.toPollItem()
     }
 
@@ -734,7 +737,7 @@ class DeviceToolMailbox(
             val now = clockMs()
             expireStaleCallsLocked(now)
             val record = callsById[cleanCallId] ?: return@synchronized DeviceCallSubmitOutcome.NotFound
-            if (record.deviceId != device.id) {
+            if (record.deviceId != device.id || (record.autonomous && record.state == DeviceCallState.QUEUED)) {
                 // Deliberately indistinguishable from unknown callId.
                 return@synchronized DeviceCallSubmitOutcome.NotFound
             }
@@ -885,7 +888,7 @@ class DeviceToolMailbox(
      */
     fun cancelCall(callId: String): Boolean = cancelCall(callId, clientRequester = null) != null
 
-    internal fun cancelClientVideoCall(requester: PairedDevice, callId: String): ClientDeviceCallResponse? =
+    internal fun cancelClientSilentCall(requester: PairedDevice, callId: String): ClientDeviceCallResponse? =
         cancelCall(callId, clientRequester = requester)
 
     private fun cancelCall(callId: String, clientRequester: PairedDevice?): ClientDeviceCallResponse? {
@@ -895,7 +898,7 @@ class DeviceToolMailbox(
             val call = callsById[callId] ?: return null
             val now = clockMs()
             if (clientRequester != null) {
-                if (call.policy?.originToolOnly != true || call.requester?.id != clientRequester.id) return null
+                if (!call.originToolOnly || call.requester?.id != clientRequester.id) return null
                 if (now >= call.deadlineAtMs) markExpiredLocked(call, now)
             }
             // Client retries return the winning terminal response. Internal callers track transitions only.
@@ -1288,7 +1291,12 @@ class DeviceToolMailbox(
         invocationId: String? = null,
         deadlineAtMs: Long? = null,
         report: ReportStart? = null,
+        autonomy: AutonomyCall? = null,
     ): ClientDeviceCallResponse {
+        if (autonomy != null) {
+            require(autonomy.valid() && tool == autonomy.tool && arguments == autonomy.arguments &&
+                report == null && invocationId == null && conversationId == null && deadlineAtMs == null)
+        }
         if (report != null && (tool != MAC_RUN_TASK || !report.valid(requester.id, targetDeviceId, conversationId))) {
             throw ReportConflict()
         }
@@ -1460,10 +1468,15 @@ class DeviceToolMailbox(
                     reject("rate_limited", "设备调用队列已满")
                 )
             }
+            val callId = autonomy?.callId ?: report?.taskId ?: generateCallId()
+            if (autonomy != null && (callId in callsById || tasks?.hasTask(callId) == true ||
+                    tasks?.claimAutonomy(autonomy.workKey, callId) != true)) {
+                return@synchronized ClientCallAttempt.ImmediateResponse(
+                    reject("already_claimed", "该事项已认领，未重复执行")
+                )
+            }
             window.addLast(now)
             requesterWindow.addLast(now)
-
-            val callId = report?.taskId ?: generateCallId()
             val record = CallRecord(
                 callId = callId,
                 deviceId = targetDeviceId,
@@ -1480,13 +1493,14 @@ class DeviceToolMailbox(
                 requester = requester,
                 conversationId = conversationId,
                 invocationId = invocationId,
+                autonomous = autonomy != null,
             )
             registerCall(record, caps.deviceName, report = report)
             livenessByDevice[targetDeviceId]?.waiter?.complete(Unit)
             ClientCallAttempt.Created(record)
         }
 
-        val (targetRecord, isNewRecord) = when (val first = tryCreateClientCall(allowWakeup = true, offlineMessage = "目标设备当前不在线")) {
+        val (targetRecord, isNewRecord) = when (val first = tryCreateClientCall(allowWakeup = autonomy == null, offlineMessage = "目标设备当前不在线")) {
             is ClientCallAttempt.Created -> first.record to true
             is ClientCallAttempt.Reused -> first.record to false
             is ClientCallAttempt.ImmediateResponse -> return first.response
@@ -1601,7 +1615,7 @@ class DeviceToolMailbox(
             code = "call_cancelled",
             message = "设备调用已取消",
         )
-    }.withPolicy(record.policy)
+    }.let { if (record.originToolOnly) it.copy(originToolOnly = true) else it }
 
     private fun ClientDeviceCallResponse.withPolicy(policy: RpcPolicy?) =
         if (policy?.originToolOnly == true) copy(originToolOnly = true) else this

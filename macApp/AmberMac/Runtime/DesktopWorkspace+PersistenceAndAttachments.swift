@@ -243,6 +243,9 @@ extension DesktopWorkspace {
             defer {
                 if let self, let ownerID, let count = pendingConversationWrites[ownerID] {
                     pendingConversationWrites[ownerID] = count > 1 ? count - 1 : nil
+                    #if !AMBER_MAC_PREVIEW && canImport(Shared)
+                    if count == 1, !unsavedConversationIDs.contains(ownerID) { autonomy?.didPersist(ownerID) }
+                    #endif
                     evictInactiveConversations()
                 }
             }

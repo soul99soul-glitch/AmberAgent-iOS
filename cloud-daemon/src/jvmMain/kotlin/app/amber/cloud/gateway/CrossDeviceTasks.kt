@@ -341,6 +341,10 @@ internal class CrossDeviceTasks(private val state: CloudGatewayState) {
 
     fun hasTask(id: String) = store.readTask(id, now) != null
 
+    fun claimAutonomy(key: String, callId: String): Boolean = store.reports.transaction {
+        store.reports.write("INSERT OR IGNORE INTO autonomy_claim VALUES(?, ?)", key, callId)
+    }
+
     fun knownReport(id: String) = store.reports.read(id)
 
     fun replayCall(row: ReportRecord): ClientDeviceCallResponse {

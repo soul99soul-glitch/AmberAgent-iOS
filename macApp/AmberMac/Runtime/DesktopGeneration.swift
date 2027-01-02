@@ -34,6 +34,23 @@ enum DesktopProviderEvent: Sendable {
 // The queue owns accepted events until the main actor claims them, including at Stop.
 final class DesktopGeneration: @unchecked Sendable {
     @MainActor var requiresAgentJournal = false
+    @MainActor var prepareAutonomyContext: (@MainActor () async -> String?)?
+    // The run survives a transfer to background. Keep the live permission
+    // check with it, without putting the note or its sources in the journal.
+    @MainActor var permitsAutonomyOutput: (@MainActor (String) -> Bool)?
+
+    @MainActor func permitsOutput(_ events: [DesktopProviderEvent]) -> Bool {
+        guard let check = permitsAutonomyOutput else { return true }
+        let text = events.compactMap { event -> String? in
+            switch event {
+            case .snapshot(let body, _, _, _, _): return body
+            case .transcript(let turns): return turns.filter { $0.role == .assistant }.map(\.text).joined()
+            default: return nil
+            }
+        }.joined()
+        return check(text)
+    }
+
     @MainActor var moveToBackground: ((UUID) throws -> Void)?
     @MainActor var onSupplement: (() -> Void)?
     let signals: AsyncStream<Void>
@@ -180,7 +197,129 @@ final class DesktopGeneration: @unchecked Sendable {
         messages: [DesktopMessage], responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration
 }
 
+enum RunOrigin: String, Codable, Sendable { case autonomous }
+enum RunResult: String, Codable, Sendable {
+    case idle, internalUpdate = "internal_update", deferred, blocked
+    case note, later, contact, proposal, delegate
+}
+
+struct AutonomousRun: Codable, Equatable, Sendable {
+    var origin: RunOrigin = .autonomous
+    // A review's event ID includes its revision. The work key must not.
+    var sharedID: UUID? { UUID(uuidString: intentId ?? eventId) }
+    let identityId: String
+    let runId: String
+    let eventId: String
+    let intentId: String?
+    let expectedRevision: Int64?
+    let policyVersion: Int64
+    let contextVersion: String
+}
+
+struct AutonomousDecision: Decodable, Sendable {
+    let result: RunResult
+    let operation: String?
+    let summary: String?
+    let revisitAfter: Int64?
+    let sourceRefs: [String]?
+    let budgetChange: [String: Int]?
+    let nextOpportunityAt: Int64?
+    let reason: String?
+    let topic: String?
+    let target: String?
+    let url: String?
+    let expected: String?
+    let keepDays: Int?
+    struct Trial: Decodable, Sendable {
+        let scene: String
+        let suggestion: String
+        let sourceRefs: [String]
+        let resources: [String:Int]?
+        let measureSearch: Bool?
+    }
+    let trial: Trial?
+    let appliedTrial: String?
+
+    @MainActor var contactDecision: DesktopAutonomyContactGate.Decision {
+        get throws {
+            guard result == .contact else { return .forLater }
+            let line = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let line {
+                guard !line.contains(where: \.isNewline), DesktopAutonomyNotes.safe(line) else {
+                    throw CocoaError(.coderInvalidValue)
+                }
+            }
+            return .send(reason: line)
+        }
+    }
+
+    static func parse(_ output: String, review: Bool, now: Int64) throws -> Self {
+        var text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            var lines = text.components(separatedBy: "\n")
+            guard lines.count >= 3, ["```", "```json"].contains(lines.removeFirst().trimmingCharacters(in: .whitespacesAndNewlines)),
+                  lines.removeLast() == "```" else { throw CocoaError(.coderInvalidValue) }
+            text = lines.joined(separator: "\n")
+        }
+        let data = Data(text.utf8)
+        let d = try JSONDecoder().decode(Self.self, from: data)
+        var keys: Set<String> = ["result"]
+        if d.result != .blocked { keys.formUnion(["budgetChange", "nextOpportunityAt", "reason"]) }
+        // A suggestion is local data. It cannot accompany an outward action,
+        // a permanent resource change, or a claim of success by the model.
+        if d.result == .idle, d.budgetChange == nil {
+            keys.insert("trial")
+            keys.insert("appliedTrial")
+        }
+        if let proposal = d.trial {
+            guard d.appliedTrial == nil, DesktopHistoryTools.safeAutonomyText(proposal.scene),
+                  DesktopHistoryTools.safeAutonomyText(proposal.suggestion),
+                  Set(proposal.sourceRefs).count == proposal.sourceRefs.count, proposal.sourceRefs.count > 1,
+                  let object = try JSONSerialization.jsonObject(with: data) as? [String:Any],
+                  let trial = object["trial"] as? [String:Any],
+                  Set(trial.keys).isSubset(of: ["scene", "suggestion", "sourceRefs", "resources", "measureSearch"])
+            else { throw CocoaError(.coderInvalidValue) }
+        }
+        if let next = d.nextOpportunityAt, next <= now || next > 9_007_199_254_740_991 {
+            throw CocoaError(.coderInvalidValue)
+        }
+        if let reason = d.reason, !DesktopHistoryTools.safeAutonomyText(reason) { throw CocoaError(.coderInvalidValue) }
+        switch (review, d.result, d.operation) {
+        case (_, .idle, nil), (_, .blocked, nil): break
+        case (_, .note, nil), (_, .later, nil), (_, .contact, nil):
+            keys.formUnion(["summary", "topic", "sourceRefs", "keepDays"])
+            guard let body = d.summary, DesktopHistoryTools.safeAutonomyText(body),
+                  d.topic.map(DesktopHistoryTools.safeAutonomyText) ?? true,
+                  d.keepDays.map({ (1...Int(Int32.max)).contains($0) }) ?? true else { throw CocoaError(.coderInvalidValue) }
+        case (_, .proposal, nil), (_, .proposal, "submit"):
+            keys.formUnion(["operation", "topic", "summary", "expected"])
+            guard [d.topic, d.summary, d.expected].allSatisfy({ $0.map(DesktopHistoryTools.safeAutonomyText) == true })
+            else { throw CocoaError(.coderInvalidValue) }
+        case (_, .delegate, "device_status"), (_, .delegate, "video.watch"):
+            keys.formUnion(["target", "operation", "url", "sourceRefs"])
+            guard d.target != nil, (d.operation == "video.watch") == (d.url != nil) else { throw CocoaError(.coderInvalidValue) }
+        case (true, .internalUpdate, "complete"), (true, .internalUpdate, "abandon"):
+            keys.insert("operation")
+        case (false, .internalUpdate, "create"), (true, .deferred, "defer"):
+            keys.formUnion(["operation", "summary", "revisitAfter", "sourceRefs"])
+            guard let next = d.revisitAfter, next > now, next <= 9_007_199_254_740_991,
+                  review || d.summary != nil else { throw CocoaError(.coderInvalidValue) }
+            if let summary = d.summary {
+                guard DesktopHistoryTools.safeAutonomyText(summary) else { throw CocoaError(.coderInvalidValue) }
+            }
+        default: throw CocoaError(.coderInvalidValue)
+        }
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys).isSubset(of: keys), !object.values.contains(where: { $0 is NSNull }) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        return d
+    }
+}
+
 struct DesktopRunContext: Sendable {
+    let autonomous: AutonomousRun?
+    let localChat: Bool
     let conversationID: UUID
     let toolsEnabled: Bool
     let genUIPolicy: DesktopGenUIRunPolicy
@@ -223,7 +362,8 @@ struct DesktopRunContext: Sendable {
     /// Keeps local tools enabled while hard-stripping `send_to_device` to prevent ping-pong loops.
     let roundtripId: String?
 
-    init(conversationID: UUID, toolsEnabled: Bool, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
+    init(conversationID: UUID, toolsEnabled: Bool, autonomous: AutonomousRun? = nil,
+        localChat: Bool = false, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
         isDeviceToolTask: Bool = false, deviceCallId: String? = nil,
         macUIAccess: MacUIAccess? = nil,
         genUIPolicy: DesktopGenUIRunPolicy = .disabled,
@@ -247,6 +387,8 @@ struct DesktopRunContext: Sendable {
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
         onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [],
         roundtripId: String? = nil) {
+        self.autonomous = autonomous
+        self.localChat = localChat
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
         self.subagentsEnabled = subagentsEnabled; self.approvalPolicy = approvalPolicy
         self.isDeviceToolTask = isDeviceToolTask
@@ -276,7 +418,8 @@ struct DesktopRunContext: Sendable {
 extension DesktopTextProvider {
     func start(configuration: DesktopProviderConfiguration, apiKey: String,
         messages: [DesktopMessage], responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
-        try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID)
+        guard context.autonomous == nil else { throw CancellationError() }
+        return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID)
     }
 }
 
