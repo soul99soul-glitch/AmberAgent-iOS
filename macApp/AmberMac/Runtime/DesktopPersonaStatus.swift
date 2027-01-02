@@ -215,6 +215,7 @@ extension DesktopWorkspace {
         }
         return DesktopPersonaStatus(
             generate: { prompt in
+                await Task.yield()
                 guard var request = resolvedRequest(),
                       let index = request.0.models.firstIndex(where: { $0.id == request.0.selectedModel?.id }) else { return nil }
                 request.0.models[index].maxOutputTokens = 24
@@ -227,6 +228,7 @@ extension DesktopWorkspace {
                 return await run.firstStatusLine()
             },
             generateImmediateAck: { prompt in
+                await Task.yield()
                 guard var request = resolvedRequest(),
                       let index = request.0.models.firstIndex(where: { $0.id == request.0.selectedModel?.id }) else { return nil }
                 request.0.models[index].maxOutputTokens = 64

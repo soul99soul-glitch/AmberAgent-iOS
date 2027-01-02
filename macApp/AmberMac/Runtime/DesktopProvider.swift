@@ -13,27 +13,39 @@ import Foundation
             id: id.uuidString, text: text, attachmentsJSON: DesktopJSON.encode(attachments)))
     }
 
+    private struct PreparedKMPRequest: @unchecked Sendable {
+        let params: TextGenerationParams
+        let input: [UIMessage]
+    }
+
     func start(configuration: DesktopProviderConfiguration, apiKey: String,
         messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
         guard !messages.isEmpty else { throw DesktopRuntimeError.message("请先提供用户消息再开始生成。") }
         guard let model = configuration.selectedModel else { throw DesktopRuntimeError.message("请先选择已启用的模型。") }
         let bridge = DesktopProviderBridge.shared
-        let params = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
-        let input = try bridge.messages(json: DesktopJSON.encode(messages))
+        let prepareRequest: @Sendable () async throws -> PreparedKMPRequest = {
+            try await Task.detached(priority: .userInitiated) {
+                let b = DesktopProviderBridge.shared
+                let params = try b.paramsFromJSON(json: DesktopJSON.encode(model))
+                let input = try b.messages(json: DesktopJSON.encode(messages))
+                return PreparedKMPRequest(params: params, input: input)
+            }.value
+        }
         let run = DesktopGeneration()
         if configuration.authMode == .codexOAuth {
             let task = Task {
                 do {
+                    let prepared = try await prepareRequest()
                     let providerID = configuration.id.uuidString.lowercased()
                     let token = try await IOSCodexOAuthClient(providerId: providerID).getValidAccessToken()
                     try Task.checkCancellation()
                     let provider = try bridge.configurationWithAuth(kind: "responses", id: configuration.id.uuidString,
                         name: configuration.name, baseUrl: IOSCodexOAuthConstants.codexBackendBaseUrl,
                         apiKey: token, authMode: configuration.authMode.rawValue)
-                    let codexParams = bridge.withCodexHeaders(params: params,
+                    let codexParams = bridge.withCodexHeaders(params: prepared.params,
                         accountID: IOSCodexAuthStore.load(providerId: providerID)?.accountId,
                         originator: IOSCodexOAuthConstants.originator)
-                    try await self.startKMP(provider: provider, messages: input, params: codexParams, responseID: responseID, run: run)
+                    try await self.startKMP(provider: provider, messages: prepared.input, params: codexParams, responseID: responseID, run: run)
                 } catch is CancellationError { run.yield(.cancelled) }
                 catch { Self.publishFailure(error.localizedDescription, run: run) }
             }
@@ -43,13 +55,14 @@ import Foundation
         if configuration.authMode == .chatgptSiwc {
             let task = Task {
                 do {
+                    let prepared = try await prepareRequest()
                     let providerID = configuration.id.uuidString.lowercased()
                     let token = try await DesktopChatGPTSIWCClient(providerId: providerID).getValidAccessToken()
                     try Task.checkCancellation()
                     let provider = try bridge.configurationWithAuth(kind: "responses", id: configuration.id.uuidString,
                         name: configuration.name, baseUrl: DesktopChatGPTSIWCConstants.apiBaseURL,
                         apiKey: token, authMode: configuration.authMode.rawValue)
-                    try await self.startKMP(provider: provider, messages: input, params: params, responseID: responseID, run: run)
+                    try await self.startKMP(provider: provider, messages: prepared.input, params: prepared.params, responseID: responseID, run: run)
                 } catch is CancellationError { run.yield(.cancelled) }
                 catch let siwcError as DesktopSIWCError { run.yield(.failed(siwcError.localizedDescription)) }
                 catch { Self.publishFailure(error.localizedDescription, run: run) }
@@ -60,14 +73,15 @@ import Foundation
         if configuration.authMode == .grokOAuth {
             let task = Task {
                 do {
+                    let prepared = try await prepareRequest()
                     let providerID = configuration.id.uuidString.lowercased()
                     guard IOSGrokOAuthAuthStore.load(providerId: providerID) != nil else { throw IOSGrokWebError.notSignedIn }
                     let provider = try await IOSGrokWebProviderResolver.resolved(try bridge.configurationWithAuth(
                         kind: configuration.kind.rawValue, id: configuration.id.uuidString, name: configuration.name,
                         baseUrl: IOSGrokOAuthConstants.cliProxyBaseUrl, apiKey: "", authMode: configuration.authMode.rawValue))
                     try Task.checkCancellation()
-                    try await self.startKMP(provider: provider, messages: input,
-                        params: IOSGrokWebProviderResolver.augmentParamsForGrok(params, provider: provider),
+                    try await self.startKMP(provider: provider, messages: prepared.input,
+                        params: IOSGrokWebProviderResolver.augmentParamsForGrok(prepared.params, provider: provider),
                         responseID: responseID, run: run)
                 } catch is CancellationError { run.yield(.cancelled) }
                 catch { Self.publishFailure(error.localizedDescription, run: run) }
@@ -85,31 +99,39 @@ import Foundation
             claude.promptCaching = configuration.promptCaching
         }
         if let google = provider as? ProviderSetting.Google {
-            let accumulator = DesktopKMPAccumulator(messages: input, model: params.model, responseID: responseID, run: run)
             let task = Task {
+                var accumulator: DesktopKMPAccumulator?
                 do {
-                    let preparedInput = try await Self.prepareInput(input, model: params.model, provider: provider,
+                    let prepared = try await prepareRequest()
+                    try Task.checkCancellation()
+                    let acc = DesktopKMPAccumulator(messages: prepared.input, model: prepared.params.model, responseID: responseID, run: run)
+                    accumulator = acc
+                    let preparedInput = try await Self.prepareInput(prepared.input, model: prepared.params.model, provider: provider,
                         localOnly: self.settings?.voiceSettings.mediaAsrMode == .localOnly)
                     try Task.checkCancellation()
-                    try await IOSGeminiClient(provider: google).streamText(messages: preparedInput, params: params) {
-                        accumulator.append($0)
+                    try await IOSGeminiClient(provider: google).streamText(messages: preparedInput, params: prepared.params) {
+                        acc.append($0)
                     }
-                    if accumulator.flushAndStop() { run.yield(.complete) }
-                } catch is CancellationError { run.yield(.cancelled) }
-                catch {
-                    _ = accumulator.flushAndStop()
+                    if acc.flushAndStop() { run.yield(.complete) }
+                } catch is CancellationError {
+                    _ = accumulator?.flushAndStop()
+                    run.yield(.cancelled)
+                } catch {
+                    _ = accumulator?.flushAndStop()
                     let status: Int?
                     if case .httpStatus(let code, _) = error as? IOSGeminiError { status = code }
                     else { status = nil }
                     Self.publishFailure(error.localizedDescription, status: status, run: run)
                 }
             }
-            run.installCancellation({ task.cancel() }, flushBeforeCancellation: { _ = accumulator.flushAndStop() })
+            run.installCancellation { task.cancel() }
         } else {
             let task = Task {
                 do {
+                    let prepared = try await prepareRequest()
+                    try Task.checkCancellation()
                     let target = try await routes?.provider(name: configuration.name) ?? provider
-                    try await self.startKMP(provider: target, messages: input, params: params, responseID: responseID, run: run, magpie: routes)
+                    try await self.startKMP(provider: target, messages: prepared.input, params: prepared.params, responseID: responseID, run: run, magpie: routes)
                 } catch is CancellationError { run.yield(.cancelled) }
                 catch { Self.publishFailure(error.localizedDescription, run: run) }
             }

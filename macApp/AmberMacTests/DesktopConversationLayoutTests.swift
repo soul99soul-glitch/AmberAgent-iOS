@@ -309,6 +309,8 @@ final class DesktopConversationLayoutTests: XCTestCase {
         XCTAssertEqual(workspace.selectedID, empty.id)
         XCTAssertTrue(workspace.selectedConversationHasMessages)
         host.layoutSubtreeIfNeeded()
+        // Allow the unified entrance fade-in (0 -> 1 over 0.28s) to render its first visible ink.
+        try await Task.sleep(for: .milliseconds(160))
         let scroll = try XCTUnwrap(findScroll(host))
         let groups = try visibleGroups(in: host, scroll: scroll, firstFrame: true)
         XCTAssertEqual(groups.right, 1)
@@ -343,11 +345,14 @@ final class DesktopConversationLayoutTests: XCTestCase {
         let sent = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, user.id)])
         let answer = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, reply.id)])
         XCTAssertTrue(sent.localSend)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 0), reduceMotion: false), 6)
+        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 0), reduceMotion: false), DesktopBubbleEntrance.Style.offsetY)
         XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 1), reduceMotion: true), 0)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .status, reduceMotion: false), 0)
+        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .status, reduceMotion: false), DesktopBubbleEntrance.Style.offsetY)
+        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .header, reduceMotion: false), DesktopBubbleEntrance.Style.offsetY)
+        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .status, reduceMotion: true), 0)
         XCTAssertNil(workspace.bubbleArrivals[.local(owner, original.rowIdentity)])
-        // Withhold the first provider event until every sample has been taken.
+        // Withhold the first provider event until the unified entrance completes and verify every sample stays steady.
+        try await Task.sleep(for: .milliseconds(160))
         let start = ContinuousClock.now
         var samples = 0
         repeat {
@@ -357,7 +362,7 @@ final class DesktopConversationLayoutTests: XCTestCase {
             XCTAssertEqual(groups.right, 2, "历史和本次发送的气泡应同时可见，采样 \(samples)")
             XCTAssertEqual(groups.left, 2, "助手名和状态行应同时可见，采样 \(samples)")
             samples += 1
-        } while samples < 5 || ContinuousClock.now - start < .milliseconds(400)
+        } while samples < 5 || ContinuousClock.now - start < .milliseconds(280)
         XCTAssertFalse(sent.claim(.row))
         let first = "先写第一句。<amber-split/>"
         for tail in ["下一句", "下一句也写"] {

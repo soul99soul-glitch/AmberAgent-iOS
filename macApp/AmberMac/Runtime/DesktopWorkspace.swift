@@ -18,10 +18,11 @@ enum DesktopWorkspaceSurface: Equatable, Sendable {
 @MainActor final class DesktopBubbleArrivals {
     enum Slot: Hashable {
         case local(UUID, UUID)
+        case topicDivider(UUID, UUID)
         case cloud(DesktopMessageOriginRef)
     }
     enum Part: Hashable {
-        case row, status
+        case row, timestamp, header, replyQuote, reasoning, toolBar, status, terminalNotice, topicDivider, retryAction
         case text(Int, Int)
         case media(Int)
     }
@@ -41,6 +42,19 @@ enum DesktopWorkspaceSurface: Equatable, Sendable {
 
         func claim(_ part: Part) -> Bool {
             pending(part) && shown.insert(part).inserted
+        }
+
+        func markShown(_ parts: some Sequence<Part>) {
+            for part in parts where shown.count < 512 {
+                shown.insert(part)
+            }
+        }
+
+        func inheritShown(_ parts: [Part], from other: Ticket?) {
+            guard let other else { return }
+            for part in parts where other.shown.contains(part) {
+                if shown.count < 512 { shown.insert(part) }
+            }
         }
     }
 
@@ -558,6 +572,8 @@ final class DesktopWorkspace {
         let title: String
         let userMessageID: UUID?
         let initialAssistantID: UUID
+        var trailingStatusRowID: UUID? = nil
+        var effectiveTrailingStatusRowID: UUID { trailingStatusRowID ?? initialAssistantID }
         var voiceCallID: String?
         let run: DesktopGeneration
         var assistantID: UUID?
@@ -596,6 +612,7 @@ final class DesktopWorkspace {
     @ObservationIgnored var collabWrites: [UUID: [DesktopCollabWrite]] = [:]
     @ObservationIgnored var persistence: Task<Void, Never>?
     @ObservationIgnored var activeTasks: [UUID: ActiveGeneration] = [:]
+    @ObservationIgnored var pendingTransitionStatusRowIDs: [UUID: UUID] = [:]
     @ObservationIgnored var detaching = Set<UUID>()
     @ObservationIgnored var backgroundTokens: [UUID: UUID] = [:]
     @ObservationIgnored var backgroundGenerations: [UUID: DesktopGeneration] = [:]
@@ -1394,6 +1411,9 @@ final class DesktopWorkspace {
         guard canStartNewTopic, let owner = selectedID, let tail = selectedConversation?.messages.last else { return }
         let visible = selectedConversation?.messages.last { !$0.isHiddenFromTimeline }
         insights.clearCompaction(owner, startingTopicAfter: tail, visibleID: visible?.id)
+        if let dividerTarget = visible?.rowIdentity ?? tail.rowIdentity as UUID? {
+            bubbleArrivals.insert(.topicDivider(owner, dividerTarget))
+        }
         pendingReplyDrafts[owner] = nil
         pendingAutoGreetByConversation[owner] = nil
         DesktopContinuityContextRecord.remove(for: owner, defaults: cloudSelf?.defaults ?? .standard)
@@ -1996,6 +2016,7 @@ final class DesktopWorkspace {
             : DesktopKnowledgeStore.StaticCoreMemorySnapshot(version: 0, recordIDs: [], prompt: "")
 
         let stableSystem: String
+        var computedGenerativePlan: DesktopGenerativeUiPlan?
         if let specialistBot = specialistBots.find(conversationID: conversationID) {
             // Isolation before assembly: Specialist Bot inherits ONLY Layer 1 + its own instructions
             // (plus enabled skills / workspace folder).
@@ -2070,6 +2091,7 @@ final class DesktopWorkspace {
                 hasLiveWidgetTool: genUIPolicy.liveWidgets,
                 enableLiveWidgets: settings.genUILiveWidgetsEnabled
             )
+            computedGenerativePlan = generativePlan
             if genUIPolicy.scheduledCard == nil, !generativePlan.basePrompt.isEmpty {
                 layer4BModules.append(generativePlan.basePrompt)
             }
@@ -2095,23 +2117,8 @@ final class DesktopWorkspace {
         ) ? VoiceCallPromptPolicy.spokenStylePrompt : ""
         let roundtripPart = roundtripSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let generativeRoutePart: String
-        if genUIPolicy.scheduledCard == nil, specialistBots.find(conversationID: conversationID) == nil, settings.intelligentUIEnabled {
-            let hasNativeUiTool = genUIPolicy.semanticGeneration
-            let prefersNativeUI: Bool = {
-                guard !hasNativeUiTool, let triggeringIndex, let triggeringUser else { return false }
-                let previousAssistant = preparedHistory[..<triggeringIndex].last(where: { $0.role == .assistant })
-                return DesktopIntelligentUIRequestPolicy.needsCapabilityPrompt(user: triggeringUser, previousAssistant: previousAssistant)
-            }()
-            generativeRoutePart = DesktopGenerativeUiRequestPolicy.plan(
-                enabled: true,
-                messages: preparedHistory,
-                model: model,
-                hasImageGenTool: toolsEnabled && plugins.isCoreEnabled(.imageGeneration),
-                prefersNativeUI: prefersNativeUI,
-                hasNativeUiTool: hasNativeUiTool,
-                hasLiveWidgetTool: genUIPolicy.liveWidgets,
-                enableLiveWidgets: settings.genUILiveWidgetsEnabled
-            ).routePrompt
+        if genUIPolicy.scheduledCard == nil, let computedGenerativePlan, settings.intelligentUIEnabled {
+            generativeRoutePart = computedGenerativePlan.routePrompt
         } else {
             generativeRoutePart = ""
         }

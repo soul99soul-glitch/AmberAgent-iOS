@@ -90,6 +90,14 @@ final class DesktopKnowledgeStore {
     @ObservationIgnored private var isMirroringSoul = false
     @ObservationIgnored private var highestAllocatedMemoryID = 999
     @ObservationIgnored private var needsSyncPreparation = true
+    private struct StaticCoreCacheKey: Equatable {
+        let version: Int64
+        let allowGlobalMemory: Bool
+        let includeLocalOnly: Bool
+        let maxChars: Int
+    }
+    @ObservationIgnored private var staticCoreCache: (key: StaticCoreCacheKey, earliestExpiryMs: Int64?, snapshot: StaticCoreMemorySnapshot, usage: CoreUsage)?
+    @ObservationIgnored private var recallTokenCache: [Int: (updatedAt: Int64, combined: Set<String>, content: Set<String>)] = [:]
 
     static var defaultDirectory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("Amber/Knowledge", isDirectory: true)
@@ -145,6 +153,8 @@ final class DesktopKnowledgeStore {
                     allowedTools: [], markdown: markdown, enabled: !fm.fileExists(atPath: disabled.path)))
             }
             skills = loadedSkills
+            recallTokenCache.removeAll(keepingCapacity: true)
+            staticCoreCache = nil
             memories = loadedMemories
             needsSyncPreparation = true
             tombstones = loadedTombstones
@@ -779,22 +789,45 @@ final class DesktopKnowledgeStore {
         memories = next
     }
 
+    private func cachedRecallTokens(for record: DesktopMemoryRecord) -> (combined: Set<String>, content: Set<String>) {
+        if let cached = recallTokenCache[record.id], cached.updatedAt == record.updatedAt {
+            return (cached.combined, cached.content)
+        }
+        let contentTokens = Set(Self.recallTokens(record.content))
+        let combinedTokens: Set<String>
+        if let title = record.topicTitle, !title.isEmpty {
+            combinedTokens = contentTokens.union(Self.recallTokens(title))
+        } else {
+            combinedTokens = contentTokens
+        }
+        recallTokenCache[record.id] = (record.updatedAt, combinedTokens, contentTokens)
+        return (combinedTokens, contentTokens)
+    }
+
     func recall(query: String, limit: Int = 24, now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000), deviceSearch: Bool = false, agentId: String = "global",
                 excludingIDs: Set<Int> = []) -> [DesktopMemoryRecord] {
         let tokens = Set(Self.recallTokens(query))
         let hasQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return memories.filter { $0.agentId == agentId && !$0.archived && ($0.expiresAt.map { $0 > now } ?? true) }.filter { record in
-            guard !excludingIDs.contains(record.id) else { return false }
-            if !deviceSearch, !hasQuery || Self.alwaysEligible(record) { return true }
-            guard !tokens.isDisjoint(with: Self.recallTokens((record.topicTitle ?? "") + " " + record.content)) else { return false }
-            return !deviceSearch || Self.isSyncEligible(record)
-        }.sorted { lhs, rhs in
-            if lhs.pinned != rhs.pinned { return lhs.pinned }
-            let left = Self.score(lhs, tokens: tokens, now: now), right = Self.score(rhs, tokens: tokens, now: now)
-            if left != right { return left > right }
-            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-            return lhs.id < rhs.id
-        }.prefix(max(0, limit)).map { $0 }
+        var scored: [(record: DesktopMemoryRecord, score: Double)] = []
+        scored.reserveCapacity(min(memories.count, 64))
+        for record in memories {
+            guard record.agentId == agentId, !record.archived, (record.expiresAt.map { $0 > now } ?? true),
+                  !excludingIDs.contains(record.id) else { continue }
+            let cached = cachedRecallTokens(for: record)
+            if deviceSearch || (hasQuery && !Self.alwaysEligible(record)) {
+                guard !tokens.isDisjoint(with: cached.combined) else { continue }
+                if deviceSearch && !Self.isSyncEligible(record) { continue }
+            }
+            let value = Self.score(record, contentTokens: cached.content, tokens: tokens, now: now)
+            scored.append((record, value))
+        }
+        scored.sort { lhs, rhs in
+            if lhs.record.pinned != rhs.record.pinned { return lhs.record.pinned }
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.record.updatedAt != rhs.record.updatedAt { return lhs.record.updatedAt > rhs.record.updatedAt }
+            return lhs.record.id < rhs.record.id
+        }
+        return scored.prefix(max(0, limit)).map(\.record)
     }
 
     struct CoreUsage: Equatable {
@@ -824,11 +857,26 @@ final class DesktopKnowledgeStore {
             return StaticCoreMemorySnapshot(version: coreMemoryVersion, recordIDs: [], prompt: "")
         }
         try ready()
+        let cacheKey = StaticCoreCacheKey(
+            version: coreMemoryVersion,
+            allowGlobalMemory: allowGlobalMemory,
+            includeLocalOnly: includeLocalOnly,
+            maxChars: maxChars
+        )
+        if let cached = staticCoreCache, cached.key == cacheKey,
+           cached.earliestExpiryMs.map({ now < $0 }) ?? true {
+            if cached.usage != lastCoreUsage { lastCoreUsage = cached.usage }
+            return cached.snapshot
+        }
+        var earliestExpiryMs: Int64?
         let eligible = memories.filter { record in
             guard !record.archived, !record.deleted, record.kind != .topic else { return false }
             guard Self.isStaticCore(record) else { return false }
             guard includeLocalOnly || !record.localOnly else { return false }
-            guard record.expiresAt.map({ $0 > now }) ?? true else { return false }
+            if let exp = record.expiresAt {
+                guard exp > now else { return false }
+                earliestExpiryMs = earliestExpiryMs.map { min($0, exp) } ?? exp
+            }
             return !record.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.sorted { lhs, rhs in
             lhs.id < rhs.id
@@ -859,7 +907,9 @@ final class DesktopKnowledgeStore {
         let prompt = lines.isEmpty ? "" : ([header] + lines + [footer]).joined(separator: "\n")
         let usage = CoreUsage(chars: prompt.count, truncated: truncated)
         if usage != lastCoreUsage { lastCoreUsage = usage }
-        return StaticCoreMemorySnapshot(version: coreMemoryVersion, recordIDs: selectedIDs, prompt: prompt)
+        let snapshot = StaticCoreMemorySnapshot(version: coreMemoryVersion, recordIDs: selectedIDs, prompt: prompt)
+        staticCoreCache = (cacheKey, earliestExpiryMs, snapshot, usage)
+        return snapshot
     }
 
     func memoryContext(
@@ -1006,12 +1056,15 @@ final class DesktopKnowledgeStore {
         record.kind != .topic && (record.pinned || record.scope == .core || record.kind == .feedback || (record.scope == .longTerm && record.kind == .user && record.confidence >= 0.7))
     }
 
-    private static func score(_ record: DesktopMemoryRecord, tokens: Set<String>, now: Int64) -> Double {
+    private static func score(_ record: DesktopMemoryRecord, contentTokens: Set<String>, tokens: Set<String>, now: Int64) -> Double {
         if record.kind == .topic { return 30 }
-        let content = Set(recallTokens(record.content))
-        let overlap = tokens.isEmpty ? 0 : Double(tokens.intersection(content).count) / Double(tokens.count)
+        let overlap = tokens.isEmpty ? 0 : Double(tokens.intersection(contentTokens).count) / Double(tokens.count)
         let recency = pow(0.5, max(0, Double(now) - Double(record.updatedAt)) / (30 * 24 * 60 * 60 * 1_000))
         return (record.pinned ? 100 : 0) + overlap * 30 + recency * 10 + record.confidence * 5
+    }
+
+    private static func score(_ record: DesktopMemoryRecord, tokens: Set<String>, now: Int64) -> Double {
+        score(record, contentTokens: Set(recallTokens(record.content)), tokens: tokens, now: now)
     }
 
     // Same Latin-word / Chinese-bigram recall contract as iOS ChatMemoryContextBuilder.

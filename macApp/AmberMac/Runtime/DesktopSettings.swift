@@ -69,9 +69,29 @@ protocol DesktopCredentialStore {
     func delete(id: UUID) throws
 }
 
+private final class DesktopKeychainCache: @unchecked Sendable {
+    static let shared = DesktopKeychainCache()
+    private let lock = NSLock()
+    private var entries: [String: String] = [:]
+
+    func value(for key: String) -> String? {
+        lock.withLock { entries[key] }
+    }
+
+    func store(_ value: String, for key: String) {
+        lock.withLock { entries[key] = value }
+    }
+
+    func remove(for key: String) {
+        lock.withLock { entries.removeValue(forKey: key) }
+    }
+}
+
 struct DesktopKeychain: DesktopCredentialStore {
     private let service: String
     init(service: String = "app.amber.mac.providers") { self.service = service }
+
+    private func cacheKey(_ id: UUID) -> String { "\(service)/\(id.uuidString)" }
 
     private func query(_ id: UUID) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -80,14 +100,22 @@ struct DesktopKeychain: DesktopCredentialStore {
     }
 
     func load(id: UUID) throws -> String {
+        let key = cacheKey(id)
+        if let cached = DesktopKeychainCache.shared.value(for: key) {
+            return cached
+        }
         var request = query(id)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return "" }
+        if status == errSecItemNotFound {
+            DesktopKeychainCache.shared.store("", for: key)
+            return ""
+        }
         guard status == errSecSuccess, let data = result as? Data,
               let value = String(data: data, encoding: .utf8) else { throw failure(status) }
+        DesktopKeychainCache.shared.store(value, for: key)
         return value
     }
 
@@ -105,11 +133,13 @@ struct DesktopKeychain: DesktopCredentialStore {
             status = SecItemAdd(item as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw failure(status) }
+        DesktopKeychainCache.shared.store(value, for: cacheKey(id))
     }
 
     func delete(id: UUID) throws {
         let status = SecItemDelete(query(id) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw failure(status) }
+        DesktopKeychainCache.shared.store("", for: cacheKey(id))
     }
 
     private func failure(_ status: OSStatus) -> DesktopRuntimeError {

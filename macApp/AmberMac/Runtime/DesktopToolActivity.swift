@@ -518,7 +518,9 @@ enum DesktopHumanStatusPhrase {
         hasReasoning: Bool,
         hasVisibleReplyText: Bool,
         isBufferingFirstSegment: Bool,
-        isSegmented: Bool
+        isSegmented: Bool,
+        fallbackPhrase: String? = nil,
+        hasTrailingHiddenTool: Bool = false
     ) -> Placement {
         guard isStreaming else { return .none }
         if isTaskStopping {
@@ -531,23 +533,43 @@ enum DesktopHumanStatusPhrase {
                 return .header(livePhrase(for: tool, hidesDetails: true))
             }
             if let phrase = sanitizedPersonaPhrase(personaPhrase) { return .header(phrase) }
+            if let fallback = sanitizedPersonaPhrase(fallbackPhrase) { return .header(fallback) }
             return .writing
         }
         if !hidesToolCalls && hasVisibleTools {
+            // In streaming mode after a tool completes with upfront reply text already visible,
+            // keep a live status line at the tail while waiting for the next model turn.
+            if !isSegmented && hasVisibleReplyText && activeTools.allSatisfy({ $0.status == .complete }) {
+                if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
+                    return .header(naturalPersona)
+                }
+                return .header(sanitizedPersonaPhrase(fallbackPhrase) ?? "理一下头绪，马上说…")
+            }
             return .toolBar
         }
         if let activeTool = activeTools.last(where: { $0.status == .running || $0.status == .pending }) {
             return .header(livePhrase(for: activeTool, hidesDetails: hidesToolCalls))
         }
-        if hasVisibleReplyText { return .none }
+        if hasVisibleReplyText {
+            if hasTrailingHiddenTool || hasAnyToolActivity {
+                if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
+                    return .header(naturalPersona)
+                }
+                return .header(sanitizedPersonaPhrase(fallbackPhrase) ?? "理一下头绪，马上说…")
+            }
+            return .none
+        }
         if hasAnyToolActivity {
             if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
                 return .header(naturalPersona)
             }
-            return .header("理一下头绪，马上说…")
+            return .header(sanitizedPersonaPhrase(fallbackPhrase) ?? "理一下头绪，马上说…")
         }
         if let naturalPersona = sanitizedPersonaPhrase(personaPhrase) {
             return .header(naturalPersona)
+        }
+        if let fallback = sanitizedPersonaPhrase(fallbackPhrase) {
+            return .header(fallback)
         }
         if isBufferingFirstSegment {
             return .header("理一下头绪，马上说…")
@@ -751,6 +773,7 @@ enum DesktopTranscriptTurnGrouping {
     static func projectRows(
         messages: [DesktopMessage],
         hidesToolCalls: Bool,
+        hidesThinking: Bool = false,
         activeOwnedGroups: [[UUID]] = [],
         activeVoiceCallID: String? = nil
     ) -> [(offset: Int, element: DesktopMessage)] {
@@ -843,7 +866,7 @@ enum DesktopTranscriptTurnGrouping {
                 }
             }
 
-            if let projected = mergeAssistantTurn(turnMessages, hidesToolCalls: hidesToolCalls) {
+            if let projected = mergeAssistantTurn(turnMessages, hidesToolCalls: hidesToolCalls, hidesThinking: hidesThinking) {
                 result.append((offset: startOffset, element: projected))
             }
             index = lookahead
@@ -865,24 +888,58 @@ enum DesktopTranscriptTurnGrouping {
         message.isCrossDeviceCard || message.remoteSourceLabel != nil
     }
 
+    private static func hasRenderableCompletedAssistantBody(
+        text: String,
+        reasoning: String,
+        images: [DesktopMessageImage],
+        videos: [DesktopVideoMedia],
+        audios: [DesktopAudioMedia],
+        tools: [DesktopToolCall],
+        parts: [DesktopMessageContentPart],
+        unsupportedPartCount: Int,
+        replyTo: DesktopReplyTo?,
+        reactions: [String: DesktopMessageReactionState],
+        variantCount: Int,
+        hidesToolCalls: Bool,
+        hidesThinking: Bool
+    ) -> Bool {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if !images.isEmpty || !videos.isEmpty || !audios.isEmpty || unsupportedPartCount > 0 { return true }
+        if replyTo != nil || !reactions.isEmpty || variantCount > 1 { return true }
+        if !hidesThinking && !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        let hasToolGenUISurface = tools.contains { $0.genUiSurfaceJSON != nil }
+            || parts.contains { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }
+        if hasToolGenUISurface { return true }
+        if !hidesToolCalls && !tools.isEmpty { return true }
+        return false
+    }
+
     private static func mergeAssistantTurn(
         _ messages: [DesktopMessage],
-        hidesToolCalls: Bool
+        hidesToolCalls: Bool,
+        hidesThinking: Bool = false
     ) -> DesktopMessage? {
         guard let first = messages.first, let last = messages.last else { return nil }
         if messages.count == 1 {
-            guard hidesToolCalls else { return first }
-            let hasToolGenUISurface = first.tools.contains { $0.genUiSurfaceJSON != nil }
-                || first.parts.contains { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }
-            if !first.tools.isEmpty
-                && !hasToolGenUISurface
-                && first.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && first.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && first.images.isEmpty && first.videos.isEmpty && first.audios.isEmpty
-                && first.unsupportedPartCount == 0
-                && first.state != .streaming {
+            if first.state == .complete,
+               !hasRenderableCompletedAssistantBody(
+                text: first.text,
+                reasoning: first.reasoning,
+                images: first.images,
+                videos: first.videos,
+                audios: first.audios,
+                tools: first.tools,
+                parts: first.parts,
+                unsupportedPartCount: first.unsupportedPartCount,
+                replyTo: first.replyTo,
+                reactions: first.reactions,
+                variantCount: first.variantCount,
+                hidesToolCalls: hidesToolCalls,
+                hidesThinking: hidesThinking
+               ) {
                 return nil
             }
+            guard hidesToolCalls else { return first }
             return hidingTools(in: first)
         }
 
@@ -939,17 +996,6 @@ enum DesktopTranscriptTurnGrouping {
         let combinedText = mergedTexts.joined(separator: "\n\n")
         let combinedReasoning = mergedReasonings.joined(separator: "\n\n")
         let isStreaming = messages.contains { $0.state == .streaming }
-        let hasMergedGenUISurface = mergedTools.contains { $0.genUiSurfaceJSON != nil }
-            || mergedParts.contains { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }
-        if hidesToolCalls
-            && !hasMergedGenUISurface
-            && combinedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && combinedReasoning.isEmpty
-            && mergedImages.isEmpty && mergedVideos.isEmpty && mergedAudios.isEmpty
-            && !isStreaming {
-            return nil
-        }
-
         let resolvedState: DesktopMessageState
         if isStreaming {
             resolvedState = .streaming
@@ -970,6 +1016,27 @@ enum DesktopTranscriptTurnGrouping {
                     mergedReactions[actor] = reaction
                 }
             }
+        }
+
+        let mergedUnsupported = messages.reduce(0) { $0 + $1.unsupportedPartCount }
+        let mergedVariantCount = max(first.variantCount, last.variantCount)
+        if resolvedState == .complete,
+           !hasRenderableCompletedAssistantBody(
+            text: combinedText,
+            reasoning: combinedReasoning,
+            images: mergedImages,
+            videos: mergedVideos,
+            audios: mergedAudios,
+            tools: mergedTools,
+            parts: mergedParts,
+            unsupportedPartCount: mergedUnsupported,
+            replyTo: first.replyTo ?? last.replyTo,
+            reactions: mergedReactions,
+            variantCount: mergedVariantCount,
+            hidesToolCalls: hidesToolCalls,
+            hidesThinking: hidesThinking
+           ) {
+            return nil
         }
 
         var row = DesktopMessage(

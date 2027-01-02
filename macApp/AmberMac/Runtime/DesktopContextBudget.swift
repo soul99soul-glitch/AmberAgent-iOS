@@ -47,12 +47,59 @@ enum DesktopContextBudget {
         messages.reduce(0) { $0 + messageTokens($1) + 4 } + textTokens(extraText)
     }
 
+    private struct MessageTokenCacheKey: Hashable {
+        let id: UUID
+        let textBytes: Int
+        let reasoningBytes: Int
+        let canonicalBytes: Int
+        let partsCount: Int
+        let imagesCount: Int
+        let videosCount: Int
+        let audiosCount: Int
+    }
+
+    private final class MessageTokenCache: @unchecked Sendable {
+        static let shared = MessageTokenCache()
+        private let lock = NSLock()
+        private var entries: [MessageTokenCacheKey: Int] = [:]
+
+        func value(for key: MessageTokenCacheKey) -> Int? {
+            lock.withLock { entries[key] }
+        }
+
+        func store(_ value: Int, for key: MessageTokenCacheKey) {
+            lock.withLock {
+                if entries.count >= 512 { entries.removeAll(keepingCapacity: true) }
+                entries[key] = value
+            }
+        }
+    }
+
     /// Estimates tokens for one message, accounting for `canonicalJSON` parts and media attachments when
     /// a precomputed `estimatedTokens` value is absent.
     static func messageTokens(_ message: DesktopMessage) -> Int {
         if let estimated = message.estimatedTokens {
             return estimated
         }
+        let cacheKey = MessageTokenCacheKey(
+            id: message.id,
+            textBytes: message.text.utf8.count,
+            reasoningBytes: message.reasoning.utf8.count,
+            canonicalBytes: message.canonicalJSON?.utf8.count ?? 0,
+            partsCount: message.parts.count,
+            imagesCount: message.images.count,
+            videosCount: message.videos.count,
+            audiosCount: message.audios.count
+        )
+        if let cached = MessageTokenCache.shared.value(for: cacheKey) {
+            return cached
+        }
+        let computed = computeMessageTokens(message)
+        MessageTokenCache.shared.store(computed, for: cacheKey)
+        return computed
+    }
+
+    private static func computeMessageTokens(_ message: DesktopMessage) -> Int {
         let baseTextTokens = textTokens(message.text + message.reasoning)
         if message.canonicalJSON == nil,
            message.parts.isEmpty,
@@ -170,12 +217,15 @@ enum DesktopContextBudget {
         guard var start = userStarts.first, let lastUser = userStarts.last else {
             return Fit(messages: messages, droppedCount: 0)
         }
+        let perMessage = messages.map { messageTokens($0) + 4 }
         let pinned = messages[..<start]
-        let pinnedTokens = estimate(pinned, extraText: extraText)
+        let pinnedTokens = perMessage[..<start].reduce(0, +) + textTokens(extraText)
+        var remainingTokens = perMessage[start...].reduce(0, +)
         var dropped = 0
         for candidate in userStarts where candidate > start {
-            guard pinnedTokens + estimate(messages[start...]) > budget else { break }
+            guard pinnedTokens + remainingTokens > budget else { break }
             guard candidate <= lastUser else { break }
+            remainingTokens -= perMessage[start..<candidate].reduce(0, +)
             dropped += candidate - start
             start = candidate
         }
