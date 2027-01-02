@@ -782,6 +782,42 @@ import XCTest
         let singleImgMsg = DesktopMessage(role: .user, text: "", images: [pureImgMsg.images[0]], parts: [.image(pureImgMsg.images[0])])
         XCTAssertEqual(DesktopReplyPreview.fallbackPreview(for: singleImgMsg), "图片")
 
+        // Composer pending reply bar also resolves pure-image quote fallback instead of showing "原消息不可用".
+        let convForComposer = DesktopConversation(title: "纯图引用草稿", messages: [pureImgMsg, singleImgMsg])
+        let pureRef = pureImgMsg.resolvedOrigin(in: convForComposer.id)
+        let pendingPureReply = DesktopReplyTo(
+            conversationId: pureRef.conversationId,
+            originLedgerId: pureRef.originLedgerId,
+            eventId: pureRef.eventId,
+            role: "user",
+            preview: ""
+        )
+        let composerPure = DesktopComposer.resolvedPendingReplyDisplay(pendingPureReply, in: convForComposer)
+        XCTAssertEqual(composerPure.text, "图片 × 2")
+        XCTAssertFalse(composerPure.isUnavailable)
+        let singleRef = singleImgMsg.resolvedOrigin(in: convForComposer.id)
+        let pendingSingleReply = DesktopReplyTo(
+            conversationId: singleRef.conversationId,
+            originLedgerId: singleRef.originLedgerId,
+            eventId: singleRef.eventId,
+            role: "user",
+            preview: ""
+        )
+        let composerSingle = DesktopComposer.resolvedPendingReplyDisplay(pendingSingleReply, in: convForComposer)
+        XCTAssertEqual(composerSingle.text, "图片")
+        XCTAssertFalse(composerSingle.isUnavailable)
+        let pendingDeletedReply = DesktopReplyTo(
+            conversationId: pureRef.conversationId,
+            originLedgerId: pureRef.originLedgerId,
+            eventId: pureRef.eventId,
+            role: "user",
+            preview: "",
+            unavailable: true
+        )
+        let composerDeleted = DesktopComposer.resolvedPendingReplyDisplay(pendingDeletedReply, in: convForComposer)
+        XCTAssertEqual(composerDeleted.text, "原消息不可用")
+        XCTAssertTrue(composerDeleted.isUnavailable)
+
         // Assistant shared preview defaults to NO thumbnail strip and NO forced user copy ripple.
         let defaultPreview = DesktopMessageImagePreview(images: pureImgMsg.images, initialIndex: 0)
         XCTAssertFalse(defaultPreview.showsThumbnailStrip, "共享预览默认不启用缩略图条，避免影响助手和搜索图片预览")

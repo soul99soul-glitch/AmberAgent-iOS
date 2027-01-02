@@ -477,16 +477,33 @@ struct DesktopComposer: View {
         }
     }
 
+    static func resolvedPendingReplyDisplay(
+        _ pendingReply: DesktopReplyTo,
+        in conversation: DesktopConversation?
+    ) -> (text: String, isUnavailable: Bool) {
+        let fallback: String?
+        if !pendingReply.unavailable, pendingReply.preview.isEmpty, let conversation,
+           let target = conversation.messages.first(where: {
+               $0.resolvedOrigin(in: conversation.id) == pendingReply.originRef
+           }) {
+            fallback = DesktopReplyPreview.fallbackPreview(for: target)
+        } else {
+            fallback = nil
+        }
+        return DesktopReplyPreview.resolvedDisplay(replyTo: pendingReply, fallbackPreview: fallback)
+    }
+
     private func pendingReplyBar(_ pendingReply: DesktopReplyTo) -> some View {
-        HStack(alignment: .center, spacing: 8) {
+        let display = Self.resolvedPendingReplyDisplay(pendingReply, in: workspace.selectedConversation)
+        return HStack(alignment: .center, spacing: 8) {
             RoundedRectangle(cornerRadius: 1.5)
-                .fill(DesktopTheme.accent)
+                .fill(display.isUnavailable ? DesktopTheme.inkTertiary.opacity(0.4) : DesktopTheme.accent)
                 .frame(width: 3, height: 26)
             VStack(alignment: .leading, spacing: 1.5) {
                 Text(pendingReply.role == "user" ? "引用你的原消息" : "引用 Amber 的回复")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(DesktopTheme.inkSecondary)
-                Text(pendingReply.preview.isEmpty ? "原消息不可用" : pendingReply.preview)
+                Text(display.text)
                     .font(.system(size: 12))
                     .foregroundStyle(DesktopTheme.inkTertiary)
                     .lineLimit(1)
