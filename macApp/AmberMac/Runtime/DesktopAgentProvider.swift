@@ -188,7 +188,7 @@ private extension DesktopRunContext {
             }
             if context.canAskUser { residentTools.append("ask_user") }
             if context.canManageWatches { residentTools.append(DesktopTaskWatchTool.name) }
-            residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status", "generate_image"].contains($0) }
+            residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status", "autonomy_status", "generate_image"].contains($0) }
             if !context.isSpecialistBot {
                 residentTools.append("agent_soul_update")
                 residentTools.append(DesktopBotCollaborationConstants.botCreateToolName)
@@ -460,8 +460,10 @@ private extension DesktopRunContext {
         if context.toolsEnabled, context.persistTurns != nil, context.localChat,
            !context.isRoundtripTurn, !context.isSpecialistBot, !context.isDeviceToolTask,
            context.approvalPolicy == nil, context.relayHop == 0,
-           let budget = controlWorkspace?.autonomy?.budgetTool(owner: context.conversationID) {
-            declarations.append(budget)
+           let workspace = controlWorkspace, context.conversationID == workspace.resolvedMainConversationID,
+           let autonomy = workspace.autonomy {
+            declarations.append(DesktopToolRegistry.autonomyStatus)
+            if let budget = autonomy.budgetTool(owner: context.conversationID) { declarations.append(budget) }
         }
         if let card = context.genUIPolicy.scheduledCard,
            let index = declarations.firstIndex(where: { $0.name == GenUINativeSurface.renderNativeToolName }) {
@@ -1254,7 +1256,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     }
 
     func permitsNested(_ name: String) -> Bool {
-        autonomous == nil && name != "autonomy_budget" && name != "generate_image" && !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
+        autonomous == nil && name != "autonomy_budget" && name != "autonomy_status" && name != "generate_image" && !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
     }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
@@ -1715,6 +1717,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             case "runtime_status":
                 guard let controlWorkspace else { return .denied("此操作仅限本机主助手。") }
                 output = try await MainActor.run { try controlWorkspace.automationRuntimeStatus(chat: self.automationChat) }
+            case "autonomy_status":
+                guard let controlWorkspace, declarations.contains(where: { $0.name == "autonomy_status" }),
+                      let autonomy = await controlWorkspace.autonomy else { return .denied("此操作仅限本机主聊。") }
+                output = try await autonomy.status(owner: owner, arguments: tool.input)
             case "autonomy_budget":
                 guard let controlWorkspace, declarations.contains(where: { $0.name == "autonomy_budget" }),
                       let autonomy = await controlWorkspace.autonomy else { return .denied("此操作仅限本机主聊。") }

@@ -218,8 +218,14 @@ struct AutonomyState: Codable {
     }
     var pendingWork: PendingWork?
     var windowID: UUID?
+    enum WindowReason: String, Codable { case suggested, warmup, cadence, backoff }
     var nextWindow: Int64?
+    var windowReason: WindowReason?
+    var warmupRemaining: Int?
+    var lastUserID: String?
+    var conversationWindow: Int64?
     var backoff: Int?
+    var backoffLevel: Int { max(0, (backoff ?? 0) - 1) }
     var lastDispatch: Int64?
     var audit = [Audit]()
     var day: Int64 = 0
@@ -292,17 +298,36 @@ struct AutonomyState: Codable {
         budget = new
     }
 
-    // Persist one jittered date, never a timer per missed slot. A suggested
-    // earlier date is honoured until repeated empty decisions warrant backoff.
+    static let dayMillis: Int64 = 86_400_000
+    var cooldownMillis: Int64 { Int64(max(1, budget.cooldownMinutes)) * 60_000 }
+
+    // Keep the model's plan separate from the trailing edge of a chat burst.
+    // A user lock is applied to the actual claim, regardless of either plan.
     mutating func planWindow(now: Int64, progress: Bool, suggested: Int64? = nil) {
         guard enabled else { nextWindow = nil; return }
-        backoff = progress ? 0 : min(10, (backoff ?? 0) + 1)
-        let level = max(0, (backoff ?? 0) - 1)
-        let base = max(1, Double(budget.cooldownMinutes)) * 8
-        let interval = min(1440, base * pow(2, Double(level))) * Double.random(in: 0.9...1.1)
-        let target = now + Int64(interval * 60_000)
         windowID = UUID()
-        nextWindow = suggested.map { level == 0 ? $0 : max($0, target) } ?? target
+        let warming = (warmupRemaining ?? 0) > 0 && last?.run.intentId == nil
+        if warming { warmupRemaining = (warmupRemaining ?? 0) - 1 }
+        if let suggested, suggested > now {
+            nextWindow = min(now + Self.dayMillis, max(now + 60_000, suggested))
+            windowReason = .suggested
+            backoff = 0
+            return
+        }
+        let cadence = max(60_000, Self.dayMillis / Int64(max(1, budget.dailyRuns)))
+        if warming && last?.result == .idle && !hasOpenIntents {
+            nextWindow = now + min(cooldownMillis, cadence)
+            windowReason = .warmup
+            backoff = 0
+            return
+        }
+        backoff = progress || warming || conversationWindow != nil ? 0 : min(10, (backoff ?? 0) + 1)
+        nextWindow = now + min(Self.dayMillis, cadence << backoffLevel)
+        windowReason = backoffLevel == 0 ? .cadence : .backoff
+    }
+
+    var hasOpenIntents: Bool {
+        intents.contains { $0.pending && !$0.frozen && $0.identityId == binding?.identityId }
     }
 
     mutating func retire(_ reason: String?, now: Int64, result: RunResult = .blocked) {
@@ -361,7 +386,7 @@ extension Date {
     private(set) var state = AutonomyState()
     private(set) var error: String?
     private let file: URL
-    private static let dayLength: Int64 = 86_400_000
+    static let dayLength = AutonomyState.dayMillis
     @ObservationIgnored var write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
 
     init(directory: URL, now: Int64) {
@@ -409,12 +434,16 @@ extension Date {
         }
     }
 
-    func enable(_ binding: AutonomyBinding, context: String, now: Int64) throws {
+    func enable(_ binding: AutonomyBinding, context: String, now: Int64, lastUserID: String = "") throws {
         try update { s in
             guard !s.enabled, s.activeRun == nil else { throw CancellationError() }
             if s.binding?.identityId != binding.identityId { s.budget = AutonomyBudget(); s.locks = nil }
             s.nextWindow = nil
             s.windowID = UUID()
+            s.windowReason = nil
+            s.conversationWindow = nil
+            s.lastUserID = lastUserID
+            s.warmupRemaining = 2
             s.backoff = 0
             s.grants = []
             s.confirmedLocalChat = nil
@@ -431,6 +460,7 @@ extension Date {
         try update { s in
             let current = s.activeRun?.run.intentId
             s.consumed = s.opportunity
+            s.conversationWindow = nil
             if action != .stop { s.policyVersion += 1 }
             if action != .stop || s.activeRun == nil || s.pendingWork?.runId == s.activeRun?.run.runId {
                 s.pendingWork?.stopRequested = true
@@ -461,10 +491,20 @@ extension Date {
         }
     }
 
-    func input(_ version: String, now: Int64) throws {
-        guard state.enabled, state.contextVersion != version else { return }
+    func input(_ version: String, now: Int64, lastUserID: String, newConversation: Bool) throws {
+        guard state.enabled, state.contextVersion != version || state.lastUserID != lastUserID else { return }
         try update { s in
+            let changed = s.contextVersion != version
             s.contextVersion = version
+            if s.lastUserID != lastUserID { s.conversationWindow = nil }
+            s.lastUserID = lastUserID
+            guard changed else { return }
+            if newConversation {
+                s.backoff = 0
+                if !s.hasOpenIntents {
+                    s.conversationWindow = now + s.cooldownMillis
+                }
+            }
             for i in s.intents.indices where s.canReview(s.intents[i], now: now) {
                 s.intents[i].revision += 1
                 s.intents[i].needsReview = true
@@ -473,23 +513,33 @@ extension Date {
         }
     }
 
-    func next(now: Int64, calendar: Calendar) -> Int64? {
+    func plan(now: Int64) -> (date: Int64?, reason: String) {
         let s = state
-        guard error == nil, s.enabled, s.activeRun == nil else { return nil }
-        guard s.limit("seconds") > 0, s.limit("rounds") > 0, s.limit("runTokens") > 0,
-              s.limit("outputTokens") > 0, s.limit("dailyRuns") > 0, s.limit("dailyTokens") > 0 else { return nil }
-        let review = s.intents.filter { s.canReview($0, now: now) }.compactMap(\.revisitAfter).min()
-        let window = s.opportunity > s.consumed ? now : s.nextWindow
-        guard let due = [review, window].compactMap({ $0 }).min() else { return nil }
-        var date = max(now, due)
+        guard error == nil else { return (nil, "storage_error") }
+        guard s.enabled else { return (nil, "disabled") }
+        guard s.activeRun == nil else { return (nil, "running") }
+        for key in ["seconds", "rounds", "runTokens", "outputTokens", "dailyRuns", "dailyTokens"] where s.limit(key) == 0 {
+            return (nil, "locked_" + key)
+        }
+        var date = s.nextWindow
+        var reason = s.windowReason?.rawValue ?? "scheduled"
+        if s.opportunity > s.consumed { date = now; reason = "enabled" }
+        if let chat = s.conversationWindow, chat < (date ?? .max) { date = chat; reason = "conversation" }
+        if let review = s.intents.filter({ s.canReview($0, now: now) }).compactMap(\.revisitAfter).min(),
+           review <= (date ?? .max) { date = review; reason = "review" }
+        guard var due = date else { return (nil, "unscheduled") }
         if let last = s.lastDispatch, let minutes = s.locks?["cooldownMinutes"] {
-            date = max(date, last + Int64(minutes) * 60_000)
+            let floor = last + Int64(minutes) * 60_000
+            if floor > max(due, now) { due = floor; reason = "cooldown_lock" }
         }
         if s.runs >= s.limit("dailyRuns") || s.tokens >= s.limit("dailyTokens") {
-            date = max(date, (s.day + 1) * Self.dayLength)
+            let tomorrow = (s.day + 1) * Self.dayLength
+            if tomorrow > max(due, now) { due = tomorrow; reason = "daily_limit" }
         }
-        return date
+        return (max(now, due), reason)
     }
+
+    func next(now: Int64, calendar: Calendar) -> Int64? { plan(now: now).date }
 
     func claim(now: Int64, calendar: Calendar) throws -> AutonomousRun? {
         guard next(now: now, calendar: calendar) == now, let binding = state.binding else { return nil }
@@ -513,6 +563,8 @@ extension Date {
             s.opportunity = serial
             s.consumed = serial
             s.nextWindow = nil
+            s.windowReason = nil
+            s.conversationWindow = nil
             s.windowID = nil
             s.activeRun = .init(run: run, started: now)
         }
@@ -624,7 +676,7 @@ extension Date {
             if decision.result != .contact, let key = decision.topic ?? decision.summary, s.refused?.contains(s.topicID(key)) == true {
                 throw CancellationError()
             }
-            s.activeRun?.explanation = decision.reason ?? (progress ? "核对新材料后保留关注。" : "根据当前情况重新判断。")
+            s.activeRun?.explanation = decision.reason ?? "模型未给出理由。"
             if let trial = decision.trial {
                 guard let owner = s.binding?.owner, feedback.count == trial.sourceRefs.count,
                       Set(feedback.map(\.id)).count == feedback.count,
@@ -649,7 +701,9 @@ extension Date {
                 try s.changeBudget(s.budget.changing(patch), id: run.runId, now: now, reason: decision.reason)
             }
             if decision.result != .blocked {
-                s.planWindow(now: now, progress: progress, suggested: decision.nextOpportunityAt)
+                let advanced = progress || [.note, .later, .contact, .proposal, .delegate].contains(decision.result)
+                    || decision.operation == "complete" || decision.operation == "abandon"
+                s.planWindow(now: now, progress: advanced, suggested: decision.nextOpportunityAt)
                 if decision.operation == "defer", !progress, (s.backoff ?? 0) > 1,
                    let i = s.intents.firstIndex(where: { $0.intentId == run.intentId }),
                    let proposed = s.intents[i].revisitAfter, let retry = s.nextWindow {

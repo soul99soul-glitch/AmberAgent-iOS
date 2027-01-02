@@ -189,6 +189,199 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
 }
 
 @MainActor final class DesktopAutonomousRunTests: XCTestCase {
+    func testStatusUsesActualPlanWithoutReturningNotesOrChangingState() async throws {
+        let f = try await AutonomyFixture()
+        defer { f.cleanup() }
+        let host = try XCTUnwrap(f.host)
+        func query() throws -> [String:Any] {
+            let data = Data(try host.status(owner: f.owner, arguments: "{}").utf8)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
+        }
+        XCTAssertEqual(try query()["enabled"] as? Bool, false)
+        XCTAssertThrowsError(try host.status(owner: UUID(), arguments: "{}"))
+        XCTAssertThrowsError(try host.status(owner: f.owner, arguments: #"{"action":"enable"}"#))
+        f.model.enqueue(.text(#"{"result":"note","summary":"留在本机的标记","reason":"私有理由标记"}"#))
+        await f.enable()
+        host.setGrant(.drafts, allowed: true)
+        host.setLimit("cooldownMinutes", value: 180)
+        let serial = host.store.state.serial
+        let status = try query()
+        let last = try XCTUnwrap(status["lastRun"] as? [String:Any])
+        XCTAssertEqual(last["result"] as? String, "note")
+        XCTAssertEqual(last["durationMs"] as? Int, 0)
+        XCTAssertEqual(last["toolCalls"] as? Int, 0)
+        XCTAssertEqual(last["modelCalls"] as? Int, 1)
+        XCTAssertEqual(status["nextAtMs"] as? Int64, host.nextDate?.autonomyMillis)
+        XCTAssertEqual(status["nextReason"] as? String, "cooldown_lock")
+        XCTAssertEqual(status["dailyTokens"] as? Int, 150)
+        XCTAssertEqual(status["dailyRuns"] as? Int, 1)
+        XCTAssertEqual(status["pendingIntents"] as? Int, 0)
+        let caps = try XCTUnwrap(status["capabilities"] as? [String:String])
+        XCTAssertEqual(caps["drafts"], "local_draft_only")
+        XCTAssertEqual(caps["continuation"], "local_model_required")
+        XCTAssertEqual(caps["contact"], "not_granted")
+        let json = try host.status(owner: f.owner, arguments: "{}")
+        for text in ["留在本机的标记", "私有理由标记", f.owner.uuidString, "example.invalid"] {
+            XCTAssertFalse(json.contains(text))
+        }
+        XCTAssertEqual(host.store.state.serial, serial)
+        host.suspend()
+        XCTAssertTrue((try query()["blockedBy"] as? [String])?.contains("sleep") == true)
+        f.restraint = .init()
+        f.restraint?.quietHoursEnabled = true
+        f.restraint?.quietHoursStart = "08:00"
+        f.restraint?.quietHoursEnd = "14:00"
+        f.restraint?.zoneId = "GMT"
+        host.wake()
+        await host.flush()
+        XCTAssertEqual(try query()["nextReason"] as? String, "quiet_hours")
+        XCTAssertEqual(try query()["nextAtMs"] as? Int64, host.nextDate?.autonomyMillis)
+        XCTAssertEqual(f.model.requests.count, 1)
+    }
+
+    func testBothAutonomyAndMainChatCanReadStatusThroughTheEngine() async throws {
+        let f = try await AutonomyFixture(localChat: true)
+        defer { f.cleanup() }
+        f.model.enqueue(.tool("autonomy_status", "{}"), .idle)
+        await f.enable()
+        XCTAssertEqual(f.host.store.state.last?.result, .idle)
+        XCTAssertEqual(f.host.store.state.last?.tools, 1)
+        XCTAssertTrue(f.model.requests.last?.text.contains("backoffLevel") == true)
+        f.provider.testTransport = f.model
+        f.model.enqueue(.tool("autonomy_status", "{}"), .text("已核对"))
+        f.workspace.draft = "自检自主运行"
+        f.workspace.send()
+        try await f.waitForRequest(4)
+        for _ in 0..<200 where f.workspace.isGenerating { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(f.model.requests[2].tools.contains("autonomy_status"))
+        let last = try XCTUnwrap(f.model.requests.last)
+        XCTAssertTrue(last.text.contains("lastRun"))
+        XCTAssertTrue(last.text.contains("chat_busy"))
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.last?.text, "已核对")
+    }
+
+    func testCluesRespectHistoryAccessAndLocalOnlySources() async throws {
+        let row = DesktopMessage(role: .user, text: "只在本机的独有短语")
+        for localOnly in [false, true] {
+            let f = try await AutonomyFixture([row])
+            defer { f.cleanup() }
+            if localOnly {
+                var memory = DesktopMemoryRecord(content: "仅本机记忆正文")
+                memory.localOnly = true
+                memory.sourceConversationId = f.owner.uuidString
+                memory.sourceMessageIds = [row.id.uuidString]
+                _ = try f.workspace.knowledge.saveMemory(memory)
+            } else { f.workspace.agentTasks.toolsEnabled = false }
+            f.model.enqueue(.idle)
+            await f.enable()
+            let text = try XCTUnwrap(f.model.requests.first).text
+            XCTAssertFalse(text.contains(row.text))
+            XCTAssertFalse(text.contains("仅本机记忆正文"))
+        }
+    }
+
+    func testRestoringToolAccessDoesNotWakeForTheSameConversation() async throws {
+        let f = try await AutonomyFixture([DesktopMessage(role: .user, text: "既有话题")])
+        defer { f.cleanup() }
+        f.model.enqueue(.text(#"{"result":"idle","nextOpportunityAt":\#(f.now.autonomyMillis + 7200000)}"#))
+        await f.enable()
+        let original = try XCTUnwrap(f.host.nextDate)
+        for enabled in [false, true] {
+            f.workspace.agentTasks.toolsEnabled = enabled
+            f.host.reconcile()
+            await f.host.flush()
+            XCTAssertEqual(f.host.nextDate, original)
+        }
+        XCTAssertEqual(f.model.requests.count, 1)
+    }
+
+    func testMultiBubbleRepliesKeepTheUserQuestionAndWithdrawalCancelsEarlyWake() async throws {
+        let question = DesktopMessage(role: .user, text: "上海的展览开放吗？")
+        let replies = (1...5).map { DesktopMessage(role: .assistant, text: "回复片段第\($0)条") }
+        let f = try await AutonomyFixture([question] + replies)
+        defer { f.cleanup() }
+        f.model.enqueue(.text(#"{"result":"idle","nextOpportunityAt":\#(f.now.autonomyMillis + 7200000)}"#))
+        await f.enable()
+        let initial = try XCTUnwrap(f.model.requests.first)
+        XCTAssertTrue(initial.text.contains(question.text))
+        XCTAssertTrue(initial.text.contains("回复片段第5条"))
+        XCTAssertFalse(initial.text.contains("回复片段第1条"))
+        let scheduled = try XCTUnwrap(f.host.nextDate)
+        func persist() async {
+            f.workspace.persist(f.workspace.conversations[0])
+            await f.workspace.persistence?.value
+            await f.host.flush()
+        }
+        f.workspace.conversations[0].messages.append(.init(role: .user, text: "另一场呢？"))
+        await persist()
+        let early = try XCTUnwrap(f.host.nextDate)
+        XCTAssertLessThan(early, scheduled)
+        f.now.addTimeInterval(60)
+        await persist()
+        XCTAssertEqual(f.host.nextDate, early)
+        f.workspace.conversations[0].messages.removeLast()
+        await persist()
+        XCTAssertEqual(f.host.nextDate, scheduled)
+        await f.tick(900)
+        XCTAssertEqual(f.model.requests.count, 1)
+    }
+
+    func testRecentCluesOnlyUseBoundedLocalVisibleChatAndNeverBecomeEvidence() async throws {
+        var hidden = DesktopMessage(role: .user, text: "隐藏的旧线索")
+        hidden.isHiddenFromTimeline = true
+        let f = try await AutonomyFixture([
+            DesktopMessage(role: .user, text: "周末展览会开放吗？", reasoning: "禁止读取的推理"),
+            DesktopMessage(role: .assistant, text: "也许延长展期，有待核实。"),
+            DesktopMessage(role: .user, text: "最近关注宋代绘画" + String(repeating: "山水", count: 300) + "末端标记"),
+            hidden
+        ])
+        defer { f.cleanup() }
+        f.model.enqueue(.idle)
+        await f.enable()
+        let request = try XCTUnwrap(f.model.requests.first)
+        XCTAssertTrue(request.text.contains("周末展览会开放吗"))
+        XCTAssertTrue(request.text.contains("也许延长展期"))
+        XCTAssertTrue(request.text.contains("最近关注宋代绘画"))
+        for text in ["隐藏的旧线索", "禁止读取的推理", "末端标记"] { XCTAssertFalse(request.text.contains(text)) }
+        XCTAssertEqual(request.roles, ["system"])
+        XCTAssertEqual(f.host.store.state.last?.tools, 0)
+        XCTAssertTrue(f.host.store.state.intents.isEmpty)
+        XCTAssertFalse(try DesktopJSON.encode(f.host.store.state).contains("最近关注宋代绘画"))
+        XCTAssertEqual(f.host.store.state.last?.explanation, "模型未给出理由。")
+    }
+
+    func testSuggestedTimeWinsAfterQuietWindowsAndNewChatCoalesces() async throws {
+        let f = try await AutonomyFixture()
+        defer { f.cleanup() }
+        f.model.enqueue(.idle, .idle, .idle, .idle)
+        await f.enable()
+        for _ in 0..<3 {
+            f.now = try XCTUnwrap(f.host.nextDate)
+            await f.tick()
+        }
+        let proposal = try XCTUnwrap(f.host.nextDate)
+        f.now = proposal
+        f.model.enqueue(.text(#"{"result":"idle","nextOpportunityAt":\#(f.now.autonomyMillis + 3600000)}"#))
+        await f.tick()
+        XCTAssertEqual(f.host.nextDate, f.now.addingTimeInterval(3600))
+        for text in ["聊聊展览", "还有开放时间呢？"] {
+            f.now.addTimeInterval(60)
+            f.workspace.conversations[0].messages.append(.init(role: .user, text: text))
+            f.workspace.persist(f.workspace.conversations[0])
+            await f.workspace.persistence?.value
+            await f.host.flush()
+            XCTAssertEqual(f.host.nextDate, f.now.addingTimeInterval(900))
+            XCTAssertEqual(f.host.store.state.backoff, 0)
+        }
+        await f.restart()
+        await f.tick(899)
+        XCTAssertEqual(f.model.requests.count, 5)
+        f.model.enqueue(.idle)
+        await f.tick(1)
+        XCTAssertEqual(f.model.requests.count, 6)
+        XCTAssertTrue(f.model.requests.last?.text.contains("还有开放时间呢") == true)
+    }
+
     func testIdleDoesNotReplayTheSameOpportunityAcrossRestart() async throws {
         let f = try await AutonomyFixture()
         defer { f.cleanup() }
@@ -197,8 +390,9 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         f.model.enqueue(.idle)
         await f.enable()
         await f.tick()
+        let due = try XCTUnwrap(f.host.nextDate)
         await f.restart()
-        await f.tick(3600)
+        await f.tick(due.timeIntervalSince(f.now) - 1)
         XCTAssertEqual(f.model.requests.map(\.roles), [["system"]])
         XCTAssertEqual(f.host.store.state.last?.result, .idle)
         XCTAssertEqual(f.host.store.state.tokens, 150)
@@ -245,20 +439,27 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
     func testRepeatedIdleBacksOffWithoutLoopAndSurvivesRestart() async throws {
         let f = try await AutonomyFixture()
         defer { f.cleanup() }
-        f.model.enqueue(.idle, .idle, .idle)
+        f.model.enqueue(.idle, .idle, .idle, .idle)
         await f.enable()
         let first = try XCTUnwrap(f.host.nextDate)
         let gap = first.timeIntervalSince(f.now)
-        XCTAssertGreaterThan(gap, 3600)
+        XCTAssertEqual(gap, 900)
+        XCTAssertEqual(f.host.store.state.backoff, 0)
         await f.restart()
         XCTAssertEqual(f.host.nextDate, first)
         for _ in 0..<10 { await f.tick() }
         XCTAssertEqual(f.model.requests.count, 1)
         await f.tick(gap)
         let second = try XCTUnwrap(f.host.nextDate)
-        XCTAssertGreaterThan(second.timeIntervalSince(first), gap)
+        XCTAssertEqual(second.timeIntervalSince(first), gap)
+        XCTAssertEqual(f.host.store.state.backoff, 0)
         await f.tick(second.timeIntervalSince(first))
-        XCTAssertEqual(f.model.requests.count, 3)
+        let third = try XCTUnwrap(f.host.nextDate)
+        XCTAssertGreaterThan(third.timeIntervalSince(second), gap)
+        await f.tick(third.timeIntervalSince(second))
+        let fourth = try XCTUnwrap(f.host.nextDate)
+        XCTAssertGreaterThan(fourth.timeIntervalSince(third), third.timeIntervalSince(second))
+        XCTAssertEqual(f.model.requests.count, 4)
         XCTAssertTrue(f.host.store.state.intents.isEmpty)
         try f.verifyQuiet()
     }

@@ -6,7 +6,7 @@ import XCTest
 @MainActor final class DesktopAutonomousPolicyTests: XCTestCase {
     func testMixedBatchDeniedBeforeFirstRead() async throws {
         for forbidden in [("app_config","{}"),("data_manage","{}"),("memory_tool",#"{"action":"write"}"#),
-                          ("autonomy_budget","{}"),("plugin_import","{}"),("send_to_device","{}"),
+                          ("autonomy_budget","{}"),("autonomy_status",#"{"write":"true"}"#),("plugin_import","{}"),("send_to_device","{}"),
                           ("history_fetch",#"{"message_id":"r99"}"#),("history_search",#"{"query":"test","scope":"all"}"#)] {
             let f = try await AutonomyFixture()
             defer { f.cleanup() }
@@ -26,8 +26,8 @@ import XCTest
                                 expectedRevision: nil, policyVersion: 1, contextVersion: "")
         var context = DesktopRunContext(conversationID: f.owner, toolsEnabled: true, autonomous: run)
         let executor = try f.provider.standaloneExecutor(id: UUID(), context: context)
-        XCTAssertEqual(Set(executor.executorRegistry().keys), ["history_search","history_fetch","memory_tool"])
-        for name in ["history_search", "app_config", "autonomy_budget", "delegate_to", "mac_run_task"] {
+        XCTAssertEqual(Set(executor.executorRegistry().keys), ["history_search","history_fetch","memory_tool","autonomy_status"])
+        for name in ["history_search", "app_config", "autonomy_budget", "autonomy_status", "delegate_to", "mac_run_task"] {
             XCTAssertFalse(executor.permitsNested(name))
             do { _ = try await executor.executeNested(name, arguments: "{}"); XCTFail("nested") } catch {}
             let tool = try XCTUnwrap(DesktopProviderBridge.shared.toolInvocation(callId: "id", name: name, arguments: "{}").getTools().first)
