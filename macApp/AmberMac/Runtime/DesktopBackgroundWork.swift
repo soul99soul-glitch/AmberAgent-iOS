@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Attached to the original journal record. No conversation history, credentials or
@@ -22,12 +23,20 @@ struct DesktopBackgroundWork: Codable, Equatable, Sendable {
     var checkpoint = ""
     var notes: [DesktopMessage] = []
     var pendingStageNotices: [StageNotice]?
+    /// Maps idempotency keys (`call:<toolCallId>` and `sha:<contentDigest>`) to stable stage message IDs.
+    var stageNoticeIDs: [String: UUID]?
+    /// Preserved receipts for completed non-read-only tool calls across handoff and restart checkpoints.
+    var sideEffectReceipts: [String]?
     var noticeID: UUID?
     var notice: String?
     var approvalID: String?
     var resultDelivered: Bool?
     var resumes = 0
     var savedCallIDs: Set<String> = []
+
+    static func stageDigest(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     mutating func clearApprovalNotice() {
         guard approvalID != nil else { return }
@@ -93,7 +102,9 @@ extension DesktopAgentTask {
             text = (delivery ?? result).flatMap { $0.isEmpty ? nil : $0 } ?? "本轮已结束，未收到可展示的结果。"
         case .failed: text = "后台任务受阻，" + DesktopBackgroundWork.redact(error ?? "请查看任务记录。")
         case .outcomeUnknown: text = "后台任务「\(title)」缺少执行回执，已停止自动续跑。"
-        case .cancelled: text = "后台任务已停止。"
+        case .cancelled:
+            work.pendingStageNotices = nil
+            text = "后台任务已停止。"
         default:
             background = work
             return
@@ -168,7 +179,7 @@ extension DesktopWorkspace {
         let session = UUID()
         agentTasks.handoffs[id] = []
         defer { agentTasks.handoffs.removeValue(forKey: id)?.forEach { $0.resume() } }
-        let work = DesktopBackgroundWork(origin: active.conversationID, request: DesktopBackgroundWork.excerpt(instruction(active, user)),
+        let work = DesktopBackgroundWork(origin: active.conversationID, request: DesktopBackgroundWork.redact(instruction(active, user)),
             deadline: DesktopAgentRunLimits.deadline(minutes: settings.agentRunMinutes, from: active.startedAt),
             maxRounds: settings.agentToolRoundLimit, tools: active.usesTools, originMessageID: user.id,
             requiresSourceAttachments: user.hasWorkAttachments)
@@ -193,6 +204,14 @@ extension DesktopWorkspace {
                 var checkpoint = work
                 let completed = record.transactions.filter { $0.state == "finished" }
                 checkpoint.savedCallIDs = Set(completed.map(\.id))
+                let sideEffects = completed.filter {
+                    !["pure", "networkRead"].contains($0.effect) && $0.name != DesktopTaskWatchTool.name
+                }
+                if !sideEffects.isEmpty {
+                    checkpoint.sideEffectReceipts = sideEffects.map {
+                        "[\($0.id)] \(DesktopBackgroundWork.redact($0.name)) (args:\($0.argsDigest.prefix(12))) · \($0.outcome ?? "已执行")"
+                    }
+                }
                 checkpoint.checkpoint = completed.suffix(10).map { "\($0.name) · \($0.outcome ?? "已执行")，勿重复调用" }.joined(separator: "\n")
                 record.title = DesktopBackgroundWork.excerpt(work.request, limit: 100)
                 record.conversationID = session
@@ -337,7 +356,7 @@ extension DesktopWorkspace {
         }
     }
 
-    func postBackgroundStageUpdate(_ id: UUID, text rawText: String) async throws -> (id: UUID, delivered: Bool) {
+    func postBackgroundStageUpdate(_ id: UUID, text rawText: String, callID: String? = nil) async throws -> (id: UUID, delivered: Bool) {
         guard let record = agentTasks.records.first(where: { $0.id == id }), let work = record.background,
               !isTerminating, !agentTasks.isCancelled(id),
               [.running, .waiting].contains(record.status) else {
@@ -347,7 +366,7 @@ extension DesktopWorkspace {
         guard !trimmed.isEmpty else {
             throw DesktopRuntimeError.message("阶段汇报内容不能为空。")
         }
-        let sanitized = DesktopBackgroundWork.excerpt(trimmed, limit: 4000)
+        let sanitized = DesktopBackgroundWork.redact(trimmed)
         guard !sanitized.isEmpty else {
             throw DesktopRuntimeError.message("阶段汇报内容不能为空。")
         }
@@ -355,35 +374,63 @@ extension DesktopWorkspace {
            !stream.permitsOutput([.snapshot(text: sanitized, reasoning: "")]) {
             throw DesktopRuntimeError.message("当前后台任务输出权限已失效，未发送阶段汇报。")
         }
-        let notice = DesktopBackgroundWork.StageNotice(id: UUID(), text: sanitized)
+        let normalizedCallKey = callID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false ? "call:\(callID!.trimmingCharacters(in: .whitespacesAndNewlines))" : nil
+        let contentKey = "sha:\(DesktopBackgroundWork.stageDigest(sanitized))"
+        final class IDBox: @unchecked Sendable { var value: UUID? }
+        let resolvedBox = IDBox()
         guard await agentTasks.updateBackground(id, { state in
+            var map = state.stageNoticeIDs ?? [:]
+            if let existing = normalizedCallKey.flatMap({ map[$0] })
+                ?? map[contentKey]
+                ?? state.pendingStageNotices?.first(where: { $0.text == sanitized })?.id {
+                if let normalizedCallKey { map[normalizedCallKey] = existing }
+                map[contentKey] = existing
+                state.stageNoticeIDs = map
+                resolvedBox.value = existing
+                return
+            }
+            let noticeID = UUID()
+            if let normalizedCallKey { map[normalizedCallKey] = noticeID }
+            map[contentKey] = noticeID
+            state.stageNoticeIDs = map
             var queue = state.pendingStageNotices ?? []
-            queue.append(notice)
+            queue.append(DesktopBackgroundWork.StageNotice(id: noticeID, text: sanitized))
             state.pendingStageNotices = queue
-        }) else {
+            resolvedBox.value = noticeID
+        }), let noticeID = resolvedBox.value else {
             throw DesktopRuntimeError.message("未能保存阶段汇报记录。")
         }
         if work.paused {
-            return (notice.id, false)
+            return (noticeID, false)
         }
         await deliverBackgroundStageNotices(id)
         let stillPending = agentTasks.records.first(where: { $0.id == id })?
-            .background?.pendingStageNotices?.contains(where: { $0.id == notice.id }) == true
-        return (notice.id, !stillPending)
+            .background?.pendingStageNotices?.contains(where: { $0.id == noticeID }) == true
+        return (noticeID, !stillPending)
     }
 
     func deliverBackgroundStageNotices(_ id: UUID) async {
         guard let item = agentTasks.records.first(where: { $0.id == id }),
               let work = item.background,
-              !work.paused,
-              let pending = work.pendingStageNotices, !pending.isEmpty,
-              backgroundDeliveries.insert(id).inserted else { return }
+              let pending = work.pendingStageNotices, !pending.isEmpty else { return }
+        if agentTasks.isCancelled(id) || item.status == .cancelled {
+            _ = await agentTasks.updateBackground(id) { $0.pendingStageNotices = nil }
+            return
+        }
+        guard !work.paused, backgroundDeliveries.insert(id).inserted else { return }
         defer { backgroundDeliveries.remove(id) }
         var deliveredIDs = Set<UUID>()
         var hadBlockedDelivery = false
         for notice in pending {
+            guard !agentTasks.isCancelled(id) else {
+                _ = await agentTasks.updateBackground(id) { $0.pendingStageNotices = nil }
+                return
+            }
             let ok = await postTaskBrief(id: notice.id, owner: work.origin, text: notice.text, valid: { [weak self] in
-                guard let current = self?.agentTasks.records.first(where: { $0.id == id }),
+                guard let self, !self.agentTasks.isCancelled(id),
+                      let current = self.agentTasks.records.first(where: { $0.id == id }),
+                      current.status != .cancelled,
                       current.background?.paused != true else { return false }
                 return current.background?.pendingStageNotices?.contains(where: { $0.id == notice.id }) == true
             })
@@ -402,13 +449,20 @@ extension DesktopWorkspace {
                 state.pendingStageNotices = queue.isEmpty ? nil : queue
             }
         }
-        if hadBlockedDelivery {
+        if hadBlockedDelivery,
+           !agentTasks.isCancelled(id),
+           agentTasks.records.first(where: { $0.id == id })?.status != .cancelled {
             scheduler?.taskWatches?.scheduleBrief()
         }
     }
 
     func deliverBackgroundResult(_ id: UUID) async {
-        await deliverBackgroundStageNotices(id)
+        if !agentTasks.isCancelled(id),
+           agentTasks.records.first(where: { $0.id == id })?.status != .cancelled {
+            await deliverBackgroundStageNotices(id)
+        } else if agentTasks.records.first(where: { $0.id == id })?.background?.pendingStageNotices?.isEmpty == false {
+            _ = await agentTasks.updateBackground(id) { $0.pendingStageNotices = nil }
+        }
         guard let item = agentTasks.records.first(where: { $0.id == id }), let work = item.background,
               work.approvalID == nil, let notice = work.noticeID, let text = work.notice, !work.paused,
               backgroundDeliveries.insert(id).inserted else { return }
@@ -432,25 +486,35 @@ extension DesktopWorkspace {
         if action == .stop,
            let cancelled = agentTasks.records.first(where: { $0.id == id && $0.background != nil && $0.status == .cancelled }),
            backgroundGenerations[cancelled.id] == nil {
+            if cancelled.background?.pendingStageNotices?.isEmpty == false {
+                _ = await agentTasks.updateBackground(id) { $0.pendingStageNotices = nil }
+            }
             return
         }
         guard let record = agentTasks.records.first(where: { $0.id == id }), let work = record.background,
               !isTerminating,
               (action == .stop || work.origin == resolvedMainConversationID),
-              [.running, .waiting, .interrupted].contains(record.status) || (work.paused && work.noticeID != nil) else {
+              [.running, .waiting, .interrupted].contains(record.status) || (work.paused && (work.noticeID != nil || work.pendingStageNotices?.isEmpty == false)) else {
             throw DesktopRuntimeError.message("找不到可操作的后台任务。")
         }
         if action == .stop {
             if let running = backgroundGenerations[id] {
                 agentTasks.cancel(id)
+                _ = await agentTasks.updateBackground(id) { $0.pendingStageNotices = nil }
                 running.cancel()
             } else if record.status == .interrupted {
                 agentTasks.cancel(id)
+                _ = await agentTasks.updateBackground(id) { $0.pendingStageNotices = nil }
                 await agentTasks.finish(id, status: .cancelled)
                 files.locations.forget(record.conversationID)
                 await deliverBackgroundResult(id)
             } else {
-                await agentTasks.updateBackground(id) { $0.paused = false; $0.noticeID = nil; $0.notice = nil }
+                await agentTasks.updateBackground(id) {
+                    $0.paused = false
+                    $0.noticeID = nil
+                    $0.notice = nil
+                    $0.pendingStageNotices = nil
+                }
             }
             return
         }
@@ -546,10 +610,15 @@ extension DesktopWorkspace {
             throw DesktopRuntimeError.message("后台任务已中断，请启用工具后恢复。")
         }
         var request = DesktopMessage(role: .user, text: work.request)
+        var originMessage: DesktopMessage?
+        if let originMsgID = work.originMessageID {
+            originMessage = conversations.first { $0.id == work.origin }?.messages.first { $0.id == originMsgID }
+            if originMessage == nil {
+                originMessage = try? await storage.load(work.origin)?.messages.first { $0.id == originMsgID }
+            }
+        }
         if work.requiresSourceAttachments == true {
-            var source = conversations.first { $0.id == work.origin }?.messages.first { $0.id == work.originMessageID }
-            if source == nil { source = try await storage.load(work.origin)?.messages.first { $0.id == work.originMessageID } }
-            guard let source, source.role == .user, source.hasWorkAttachments else {
+            guard let source = originMessage, source.role == .user, source.hasWorkAttachments else {
                 throw DesktopRuntimeError.message("原任务附件不可用，请核对后再继续。")
             }
             request = try source.workRequest(work.request)
@@ -565,8 +634,16 @@ extension DesktopWorkspace {
             (configuration, key) = try requestConfiguration(conversationID: work.origin,
                 submission: request.workMediaForValidation, chatText: work.request)
         }
-        let history = [request] + (work.checkpoint.isEmpty ? [] :
-            [DesktopMessage(role: .assistant, text: work.checkpoint)])
+        var checkpointParts: [String] = []
+        if let receipts = work.sideEffectReceipts, !receipts.isEmpty {
+            checkpointParts.append("[已执行的副作用回执（重启后切勿重复执行；若状态不确定请先核对）]\n" + receipts.joined(separator: "\n"))
+        }
+        if !work.checkpoint.isEmpty {
+            checkpointParts.append(work.checkpoint)
+        }
+        let combinedCheckpoint = checkpointParts.joined(separator: "\n\n")
+        let history = [request] + (combinedCheckpoint.isEmpty ? [] :
+            [DesktopMessage(role: .assistant, text: combinedCheckpoint)])
         let input = try requestMessages(history, conversationID: record.conversationID, historyIsCurrentTopic: true,
             configuration: configuration, continuityContext: initial != nil
                 ? "仅执行本次委托。先发现工具，核对服务与授权，缺回执时不要重发。每完成一个有实质结果的阶段，可调用 task_watch(action=\"progress\", text=\"...\") 向主会话发一条完整消息；什么算阶段由你自己判断，零碎步骤不要刷，也不要按时间汇报。"
@@ -577,6 +654,8 @@ extension DesktopWorkspace {
         guard backgroundGenerations[id] == nil, !isTerminating, !agentTasks.isCancelled(id),
               agentTasks.records.contains(where: { $0.id == id && $0.status == .interrupted && $0.background?.paused == false })
         else { return }
+        let directUserText = (originMessage?.role == .user && originMessage?.remoteSourceLabel == nil && originMessage?.botRelay == nil)
+            ? originMessage?.text : nil
         let context = backgroundToolRunContext(
             sessionID: record.conversationID,
             originConversationID: work.origin,
@@ -585,6 +664,8 @@ extension DesktopWorkspace {
             toolRounds: work.maxRounds,
             runMinutes: work.remainingMinutes,
             taskTitle: record.title,
+            directUserText: directUserText,
+            storylineAnchor: originMessage,
             mediaSource: request.workMediaSource,
             persistTurns: { [weak self] turns in
                 await self?.agentTasks.checkpointBackground(id, turns: turns) ?? false

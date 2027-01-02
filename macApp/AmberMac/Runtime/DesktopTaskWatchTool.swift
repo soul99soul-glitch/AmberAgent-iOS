@@ -76,7 +76,8 @@ extension DesktopWorkspace {
             let pending = agentTasks.records.filter {
                 $0.background?.paused != true && (
                     $0.background?.noticeID != nil
-                        || $0.background?.pendingStageNotices?.isEmpty == false
+                        || ($0.status != .cancelled && !agentTasks.isCancelled($0.id)
+                            && $0.background?.pendingStageNotices?.isEmpty == false)
                 )
             }
             for item in pending { Task { await self.deliverBackgroundResult(item.id) } }

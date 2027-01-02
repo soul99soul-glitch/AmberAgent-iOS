@@ -6,6 +6,9 @@ import Foundation
     private let openAI = OpenAIKmpProvider()
     private let claude = ClaudeKmpProvider()
     private let settings: DesktopSettings?
+    #if DEBUG
+    var testStreamingProvider: (any IOSAgentTextProvider & IOSAgentStreamingProvider)?
+    #endif
 
     init(settings: DesktopSettings? = nil) { self.settings = settings }
 
@@ -73,6 +76,7 @@ import Foundation
         }
         let run = DesktopGeneration()
         if configuration.authMode == .codexOAuth {
+            let accumulatorSlot = DesktopKMPAccumulatorSlot()
             let task = Task {
                 do {
                     let prepared = try await prepareRequest()
@@ -86,14 +90,20 @@ import Foundation
                     let codexParams = bridge.withCodexHeaders(params: prepared.params,
                         accountID: IOSCodexAuthStore.load(providerId: providerID)?.accountId,
                         originator: IOSCodexOAuthConstants.originator)
-                    try await self.startKMP(provider: provider, messages: prepared.input, params: codexParams, responseID: responseID, run: run)
-                } catch is CancellationError { run.yield(.cancelled) }
-                catch { Self.publishFailure(error.localizedDescription, run: run) }
+                    try await self.startKMP(provider: provider, messages: prepared.input, params: codexParams, responseID: responseID, run: run, accumulatorSlot: accumulatorSlot)
+                } catch is CancellationError {
+                    _ = accumulatorSlot.flushAndStop()
+                    run.yield(.cancelled)
+                } catch {
+                    _ = accumulatorSlot.flushAndStop()
+                    Self.publishFailure(error.localizedDescription, run: run)
+                }
             }
-            run.installCancellation { task.cancel() }
+            run.installCancellation({ task.cancel() }, flushBeforeCancellation: { _ = accumulatorSlot.flushAndStop() })
             return run
         }
         if configuration.authMode == .chatgptSiwc {
+            let accumulatorSlot = DesktopKMPAccumulatorSlot()
             let task = Task {
                 do {
                     let prepared = try await prepareRequest()
@@ -104,15 +114,23 @@ import Foundation
                     let provider = try bridge.configurationWithAuth(kind: "responses", id: configuration.id.uuidString,
                         name: configuration.name, baseUrl: DesktopChatGPTSIWCConstants.apiBaseURL,
                         apiKey: token, authMode: configuration.authMode.rawValue)
-                    try await self.startKMP(provider: provider, messages: prepared.input, params: prepared.params, responseID: responseID, run: run)
-                } catch is CancellationError { run.yield(.cancelled) }
-                catch let siwcError as DesktopSIWCError { run.yield(.failed(siwcError.localizedDescription)) }
-                catch { Self.publishFailure(error.localizedDescription, run: run) }
+                    try await self.startKMP(provider: provider, messages: prepared.input, params: prepared.params, responseID: responseID, run: run, accumulatorSlot: accumulatorSlot)
+                } catch is CancellationError {
+                    _ = accumulatorSlot.flushAndStop()
+                    run.yield(.cancelled)
+                } catch let siwcError as DesktopSIWCError {
+                    _ = accumulatorSlot.flushAndStop()
+                    run.yield(.failed(siwcError.localizedDescription))
+                } catch {
+                    _ = accumulatorSlot.flushAndStop()
+                    Self.publishFailure(error.localizedDescription, run: run)
+                }
             }
-            run.installCancellation { task.cancel() }
+            run.installCancellation({ task.cancel() }, flushBeforeCancellation: { _ = accumulatorSlot.flushAndStop() })
             return run
         }
         if configuration.authMode == .grokOAuth {
+            let accumulatorSlot = DesktopKMPAccumulatorSlot()
             let task = Task {
                 do {
                     let prepared = try await prepareRequest()
@@ -125,11 +143,16 @@ import Foundation
                     try Task.checkCancellation()
                     try await self.startKMP(provider: provider, messages: prepared.input,
                         params: IOSGrokWebProviderResolver.augmentParamsForGrok(prepared.params, provider: provider),
-                        responseID: responseID, run: run)
-                } catch is CancellationError { run.yield(.cancelled) }
-                catch { Self.publishFailure(error.localizedDescription, run: run) }
+                        responseID: responseID, run: run, accumulatorSlot: accumulatorSlot)
+                } catch is CancellationError {
+                    _ = accumulatorSlot.flushAndStop()
+                    run.yield(.cancelled)
+                } catch {
+                    _ = accumulatorSlot.flushAndStop()
+                    Self.publishFailure(error.localizedDescription, run: run)
+                }
             }
-            run.installCancellation { task.cancel() }
+            run.installCancellation({ task.cancel() }, flushBeforeCancellation: { _ = accumulatorSlot.flushAndStop() })
             return run
         }
         let accumulatorSlot = DesktopKMPAccumulatorSlot()
@@ -174,7 +197,7 @@ import Foundation
                     if accumulatorSlot.flushAndStop() { run.yield(.complete) }
                 } else {
                     let target = try await routes?.provider(name: configuration.name) ?? provider
-                    try await self.startKMP(provider: target, messages: prepared.input, params: prepared.params, responseID: responseID, run: run, magpie: routes)
+                    try await self.startKMP(provider: target, messages: prepared.input, params: prepared.params, responseID: responseID, run: run, accumulatorSlot: accumulatorSlot, magpie: routes)
                 }
             } catch is CancellationError {
                 _ = accumulatorSlot.flushAndStop()
@@ -201,18 +224,24 @@ import Foundation
     }
 
     private func startKMP(provider: ProviderSetting, messages: [UIMessage], params: TextGenerationParams,
-        responseID: UUID, run: DesktopGeneration, magpie: DesktopMagpieRoutes? = nil) async throws {
+        responseID: UUID, run: DesktopGeneration, accumulatorSlot: DesktopKMPAccumulatorSlot, magpie: DesktopMagpieRoutes? = nil) async throws {
         let input = try await Self.prepareInput(messages, model: params.model, provider: provider,
             localOnly: settings?.voiceSettings.mediaAsrMode == .localOnly)
         try Task.checkCancellation()
         // Kotlin invokes these callbacks on its own threads; they must not inherit MainActor isolation.
         let accumulator = DesktopKMPAccumulator(messages: input, model: params.model, responseID: responseID, run: run)
+        accumulatorSlot.install(accumulator)
+        try Task.checkCancellation()
         let retryPolicy = settings?.modelNoResponseRetryPolicy ?? .default
         let requestEpoch = run.beginModelRequest(trackMessageID: false)
-        let activeJob = DesktopKMPJobBox()
-        run.installCancellation({ activeJob.cancel() }, flushBeforeCancellation: { _ = accumulator.flushAndStop() })
+        let underlying: any IOSAgentTextProvider
+        #if DEBUG
+        underlying = testStreamingProvider ?? DesktopKMPSingleStreamAdapter(openAI: openAI, claude: claude, magpie: magpie)
+        #else
+        underlying = DesktopKMPSingleStreamAdapter(openAI: openAI, claude: claude, magpie: magpie)
+        #endif
         let retryTransport = DesktopModelRequestRetryTransport(
-            underlying: DesktopKMPSingleStreamAdapter(openAI: openAI, claude: claude, magpie: magpie, activeJob: activeJob),
+            underlying: underlying,
             policy: retryPolicy,
             onFirstResponse: { run.noteModelRequestResponseReceived(epoch: requestEpoch) },
             onRetry: { attempt, maxRetries in
@@ -228,14 +257,14 @@ import Foundation
                 onChunk: { chunk in accumulator.append(chunk) }
             )
             run.endModelRequest(epoch: requestEpoch)
-            if accumulator.flushAndStop() { run.yield(.complete) }
+            if accumulatorSlot.flushAndStop() { run.yield(.complete) }
         } catch is CancellationError {
             run.endModelRequest(epoch: requestEpoch)
-            _ = accumulator.flushAndStop()
+            _ = accumulatorSlot.flushAndStop()
             run.yield(.cancelled)
         } catch {
             run.endModelRequest(epoch: requestEpoch)
-            _ = accumulator.flushAndStop()
+            _ = accumulatorSlot.flushAndStop()
             let message = error.localizedDescription
             let planError = siwc ? DesktopSIWCError.planError(in: message) : nil
             if let planError { run.yield(.failed(planError.localizedDescription)) }
@@ -288,37 +317,10 @@ import Foundation
     }
 }
 
-private final class DesktopKMPJobBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-    private var current: Kotlinx_coroutines_coreJob?
-
-    func install(_ job: Kotlinx_coroutines_coreJob?) {
-        guard let job else { return }
-        let shouldCancel = lock.withLock { () -> Bool in
-            if cancelled { return true }
-            current = job
-            return false
-        }
-        if shouldCancel { job.cancel(cause: nil) }
-    }
-
-    func cancel() {
-        let job = lock.withLock { () -> Kotlinx_coroutines_coreJob? in
-            cancelled = true
-            let j = current
-            current = nil
-            return j
-        }
-        job?.cancel(cause: nil)
-    }
-}
-
 private struct DesktopKMPSingleStreamAdapter: IOSAgentTextProvider, IOSAgentStreamingProvider {
     let openAI: OpenAIKmpProvider
     let claude: ClaudeKmpProvider
     let magpie: DesktopMagpieRoutes?
-    let activeJob: DesktopKMPJobBox
 
     func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
         throw DesktopRuntimeError.message("仅支持流式路径。")
@@ -345,7 +347,6 @@ private struct DesktopKMPSingleStreamAdapter: IOSAgentTextProvider, IOSAgentStre
             onError(KotlinThrowable(message: "此服务商协议尚未接入桌面版。"))
             return nil
         }
-        activeJob.install(job)
         return job
     }
 }

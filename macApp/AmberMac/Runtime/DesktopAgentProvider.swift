@@ -331,36 +331,54 @@ private extension DesktopRunContext {
                 executor.automationChat = configuration
                 executor.generation = generation
                 if context.approvalPolicy == nil {
-                    generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled, origin = context.conversationID, subagentsEnabled = context.subagentsEnabled] session in
-                        guard let self, let executor else { throw CancellationError() }
-                        let scoped: DesktopRunContext
-                        if let workspace = self.controlWorkspace {
-                            scoped = workspace.backgroundToolRunContext(
+                    let makeBackgroundContext: @MainActor (UUID) -> DesktopRunContext = { [weak self, toolsEnabled = context.toolsEnabled, origin = context.conversationID, subagentsEnabled = context.subagentsEnabled] session in
+                        if let self, let workspace = self.controlWorkspace {
+                            let activeRecord = self.tasks.records.first(where: { $0.id == id })
+                            let activeTurn = activeRecord.flatMap { rec in
+                                workspace.activeTasks.values.first(where: { $0.initialAssistantID == rec.responseID })
+                            }
+                            let anchor = activeTurn.flatMap { workspace.handoffSource($0) }
+                            let directUserText = (anchor?.role == .user && anchor?.remoteSourceLabel == nil && anchor?.botRelay == nil)
+                                ? anchor?.text : nil
+                            return workspace.backgroundToolRunContext(
                                 sessionID: session,
                                 originConversationID: origin,
                                 backgroundRunID: id,
                                 toolsEnabled: toolsEnabled,
-                                subagentsEnabled: subagentsEnabled
-                            )
-                        } else {
-                            var fallback = DesktopRunContext(
-                                conversationID: session,
-                                toolsEnabled: toolsEnabled,
                                 subagentsEnabled: subagentsEnabled,
-                                approvalPolicy: .inheritingSession(origin),
-                                executeBotTool: context.executeBotTool,
-                                executeTodoTool: context.executeTodoTool,
-                                executeNoteTool: context.executeNoteTool,
-                                executeRelayTool: context.executeRelayTool,
-                                executeHealthTool: context.executeHealthTool,
-                                storylineTool: context.storylineTool,
-                                resolveEgressTarget: context.resolveEgressTarget,
-                                currentPairedDeviceIDs: context.currentPairedDeviceIDs,
-                                onlineDevicesForToolSpecs: context.onlineDevicesForToolSpecs
+                                directUserText: directUserText,
+                                storylineAnchor: anchor
                             )
-                            fallback.restoringBackgroundID = id
-                            scoped = fallback
                         }
+                        var fallback = DesktopRunContext(
+                            conversationID: session,
+                            toolsEnabled: toolsEnabled,
+                            subagentsEnabled: subagentsEnabled,
+                            approvalPolicy: .inheritingSession(origin),
+                            executeBotTool: context.executeBotTool,
+                            executeTodoTool: context.executeTodoTool,
+                            executeNoteTool: context.executeNoteTool,
+                            executeRelayTool: context.executeRelayTool,
+                            executeHealthTool: context.executeHealthTool,
+                            storylineTool: context.storylineTool,
+                            resolveEgressTarget: context.resolveEgressTarget,
+                            currentPairedDeviceIDs: context.currentPairedDeviceIDs,
+                            onlineDevicesForToolSpecs: context.onlineDevicesForToolSpecs
+                        )
+                        fallback.restoringBackgroundID = id
+                        return fallback
+                    }
+                    executor.canBackgroundHandleTool = { [weak self] toolName in
+                        guard let self, self.tasks.toolsEnabled else { return false }
+                        let scoped = makeBackgroundContext(UUID())
+                        let available = self.toolDeclarations(scoped).filter { tool in
+                            declarations.contains { $0.name == tool.name }
+                        }
+                        return available.contains { $0.name == toolName }
+                    }
+                    generation.moveToBackground = { [weak executor, weak self] session in
+                        guard let self, let executor else { throw CancellationError() }
+                        let scoped = makeBackgroundContext(session)
                         let available = self.toolDeclarations(scoped).filter { tool in
                             declarations.contains { $0.name == tool.name }
                         }
@@ -1647,6 +1665,11 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
     weak var backgroundDecisionWorkspace: DesktopWorkspace?
 
     @MainActor private(set) var backgroundExecutor: DesktopAgentExecutor?
+    @MainActor var canBackgroundHandleTool: ((String) -> Bool)?
+
+    private var egressConversationID: String {
+        (approvalPolicy?.followsOriginSession ?? owner).uuidString.lowercased()
+    }
 
     // Keep the provider stream and ledger, but never reuse chat capabilities or history.
     @MainActor func transfer(to next: DesktopAgentExecutor) throws {
@@ -1764,20 +1787,29 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         return true
     }
 
+    private enum AutoDetachOutcome {
+        case stayForeground
+        case movedToBackground(DesktopAgentExecutor)
+        case rejectedAfterDetach(String)
+    }
+
     /// Automatically detaches a foreground multi-step work turn into background starting at the
     /// configured tool step threshold (default step 2). Casual chat and 1-step tool answers stay in foreground.
-    @MainActor private func autoDetachIfNeeded(_ tool: UIMessagePart.Tool) async -> Bool {
+    /// Pre-checks that the background catalog can handle `tool.toolName`; once detached, never falls back to foreground.
+    @MainActor private func autoDetachIfNeeded(_ tool: UIMessagePart.Tool) async -> AutoDetachOutcome {
         guard !isBackgroundTask, approvalPolicy == nil, !isSpecialistBot, !answeringChatOnly,
               Self.isBackgroundEligibleWorkTool(tool.toolName),
-              let workspace = controlWorkspace else { return false }
+              let workspace = controlWorkspace else { return .stayForeground }
         let threshold = workspace.settings.backgroundAutoDetachToolStep
         let epoch = currentModelRequestEpoch
         let nextStep = workToolEpochsSeen.union([epoch]).count
         guard threshold > 0, nextStep >= threshold else {
             workToolEpochsSeen.insert(epoch)
-            return false
+            return .stayForeground
         }
-        guard workspace.plugins.isCoreEnabled(.taskBoard),
+        guard tasks.toolsEnabled,
+              canBackgroundHandleTool?(tool.toolName) != false,
+              workspace.plugins.isCoreEnabled(.taskBoard),
               workspace.scheduler?.taskWatches == nil || workspace.scheduler?.taskWatches?.permitted(owner) == true,
               let record = tasks.records.first(where: { $0.id == runID && $0.status == .running }),
               let active = workspace.activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }),
@@ -1785,21 +1817,21 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
               let source = workspace.handoffSource(active),
               workspace.existingBackground(source.id) == nil else {
             workToolEpochsSeen.insert(epoch)
-            return false
+            return .stayForeground
         }
         do {
             try await workspace.detachToBackground(active.token, startingCall: tool.toolCallId)
-            guard let backgroundExecutor, tasks.toolsEnabled,
-                  backgroundExecutor.currentDeclarations.contains(where: { $0.name == tool.toolName }) else {
-                return false
-            }
-            return true
         } catch {
             // If a concurrent supplement or cancellation prevented detach, roll back happened inside detachToBackground;
             // continue executing in foreground instead of failing the tool.
             workToolEpochsSeen.insert(epoch)
-            return false
+            return .stayForeground
         }
+        guard let backgroundExecutor, tasks.toolsEnabled,
+              backgroundExecutor.currentDeclarations.contains(where: { $0.name == tool.toolName }) else {
+            return .rejectedAfterDetach("后台没有这项工具权限，未派发。")
+        }
+        return .movedToBackground(backgroundExecutor)
     }
 
     @MainActor private var transferDelay: Task<Void, Never>?
@@ -2182,7 +2214,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                             return true
                         }
                         if canAutoConnect {
-                            try? await mcp.connect(id: server)
+                            try? await mcp.ensureConnected(id: server)
                             discovered = await mcp.hasDiscoveredTool(name, serverID: server)
                             if discovered {
                                 let freshMCP = await MainActor.run { mcp.effect(forCall: tool.input) }
@@ -2220,23 +2252,30 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 }
             } catch { return .failed(error.localizedDescription) }
         }
-        if !isBackgroundTask, approvalPolicy == nil, await autoDetachIfNeeded(tool), let scoped = await backgroundExecutor {
-            let freshMCPEffect: DesktopToolEffect? = tool.toolName == "mcp_call_tool"
-                ? await MainActor.run { mcp.effect(forCall: tool.input) }
-                : resolvedMCPEffect
-            let freshEffect = DesktopToolRegistry.effect(
-                for: tool.toolName,
-                arguments: tool.input,
-                pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
-                mcpEffect: freshMCPEffect
-            )
-            return await scoped.executeCore(
-                tool: tool,
-                isUserInitiated: isUserInitiated,
-                resolvedPluginEffect: resolvedPluginEffect,
-                resolvedMCPEffect: freshMCPEffect,
-                effect: freshEffect
-            )
+        if !isBackgroundTask, approvalPolicy == nil {
+            switch await autoDetachIfNeeded(tool) {
+            case .stayForeground:
+                break
+            case .movedToBackground(let scoped):
+                let freshMCPEffect: DesktopToolEffect? = tool.toolName == "mcp_call_tool"
+                    ? await MainActor.run { mcp.effect(forCall: tool.input) }
+                    : resolvedMCPEffect
+                let freshEffect = DesktopToolRegistry.effect(
+                    for: tool.toolName,
+                    arguments: tool.input,
+                    pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+                    mcpEffect: freshMCPEffect
+                )
+                return await scoped.executeCore(
+                    tool: tool,
+                    isUserInitiated: isUserInitiated,
+                    resolvedPluginEffect: resolvedPluginEffect,
+                    resolvedMCPEffect: freshMCPEffect,
+                    effect: freshEffect
+                )
+            case .rejectedAfterDetach(let message):
+                return .denied(message)
+            }
         }
         if tool.toolName == DesktopMacUITools.snapshot || tool.toolName == DesktopMacUITools.run ||
             (tool.toolName == DesktopMacUITools.act && effect == .pure) {
@@ -2366,7 +2405,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             guard let grant = CrossDeviceEgressAuthorization(
                 name: tool.toolName,
                 arguments: tool.input,
-                conversationId: owner.uuidString.lowercased(),
+                conversationId: egressConversationID,
                 target: resolvedEgressForAutoApprove?.deviceId,
                 targetConversationId: resolvedEgressForAutoApprove?.targetConversationId,
                 pairingDeviceId: resolvedEgressForAutoApprove?.pairingDeviceId
@@ -2428,7 +2467,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                         resolveEgressTarget?(tool.toolName, tool.input)
                     }
                     guard let grant = CrossDeviceEgressAuthorization(
-                        name: tool.toolName, arguments: tool.input, conversationId: owner.uuidString.lowercased(),
+                        name: tool.toolName, arguments: tool.input, conversationId: egressConversationID,
                         target: resolved?.deviceId, targetConversationId: resolved?.targetConversationId, pairingDeviceId: resolved?.pairingDeviceId
                     ) else {
                         if tool.toolName == DesktopCrossDevicePhase2ToolNames.sendToDevice, let executeRelayTool {
@@ -2600,7 +2639,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             if egressApproval {
                 guard let constructed = CrossDeviceEgressAuthorization(
                     name: tool.toolName, arguments: tool.input,
-                    conversationId: owner.uuidString.lowercased(),
+                    conversationId: egressConversationID,
                     target: resolvedEgress?.deviceId,
                     targetConversationId: resolvedEgress?.targetConversationId,
                     pairingDeviceId: resolvedEgress?.pairingDeviceId
@@ -2694,7 +2733,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         var approvalReason = "\(delegated.taskName)：\(DesktopDelegatedApprover.redactedText(askReason))"
         if egressApproval {
             preparedEgressGrant = CrossDeviceEgressAuthorization(
-                name: tool.toolName, arguments: tool.input, conversationId: owner.uuidString.lowercased(),
+                name: tool.toolName, arguments: tool.input, conversationId: egressConversationID,
                 target: resolvedEgress?.deviceId, targetConversationId: resolvedEgress?.targetConversationId,
                 pairingDeviceId: resolvedEgress?.pairingDeviceId
             )
@@ -3331,7 +3370,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     }
                     if input.action == "progress" {
                         let stageText = input.text ?? ""
-                        let posted = try await bgWorkspace.postBackgroundStageUpdate(runID, text: stageText)
+                        let posted = try await bgWorkspace.postBackgroundStageUpdate(runID, text: stageText, callID: tool.toolCallId)
                         output = try Self.json([
                             "status": posted.delivered ? "delivered" : "queued",
                             "messageID": posted.id.uuidString

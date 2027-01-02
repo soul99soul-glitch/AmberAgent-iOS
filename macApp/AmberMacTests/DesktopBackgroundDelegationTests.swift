@@ -6,7 +6,9 @@ import XCTest
 @MainActor final class DesktopBackgroundDelegationTests: XCTestCase {
     private final class MockMCPTransport: IOSMcpHTTPTransport, @unchecked Sendable {
         let lock = NSLock()
+        var initCalls = 0
         var listCalls = 0
+        var connectDelayMs = 0
         var toolCalls: [(String, [String: Any])] = []
         var toolNames: [(name: String, readOnly: Bool)] = [
             ("synara_read_task", true),
@@ -16,11 +18,15 @@ import XCTest
         func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
             let method = payload["method"] as? String ?? ""
             let id = payload["id"] ?? 1
+            let delayMs = lock.withLock { connectDelayMs }
             switch method {
             case "initialize":
+                if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
+                lock.withLock { initCalls += 1 }
                 let body = #"{"jsonrpc":"2.0","id":\#(id),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"SynaraMock","version":"1"}}}"#
                 return IOSMcpHTTPResponse(status: 200, body: Data(body.utf8), headers: [:])
             case "tools/list":
+                if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
                 lock.withLock { listCalls += 1 }
                 let toolsJSON = lock.withLock { toolNames }.map { item in
                     #"{"name":"\#(item.name)","description":"mock","annotations":{"readOnlyHint":\#(item.readOnly ? "true" : "false")}}"#
@@ -600,6 +606,552 @@ import XCTest
             h.workspace.selectedConversation?.messages.contains(where: { $0.text.contains("后台已收到补充") }) == true,
             "明确指向后台任务时应把补充送进后台并在结果中生效"
         )
+    }
+
+    private final class RelayMockTokens: DesktopCloudTokenStore, @unchecked Sendable {
+        private let lock = NSLock()
+        private var map: [String: String] = [:]
+        func load(key: String) -> String? { lock.withLock { map[key] } }
+        @discardableResult func store(key: String, value: String) -> Bool { lock.withLock { map[key] = value }; return true }
+        @discardableResult func delete(key: String) -> Bool { lock.withLock { map.removeValue(forKey: key) != nil } }
+    }
+
+    private final class BackgroundRelayStubProtocol: URLProtocol, @unchecked Sendable {
+        private static let lock = NSLock()
+        private nonisolated(unsafe) static var handler: (@Sendable (URLRequest, Data?) -> (Int, Data))?
+
+        static func setHandler(_ fn: (@Sendable (URLRequest, Data?) -> (Int, Data))?) {
+            lock.withLock { handler = fn }
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            var bodyData = request.httpBody
+            if bodyData == nil, let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count <= 0 { break }
+                    data.append(buffer, count: count)
+                }
+                bodyData = data
+            }
+            let fn = Self.lock.withLock { Self.handler }
+            let (status, payload) = fn?(request, bodyData) ?? (404, Data())
+            let response = HTTPURLResponse(
+                url: request.url ?? URL(string: "http://127.0.0.1")!,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: payload)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    /// P1-1: After auto-detaching to background, cross-device `send_to_device` binds both
+    /// `CrossDeviceEgressAuthorization` and `sourceConversationId` to `work.origin` (not the ephemeral session),
+    /// so the remote `return_result` handoff writes directly back to the original conversation.
+    func testBackgroundCrossDeviceRelayBindsToOriginAndReceivesReturnReceipt() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let postedLock = NSLock()
+        nonisolated(unsafe) var postedBodies: [[String: Any]] = []
+        nonisolated(unsafe) var sendToolOutput = ""
+
+        BackgroundRelayStubProtocol.setHandler { req, body in
+            if req.httpMethod == "POST", req.url?.path == "/v2/handoff",
+               let body, let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                postedLock.withLock { postedBodies.append(obj) }
+                let reply: [String: Any] = [
+                    "id": "hnd_bg_1",
+                    "kind": obj["kind"] as? String ?? "continue",
+                    "roundtripId": obj["roundtripId"] as? String ?? "rt_bg_1",
+                    "autoReturn": obj["autoReturn"] as? Bool ?? true,
+                    "sourceDeviceId": "mac-self",
+                    "sourceDeviceName": "My Mac",
+                    "sourcePlatform": "macos",
+                    "targetDeviceId": obj["targetDeviceId"] as? String ?? "mac-remote",
+                    "summary": obj["summary"] as? String ?? "",
+                    "createdAtMs": 10_000,
+                    "expiresAtMs": 9_999_999_999_000
+                ]
+                return (201, (try? JSONSerialization.data(withJSONObject: reply)) ?? Data())
+            }
+            return (404, Data())
+        }
+        defer { BackgroundRelayStubProtocol.setHandler(nil) }
+
+        let model = ScriptedModel { _, _, callIndex in
+            switch callIndex {
+            case 1:
+                return try bridge.toolInvocation(callId: "cd-1", name: DesktopCurrentTime.toolName, arguments: "{}")
+            case 2:
+                return try bridge.toolInvocation(
+                    callId: "cd-2",
+                    name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+                    arguments: #"{"deviceId":"mac-remote","message":"请另一台 Mac 帮我导出构建日志"}"#
+                )
+            default:
+                return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([
+                    DesktopMessage(role: .assistant, text: "已发给远程 Mac，等待回执。")
+                ])).first)
+            }
+        }
+        let h = try makeHarness(model: model, autoDetachStep: 2)
+        defer { h.cleanup() }
+
+        let tokens = RelayMockTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(
+            gatewayId: "gw-bg", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "mac-self"
+        )
+        h.defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let cloud = DesktopCloudSelfStore(
+            settings: h.workspace.settings,
+            searchSettings: h.workspace.searchSettings,
+            defaults: h.defaults,
+            tokens: tokens,
+            autoStartDeviceToolLoop: false
+        )
+        cloud.client = DesktopCloudClient(
+            addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", token: "test-token",
+            protocolClasses: [BackgroundRelayStubProtocol.self]
+        )
+        cloud.pairedDevicesCapabilities = [
+            .init(deviceId: "mac-self", deviceName: "My Mac", platform: "macos", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 1_000),
+            .init(deviceId: "mac-remote", deviceName: "Mac Studio", platform: "macos", protocol: "v2", appVersion: "2.9.0", tools: [], consent: [:], live: true, updatedAtMs: 2_000),
+        ]
+        h.workspace.cloudSelf = cloud
+
+        h.workspace.draft = "先看时间，再让 Mac Studio 帮我导出构建日志"
+        h.workspace.send()
+
+        try await h.waitUntil {
+            h.workspace.backgroundConsumers.isEmpty && h.tasks.records.contains(where: { $0.background != nil && $0.status == .completed })
+        }
+
+        let bodies = postedLock.withLock { postedBodies }
+        XCTAssertEqual(bodies.count, 1, "后台 send_to_device 应通过授权校验并成功发出跨端请求")
+        let sentBody = try XCTUnwrap(bodies.first)
+        let originHex = h.origin.uuidString.lowercased()
+        let bgRecord = try XCTUnwrap(h.tasks.records.first { $0.background != nil })
+        let bgSessionHex = bgRecord.conversationID.uuidString.lowercased()
+        XCTAssertNotEqual(bgSessionHex, originHex)
+        XCTAssertEqual(sentBody["sourceConversationId"] as? String, originHex,
+                       "后台跨端请求必须绑定真实发起会话 origin，绝不能绑到临时后台 session")
+        let roundtripId = try XCTUnwrap(sentBody["roundtripId"] as? String)
+        _ = sendToolOutput
+
+        // Simulate remote device sending back return_result to sourceConversationId.
+        let returnHandoff = DesktopUnifiedHandoffItem(
+            id: "hoff-ret-bg-1",
+            kind: "return_result",
+            roundtripId: roundtripId,
+            sourceConversationId: originHex,
+            targetConversationId: sentBody["sourceConversationId"] as? String,
+            title: "构建日志导出完成",
+            summary: "已导出构建日志",
+            messages: [CrossDeviceHandoffMessage(role: "assistant", text: "Mac Studio 已完成日志导出，无报错。")],
+            sourceDeviceId: "mac-remote",
+            sourceDeviceName: "Mac Studio",
+            sourcePlatform: "macos",
+            targetDeviceId: "mac-self",
+            createdAtMs: 12_000,
+            expiresAtMs: 9_999_999_999_000
+        )
+        let applied = await h.workspace.applyReturnResultHandoff(returnHandoff)
+        XCTAssertTrue(applied, "远端 return_result 回执必须成功写回原发起会话")
+        let originMessages = h.workspace.conversations.first(where: { $0.id == h.origin })?.messages ?? []
+        XCTAssertTrue(
+            originMessages.contains(where: { $0.remoteSourceLabel == "Mac Studio" && $0.text.contains("已完成日志导出") }),
+            "原主会话应收到带来源署名的远端回执消息"
+        )
+    }
+
+    /// P1-3: If tool permissions are disabled mid-handoff after detach commits, the call MUST NOT fall back
+    /// to the foreground executor; and if a tool is unsupported in background before detach, it stays foreground.
+    func testAutoDetachNeverFallsBackToForegroundWhenPermissionsRevokedMidHandoff() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let model = ScriptedModel { _, _, callIndex in
+            switch callIndex {
+            case 1:
+                return try bridge.toolInvocation(callId: "p13-1", name: DesktopCurrentTime.toolName, arguments: "{}")
+            case 2:
+                return try bridge.toolInvocation(
+                    callId: "p13-2",
+                    name: "todo_add",
+                    arguments: #"{"title":"不应该在前台执行的待办","kind":"suggested"}"#
+                )
+            default:
+                return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([
+                    DesktopMessage(role: .assistant, text: "已收到拒绝结果。")
+                ])).first)
+            }
+        }
+        let h = try makeHarness(model: model, autoDetachStep: 2)
+        defer { h.cleanup() }
+
+        // Revoke toolsEnabled right during the handoff window (after detach journal write, before executeCore).
+        h.workspace.beforeHandoffCommit = {
+            h.tasks.toolsEnabled = false
+        }
+
+        h.workspace.draft = "先看时间再创建待办"
+        h.workspace.send()
+
+        try await h.waitUntil {
+            h.workspace.activeTasks.isEmpty
+                && h.workspace.backgroundConsumers.isEmpty
+                && h.tasks.records.contains(where: { $0.background != nil && $0.status == .completed })
+        }
+        XCTAssertTrue(h.workspace.personalTodos.state.items.isEmpty,
+                      "转后台后若工具权限已关闭，绝不能回落前台执行 todo_add")
+    }
+
+    /// P1-3 (part 2): When Step 2 calls a tool absent from the background catalog (e.g., `cloud_storyline_manage`
+    /// when background cannot construct its storyline tool), `autoDetachIfNeeded` pre-checks and stays foreground
+    /// instead of detaching the run and then falling back to the foreground executor.
+    func testAutoDetachSkipsWhenSecondStepToolAbsentFromBackgroundCatalog() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let model = ScriptedModel { _, _, callIndex in
+            switch callIndex {
+            case 1:
+                return try bridge.toolInvocation(callId: "p13b-1", name: DesktopCurrentTime.toolName, arguments: "{}")
+            case 2:
+                return try bridge.toolInvocation(
+                    callId: "p13b-2",
+                    name: DesktopStorylineTool.name,
+                    arguments: #"{"action":"list"}"#
+                )
+            default:
+                return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([
+                    DesktopMessage(role: .assistant, text: "已处理完云端关注查询。")
+                ])).first)
+            }
+        }
+        let h = try makeHarness(model: model, autoDetachStep: 2)
+        defer { h.cleanup() }
+
+        let tokens = RelayMockTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "test-token")
+        let connection = DesktopCloudConnection(
+            gatewayId: "gw-s", name: "Cloud", addrs: ["127.0.0.1"], port: 47821, fingerprint: "fp", deviceId: "mac-self"
+        )
+        h.defaults.set(try JSONEncoder().encode(connection), forKey: "desktop.cloudSelf.connection.v1")
+        let cloud = DesktopCloudSelfStore(
+            settings: h.workspace.settings,
+            searchSettings: h.workspace.searchSettings,
+            defaults: h.defaults,
+            tokens: tokens,
+            autoStartDeviceToolLoop: false
+        )
+        h.workspace.cloudSelf = cloud
+
+        // Clear workspace.cloudSelf right after turn starts so foreground declarations have `cloud_storyline_manage`,
+        // while background catalog (`makeBackgroundContext`) cannot construct `DesktopStorylineTool`.
+        let detachAttempted = NSLock()
+        nonisolated(unsafe) var sawBeforeHandoff = false
+        h.workspace.beforeHandoffCommit = {
+            detachAttempted.withLock { sawBeforeHandoff = true }
+        }
+        h.workspace.draft = "先看时间再查云端关注线"
+        h.workspace.send()
+        // Wait until Step 1's turn has started and foreground context was built, then remove cloudSelf before Step 2.
+        try await h.waitUntil { !h.workspace.activeTasks.isEmpty }
+        h.workspace.cloudSelf = nil
+
+        try await h.waitUntil { h.workspace.activeTasks.isEmpty && h.workspace.backgroundConsumers.isEmpty }
+        XCTAssertFalse(detachAttempted.withLock { sawBeforeHandoff },
+                       "第二步工具不在后台目录中时，交接前检查应阻止转后台，避免出现已转后台却回落前台的分裂状态")
+        XCTAssertTrue(h.tasks.records.allSatisfy { $0.background == nil })
+    }
+
+    /// P1-4 (by design + isolation): Two independent background tasks under the same origin isolate
+    /// their own background-spawned collaborations from each other, while inheriting origin's collaborations
+    /// just like foreground.
+    func testTwoIndependentBackgroundTasksIsolateTheirCollaborations() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let model = ScriptedModel { _, _, _ in
+            try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "ok")])).first)
+        }
+        let h = try makeHarness(model: model)
+        defer { h.cleanup() }
+
+        let sessionA = UUID()
+        let sessionB = UUID()
+        let bgIDB = try await h.tasks.begin(conversationID: sessionB, title: "后台任务 B", source: .background, cancel: {})
+
+        let collabFromA = try h.workspace.collaborations.startSubagents(
+            parentConversationID: sessionA,
+            objective: "财务审计（任务 A 专属）",
+            members: [.init(name: "审计员", rolePrompt: "分析财务", modelID: nil)]
+        )
+        let collabFromOrigin = try h.workspace.collaborations.startSubagents(
+            parentConversationID: h.origin,
+            objective: "主聊协作",
+            members: [.init(name: "研究员", rolePrompt: "整理主聊资料", modelID: nil)]
+        )
+        defer {
+            h.workspace.collaborations.cancel(collabFromA)
+            h.workspace.collaborations.cancel(collabFromOrigin)
+        }
+
+        let listOut = try await h.provider.executeToolForTesting(
+            runID: bgIDB,
+            owner: sessionB,
+            name: "list_agents",
+            argumentsJSON: "{}",
+            callID: "bg-b-list",
+            approvalPolicy: .inheritingSession(h.origin),
+            isBackgroundTask: true
+        )
+        XCTAssertTrue(listOut.succeeded)
+        XCTAssertFalse(listOut.message.contains("财务审计（任务 A 专属）"), "任务 B 绝不能看到任务 A 自己在后台发起的协作")
+        XCTAssertTrue(listOut.message.contains("主聊协作"), "沿用主聊权限时应仍可访问主聊发起的协作")
+
+        let interruptOut = try await h.provider.executeToolForTesting(
+            runID: bgIDB,
+            owner: sessionB,
+            name: "interrupt_agent",
+            argumentsJSON: #"{"run_id":"\#(collabFromA.uuidString)"}"#,
+            callID: "bg-b-int",
+            approvalPolicy: .inheritingSession(h.origin),
+            isBackgroundTask: true
+        )
+        XCTAssertFalse(interruptOut.succeeded, "任务 B 不得中断任务 A 在后台发起的协作")
+        await h.tasks.finish(bgIDB, status: .completed)
+    }
+
+    /// P2-1: Auto-detached background task inherits the verified triggering direct user text,
+    /// so `todo_add(kind: "todo", user_request: ...)` stays `.todo` instead of downgrading to `.suggested`.
+    func testBackgroundTodoPreservesDirectUserRequestWithoutDowngrade() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let model = ScriptedModel { _, _, callIndex in
+            switch callIndex {
+            case 1:
+                return try bridge.toolInvocation(callId: "td-1", name: DesktopCurrentTime.toolName, arguments: "{}")
+            case 2:
+                return try bridge.toolInvocation(
+                    callId: "td-2",
+                    name: "todo_add",
+                    arguments: #"{"title":"周五前提交季度报销","kind":"todo","user_request":"周五前提交季度报销"}"#
+                )
+            default:
+                return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([
+                    DesktopMessage(role: .assistant, text: "已把待办记好了。")
+                ])).first)
+            }
+        }
+        let h = try makeHarness(model: model, autoDetachStep: 2)
+        defer { h.cleanup() }
+
+        h.workspace.draft = "先看一下现在时间，然后帮我记个待办：周五前提交季度报销"
+        h.workspace.send()
+
+        try await h.waitUntil {
+            h.workspace.backgroundConsumers.isEmpty && h.tasks.records.contains(where: { $0.background != nil && $0.status == .completed })
+        }
+        let created = try XCTUnwrap(h.workspace.personalTodos.state.items.first(where: { $0.title == "周五前提交季度报销" }))
+        XCTAssertEqual(created.kind, .todo, "后台任务继承触发原话后，明确交办的待办必须保持 kind == .todo 而非降级为 suggested")
+    }
+
+    /// P2-2 + P2-3:
+    /// 1) Stage reports > 4000 chars are preserved intact without silent truncation.
+    /// 2) Repeating the same callID or identical text is idempotent (same messageID, single bubble).
+    /// 3) Stage updates queued while main chat is busy are cleared on stop and never delivered afterward.
+    func testStageProgressKeepsFullLongTextIsIdempotentAndDroppedOnStop() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let holdLock = NSLock()
+        nonisolated(unsafe) var holdMainChat = true
+        let model = ScriptedModel { users, _, _ in
+            if users.contains(where: { $0.contains("占住前台聊天") }) {
+                while holdLock.withLock({ holdMainChat }) {
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+                return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([
+                    DesktopMessage(role: .assistant, text: "前台聊完了。")
+                ])).first)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "ok")])).first)
+        }
+        let h = try makeHarness(model: model)
+        defer {
+            holdLock.withLock { holdMainChat = false }
+            h.cleanup()
+        }
+
+        let bgSession = UUID()
+        let bgID = try await h.tasks.begin(conversationID: bgSession, title: "长汇报与停止测试", source: .background, cancel: {})
+        let originID = h.origin
+        let saved = try await h.tasks.journal.change(bgID) {
+            $0.background = DesktopBackgroundWork(
+                origin: originID, request: "阶段汇报测试",
+                deadline: Date().addingTimeInterval(600), maxRounds: 8, tools: true
+            )
+        }
+        h.tasks.publish(saved)
+
+        // 1) > 4000 chars preserved intact + idempotent on repeated callID and identical text.
+        let longTail = "【尾部关键结论-5200字】"
+        let longText = String(repeating: "阶段正文内容。", count: 700) + longTail
+        XCTAssertGreaterThan(longText.count, 4500)
+        let first = try await h.workspace.postBackgroundStageUpdate(bgID, text: longText, callID: "stage-call-1")
+        XCTAssertTrue(first.delivered)
+        let repeatSameCall = try await h.workspace.postBackgroundStageUpdate(bgID, text: longText, callID: "stage-call-1")
+        let repeatSameText = try await h.workspace.postBackgroundStageUpdate(bgID, text: longText, callID: "stage-call-2")
+        XCTAssertEqual(repeatSameCall.id, first.id, "相同 callID 重复汇报必须幂等复用同一 messageID")
+        XCTAssertEqual(repeatSameText.id, first.id, "相同内容重复汇报必须幂等不产生重复气泡")
+        let deliveredBubbles = (h.workspace.conversations.first(where: { $0.id == h.origin })?.messages ?? [])
+            .filter { $0.text.contains(longTail) }
+        XCTAssertEqual(deliveredBubbles.count, 1, "只应落盘一条完整气泡且不截断尾部")
+        XCTAssertEqual(deliveredBubbles.first?.text, longText)
+
+        // 2) Queue a stage notice while main chat is busy, then stop the background task.
+        h.workspace.draft = "占住前台聊天"
+        h.workspace.send()
+        try await h.waitUntil { !h.workspace.activeTasks.isEmpty }
+
+        let queuedText = "停止前积压的阶段消息-绝不能在停止后冒出"
+        let queued = try await h.workspace.postBackgroundStageUpdate(bgID, text: queuedText, callID: "stage-queued")
+        XCTAssertFalse(queued.delivered, "主会话忙碌时阶段汇报应先排队")
+        XCTAssertEqual(h.tasks.records.first(where: { $0.id == bgID })?.background?.pendingStageNotices?.count, 1)
+
+        // Stop the background task while the stage message is still queued.
+        h.tasks.cancel(bgID)
+        await h.tasks.finish(bgID, status: .cancelled)
+        XCTAssertNil(h.tasks.records.first(where: { $0.id == bgID })?.background?.pendingStageNotices,
+                     "停止后台任务时必须清空积压的未投递阶段汇报")
+
+        // Release foreground chat and flush background delivery.
+        holdLock.withLock { holdMainChat = false }
+        try await h.waitUntil { h.workspace.activeTasks.isEmpty }
+        await h.workspace.deliverBackgroundResult(bgID)
+        await h.workspace.deliverBackgroundStageNotices(bgID)
+        let allTexts = (h.workspace.conversations.first(where: { $0.id == h.origin })?.messages ?? []).map(\.text)
+        XCTAssertFalse(allTexts.contains(where: { $0.contains(queuedText) }),
+                       "任务停止后绝不能再投递停止前积压的阶段消息")
+    }
+
+    /// P2-4: Concurrent background `mcp_call_tool` on a server that is already `.connecting`
+    /// awaits and reuses the in-flight connection instead of disconnecting/cancelling it.
+    func testConcurrentMCPAutoConnectReusesInFlightConnection() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let model = ScriptedModel { _, _, _ in
+            try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "ok")])).first)
+        }
+        let h = try makeHarness(model: model)
+        defer { h.cleanup() }
+
+        h.mcpTransport.lock.withLock { h.mcpTransport.connectDelayMs = 120 }
+        var server = DesktopMCPServer()
+        server.name = "ConcurrentMCP"
+        server.url = "https://mcp-concurrent.example.com/mcp"
+        try h.mcp.store.upsert(server)
+
+        let bgSession = UUID()
+        let bgID = try await h.tasks.begin(conversationID: bgSession, title: "并发 MCP 连接", source: .background, cancel: {})
+        let originID = h.origin
+        let saved = try await h.tasks.journal.change(bgID) {
+            $0.background = DesktopBackgroundWork(
+                origin: originID, request: "并发 MCP",
+                deadline: Date().addingTimeInterval(600), maxRounds: 8, tools: true
+            )
+        }
+        h.tasks.publish(saved)
+
+        // Start a slow connect first so statusByServer[server.id] == .connecting.
+        let initialConnect = Task { try await h.mcp.connect(id: server.id) }
+        try await h.waitUntil { h.mcp.statusByServer[server.id] == .connecting }
+
+        // Concurrently invoke background mcp_call_tool while initialConnect is in flight.
+        let outcome = try await h.provider.executeToolForTesting(
+            runID: bgID,
+            owner: bgSession,
+            name: "mcp_call_tool",
+            argumentsJSON: #"{"server_id":"\#(server.id.uuidString)","name":"synara_read_task","arguments":{"id":"c1"}}"#,
+            callID: "bg-mcp-concurrent",
+            approvalPolicy: .inheritingSession(h.origin),
+            isBackgroundTask: true
+        )
+        try await initialConnect.value
+        XCTAssertTrue(outcome.succeeded, "并发连接期间的后台 MCP 调用应等待复用连接并成功: \(outcome.message)")
+        XCTAssertEqual(h.mcpTransport.lock.withLock { h.mcpTransport.initCalls }, 1,
+                       "并发按需连接不得打断正在进行的 initialize")
+        XCTAssertEqual(h.mcpTransport.lock.withLock { h.mcpTransport.listCalls }, 1,
+                       "并发按需连接不得重复打断并重跑 tools/list")
+        await h.tasks.finish(bgID, status: .completed)
+    }
+
+    /// P2-5 + 8-item cap removal:
+    /// 1) `checkpointBackground` preserves side-effect receipts even after >10 turns trim `checkpoint`.
+    /// 2) `activeBackgroundTasksContext` lists all live background tasks without an arbitrary 8-item cap.
+    func testCheckpointPreservesSideEffectReceiptsAndMainChatListsAllBackgroundTasks() async throws {
+        let bridge = DesktopProviderBridge.shared
+        let model = ScriptedModel { _, _, _ in
+            try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "ok")])).first)
+        }
+        let h = try makeHarness(model: model)
+        defer { h.cleanup() }
+
+        // 1) Side-effect receipt preservation across >12 turns.
+        let bgSession = UUID()
+        let bgID = try await h.tasks.begin(conversationID: bgSession, title: "检查点回执测试", source: .background, cancel: {})
+        let originID = h.origin
+        let saved = try await h.tasks.journal.change(bgID) {
+            $0.transactions = [
+                DesktopToolTransaction(id: "se-call-1", name: "todo_add", argsDigest: "abcdef1234567890", effect: "sideEffect", state: "finished", outcome: "completed")
+            ]
+            $0.background = DesktopBackgroundWork(
+                origin: originID, request: "长任务",
+                deadline: Date().addingTimeInterval(600), maxRounds: 20, tools: true
+            )
+        }
+        h.tasks.publish(saved)
+        var firstTurn = DesktopMessage(role: .assistant, text: "第1步写入完成")
+        firstTurn.tools = [DesktopToolCall(id: "se-call-1", name: "todo_add", input: "{}", output: #"{"ok":true,"id":"todo-99"}"#, status: .complete)]
+        let laterTurns = (2...13).map { DesktopMessage(role: .assistant, text: "后续纯文本轮次 \($0)") }
+        let ok = await h.tasks.checkpointBackground(bgID, turns: [firstTurn] + laterTurns)
+        XCTAssertTrue(ok)
+        let receipts = h.tasks.records.first(where: { $0.id == bgID })?.background?.sideEffectReceipts ?? []
+        XCTAssertTrue(receipts.contains(where: { $0.contains("[se-call-1]") && $0.contains("todo_add") && $0.contains("todo-99") }),
+                      "超过 10 轮后关键副作用回执仍必须保留在 sideEffectReceipts: \(receipts)")
+        await h.tasks.finish(bgID, status: .completed)
+
+        // 2) Create 10 live background tasks for origin and confirm all 10 appear in main chat routing hint.
+        var liveIDs: [UUID] = []
+        for idx in 1...10 {
+            let tid = try await h.tasks.begin(conversationID: UUID(), title: "并跑后台任务-\(idx)", source: .background, cancel: {})
+            let rec = try await h.tasks.journal.change(tid) {
+                $0.background = DesktopBackgroundWork(
+                    origin: originID, request: "任务 \(idx)",
+                    deadline: Date().addingTimeInterval(600), maxRounds: 8, tools: true
+                )
+            }
+            h.tasks.publish(rec)
+            liveIDs.append(tid)
+        }
+        let config = try XCTUnwrap(h.workspace.settings.selectedProvider)
+        let built = try h.workspace.requestMessages(
+            [DesktopMessage(role: .user, text: "随便聊聊")],
+            conversationID: h.origin,
+            configuration: config
+        )
+        let allPromptText = built.map { $0.text }.joined(separator: "\n")
+        for tid in liveIDs {
+            XCTAssertTrue(allPromptText.contains(tid.uuidString),
+                          "主聊后台任务提示不应截断在第 8 项，应包含全部活跃任务 ID: \(tid.uuidString)")
+        }
+        for tid in liveIDs {
+            await h.tasks.finish(tid, status: .completed)
+        }
     }
 }
 #endif

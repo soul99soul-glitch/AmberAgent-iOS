@@ -177,6 +177,8 @@ extension DesktopWorkspace {
         toolRounds: Int? = nil,
         runMinutes: Int? = nil,
         taskTitle: String? = nil,
+        directUserText: String? = nil,
+        storylineAnchor: DesktopMessage? = nil,
         mediaSource: (id: String, positions: [Int])? = nil,
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil
@@ -186,7 +188,7 @@ extension DesktopWorkspace {
         let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
         let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
         if toolsEnabled && cloudSelf != nil {
-            let sessionHex = sessionID.uuidString.lowercased()
+            let originHex = originConversationID.uuidString.lowercased()
             executeHealthTool = { [weak self] toolName, argsJSON in
                 guard let store = self?.cloudSelf else {
                     return DesktopCloudHealthTools.encodeJSON([
@@ -205,7 +207,7 @@ extension DesktopWorkspace {
                 return await store.executeRelayAgentTool(
                     name: toolName,
                     argumentsJSON: argsJSON,
-                    conversationId: sessionHex,
+                    conversationId: originHex,
                     egressAuthorization: egressAuthorization
                 )
             }
@@ -269,7 +271,7 @@ extension DesktopWorkspace {
                 guard let self else {
                     return #"{"ok":false,"error":"workspace_released"}"#
                 }
-                return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: originConversationID, userText: nil)
+                return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: originConversationID, userText: directUserText)
             }
             executeNoteTool = { [weak self] argsJSON, _ in
                 guard let self else {
@@ -298,7 +300,7 @@ extension DesktopWorkspace {
             executeNoteTool: executeNoteTool,
             executeRelayTool: executeRelayTool,
             executeHealthTool: executeHealthTool,
-            storylineTool: toolsEnabled ? DesktopStorylineTool(store: cloudSelf, owner: originConversationID, anchor: nil) : nil,
+            storylineTool: toolsEnabled ? DesktopStorylineTool(store: cloudSelf, owner: originConversationID, anchor: storylineAnchor) : nil,
             resolveEgressTarget: resolveEgressTarget,
             currentPairedDeviceIDs: { [weak self] in
                 guard let store = self?.cloudSelf, let selfID = store.connection?.deviceId else { return [] }

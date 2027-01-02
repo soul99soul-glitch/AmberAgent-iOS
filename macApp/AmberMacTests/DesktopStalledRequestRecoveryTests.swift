@@ -473,5 +473,100 @@ import XCTest
         )
         XCTAssertNotEqual(runningPlacement, .header("在等对面回话呢…"))
     }
+
+    /// P1-2: Plain-text KMP cancellation (where Kotlin throws CancellationException without calling
+    /// onComplete/onError) must immediately exit the internal retry/stream task without hanging or retrying
+    /// across all three phases: no-response wait, after text output, and final wait (no timer).
+    func testKMPPlainTextCancellationDoesNotHangOrRetry() async throws {
+        final class SilentCancelStreamingProvider: IOSAgentTextProvider, IOSAgentStreamingProvider, @unchecked Sendable {
+            enum Mode { case silentWait, emitTextThenWait }
+            let mode: Mode
+            private let lock = NSLock()
+            private(set) var requestCount = 0
+
+            init(mode: Mode) { self.mode = mode }
+
+            func generateText(
+                providerSetting: ProviderSetting,
+                messages: [UIMessage],
+                params: TextGenerationParams
+            ) async throws -> MessageChunk {
+                throw CancellationError()
+            }
+
+            func streamText(
+                providerSetting: ProviderSetting,
+                messages: [UIMessage],
+                params: TextGenerationParams,
+                onChunk: @escaping @Sendable (MessageChunk) -> Void,
+                onComplete: @escaping @Sendable () -> Void,
+                onError: @escaping @Sendable (KotlinThrowable) -> Void
+            ) -> Kotlinx_coroutines_coreJob? {
+                lock.withLock { requestCount += 1 }
+                if mode == .emitTextThenWait {
+                    let bridge = DesktopProviderBridge.shared
+                    if let msg = try? bridge.messages(json: DesktopJSON.encode([
+                        DesktopMessage(role: .assistant, text: "已经收到前半句正文")
+                    ])).first {
+                        onChunk(MessageChunk(id: "c-\(UUID().uuidString)", model: params.model.modelId, choices: [
+                            UIMessageChoice(index: 0, delta: msg, message: nil, finishReason: nil)
+                        ], usage: nil))
+                    }
+                }
+                // Deliberately never calls onComplete or onError (mirrors Kotlin CancellationException behavior).
+                return nil
+            }
+        }
+
+        func runCase(mode: SilentCancelStreamingProvider.Mode, retrySeconds: Double, retryCount: Int, label: String) async throws {
+            let suite = "amber.kmp.cancel.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+            settings.modelNoResponseRetrySeconds = retrySeconds
+            settings.modelNoResponseRetryCount = retryCount
+            let config = DesktopProviderConfiguration(
+                name: "Stub", kind: .openAI, baseURL: "http://127.0.0.1:1/v1", modelID: "gpt-5.4"
+            )
+            let kmp = DesktopKMPProvider(settings: settings)
+            let fake = SilentCancelStreamingProvider(mode: mode)
+            kmp.testStreamingProvider = fake
+
+            let input = [DesktopMessage(role: .user, text: "测试取消-\(label)")]
+            let run = try kmp.start(configuration: config, apiKey: "test-key", messages: input, responseID: UUID())
+            var states: [DesktopModelWaitState] = []
+            run.onModelWaitStateChanged = { state in states.append(state) }
+
+            let startedDeadline = Date().addingTimeInterval(2.0)
+            while fake.requestCount == 0 && Date() < startedDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(fake.requestCount, 1, "\(label): 应已启动首轮 KMP 请求")
+            if mode == .emitTextThenWait {
+                let textDeadline = Date().addingTimeInterval(2.0)
+                while !states.contains(.responded) && Date() < textDeadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertTrue(states.contains(.responded), "\(label): 取消前应已收到正文响应")
+            }
+
+            run.cancel()
+
+            // Wait for internal startKMP task to finish and call run.endModelRequest -> .idle.
+            let exitDeadline = Date().addingTimeInterval(2.0)
+            while states.last != .idle && Date() < exitDeadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(states.last, .idle, "\(label): 取消后内部 KMP 请求任务必须退出而不是悬挂，states=\(states)")
+
+            // Sleep past retrySeconds to verify no retry is ever launched after cancel.
+            try await Task.sleep(for: .milliseconds(220))
+            XCTAssertEqual(fake.requestCount, 1, "\(label): 取消后绝不能再次发起重试请求")
+        }
+
+        try await runCase(mode: .silentWait, retrySeconds: 0.12, retryCount: 2, label: "no-response-with-retries")
+        try await runCase(mode: .emitTextThenWait, retrySeconds: 0.12, retryCount: 2, label: "after-body-text")
+        try await runCase(mode: .silentWait, retrySeconds: 0.12, retryCount: 0, label: "final-wait-no-timer")
+    }
 }
 #endif

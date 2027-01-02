@@ -179,11 +179,11 @@ final class DesktopGeneration: @unchecked Sendable {
     func installCancellation(_ action: @escaping @Sendable () -> Void,
                              flushBeforeCancellation: (@Sendable () -> Void)? = nil) {
         lock.lock()
-        if !terminal {
+        if !terminal && !cancellationRequested {
             cancellation = action
             cancellationFlush = flushBeforeCancellation
         }
-        let didFinish = terminal
+        let didFinish = terminal || cancellationRequested
         lock.unlock()
         if didFinish { action() }
     }

@@ -852,6 +852,22 @@ extension DesktopAgentTasks {
 
     func checkpointBackground(_ id: UUID, turns: [DesktopMessage]) async -> Bool {
         let ids = Set(turns.map(\.id))
+        let txByID = Dictionary(
+            (records.first(where: { $0.id == id })?.transactions ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let newSideEffectReceipts: [(prefix: String, line: String)] = turns
+            .flatMap(\.tools)
+            .compactMap { tool in
+                guard tool.status == .complete || tool.status == .denied else { return nil }
+                guard let tx = txByID[tool.id],
+                      !["pure", "networkRead"].contains(tx.effect),
+                      tx.name != DesktopTaskWatchTool.name else { return nil }
+                let prefix = "[\(tool.id)] "
+                let snippet = DesktopBackgroundWork.excerpt(tool.output, limit: 240)
+                let line = "\(prefix)\(DesktopBackgroundWork.redact(tool.name)) (args:\(tx.argsDigest.prefix(12))) · \(tool.status.rawValue)\(snippet.isEmpty ? "" : " · \(snippet)")"
+                return (prefix, line)
+            }
         let summary = turns.suffix(10).map { turn in
             ([DesktopBackgroundWork.redact(turn.text)] + turn.tools.map {
                 "\(DesktopBackgroundWork.redact($0.name)) · \($0.status.rawValue) · \(DesktopBackgroundWork.excerpt($0.output, limit: 512))"
@@ -864,6 +880,13 @@ extension DesktopAgentTasks {
             $0.savedCallIDs.formUnion(calls)
             $0.notes.removeAll { ids.contains($0.id) }
             $0.checkpoint = excerpt
+            if !newSideEffectReceipts.isEmpty {
+                var receipts = $0.sideEffectReceipts ?? []
+                for item in newSideEffectReceipts where !receipts.contains(where: { $0.hasPrefix(item.prefix) }) {
+                    receipts.append(item.line)
+                }
+                $0.sideEffectReceipts = receipts
+            }
         }
         if saved { leasedNotes.subtract(ids) }
         return saved

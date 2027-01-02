@@ -102,6 +102,27 @@ final class DesktopMCPManager {
         try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
+    /// Reuses an active connection or awaits any in-flight connect/refresh for `id`
+    /// without disconnecting or cancelling concurrent callers. Connects only when idle,
+    /// errored, or when the stored server configuration changed.
+    func ensureConnected(id: UUID) async throws {
+        while let inFlight = connections[id] {
+            try Task.checkCancellation()
+            _ = try await inFlight.value
+        }
+        let server = try store.runtimeServer(id: id)
+        guard server.enabled else { throw DesktopBlockFailure("此 MCP 服务已停用。") }
+        if let existing = clients[id], existing.status == .connected,
+           let connected = connectedConfigurations[id], sameConnection(connected, server) {
+            return
+        }
+        try await connect(id: id)
+        while let inFlight = connections[id] {
+            try Task.checkCancellation()
+            _ = try await inFlight.value
+        }
+    }
+
     func disconnect(id: UUID) {
         generations[id] = nil
         connections.removeValue(forKey: id)?.cancel()
@@ -199,19 +220,8 @@ final class DesktopMCPManager {
                              "readOnlyHint": tool.readOnlyHint == true])
         }
         guard name == "mcp_call_tool" else { throw DesktopRuntimeError.message("未知的 MCP 工具。") }
-        // P1-5: Wait for any in-flight connect/refresh before checking cached readOnlyHint or dispatching tools/call.
-        while let inFlight = connections[id] {
-            try Task.checkCancellation()
-            _ = try await inFlight.value
-        }
-        server = try store.runtimeServer(id: id)
-        if clients[id] == nil || connectedConfigurations[id].map({ !sameConnection($0, server) }) ?? true {
-            try await connect(id: id)
-        }
-        while let inFlight = connections[id] {
-            try Task.checkCancellation()
-            _ = try await inFlight.value
-        }
+        // P1-5: Reuse or await any in-flight connect/refresh before checking cached readOnlyHint or dispatching tools/call.
+        try await ensureConnected(id: id)
         server = try store.runtimeServer(id: id)
         guard let discoveredTool = server.tools.first(where: { $0.name == toolName && $0.enabled }),
               let client = clients[id],

@@ -2311,7 +2311,7 @@ final class DesktopWorkspace {
             $0.background?.origin == conversationID && [.running, .waiting, .interrupted].contains($0.status)
         }
         guard !live.isEmpty else { return "" }
-        let rows = live.prefix(8).map { task -> String in
+        let rows = live.map { task -> String in
             let stateLabel: String
             if task.background?.paused == true {
                 stateLabel = "已暂停"
