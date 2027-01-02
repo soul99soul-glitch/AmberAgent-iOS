@@ -126,6 +126,7 @@ struct IOSSkillMcpToolService {
     let mcpConfigStore: IOSMcpConfigStore
     let mcpManager: IOSMcpManager
     var ephemeralClientFactory: ((IOSMcpServerConfig) -> any IOSMcpClienting)? = nil
+    var manualRootURL: URL? = nil
 
     func execute(
         toolName: String,
@@ -214,7 +215,7 @@ struct IOSSkillMcpToolService {
         if IOSSkillFileStore.normalizedSkillName(name) == AmberManual.name {
             guard args["path"] == nil || args["path"] is String else { throw IOSSkillToolError.invalidArguments }
             let path = args["path"] as? String ?? "SKILL.md"
-            return try AmberManual.read(path)
+            return try AmberManual.read(path, root: manualRootURL)
         }
         let dirName = resolveInstalledDirName(name)
         let enabled = sharedSettings.currentAssistantEnabledSkillNames

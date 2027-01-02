@@ -909,6 +909,45 @@ final class IOSSkillMcpToolsTests: XCTestCase {
         }
     }
 
+    func testManualNearTenThousandCharChapterSurvivesReadAndCompaction() async throws {
+        let root = tempRoot()
+        let manualRoot = root.appendingPathComponent("custom-manual", isDirectory: true)
+        let refsDir = manualRoot.appendingPathComponent("references", isDirectory: true)
+        try FileManager.default.createDirectory(at: refsDir, withIntermediateDirectories: true)
+        let sentinel = "MANUAL_TAIL_SENTINEL_10K"
+        let body = String(repeating: "手册长章节内容含参数与端间差异说明。", count: 540) + sentinel
+        XCTAssertGreaterThanOrEqual(body.count, 9_500)
+        XCTAssertLessThanOrEqual(body.count, 10_000)
+        try body.write(to: refsDir.appendingPathComponent("04-proactive-and-tasks.md"), atomically: true, encoding: .utf8)
+
+        let store = IOSSkillFileStore(baseDirectory: root)
+        let settings = IOSSharedSettingsStore(userDefaults: isolatedDefaults())
+        var service = makeSkillService(skillStore: store, settings: settings, workspace: IOSWorkspaceStore(baseDirectory: root))
+        service.manualRootURL = manualRoot
+
+        let output = await service.execute(
+            toolName: "use_skill",
+            arguments: #"{"name":"amber-manual","path":"references/04-proactive-and-tasks.md"}"#
+        )
+        XCTAssertEqual(output, body)
+        XCTAssertTrue(output.hasSuffix(sentinel))
+
+        let toolPart = UIMessagePart.Tool(
+            toolCallId: "manual-10k",
+            toolName: "use_skill",
+            input: #"{"name":"amber-manual","path":"references/04-proactive-and-tasks.md"}"#,
+            output: [UIMessagePart.Text(text: output, metadata: nil)],
+            approvalState: ToolApprovalState.Auto.shared,
+            streamIndex: nil,
+            metadata: nil
+        )
+        let trimmed = IOSContextCompactionCoordinator.trimToolResult(toolPart)
+        let cleared = IOSContextCompactionCoordinator.clearToolResult(trimmed)
+        let surviving = (cleared.output.first as? UIMessagePart.Text)?.text
+        XCTAssertEqual(surviving, body)
+        XCTAssertTrue(surviving?.hasSuffix(sentinel) == true)
+    }
+
     private func makeSkillService(
         skillStore: IOSSkillFileStore,
         settings: IOSSharedSettingsStore,

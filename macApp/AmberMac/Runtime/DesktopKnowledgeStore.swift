@@ -86,6 +86,7 @@ final class DesktopKnowledgeStore {
     private(set) var soulSource: String?
     private(set) var loadError: String?
     @ObservationIgnored let directory: URL
+    @ObservationIgnored var manualRootURL: URL? = nil
     @ObservationIgnored weak var soulStore: DesktopAgentSoulStore?
     @ObservationIgnored private var isMirroringSoul = false
     @ObservationIgnored private var highestAllocatedMemoryID = 999

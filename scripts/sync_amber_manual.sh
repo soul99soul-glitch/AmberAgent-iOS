@@ -49,17 +49,28 @@ if (len(refs) != 9 or set(expected) != {"SKILL.md", *refs}
     sys.exit("源手册应仅包含 SKILL.md 和索引列出的 01–09 九章")
 print("源手册校验通过，含 9 章")
 # Match CloudManual.tool and Kotlin String.length (UTF-16 code units, including JSON escaping).
+REGULAR_LIMIT = 8000
+HARD_LIMIT = 10000
 lengths = {}
 for path in ["SKILL.md", *refs]:
     content = (source / path).read_bytes().decode("utf-8")
     payload = json.dumps({"ok": True, "path": path, "content": content}, ensure_ascii=False, separators=(",", ":"))
     lengths[path] = len(payload.encode("utf-16-le")) // 2
-    if args.check_lengths or lengths[path] > 4000:
-        print(f"{path} {lengths[path]}/4000")
+    if args.check_lengths:
+        note = ""
+        if lengths[path] > HARD_LIMIT:
+            note = f" [超出硬上限 {HARD_LIMIT}]"
+        elif lengths[path] > REGULAR_LIMIT:
+            note = f" [提示：超出常规 {REGULAR_LIMIT}]"
+        print(f"{path} {lengths[path]}/{REGULAR_LIMIT}（硬上限 {HARD_LIMIT}）{note}")
+    elif lengths[path] > HARD_LIMIT:
+        print(f"{path} {lengths[path]}/{HARD_LIMIT}")
+    elif lengths[path] > REGULAR_LIMIT:
+        print(f"提示：{path} {lengths[path]}/{REGULAR_LIMIT}（未超硬上限 {HARD_LIMIT}）")
 longest = max(lengths, key=lengths.get)
-if lengths[longest] > 4000:
-    sys.exit("云端 use_skill 返回超出 4000 字符，请精简手册")
-print(f"最长 {longest} {lengths[longest]}/4000")
+if lengths[longest] > HARD_LIMIT:
+    sys.exit(f"云端 use_skill 返回超出硬上限 {HARD_LIMIT} 字符，请精简手册")
+print(f"最长 {longest} {lengths[longest]}/{REGULAR_LIMIT}（硬上限 {HARD_LIMIT}）")
 if args.check_source or args.check_lengths:
     sys.exit(0)
 

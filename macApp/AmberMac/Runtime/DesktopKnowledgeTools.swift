@@ -25,7 +25,7 @@ extension DesktopKnowledgeStore {
             let path = arguments["path"] as? String ?? "SKILL.md"
             if name == AmberManual.name {
                 return try Self.json(["ok": true, "name": name, "allowedTools": skill.allowedTools,
-                    "content": try AmberManual.read(path)])
+                    "content": try AmberManual.read(path, root: manualRootURL)])
             }
             guard path == "SKILL.md" else { throw DesktopRuntimeError.message("此本地技能只导入了 SKILL.md，未安装引用的附件：\(path)。") }
             return try Self.json(["ok": true, "name": name, "allowedTools": skill.allowedTools,

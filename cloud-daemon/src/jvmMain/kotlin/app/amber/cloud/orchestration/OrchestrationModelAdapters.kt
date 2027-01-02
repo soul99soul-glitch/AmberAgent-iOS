@@ -825,10 +825,15 @@ class ModelWorkerTurnRunner(
                     } else part
                 }
                 is UIMessagePart.Tool -> {
+                    val toolLimit = if (isManualToolCall(part)) {
+                        maxOf(partLimit, CloudManual.MAX_OUTPUT_CHARS)
+                    } else {
+                        partLimit
+                    }
                     var outputChanged = false
                     val newOutput = part.output.map { outPart ->
                         if (outPart is UIMessagePart.Text) {
-                            val projected = projectText(outPart.text, inRecentWindow, partLimit,
+                            val projected = projectText(outPart.text, inRecentWindow, toolLimit,
                                 "message_id=${message.id} tool_call_id=${part.toolCallId}")
                             if (projected !== outPart.text) {
                                 outputChanged = true
@@ -845,6 +850,14 @@ class ModelWorkerTurnRunner(
             }
         }
         return if (changed) message.copy(parts = newParts) else message
+    }
+
+    private fun isManualToolCall(part: UIMessagePart.Tool): Boolean {
+        if (part.toolName != CloudManual.tool.name) return false
+        val name = runCatching {
+            Json.parseToJsonElement(part.input.ifBlank { "{}" }).jsonObject["name"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull()
+        return name == "amber-manual"
     }
 
     private fun projectText(text: String, inRecentWindow: Boolean, partLimit: Int, ids: String = ""): String {
