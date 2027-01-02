@@ -159,6 +159,7 @@ extension DesktopWorkspace {
             && !isSpecialistBotSession && relayHop == 0 && roundtripId == nil
             && storylineAnchor?.role == .user && storylineAnchor?.botRelay == nil
             && conversationID == resolvedMainConversationID && plugins.isCoreEnabled(.taskBoard)
+        if context.canManageWatches { context.mediaSource = storylineAnchor?.workMediaSource }
         return context
     }
 }

@@ -93,6 +93,12 @@ final class DesktopMCPManager {
         }
     }
 
+    func hasDiscoveredTool(_ name: String, serverID: UUID) -> Bool {
+        guard let server = store.servers.first(where: { $0.id == serverID && $0.enabled }),
+              store.credentialsAvailable(id: serverID) else { return false }
+        return server.tools.contains { $0.name == name && $0.enabled }
+    }
+
     func perform(name: String, argumentsJSON: String) async throws -> String {
         guard let arguments = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else {
             throw DesktopRuntimeError.message("MCP 工具参数必须是 JSON 对象。")
@@ -265,6 +271,7 @@ final class DesktopMCPManager {
             properties: ["server_id": ["type": "string"], "name": ["type": "string"]], required: ["server_id", "name"]),
         declaration("mcp_call_tool", "调用已配置并启用的 MCP 工具，需要用户批准。调用不会在失败后自动重放。",
             properties: ["server_id": ["type": "string"], "name": ["type": "string"],
+                         "work_text": ["type": "string", "description": "主聊调用 Synara 等待或多步工作时必填，逐字摘录本轮工作，不含闲聊或附件正文。仅用于本地分流。"],
                          "arguments": ["type": "object", "additionalProperties": true]],
             required: ["server_id", "name", "arguments"], approval: true),
     ]

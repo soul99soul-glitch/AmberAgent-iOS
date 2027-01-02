@@ -171,6 +171,7 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
     var needsCheck: Bool { !paused && (active || pendingNotice != nil) }
     var summary: String {
         if paused { return detail.contains("保存失败") ? detail : "盯守已暂停" }
+        if binding.mcpServerID != nil, revision < 0, phase == .dispatching { return "正在核对原任务" }
         return phase.rawValue + (detail.isEmpty ? "" : " · " + detail)
     }
 }
@@ -228,7 +229,23 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         }
         due[id] = clock().addingTimeInterval(300)
         reads[id] = Task { [weak self] in
-            let snapshot = try? await external.read(item)
+            let snapshot: DesktopWatchReceipt?
+            do { snapshot = try await external.read(item) }
+            catch {
+                if !Task.isCancelled, let self, !shuttingDown, item.revision < 0,
+                   (error is DesktopSynaraWatchMCP.BindingMismatch || !external.canRead(item.binding)),
+                   let current = watches.first(where: { $0.id == id && $0.revision < 0 && $0.active }) {
+                    do {
+                        try save(current, discardUnconfirmed: true)
+                        let reason = error is DesktopSynaraWatchMCP.BindingMismatch ? error.localizedDescription : "Synara 读取工具已停用。"
+                        tasks.showHandoffProblem(reason)
+                        await tasks.finish(id, status: .failed, error: reason, notify: false)
+                        reschedule?()
+                    } catch { reads[id] = nil } // save already surfaced the persistence error
+                    return
+                }
+                snapshot = nil
+            }
             guard !Task.isCancelled, let self, !shuttingDown else { return }
             reads[id] = nil
             guard let current = watches.first(where: { $0.id == id && $0.active }) else { return }
@@ -322,10 +339,12 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         }
     }
 
-    private func save(_ item: DesktopTaskWatch) throws {
+    private func save(_ item: DesktopTaskWatch, discardUnconfirmed: Bool = false) throws {
         if let errorMessage { throw DesktopRuntimeError.message(errorMessage) }
         var updated = watches
-        if let index = updated.firstIndex(where: { $0.id == item.id }) {
+        if discardUnconfirmed {
+            updated.removeAll { $0.id == item.id && $0.revision < 0 }
+        } else if let index = updated.firstIndex(where: { $0.id == item.id }) {
             guard updated[index] != item else { return }
             updated[index] = item
         } else {
@@ -350,7 +369,7 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         let finished = item.phase.terminal && watches.first(where: { $0.id == item.id })?.phase.terminal != true
         archivedWorkItems = archive
         watches = updated
-        if item.phase.terminal || item.paused {
+        if discardUnconfirmed || item.phase.terminal || item.paused {
             due[item.id] = nil
             delay[item.id] = nil
             reads.removeValue(forKey: item.id)?.cancel()
@@ -364,7 +383,8 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         }
     }
 
-    func start(_ binding: DesktopWatchBinding, origin: UUID) async throws -> DesktopTaskWatch {
+    func start(_ binding: DesktopWatchBinding, origin: UUID,
+               checkRemotelyInBackground: Bool = false) async throws -> DesktopTaskWatch {
         guard binding.valid, permitted(origin), !shuttingDown, errorMessage == nil else {
             throw DesktopRuntimeError.message("接管失败，请核对原委托、目标版本、子任务和验收条件。")
         }
@@ -385,22 +405,34 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         defer { starting.remove(binding.workItemID) }
         let watch = DesktopTaskWatch(id: UUID(), sessionID: UUID(), originConversationID: origin,
                                      ownerDeviceID: deviceID, binding: binding, deadline: clock().addingTimeInterval(86400))
+        tasks.showHandoffProblem(nil)
+        let checking = binding.mcpServerID != nil && checkRemotelyInBackground
         if binding.mcpServerID != nil {
-            guard let external else { throw DesktopRuntimeError.message("此环境没有可用的 Synara 外部通道。") }
-            snapshots[watch.id] = try await external.read(watch)
+            guard let external, external.canRead(binding) else {
+                throw DesktopRuntimeError.message("请先发现并启用 Synara 读取工具，核对 MCP 授权。")
+            }
+            if !checking { snapshots[watch.id] = try await external.read(watch) }
         }
         try await register(watch)
         do {
             try Task.checkCancellation()
-            guard !shuttingDown, permitted(origin), let receipt = receipt(watch),
-                  receipt.workItemID == binding.workItemID, receipt.ownerDeviceID == deviceID else {
-                throw DesktopRuntimeError.message("接管失败，缺少本机原任务回执或已有其他负责人。未重派，请核对来源。")
+            guard !shuttingDown, permitted(origin) else { throw CancellationError() }
+            if !checking {
+                guard let receipt = receipt(watch), receipt.workItemID == binding.workItemID,
+                      receipt.ownerDeviceID == deviceID else {
+                    throw DesktopRuntimeError.message("接管失败，缺少本机原任务回执或已有其他负责人。未重派，请核对来源。")
+                }
             }
             try save(watch)
         } catch {
             snapshots[watch.id] = nil
             await tasks.finish(watch.id, status: .cancelled)
             throw error
+        }
+        if checking {
+            refresh(watch, event: false)
+            reschedule?()
+            return watch
         }
         due[watch.id] = clock()
         tick(refreshed: watch.id)
@@ -470,9 +502,9 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                 }
                 let changed = watch.phase != old.phase || watch.detail != old.detail
                 if changed {
-                    let important = watch.detail.contains("仅查看进度") || watch.sendFailure != nil ||
-                        (watch.phase != .working && watch.phase != .dispatching && watch.phase != .transferred)
-                    watch.pendingNotice = important || next?.requiresApproval == true || next?.action == .update ? UUID() : nil
+                    if old.revision < 0 && watch.phase == .transferred { tasks.showHandoffProblem(watch.summary) }
+                    let statusOnly = [.offline, .permission, .transferred, .working, .dispatching].contains(watch.phase)
+                    watch.pendingNotice = !statusOnly && next?.requiresApproval != true && next?.action != .update ? UUID() : nil
                 }
                 if approvals[watch.id]?.request != next { withdrawApproval(watch.id) }
                 if let next, next.requiresApproval || next.action == .update {

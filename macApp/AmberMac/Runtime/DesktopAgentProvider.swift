@@ -296,7 +296,8 @@ private extension DesktopRunContext {
                 let localOnly = controlWorkspace?.settings.voiceSettings.mediaAsrMode == .localOnly
                 if context.toolsEnabled && model.supportsToolCall != false {
                     input = Self.projectWatchAttachments(input, executor: executor, direct: !localOnly && DesktopAuxiliaryRouting.canSendVideoDirectly(configuration),
-                                                         directAudio: !localOnly && DesktopAuxiliaryRouting.canSendAudioDirectly(configuration))
+                                                         directAudio: !localOnly && DesktopAuxiliaryRouting.canSendAudioDirectly(configuration),
+                                                         source: context.mediaSource)
                 }
                 let input = try await OutboundMedia.prepare(input, model: rawParams.model, provider: provider, localOnly: localOnly)
                 try Task.checkCancellation()
@@ -310,8 +311,7 @@ private extension DesktopRunContext {
                     consumeEmittedImmediateAck: context.consumeEmittedImmediateAck),
                     messages: input, budget: toolRounds)
                 let yielded = executor.macUI?.input.yielded == true
-                sink.update(result.messages, yielded: yielded, providerFailed: result.providerFailureMessage != nil,
-                            watchHandoff: executor.watchHandoff)
+                sink.update(result.messages, yielded: yielded, providerFailed: result.providerFailureMessage != nil)
                 let timeReason = timeout.fired ? DesktopAgentStopReason.timeLimit(minutes: runMinutes) : nil
                 if yielded {
                     await tasks.finishProvider(id, status: .cancelled, error: MacUIError.user_yielded.message)
@@ -338,7 +338,11 @@ private extension DesktopRunContext {
                     await tasks.finishProvider(id, status: .failed, error: reason.record)
                     generation.yield(.failed(reason.banner))
                 } else {
-                    await tasks.finishProvider(id, status: .completed)
+                    generation.silentWatchHandoff = executor.watchHandoff != nil
+                    let reason = executor.watchHandoff?.failureText
+                    if let reason { tasks.showHandoffProblem(reason) }
+                    await tasks.finishProvider(id, status: reason == nil ? .completed : .failed,
+                                               error: reason, notify: !generation.silentWatchHandoff)
                     generation.yield(.complete)
                 }
             } catch is CancellationError {
@@ -355,15 +359,21 @@ private extension DesktopRunContext {
     }
 
     // Project only the provider request. Keep the original user message and file in the conversation.
-    static func projectWatchAttachments(_ messages: [UIMessage], executor: DesktopAgentExecutor, direct: Bool, directAudio: Bool = false) -> [UIMessage] {
+    static func projectWatchAttachments(_ messages: [UIMessage], executor: DesktopAgentExecutor, direct: Bool,
+                                        directAudio: Bool = false, source: (id: String, positions: [Int])? = nil) -> [UIMessage] {
         messages.map { message in
             guard message.role == .user, message.parts.contains(where: { $0 is UIMessagePart.Video || $0 is UIMessagePart.Audio }) else { return message }
+            let messageID = message.id.description.lowercased()
+            let positions = source?.id == messageID ? source?.positions ?? [] : []
+            var ordinal = 0
             let parts = message.parts.enumerated().flatMap { index, part -> [UIMessagePart] in
+                guard part is UIMessagePart.Audio || part is UIMessagePart.Video else { return [part] }
+                defer { ordinal += 1 }
                 let audio = part as? UIMessagePart.Audio
                 guard let source = audio?.url ?? (part as? UIMessagePart.Video)?.url,
                       let url = URL(string: source), url.isFileURL else { return [part] }
                 let direct = audio == nil ? direct : directAudio
-                let id = "\(message.id.description.lowercased())-\(index)"
+                let id = "\(messageID)-\(positions.indices.contains(ordinal) ? positions[ordinal] : index)"
                 executor.videoAttachments[id] = url
                 let hint = direct ? "需要精看时可调用" : "请调用"
                 let reference = UIMessagePart.Text(text: "[本地音视频，\(hint) watch_video，attachment_id=\(id)]", metadata: nil)
@@ -587,6 +597,7 @@ private extension DesktopRunContext {
                 guard await executor.watchHandoff == nil, let drainSteer = wiring.drainSteer else { return [] }
                 let turns = await drainSteer()
                 guard !turns.isEmpty else { return [] }
+                await executor.didReceiveInstruction()
                 await wiring.ledger.macUI?.didDrainSteer()
                 // The workspace retains leased entries until the next durable checkpoint acknowledges their IDs.
                 return (try? DesktopProviderBridge.shared.messages(json: DesktopJSON.encode(turns))) ?? []
@@ -608,7 +619,7 @@ private extension DesktopRunContext {
                 if latest != nil { try await service?.checkModelDelivery() }
                 let live = try await service?.liveOutput()
                 let request = values.map { DesktopEngineTranscript.history($0, keepingSnapshot: latest, forModel: true, live: live) }
-                var projection = DesktopVoiceTurn.request(request, index: executor.replyTools?.indexText)
+                var projection = DesktopVoiceTurn.request(request, index: await executor.backgroundExecutor == nil ? executor.replyTools?.indexText : nil)
                 // This projection never becomes the engine history, the durable
                 // task, or input to a later automation model.
                 if values.last(where: { $0.role != .system })?.role == .user,
@@ -866,16 +877,13 @@ final class DesktopEngineTranscript: @unchecked Sendable {
         inputCount = input.count; messages = input; self.responseID = responseID; self.generation = generation
     }
 
-    func update(_ messages: [UIMessage], yielded: Bool = false, providerFailed: Bool = false, watchHandoff: String? = nil) {
+    func update(_ messages: [UIMessage], yielded: Bool = false, providerFailed: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         self.messages = messages
         do {
             let tail = messages.dropFirst(inputCount)
             firstAssistantIndex = tail.firstIndex { $0.role == .assistant }.map { $0 - tail.startIndex }
             projectedTurns = try projection(messages)
-            if let watchHandoff {
-                projectedTurns.append(DesktopMessage(role: .assistant, text: watchHandoff))
-            }
             if yielded {
                 if let last = projectedTurns.last, last.role == .assistant, last.tools.isEmpty {
                     if providerFailed || last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1048,19 +1056,103 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     weak var scheduler: DesktopScheduler?
     weak var controlWorkspace: DesktopWorkspace?
 
-    @MainActor private var backgroundExecutor: DesktopAgentExecutor?
+    @MainActor private(set) var backgroundExecutor: DesktopAgentExecutor?
 
     // Keep the provider stream and ledger, but never reuse chat capabilities or history.
     @MainActor func transfer(to next: DesktopAgentExecutor) throws {
         next.skillScope = scopeLock.withLock { skillScope }
         next.videoAttachments = videoAttachments
+        let visible = Set(exposure.visibleTools().map(\.name))
         try next.refreshToolCatalog()
+        exposure.exposeToolNames(names: next.currentDeclarations.map(\.name).filter(visible.contains))
         backgroundExecutor = next
         macUI?.cancel()
         macUI = nil
     }
 
-    @MainActor var watchHandoff: String?
+    enum WatchHandoff: Equatable {
+        case silent
+        case failed(String)
+
+        var failureText: String? {
+            if case .failed(let message) = self { return message }
+            return nil
+        }
+    }
+    @MainActor var watchHandoff: WatchHandoff?
+    @MainActor private var answeringChatOnly = false
+    @MainActor func didReceiveInstruction() {
+        previousSynaraServer = nil
+        previousSynaraRead = nil
+    }
+
+    @MainActor private var previousSynaraServer: UUID?
+    @MainActor private var previousSynaraRead: String?
+
+    // A wait (or another turn of a Synara workflow) must enter the background
+    // policy before the first approval decision. No call has been dispatched yet.
+    @MainActor private func moveLongCall(_ tool: UIMessagePart.Tool) async throws -> Bool {
+        guard let workspace = controlWorkspace, approvalPolicy == nil, !isSpecialistBot,
+              workspace.scheduler?.taskWatches?.permitted(owner) == true,
+              let record = tasks.records.first(where: { $0.id == runID && $0.status == .running }),
+              let active = workspace.activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }),
+              active.acceptsComposerFollowups, active.voiceCallID == nil, active.roundtripId == nil,
+              let args = try JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any],
+              let name = args["name"] as? String, name.hasPrefix("synara_"),
+              let raw = args["server_id"] as? String, let server = UUID(uuidString: raw),
+              name.hasPrefix("synara_wait_for_") || previousSynaraServer == server else { return false }
+        guard workspace.canDetach(active) else {
+            throw DesktopRuntimeError.message("当前轮次不能转后台，未派发等待。")
+        }
+        guard mcp.hasDiscoveredTool(name, serverID: server) else {
+            throw DesktopRuntimeError.message("未发现可用的 Synara 工具，请先用 mcp_list 刷新并核对授权。未派发。")
+        }
+        guard let source = workspace.handoffSource(active) else { throw CancellationError() }
+        let original = workspace.instruction(active, source)
+        if workspace.existingBackground(source.id) != nil {
+            answeringChatOnly = true
+            return true
+        }
+        guard let work = (args["work_text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !work.isEmpty, original.contains(work) else {
+            active.run.handoffCallIDs.insert(tool.toolCallId)
+            throw DesktopRuntimeError.message("未派发。请先用 work_text 逐字标明本轮工作部分，排除闲聊和附件正文。")
+        }
+        if original != work {
+            _ = try await workspace.startBackgroundFragment(work, active: active, record: record,
+                pendingCall: tool.toolCallId, previousRead: previousSynaraRead)
+            active.run.handoffCallIDs.insert(tool.toolCallId)
+            answeringChatOnly = true
+            return true
+        }
+        try await workspace.detachToBackground(active.token, startingCall: tool.toolCallId)
+        guard let backgroundExecutor, tasks.toolsEnabled,
+              backgroundExecutor.currentDeclarations.contains(where: { $0.name == tool.toolName }) else {
+            throw DesktopRuntimeError.message("后台没有这项工具权限，未派发。")
+        }
+        return true
+    }
+
+    @MainActor private var transferDelay: Task<Void, Never>?
+
+    @MainActor private func beginTransferableCall(_ tool: UIMessagePart.Tool) {
+        guard controlWorkspace != nil, approvalPolicy == nil, !isSpecialistBot,
+              tasks.handoffs[runID] == nil, tasks.backgroundSession(runID) == nil else { return }
+        let call = tool.toolCallId
+        transferDelay = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, !tasks.isCancelled(runID), tasks.backgroundSession(runID) == nil else { return }
+            tasks.transferableCalls[runID] = call
+        }
+    }
+
+    @MainActor private func endTransferableCall(_ call: String) async {
+        transferDelay?.cancel()
+        transferDelay = nil
+        guard tasks.transferableCalls[runID] == call else { return }
+        tasks.transferableCalls[runID] = nil
+        await tasks.waitForHandoff(runID)
+    }
     private static let approvalFreeResidentTools: Set<String> = [
         DesktopTaskWatchTool.name,
         "agent_soul_update", VoiceMessageTool.name, "quote_reply", "media_playback",
@@ -1166,7 +1258,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         }
         if let session = await tasks.backgroundSession(runID) {
             guard session == owner, approvalPolicy == .background,
-                  await MainActor.run(body: { tasks.toolsEnabled && currentDeclarations.contains { $0.name == tool.toolName } }) else {
+                  await MainActor.run(body: {
+                      // tool_search is provided by the exposure bridge, outside the native declarations.
+                      tasks.toolsEnabled && (tool.toolName == "tool_search" || currentDeclarations.contains { $0.name == tool.toolName })
+                  }) else {
                 return .denied("后台任务不能使用此项前台能力。")
             }
         }
@@ -1190,6 +1285,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         } catch {
             outcome = .denied(error.localizedDescription)
         }
+        if Self.transferableTools.contains(tool.toolName) { await endTransferableCall(tool.toolCallId) }
         let durationMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
         let status: DesktopObservabilityCallStatus
         var errorCode: String? = nil
@@ -1332,6 +1428,11 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         return .filled(text)
     }
 
+    private static let transferableTools: Set<String> = [
+        "mcp_call_tool", "terminal_exec", "read_page", "watch_video", "search_web", "scrape_web",
+        "exa_search", "exa_contents", "exa_answer", "exa_find_similar"
+    ]
+
     private func executeCore(
         tool: UIMessagePart.Tool,
         isUserInitiated: Bool,
@@ -1347,6 +1448,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         catch { return .denied("后台任务已停止。") }
         guard await generation?.permitsOutput([]) != false else { return .denied("接续已失效，工具未执行。") }
         guard await watchHandoff == nil else { return .denied("本轮已交接，不再执行其他操作。") }
+        guard await !answeringChatOnly || effect == .pure || effect == .networkRead else { return .denied("工作已有独立任务，请只回答剩余聊天，勿重复执行。") }
         guard scopeLock.withLock({ skillScope.permits(tool.toolName) }) else {
             return .denied("此工具不在本次已加载技能的allowed-tools范围内，尚未执行。")
         }
@@ -1359,6 +1461,23 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         }
         if let disabledCore = await MainActor.run(body: { plugins?.disabledCorePlugin(governing: tool.toolName) }) {
             return .denied("核心插件「\(disabledCore.title)」已停用，未执行工具 \(tool.toolName)。")
+        }
+        if tool.toolName == "mcp_call_tool" {
+            do {
+                if approvalPolicy == .background, await tasks.backgroundSession(runID) != nil {
+                    guard let args = try JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any],
+                          let raw = args["server_id"] as? String, let server = UUID(uuidString: raw),
+                          let name = args["name"] as? String, await mcp.hasDiscoveredTool(name, serverID: server) else {
+                        return .failed("后台未发现可用的 MCP 工具，请先刷新目录并核对授权。未派发。")
+                    }
+                } else if approvalPolicy == nil, try await moveLongCall(tool) {
+                    guard let scoped = await backgroundExecutor else {
+                        return .filled("委托已有独立任务，本次未另行派发。只答聊天。")
+                    }
+                    return await scoped.executeCore(tool: tool, isUserInitiated: isUserInitiated,
+                        resolvedPluginEffect: resolvedPluginEffect, effect: effect)
+                }
+            } catch { return .failed(error.localizedDescription) }
         }
         if tool.toolName == DesktopMacUITools.snapshot || tool.toolName == DesktopMacUITools.run ||
             (tool.toolName == DesktopMacUITools.act && effect == .pure) {
@@ -1559,6 +1678,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             try Task.checkCancellation()
             try await checkBlockAccess(name: tool.toolName)
             guard await generation?.permitsOutput([]) != false else { return .denied("接续已失效，工具未执行。") }
+            if Self.transferableTools.contains(tool.toolName) { await beginTransferableCall(tool) }
             if let macPlan, let service = await macUI {
                 let localApproval = await tasks.approvedMacUIHere(runID, call: tool.toolCallId)
                 return await Self.executeMac(service, name: tool.toolName, raw: tool.input, plan: macPlan,
@@ -1625,6 +1745,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             case "terminal_exec":
                 let directory = try await files.commandDirectory(conversationID: owner)
                 let result = try await DesktopCommandRunner.run(try Self.string("command", args), directory: directory, hostCall: pluginHostCall)
+                await tasks.waitForHandoff(runID)
+                if let unknown = await unknownTerminalOutcome(result) { return unknown }
                 output = try Self.json(["ok": result.exitCode == 0 && !result.cancelled && !result.timedOut,
                     "output": result.output, "exit_code": result.exitCode, "truncated": result.truncated,
                     "timed_out": result.timedOut, "cancelled": result.cancelled])
@@ -1787,6 +1909,13 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input)
                 if tool.toolName == "mcp_list", args["refresh"] as? Bool == true { taintState.recordSource("mcp_list") }
                 if tool.toolName == "mcp_call_tool" {
+                    if let name = args["name"] as? String, name.hasPrefix("synara_"),
+                       let raw = args["server_id"] as? String {
+                        await MainActor.run {
+                            previousSynaraServer = UUID(uuidString: raw)
+                            previousSynaraRead = name == "synara_read_task" ? tool.toolCallId : nil
+                        }
+                    }
                     taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
                     return .filledParts(try await MainActor.run {
                         guard let object = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
@@ -1825,13 +1954,29 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                     return .denied("请在主聊提供有效的盯守参数。")
                 }
                 do {
+                    if input.action == "start" || input.action == "background" {
+                        await MainActor.run {
+                            if let record = tasks.records.first(where: { $0.id == runID }),
+                               let active = controlWorkspace.activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }) {
+                                active.run.handoffCallIDs.insert(tool.toolCallId)
+                            }
+                        }
+                    }
                     output = try await controlWorkspace.runTaskWatch(input, owner: owner, prompt: turnUserPrompt, runID: runID)
-                    if input.action == "start" {
-                        await MainActor.run { self.watchHandoff = "已转到后台盯守，可在右栏查看进展。" }
+                    if input.action == "start" || input.action == "background" {
+                        await MainActor.run {
+                            let message = controlWorkspace.watchInstruction(runID: runID) ?? ""
+                            if input.action == "start", message.trimmingCharacters(in: .whitespacesAndNewlines) == input.binding?.requirement {
+                                self.watchHandoff = .silent
+                            } else if backgroundExecutor == nil {
+                                answeringChatOnly = true
+                            }
+                        }
                     }
                 } catch {
                     if input.action == "start" {
-                        await MainActor.run { self.watchHandoff = "接管未确认，请先核对原任务回执。我没有重新派工。" }
+                        let reason = DesktopBackgroundWork.excerpt(error.localizedDescription)
+                        await MainActor.run { self.watchHandoff = .failed(reason) }
                     }
                     throw error
                 }
@@ -1963,6 +2108,11 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 error is ChatImageGenerationReference.EnrichmentError
             return .failed(preservesMessage ? error.localizedDescription : "工具执行失败，请检查目标文件、网络或权限。")
         }
+    }
+
+    @MainActor func unknownTerminalOutcome(_ result: DesktopCommandResult) -> IOSAgentToolOutcome? {
+        guard result.timedOut, tasks.backgroundSession(runID) != nil else { return nil }
+        return .outcomeUnknown([UIMessagePart.Text(text: "终端命令超时，外部执行结果待核对，请勿重试。", metadata: nil)])
     }
 
     @MainActor private func watchVideo(_ args: DesktopVideoWatchService.Arguments, callID: String) async throws -> String {

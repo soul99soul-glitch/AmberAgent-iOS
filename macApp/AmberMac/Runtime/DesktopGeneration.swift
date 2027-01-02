@@ -51,6 +51,11 @@ final class DesktopGeneration: @unchecked Sendable {
         return check(text)
     }
 
+    @MainActor var silentWatchHandoff = false
+    @MainActor var previousAssistant: DesktopMessage?
+    @MainActor var submittedText: String?
+    @MainActor var handoffCallIDs: Set<String> = []
+    @MainActor var shownBeforeHandoff: [UUID: DesktopMessage] = [:]
     @MainActor var moveToBackground: ((UUID) throws -> Void)?
     @MainActor var onSupplement: (() -> Void)?
     let signals: AsyncStream<Void>
@@ -332,6 +337,7 @@ struct DesktopRunContext: Sendable {
     let isDeviceToolTask: Bool
     var canManageWatches = false
     var restoringBackgroundID: UUID?
+    var mediaSource: (id: String, positions: [Int])?
     /// 长程任务的轮数上限（设置里的「工具轮数」）；nil 用默认值。
     let toolRounds: Int?
     /// 单次任务的实际运行时长上限（分钟）；nil 用默认值。

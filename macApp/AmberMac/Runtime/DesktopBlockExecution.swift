@@ -30,7 +30,9 @@ extension DesktopAgentExecutor {
     }
 
     @MainActor func executeNested(_ name: String, arguments argumentsJSON: String) async throws -> String {
+        await tasks.waitForHandoff(runID)
         try Task.checkCancellation()
+        if let scoped = backgroundExecutor { return try await scoped.executeNested(name, arguments: argumentsJSON) }
         guard autonomous == nil, !DesktopReplyTools.declarations.contains(where: { $0.name == name }),
               (name == "tool_search" || currentDeclarations.contains(where: { $0.name == name })), permitsNested(name) else {
             throw DesktopBlockFailure("本次任务不能调用工具 \(name)。")

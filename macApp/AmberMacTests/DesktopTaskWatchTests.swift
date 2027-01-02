@@ -42,12 +42,27 @@ import CryptoKit
 
     private final class Model: IOSAgentTextProvider, @unchecked Sendable {
         let lock = NSLock()
-        let binding: String
+        var binding: String
         var ordinary = false
         var resumed = false
         var ask = false
         var write = false
         var resumingQuestion = false
+        var workFragment: String?
+        private var holdingReport = false
+        func holdReport(_ value: Bool) { lock.withLock { holdingReport = value } }
+        var mcpServer: UUID?
+        var mcpTool = "synara_read_task"
+        var mcpWork: String?
+        var foregroundPlan: [(String, String)] = []
+        private var foregroundStep = 0
+        var holdChat = false
+        private var waitingOnChat = false
+        var chatPending: Bool { lock.withLock { waitingOnChat } }
+        func releaseChat() { lock.withLock { holdChat = false } }
+        var waitCount = 1
+        private var sentCalls = 0
+        private var didDiscover = false
         var backgroundCatalog: [String] = []
         private var requests: [[String]] = []
         var calls: [[String]] { lock.withLock { requests } }
@@ -59,7 +74,49 @@ import CryptoKit
             let first = lock.withLock { requests.append(users); return requests.count == 1 }
             let bridge = DesktopProviderBridge.shared
             let answer: UIMessage
-            if write && calls.count == 2 {
+            if !foregroundPlan.isEmpty, users.contains(where: { $0.contains("聊聊周末") }) {
+                if lock.withLock({ foregroundStep == 1 && holdChat }) {
+                    lock.withLock { waitingOnChat = true }
+                    while lock.withLock({ holdChat }) { try await Task.sleep(for: .milliseconds(10)) }
+                }
+                let index = lock.withLock { let i = foregroundStep; foregroundStep += 1; return i }
+                if foregroundPlan.indices.contains(index) {
+                    let call = foregroundPlan[index]
+                    answer = try bridge.toolInvocation(callId: "chat-\(index)", name: call.0, arguments: call.1)
+                } else {
+                    answer = try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant,
+                        text: "周末去散步吧。")])).first)
+                }
+            } else if let server = mcpServer, users.contains(where: { $0.contains("核对 Synara") }),
+               !users.contains(where: { $0.contains("主聊测试") }) {
+                let step = lock.withLock { () -> Int in
+                    if !didDiscover { didDiscover = true; return 0 }
+                    sentCalls += 1
+                    return sentCalls
+                }
+                if step == 0 {
+                    answer = try bridge.toolInvocation(callId: "find", name: "tool_search",
+                                                       arguments: #"{"query":"mcp_call_tool","limit":3}"#)
+                } else if step <= waitCount {
+                    XCTAssertTrue(params.tools.contains { $0.name == "mcp_call_tool" })
+                    let assignment = mcpWork ?? users.first { $0.contains("核对 Synara") } ?? ""
+                    answer = try bridge.toolInvocation(callId: "remote-\(step)", name: "mcp_call_tool",
+                        arguments: #"{"server_id":"\#(server.uuidString)","name":"\#(mcpTool)","work_text":"\#(assignment)","arguments":{"threadId":"test"}}"#)
+                } else {
+                    answer = try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "核对结束。")])).first)
+                }
+            } else if let fragment = workFragment, first {
+                answer = try bridge.toolInvocation(callId: "move", name: "task_watch",
+                    arguments: try DesktopJSON.encode(["action": "background", "text": fragment]))
+            } else if let fragment = workFragment {
+                let chat = users.contains { $0.contains("聊聊周末") }
+                if !chat {
+                    XCTAssertTrue(users.contains { $0.contains(fragment) })
+                    while lock.withLock({ holdingReport }) { try await Task.sleep(for: .milliseconds(10)) }
+                }
+                answer = try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant,
+                    text: chat ? "周末去散步吧。" : "报告整理好了。")])).first)
+            } else if write && calls.count == 2 {
                 lock.withLock { backgroundCatalog = params.tools.map(\.name) }
                 answer = try bridge.toolInvocation(callId: "write", name: "workspace_file_write",
                     arguments: #"{"path":"approved.txt","content":"only once"}"#)
@@ -68,7 +125,9 @@ import CryptoKit
             } else if resumed {
                 answer = try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "恢复后的结果")])).first)
             } else if first && ordinary {
-                answer = try bridge.toolInvocation(callId: "move", name: "task_watch", arguments: #"{"action":"background"}"#)
+                let request = try XCTUnwrap(users.last { !$0.contains("[引用索引") })
+                answer = try bridge.toolInvocation(callId: "move", name: "task_watch",
+                    arguments: try DesktopJSON.encode(["action": "background", "text": request]))
             } else if first {
                 XCTAssertTrue(params.tools.contains { $0.name == "task_watch" })
                 answer = try bridge.toolInvocation(callId: "handoff", name: "task_watch",
@@ -78,7 +137,7 @@ import CryptoKit
                 answer = try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "收到")])).first)
             }
             return MessageChunk(id: UUID().uuidString, model: "mock", choices: [
-                UIMessageChoice(index: 0, delta: nil, message: answer, finishReason: first ? "tool_calls" : "stop")
+                UIMessageChoice(index: 0, delta: nil, message: answer, finishReason: answer.parts.contains { $0 is UIMessagePart.Tool } ? "tool_calls" : "stop")
             ], usage: nil)
         }
     }
@@ -91,6 +150,7 @@ import CryptoKit
         let service: DesktopTaskWatches
         let workspace: DesktopWorkspace
         let model: Model
+        let channel: Channel
         let scheduler: DesktopScheduler
         let origin: UUID
 
@@ -112,16 +172,20 @@ import CryptoKit
             let files = DesktopWorkspaceFiles(directory: root.appendingPathComponent("workspaces"),
                                                locationsFile: root.appendingPathComponent("locations.json"))
             let text = DesktopKMPProvider()
+            let channel = Channel(root: root)
+            self.channel = channel
+            let manager = DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: credentials),
+                                            transportFactory: { _ in channel })
             let provider = DesktopAgentProvider(text: text, tasks: tasks, files: files,
                 knowledge: DesktopKnowledgeStore(directory: root.appendingPathComponent("knowledge")),
-                mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: credentials)),
+                mcp: manager,
                 collaborations: DesktopCollaborations(settings: settings, provider: text),
                 searchSettings: DesktopSearchSettings(defaults: defaults, credentials: credentials))
             model = try Model(job)
             provider.testTransport = model
             let chat = DesktopConversation(id: origin, title: "主聊")
             workspace = DesktopWorkspace(settings: settings, storage: DesktopMemoryConversationStorage([chat]),
-                provider: plain ? Plain() : provider, initialConversations: [chat], files: files, agentTasks: tasks)
+                provider: plain ? Plain() : provider, initialConversations: [chat], files: files, agentTasks: tasks, mcp: manager)
             workspace.maxConcurrentTasks = 1
             workspace.maxTotalConcurrentTasks = 1
             let schedules = root.appendingPathComponent("schedules")
@@ -132,6 +196,14 @@ import CryptoKit
             provider.scheduler = scheduler
             service = DesktopTaskWatches(directory: schedules, deviceID: "mac", tasks: tasks, source: source, clock: { source.now })
             workspace.attachTaskWatches(service)
+        }
+
+        func prepareMCP(_ name: String) async throws {
+            let server = DesktopMCPServer(name: "Synara", transport: .stdio, command: "/test", arguments: ["mcp", "serve"])
+            try workspace.mcp.store.upsert(server)
+            try await workspace.mcp.connect(id: server.id)
+            model.mcpServer = server.id
+            model.mcpTool = name
         }
 
         func send(_ text: String) {
@@ -170,7 +242,7 @@ import CryptoKit
         XCTAssertEqual(f.model.calls.count, 1, "no model polling after takeover")
         XCTAssertNotEqual(watch.sessionID, f.origin)
         XCTAssertTrue(f.workspace.canStartNewTaskImmediately(in: f.origin))
-        XCTAssertTrue(f.workspace.selectedConversation?.messages.last?.text.contains("后台盯守") == true)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.map(\.role), [.user])
         XCTAssertEqual(f.tasks.records.first(where: { $0.id == watch.id })?.conversationID, watch.sessionID)
         try f.service.control(.supplement, id: watch.id, text: "只在后台保留")
         await f.workspace.insights.waitUntilLoaded(f.origin)
@@ -396,7 +468,9 @@ import CryptoKit
         f.send(job.requirement)
         try await wait { !f.model.calls.isEmpty && f.workspace.activeTasks.isEmpty }
         XCTAssertEqual(f.model.calls.count, 1)
-        XCTAssertTrue(f.workspace.selectedConversation?.messages.last?.text.contains("接管未确认") == true)
+        XCTAssertTrue(f.tasks.errorMessage?.contains("接管未确认") == true)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.map(\.role), [.user])
+        XCTAssertEqual(f.tasks.records.first(where: { $0.executionSource == .chat })?.status, .failed)
         XCTAssertTrue(f.service.watches.isEmpty)
         XCTAssertTrue(f.source.requests.isEmpty)
     }
@@ -579,6 +653,7 @@ import CryptoKit
     @MainActor private final class Channel: IOSMcpHTTPTransport {
         var root: URL
         var messages: [[String: String]] = []
+        var beforeRead: (() async throws -> Void)?
         var workerState = "working"
         var suppliesOwnership = false
         var rejectSend = false
@@ -597,7 +672,7 @@ import CryptoKit
             case "initialize":
                 result = ["protocolVersion": "2025-11-25", "capabilities": [:], "serverInfo": ["name": "test", "version": "1"]]
             case "tools/list":
-                result = ["tools": ["synara_read_task", "synara_send_message"].map { ["name": $0, "inputSchema": ["type": "object"]] }]
+                result = ["tools": ["synara_read_task", "synara_wait_for_task", "synara_send_message"].map { ["name": $0, "inputSchema": ["type": "object"]] }]
             case "tools/call":
                 let params = try XCTUnwrap(payload["params"] as? [String: Any])
                 let args = try XCTUnwrap(params["arguments"] as? [String: Any])
@@ -615,9 +690,10 @@ import CryptoKit
                     }
                     body = malformedReply ? [:] : ["threadId": id, "messageId": messageID]
                 } else {
-                    XCTAssertEqual(params["name"] as? String, "synara_read_task")
+                    XCTAssertTrue(["synara_read_task", "synara_wait_for_task"].contains(params["name"] as? String ?? ""))
                     let hub = id == "codex:hub"
                     reads += 1
+                    try await beforeRead?()
                     if failNextRead { failNextRead = false; throw IOSMcpClientError.invalidResponse }
                     if let cursor = args["cursor"] as? String { cursors.append(cursor) }
                     let end = (args["cursor"] as? String).flatMap(Int.init) ?? messages.count
@@ -781,8 +857,8 @@ import CryptoKit
         let messages = try XCTUnwrap(f.workspace.selectedConversation?.messages)
         XCTAssertEqual(messages.first { $0.id == active.initialAssistantID }?.text, text)
         XCTAssertEqual(messages.first { $0.id == active.initialAssistantID }?.state, .complete)
-        XCTAssertTrue(messages.last?.text.contains("已转到后台") == true)
-        XCTAssertNotEqual(messages.last?.id, active.initialAssistantID)
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertEqual(messages.last?.id, active.initialAssistantID)
         active.run.yield(.transcript([DesktopMessage(role: .assistant, text: "")]))
         active.run.yield(.complete)
         try await wait { f.workspace.backgroundConsumers.isEmpty }
@@ -809,8 +885,8 @@ import CryptoKit
             XCTAssertEqual(reply.state, .complete)
             XCTAssertEqual(reply.text, ack ? "知道了" : "进展说明")
             if !ack { XCTAssertEqual(reply.tools.first?.id, "call") }
-            XCTAssertTrue(messages.last?.text.contains("已转到后台") == true)
-            XCTAssertNotEqual(messages.last?.id, reply.id)
+            XCTAssertEqual(messages.count, 2)
+            XCTAssertEqual(messages.last?.id, reply.id)
             try await f.workspace.controlBackground(id, action: .stop)
             try await wait { f.workspace.backgroundConsumers.isEmpty }
         }
@@ -1226,6 +1302,586 @@ import CryptoKit
         XCTAssertEqual(f.model.calls.count, 1)
     }
 
+
+
+    private func captureHandoff(_ f: Fixture, name: String) async throws {
+        let row = try XCTUnwrap(f.workspace.inspectorRuns.first)
+        let host = NSHostingView(rootView: HStack(alignment: .top, spacing: 18) {
+            DesktopSelectedTranscript(workspace: f.workspace, focusRequest: nil, findRequest: 0)
+                .frame(width: 540, height: 280)
+            DesktopInspectorTaskRow(item: row, workspace: f.workspace, focus: {}).frame(width: 312)
+        }.padding(20).background(DesktopTheme.paper).environment(\.colorScheme, .light))
+        let window = NSWindow(contentRect: .init(x: -20000, y: 0, width: 910, height: 320),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try await Task.sleep(for: .milliseconds(450))
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let attachment = XCTAttachment(data: try XCTUnwrap(bitmap.representation(using: .png, properties: [:])),
+                                      uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testDiscussionHasNoTransferAndHandoffAddsNoChatMessage() async throws {
+        let f = try await fixture(plain: true)
+        f.send("转后台这个功能是怎么用的？")
+        let active = try XCTUnwrap(f.workspace.selectedConversationActiveTasks.first)
+        try await captureHandoff(f, name: "discussion")
+        XCTAssertNil(f.workspace.transferableCall(active))
+        f.workspace.stop()
+        let g = try await fixture(plain: true)
+        g.send("帮我整理这份长报告，完成后通知我")
+        let task = try XCTUnwrap(g.workspace.selectedConversationActiveTasks.first)
+        let id = try await g.workspace.detachToBackground(task.token)
+        try await captureHandoff(g, name: "handoff")
+        XCTAssertEqual(g.workspace.selectedConversation?.messages.map(\.role), [.user])
+        try await g.workspace.controlBackground(id, action: .stop)
+    }
+
+    func testCanDetachWhileMCPReadIsAlreadyRunning() async throws {
+        let f = try await fixture()
+        try await f.prepareMCP("synara_read_task")
+        f.tasks.trustProfile = .fullAutonomy
+        var hold = true
+        f.channel.beforeRead = { while hold { try await Task.sleep(for: .milliseconds(10)) } }
+        defer { hold = false; f.workspace.stop() }
+        f.send("帮我核对 Synara 的开发进度")
+        try await wait { f.channel.reads == 1 }
+        let task = try XCTUnwrap(f.workspace.selectedConversationActiveTasks.first)
+        let run = try XCTUnwrap(f.tasks.records.first { $0.responseID == task.initialAssistantID })
+        XCTAssertTrue(run.transactions.contains { $0.name == "mcp_call_tool" && $0.state == "started" })
+        XCTAssertNil(f.workspace.transferableCall(task))
+        try await wait { f.workspace.transferableCall(task) == "remote-1" }
+        try await captureHandoff(f, name: "executing")
+        do {
+            _ = try await f.workspace.detachToBackground(task.token, selectedCall: "stale-call")
+            XCTFail("A stale inspector action must never transfer a different operation")
+        } catch { XCTAssertEqual(f.workspace.transferableCall(task), "remote-1") }
+        let id: UUID
+        do { id = try await f.workspace.detachToBackground(task.token, selectedCall: "remote-1") }
+        catch { XCTFail("handoff: \(error.localizedDescription)"); return }
+        XCTAssertEqual(id, run.id)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.map(\.role), [.user])
+        XCTAssertFalse(f.workspace.selectedConversation?.messages.flatMap(\.tools).contains { $0.id == "remote-1" } == true)
+        XCTAssertTrue(f.workspace.canStartNewTaskImmediately(in: f.origin))
+        f.send("主聊测试一")
+        try await wait { f.workspace.activeTasks.isEmpty }
+        XCTAssertTrue(f.workspace.instructionQueue.isEmpty)
+        XCTAssertFalse(f.workspace.selectedConversation?.messages.contains { $0.text.contains("核对结束") } == true)
+        hold = false
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.channel.reads, 1)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.text.contains("核对结束") }.count, 1)
+        XCTAssertFalse(f.model.calls.last?.contains { $0.contains("主聊测试") } == true)
+        XCTAssertTrue(f.model.calls.first?.contains { $0.contains("[引用索引") } == true)
+        XCTAssertFalse(f.model.calls.last?.contains { $0.contains("[引用索引") } == true)
+    }
+
+
+    func testLongWaitUsesBackgroundApprovalBeforeDispatchAndLeavesVoiceSlotFree() async throws {
+        let f = try await fixture()
+        try await f.prepareMCP("synara_wait_for_task")
+        f.tasks.trustProfile = .fullAutonomy
+        var hold = true
+        f.channel.beforeRead = { while hold { try await Task.sleep(for: .milliseconds(10)) } }
+        defer { hold = false }
+        f.send("请核对 Synara 的任务，等它结束")
+        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "remote-1" } }
+        let run = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        XCTAssertEqual(f.channel.reads, 0)
+        XCTAssertNil(run.background?.noticeID)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.map(\.role), [.user])
+        XCTAssertTrue(f.workspace.activeTasks.isEmpty)
+        XCTAssertNotEqual(run.conversationID, f.origin)
+        let allowed = await f.tasks.decide(runID: run.id, toolID: "remote-1", allow: true)?.value
+        XCTAssertEqual(allowed, true)
+        try await wait { f.channel.reads == 1 }
+        XCTAssertNotNil(f.workspace.sendVoiceCallMessage("主聊测试语音", in: f.origin, voiceCallID: UUID().uuidString))
+        try await wait { f.workspace.activeTasks.isEmpty }
+        XCTAssertTrue(f.workspace.instructionQueue.isEmpty)
+        XCTAssertTrue(f.workspace.backgroundGenerations[run.id] != nil)
+        hold = false
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.channel.reads, 1)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.text == "核对结束。" }.count, 1)
+    }
+
+    func testFragmentRechecksCanDetachAtCommit() async throws {
+        let f = try await fixture()
+        f.model.workFragment = "整理报告"
+        var checked = false
+        f.workspace.beforeHandoffCommit = {
+            guard let active = f.workspace.activeTasks.values.first else { return XCTFail("Missing foreground turn") }
+            XCTAssertTrue(f.workspace.canDetach(active))
+            f.workspace.activeTasks[active.token]?.acceptsComposerFollowups = false
+            checked = true
+        }
+        defer { f.workspace.beforeHandoffCommit = nil }
+        f.send("整理报告，另外聊聊周末")
+        try await wait { f.workspace.activeTasks.isEmpty && !f.model.calls.isEmpty }
+        XCTAssertTrue(checked)
+        XCTAssertTrue(f.workspace.backgroundGenerations.isEmpty)
+        XCTAssertTrue(f.tasks.records.allSatisfy { $0.background?.originMessageID == nil })
+        XCTAssertTrue(f.model.calls.allSatisfy { $0.contains { $0.contains("聊聊周末") } })
+    }
+
+    func testMixedMessageStartsOnlyQuotedWorkAndAnswersChatWithoutWaiting() async throws {
+        let f = try await fixture()
+        let job = "把上月材料整理成长报告"
+        f.model.workFragment = job
+        f.model.holdReport(true)
+        defer { f.model.holdReport(false) }
+        f.send(job + "。另外聊聊周末去哪合适？")
+        try await wait { f.workspace.activeTasks.isEmpty && f.model.calls.count >= 3 }
+        let task = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        XCTAssertEqual(task.background?.request, job)
+        XCTAssertEqual(task.background?.resumes, 0)
+        XCTAssertNotEqual(task.conversationID, f.origin)
+        XCTAssertNotNil(f.workspace.backgroundGenerations[task.id])
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.role == .assistant }.map(\.text), ["周末去散步吧。"])
+        XCTAssertEqual(f.model.calls.filter { !$0.contains { $0.contains("聊聊周末") } }.count, 1)
+        f.model.holdReport(false)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.role == .assistant }.map(\.text),
+                       ["周末去散步吧。", "报告整理好了。"])
+        XCTAssertEqual(f.tasks.records.filter { $0.background != nil }.count, 1)
+        XCTAssertFalse(f.workspace.selectedConversation?.messages.contains { $0.tools.contains { $0.name == "task_watch" } } == true)
+    }
+
+    func testQuickChatAndUnquotedWorkDoNotStartBackgroundTasks() async throws {
+        for fragment in [nil, "自行编造的工作", ""] as [String?] {
+            let f = try await fixture()
+            f.model.resumed = true
+            f.model.workFragment = fragment
+            f.send("聊聊周末，后台任务这个功能怎么用？")
+            try await wait { f.workspace.activeTasks.isEmpty && !f.model.calls.isEmpty }
+            XCTAssertFalse(f.tasks.records.contains { $0.background != nil })
+            XCTAssertTrue(f.service.watches.isEmpty)
+        }
+    }
+
+    func testSynaraSecondReadMovesBeforeNewApprovalAndNeverReplaysFirstRead() async throws {
+        let f = try await fixture()
+        try await f.prepareMCP("synara_read_task")
+        f.model.waitCount = 2
+        f.tasks.trustProfile = .fullAutonomy
+        f.send("帮我核对 Synara 的两项进度")
+        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "remote-2" } }
+        let task = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        XCTAssertEqual(f.channel.reads, 1)
+        XCTAssertTrue(f.workspace.activeTasks.isEmpty)
+        let allowed = await f.tasks.decide(runID: task.id, toolID: "remote-2", allow: true)?.value
+        XCTAssertEqual(allowed, true)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.channel.reads, 2)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.text == "核对结束。" }.count, 1)
+    }
+
+    func testUndiscoveredMCPWaitNeverClaimsOrDispatches() async throws {
+        let f = try await fixture()
+        try await f.prepareMCP("synara_wait_for_missing")
+        f.tasks.trustProfile = .fullAutonomy
+        f.send("核对 Synara 的进度")
+        try await wait { f.workspace.activeTasks.isEmpty && !f.model.calls.isEmpty }
+        XCTAssertFalse(f.tasks.records.contains { $0.background != nil })
+        XCTAssertTrue(f.workspace.backgroundGenerations.isEmpty)
+        XCTAssertEqual(f.channel.reads, 0)
+        XCTAssertTrue(f.workspace.selectedConversation?.messages.flatMap(\.tools).contains {
+            $0.name == "mcp_call_tool" && $0.output.contains("未发现")
+        } == true)
+    }
+
+    func testDispatchedTimeoutReturnsUnknownOnceWithoutRecoveryReplay() async throws {
+        let f = try await fixture()
+        try await f.prepareMCP("synara_wait_for_task")
+        f.channel.beforeRead = { throw IOSMcpClientError.requestTimedOut("test timeout") }
+        f.send("请核对 Synara 的开发进度")
+        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval != nil } }
+        let task = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        let allowed = await f.tasks.decide(runID: task.id, toolID: "remote-1", allow: true)?.value
+        XCTAssertEqual(allowed, true)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.tasks.records.first { $0.id == task.id }?.status, .outcomeUnknown)
+        await f.workspace.restoreBackgroundTasks()
+        XCTAssertEqual(f.channel.reads, 1)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.id == task.id && $0.text.contains("回执") }.count, 1)
+    }
+
+    func testWatchChecksSlowExternalReceiptOutsideMainConversation() async throws {
+        let f = try await fixture()
+        let (channel, _, _, binding) = try await paired(f)
+        var hold = true
+        defer { hold = false }
+        channel.beforeRead = { while hold { try await Task.sleep(for: .milliseconds(10)) } }
+        f.model.binding = try DesktopJSON.encode(binding)
+        f.send(binding.requirement)
+        try await wait { f.workspace.activeTasks.isEmpty && channel.reads == 1 }
+        let item = try XCTUnwrap(f.service.watches.first)
+        XCTAssertEqual(item.summary, "正在核对原任务")
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.map(\.role), [.user])
+        f.send("主聊测试")
+        try await wait { f.workspace.activeTasks.isEmpty }
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.last?.text, "收到")
+        XCTAssertTrue(channel.sends.isEmpty)
+        hold = false
+        try await wait { f.service.watches.first?.revision != -1 }
+        XCTAssertEqual(channel.reads, 3)
+        XCTAssertTrue(channel.sends.isEmpty)
+        try f.service.control(.stop, id: item.id)
+    }
+
+    func testTransferStripsOnlyMovedCallFromMixedCanonicalMessage() throws {
+        var reply = DesktopMessage(role: .assistant, text: "已确认第一步")
+        reply.tools = [.init(id: "read", name: "workspace_file_list", output: "[]"),
+                       .init(id: "waiting", name: "mcp_call_tool", status: .running)]
+        reply.parts = [.text(reply.text)] + reply.tools.map(DesktopMessageContentPart.tool)
+        reply.canonicalJSON = #"{"parts":[{"type":"text","text":"已确认第一步","metadata":{"test":"retained"}},{"type":"tool","toolCallId":"read"},{"type":"tool","toolCallId":"waiting"}]}"#
+        reply.removeHandoffTools(inFlight: "waiting")
+        XCTAssertEqual(reply.text, "已确认第一步")
+        XCTAssertEqual(reply.tools.map(\.id), ["read"])
+        XCTAssertEqual(reply.parts.compactMap(\.tool?.id), ["read"])
+        let saved = try XCTUnwrap(reply.canonicalJSON)
+        XCTAssertTrue(saved.contains("retained"))
+        XCTAssertTrue(saved.contains("read"))
+        XCTAssertFalse(saved.contains("waiting"))
+    }
+
+    func testRegenerationHandoffReloadsEveryOlderSQLiteVariant() async throws {
+        for silent in [false, true] {
+            let f = try await fixture(plain: true)
+            let dir = f.root.appendingPathComponent("variants")
+            let store = DesktopKMPConversationStorage(directory: dir)
+            let first = DesktopMessage(role: .assistant, text: "旧回答一")
+            let second = UUID()
+            var chat = try await store.save(DesktopConversation(id: f.origin, messages: [
+                .init(role: .user, text: "继续这项工作"), first
+            ]))
+            chat = try await store.regenerate(chat, messageID: first.id, responseID: second)
+            chat.messages[1] = .init(id: second, role: .assistant, text: "旧回答二", variantIDs: [first.id, second])
+            chat = try await store.save(chat)
+            chat = try await store.selectVariant(chat, messageID: second, variantID: first.id)
+            let workspace = DesktopWorkspace(settings: f.workspace.settings, storage: store, provider: Plain(),
+                initialConversations: [chat], files: f.workspace.files, agentTasks: f.tasks)
+            await workspace.regenerate(first.id)?.value
+            let active = try XCTUnwrap(workspace.activeTasks.values.first)
+            XCTAssertEqual(workspace.selectedConversation?.messages.last?.variantCount, 3)
+            if silent {
+                active.run.silentWatchHandoff = true
+                active.run.handoffCallIDs.insert("partial")
+                var partial = DesktopMessage(id: active.initialAssistantID, role: .assistant, text: "", state: .streaming)
+                partial.reasoning = "正在核对"
+                partial.tools = [.init(id: "partial", name: "task_watch", input: "{", status: .running)]
+                workspace.apply([.transcript([partial]), .complete], for: f.origin, token: active.token)
+            } else {
+                _ = try await workspace.detachToBackground(active.token)
+            }
+            await workspace.persistence?.value
+            let reopened = DesktopKMPConversationStorage(directory: dir)
+            let loaded = try await reopened.load(f.origin)
+            var saved = try XCTUnwrap(loaded)
+            XCTAssertEqual(saved.messages.last?.id, first.id)
+            XCTAssertEqual(saved.messages.last?.variantIDs, [first.id, second])
+            for (id, expected) in [(second, "旧回答二"), (first.id, "旧回答一")] {
+                saved = try await reopened.selectVariant(saved, messageID: saved.messages[1].id, variantID: id)
+                XCTAssertEqual(saved.messages.last?.text, expected)
+                XCTAssertEqual(saved.messages.last?.variantIDs, [first.id, second])
+            }
+            active.run.cancel()
+        }
+    }
+
+    func testMixedAudioKeepsOriginalAttachmentAndRouteWhenBotAndDraftChange() async throws {
+        let f = try await fixture()
+        let bot = try f.workspace.specialistBots.create(name: "另一个助手", rolePrompt: "测试")
+        try f.workspace.specialistBots.update(id: bot.id, modelID: UUID())
+        try FileManager.default.createDirectory(at: f.root, withIntermediateDirectories: true)
+        let file = f.root.appendingPathComponent("meeting.m4a")
+        try Data([1, 2, 3]).write(to: file)
+        f.workspace.pendingAttachments = [.init(id: UUID(), name: "meeting.m4a", sourceURL: file,
+            kind: .audio, byteCount: 3, text: "", image: nil, pageCount: nil, note: nil, mimeType: "audio/mp4",
+            preservedFileURL: file)]
+        f.model.workFragment = "整理这段录音"
+        f.send("整理这段录音，另外聊聊周末")
+        let userID = try XCTUnwrap(f.workspace.selectedConversation?.messages.first?.id)
+        f.workspace.selectedID = bot.conversationID
+        f.workspace.pendingAttachments = [.init(id: UUID(), name: "draft.mp4", sourceURL: nil, kind: .video,
+            byteCount: 4, text: "", image: nil, pageCount: nil, note: nil)]
+        XCTAssertThrowsError(try f.workspace.requestConfiguration())
+        try await wait { f.workspace.activeTasks.isEmpty && f.workspace.backgroundConsumers.isEmpty }
+        let task = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        XCTAssertEqual(task.status, .completed)
+        let source = try XCTUnwrap(f.workspace.conversations.first { $0.id == f.origin }?.messages.first)
+        let request = try source.workRequest("整理这段录音")
+        XCTAssertEqual(request.workMediaForValidation.first?.localPath, file.path)
+        XCTAssertNoThrow(try f.workspace.requestConfiguration(conversationID: f.origin, submission: request.workMediaForValidation))
+        XCTAssertEqual(task.background?.request, "整理这段录音")
+        XCTAssertEqual(task.background?.originMessageID, userID)
+        let background = f.model.calls.filter { !$0.contains { $0.contains("聊聊周末") } }
+        let refs = f.model.calls.map { parts in parts.compactMap { $0.components(separatedBy: "attachment_id=").dropFirst().first?.prefix(60) } }
+        XCTAssertEqual(refs.first?.first, "\(userID.uuidString.lowercased())-1]")
+        XCTAssertTrue(background.contains { parts in
+            parts.contains { $0.contains("attachment_id=\(userID.uuidString.lowercased())-1") }
+        }, "user \(userID), media \(refs), fragment calls \(background.count)")
+        XCTAssertFalse(f.model.calls.joined().contains { $0.contains("draft.mp4") })
+    }
+
+    func testRecoveryIgnoresSelectedBotAndUnsentDraftAndKeepsRemainingTime() async throws {
+        let f = try await fixture()
+        let bot = try f.workspace.specialistBots.create(name: "专职助手", rolePrompt: "测试")
+        try f.workspace.specialistBots.update(id: bot.id, modelID: UUID())
+        f.workspace.selectedID = bot.conversationID
+        f.workspace.pendingAttachments = [.init(id: UUID(), name: "draft.mp4", sourceURL: nil, kind: .video,
+            byteCount: 4, text: "", image: nil, pageCount: nil, note: nil)]
+        let work = DesktopBackgroundWork(origin: f.origin, request: "原任务", deadline: Date().addingTimeInterval(480 * 60),
+            maxRounds: 100, tools: true)
+        XCTAssertEqual(work.remainingMinutes, 480)
+        let record = DesktopAgentTask(id: UUID(), conversationID: UUID(), title: "原任务", status: .interrupted,
+            createdAt: Date(), updatedAt: Date(), responseID: UUID(), executionSource: .background, background: work)
+        try await f.tasks.journal.save(record)
+        f.tasks.publish(record)
+        f.model.resumed = true
+        try await f.workspace.recoverBackground(record.id)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.tasks.records.first?.resultText, "恢复后的结果")
+        XCTAssertEqual(f.tasks.records.first?.background?.deadline, work.deadline)
+        XCTAssertEqual(f.model.calls.count, 1)
+    }
+
+    func testAttachmentBodyCannotSupplyBackgroundOrWatchInstruction() async throws {
+        for start in [false, true] {
+            let f = try await fixture()
+            f.workspace.pendingAttachments = [.init(id: UUID(), name: "sample.txt", sourceURL: nil, kind: .text,
+                byteCount: 32, text: job.requirement, image: nil, pageCount: nil, note: nil)]
+            if !start { f.model.workFragment = job.requirement }
+            f.send("解释这份文档，顺便聊聊周末")
+            XCTAssertTrue(f.workspace.selectedConversation?.messages.first?.text.contains(job.requirement) == true)
+            try await wait { f.workspace.activeTasks.isEmpty }
+            XCTAssertTrue(f.service.watches.isEmpty)
+            XCTAssertTrue(f.workspace.backgroundGenerations.isEmpty)
+            XCTAssertFalse(f.tasks.records.contains { $0.background != nil })
+        }
+    }
+
+    func testDirectLongWaitWithoutAssignmentNeedsRoutingBeforeDispatch() async throws {
+        let f = try await fixture()
+        try await f.prepareMCP("synara_wait_for_task")
+        f.model.mcpWork = ""
+        f.send("核对 Synara 的进度，顺便聊聊周末")
+        try await wait { f.workspace.activeTasks.isEmpty }
+        XCTAssertEqual(f.channel.reads, 0)
+        XCTAssertFalse(f.tasks.records.contains { $0.background != nil })
+        XCTAssertTrue(f.workspace.selectedConversation?.messages.flatMap(\.tools).contains {
+            $0.output.contains("work_text")
+        } == true)
+    }
+
+    func testWrongProjectReleasesUnconfirmedWatchAndAllowsCorrectedBinding() async throws {
+        let f = try await fixture()
+        let (channel, _, _, binding) = try await paired(f)
+        var wrong = binding
+        wrong.projectID = "wrong-project"
+        let item = try await f.service.start(wrong, origin: f.origin, checkRemotelyInBackground: true)
+        try await wait { f.service.watches.isEmpty && f.tasks.records.first { $0.id == item.id }?.status == .failed }
+        XCTAssertNil(f.service.nextCheck)
+        XCTAssertTrue(f.tasks.errorMessage?.contains("不匹配") == true)
+        XCTAssertTrue(f.workspace.selectedConversation?.messages.isEmpty == true)
+        let corrected = try await f.service.start(binding, origin: f.origin, checkRemotelyInBackground: true)
+        try await wait { f.service.watches.first?.revision != -1 }
+        XCTAssertNotEqual(item.id, corrected.id)
+        XCTAssertTrue(channel.sends.isEmpty)
+        try f.service.control(.stop, id: corrected.id)
+    }
+
+    func testMixedDirectWaitRoutesOnlyQuotedFragmentAndCallsMCPOnce() async throws {
+        let f = try await fixture()
+        try await f.prepareMCP("synara_wait_for_task")
+        let server = try XCTUnwrap(f.model.mcpServer)
+        let work = "核对 Synara 的开发进度"
+        f.model.foregroundPlan = [
+            ("tool_search", #"{"query":"mcp_call_tool"}"#),
+            ("mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_wait_for_task","work_text":"\#(work)","arguments":{"threadId":"test"}}"#)
+        ]
+        f.send(work + "，另聊聊周末")
+        try await wait { f.workspace.activeTasks.isEmpty && f.tasks.records.contains { $0.background != nil && $0.approval != nil } }
+        let record = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        XCTAssertEqual(record.background?.request, work)
+        XCTAssertEqual(f.channel.reads, 0)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.last?.text, "周末去散步吧。")
+        XCTAssertFalse(f.workspace.selectedConversation?.messages.flatMap(\.tools).contains { $0.name == "mcp_call_tool" } == true)
+        let approved = await f.tasks.decide(runID: record.id, toolID: "remote-1", allow: true)?.value
+        XCTAssertEqual(approved, true)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.channel.reads, 1)
+        XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.text == "核对结束。" }.count, 1)
+    }
+
+    func testImmediateTodoReadWorksBeforeAndAfterSplit() async throws {
+        for readFirst in [false, true] {
+            let f = try await fixture()
+            let work = "整理上月材料"
+            let split = ("task_watch", try DesktopJSON.encode(["action":"background", "text":work]))
+            let read = ("todo_list", "{}")
+            f.model.workFragment = work
+            f.model.foregroundPlan = readFirst ? [read,split] : [split,read]
+            f.model.holdReport(true)
+            defer { f.model.holdReport(false) }
+            f.send(work + "，今天有何待办？聊聊周末")
+            try await wait { f.workspace.activeTasks.isEmpty }
+            let original = try XCTUnwrap(f.tasks.records.first { $0.executionSource == .chat })
+            let receipt = try XCTUnwrap(original.transactions.first { $0.name == "todo_list" })
+            XCTAssertEqual(receipt.outcome, "completed")
+            XCTAssertEqual(f.workspace.backgroundGenerations.count, 1)
+            XCTAssertEqual(f.workspace.selectedConversation?.messages.last?.text, "周末去散步吧。")
+            f.model.holdReport(false)
+            try await wait { f.workspace.backgroundConsumers.isEmpty }
+        }
+    }
+
+    func testSupplementCannotCreateSecondTaskForSameOrigin() async throws {
+        let f = try await fixture()
+        let work = "整理上月材料"
+        let original = work + "，另外聊聊周末"
+        let whole = ("task_watch", try DesktopJSON.encode(["action":"background", "text":original]))
+        f.model.workFragment = work
+        f.model.holdChat = true
+        f.model.holdReport(true)
+        defer { f.model.releaseChat(); f.model.holdReport(false) }
+        f.model.foregroundPlan = [
+            ("task_watch", try DesktopJSON.encode(["action":"background", "text":work])),
+            ("todo_add", #"{"title":"不得在主聊代为执行"}"#), whole
+        ]
+        f.send(original)
+        try await wait { f.model.chatPending && f.workspace.backgroundGenerations.count == 1 }
+        let active = try XCTUnwrap(f.workspace.activeTasks.values.first)
+        f.workspace.draft = "只补充周末这一段"
+        XCTAssertTrue(f.workspace.queueInstruction(for: active.token))
+        f.model.releaseChat()
+        try await wait { f.workspace.activeTasks.isEmpty }
+        let record = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        XCTAssertEqual(record.background?.originMessageID, active.userMessageID)
+        XCTAssertEqual(f.tasks.records.filter { $0.background != nil }.count, 1)
+        XCTAssertTrue(f.workspace.personalTodos.list().allSatisfy { $0.title != "不得在主聊代为执行" })
+        f.model.holdReport(false)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+    }
+
+    func testRegeneratedWholeMessageKeepsFirstBackgroundTask() async throws {
+        let f = try await fixture()
+        let work = "核对所有收据"
+        let original = work + "，另聊聊周末"
+        f.model.workFragment = work
+        f.model.holdReport(true)
+        defer { f.model.holdReport(false) }
+        f.model.foregroundPlan = [("task_watch", try DesktopJSON.encode(["action":"background", "text":work]))]
+        f.send(original)
+        try await wait { f.workspace.activeTasks.isEmpty && f.workspace.backgroundGenerations.count == 1 }
+        let reply = try XCTUnwrap(f.workspace.selectedConversation?.messages.last)
+        let taskID = try XCTUnwrap(f.workspace.backgroundGenerations.keys.first)
+        f.model.foregroundPlan += [("todo_list","{}"), ("task_watch", try DesktopJSON.encode(["action":"background", "text":original]))]
+        await f.workspace.regenerate(reply.id)?.value
+        try await wait { f.workspace.activeTasks.isEmpty }
+        XCTAssertEqual(f.tasks.records.filter { $0.background != nil }.map(\.id), [taskID])
+        XCTAssertEqual(f.tasks.records.filter { $0.executionSource == .chat && $0.transactions.contains { $0.name == "task_watch" } }.count, 2)
+        f.model.holdReport(false)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+    }
+
+    func testOnlyAttachmentCannotOfferManualTransferEvenWhenSlow() async throws {
+        let f = try await fixture(plain: true)
+        f.workspace.pendingAttachments = [.init(id: UUID(), name: "only.txt", sourceURL: nil, kind: .text,
+            byteCount: 8, text: "仅附件", image: nil, pageCount: nil, note: nil)]
+        f.send("")
+        let active = try XCTUnwrap(f.workspace.selectedConversationActiveTasks.first)
+        let id = try await f.tasks.begin(conversationID: f.origin, title: "附件", responseID: active.initialAssistantID, cancel: {})
+        let saved = try await f.tasks.journal.change(id) {
+            $0.transactions.append(.init(id: "call", name: "read_page", argsDigest: "test", effect: "networkRead", state: "started"))
+        }
+        f.tasks.publish(saved)
+        f.tasks.transferableCalls[id] = "call"
+        XCTAssertNil(f.workspace.transferableCall(active))
+        f.workspace.stop()
+    }
+
+    func testPartialAndTruncatedHandoffClearReasoningAndDiscoveryWithoutRemovingBody() async throws {
+        for input in ["{", String(repeating: "文", count: 4000)] {
+            let f = try await fixture(plain: true)
+            f.send("核对进度")
+            let task = try XCTUnwrap(f.workspace.selectedConversationActiveTasks.first)
+            var discovery = DesktopMessage(id: task.initialAssistantID, role: .assistant, text: "")
+            discovery.tools = [.init(id: "a", name: "mcp_list"), .init(id: "b", name: "mcp_describe_tool")]
+            var frame = DesktopMessage(role: .assistant, text: "", reasoning: "未展示的思考", state: .streaming)
+            frame.tools = [.init(id: "move", name: "task_watch", input: input, status: .running)]
+            frame.parts = [.reasoning(frame.reasoning), .tool(frame.tools[0])]
+            f.workspace.apply([.transcript([discovery, frame])], for: f.origin, token: task.token)
+            task.run.handoffCallIDs.insert("move")
+            task.run.silentWatchHandoff = true
+            f.workspace.apply([.complete], for: f.origin, token: task.token)
+            await f.workspace.persistence?.value
+            let stored = try await f.workspace.storage.load(f.origin)
+            XCTAssertEqual(stored?.messages.map(\.role), [.user])
+        }
+    }
+
+    func testWholeBatchMovesAndOnlyNewOutputIsDeliveredIncludingLaterToolMedia() async throws {
+        let f = try await fixture(plain: true)
+        f.send("核对后继续整理")
+        let active = try XCTUnwrap(f.workspace.selectedConversationActiveTasks.first)
+        var reply = DesktopMessage(id: active.initialAssistantID, role: .assistant, text: "第一步已确认", state: .streaming)
+        reply.tools = [.init(id: "old", name: "read_page", output: "finished", images: [.init(url: "file:///old.png")]),
+                       .init(id: "first", name: "read_page", status: .running),
+                       .init(id: "second", name: "read_page", status: .pending)]
+        reply.parts = [.text(reply.text)] + reply.tools.map(DesktopMessageContentPart.tool)
+        reply.canonicalJSON = #"{"parts":[{"type":"text","text":"第一步已确认"},{"type":"tool","toolCallId":"old"},{"type":"tool","toolCallId":"first"},{"type":"tool","toolCallId":"second"}]}"#
+        f.workspace.apply([.transcript([reply])], for: f.origin, token: active.token)
+        let id = try await f.workspace.detachToBackground(active.token)
+        let kept = try XCTUnwrap(f.workspace.selectedConversation?.messages.last)
+        XCTAssertEqual(kept.tools.map(\.id), ["old"])
+        XCTAssertEqual(kept.parts.compactMap(\.tool?.id), ["old"])
+        XCTAssertFalse(kept.canonicalJSON?.contains("second") == true)
+        reply.tools[1].images = [.init(url: "file:///late.png")]
+        active.run.yield(.transcript([reply, .init(role: .assistant, text: "第二步完成")]))
+        active.run.yield(.complete)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        let result = try XCTUnwrap(f.workspace.selectedConversation?.messages.first { $0.id == id })
+        XCTAssertTrue(result.text.contains("第二步完成"))
+        XCTAssertTrue(result.text.contains("late.png"))
+        XCTAssertFalse(result.text.contains("第一步已确认"))
+        XCTAssertFalse(result.text.contains("old.png"))
+    }
+
+    func testTransferredHostCallbackCannotRestoreForegroundToolsOrRetryTimedOutCommand() async throws {
+        let f = try await fixture()
+        let provider = try XCTUnwrap(f.workspace.agentProvider)
+        let id = try await f.tasks.begin(conversationID: f.origin, title: "执行中", cancel: {})
+        let original = try provider.standaloneExecutor(id: id, context: .init(conversationID: f.origin, toolsEnabled: true))
+        XCTAssertTrue(original.currentDeclarations.contains { $0.name == "app_config" })
+        let callback = original.pluginHostCall
+        let timeout = DesktopCommandResult(output: "", exitCode: -1, truncated: false, timedOut: true, cancelled: false)
+        XCTAssertNil(original.unknownTerminalOutcome(timeout))
+        let session = UUID()
+        let saved = try await f.tasks.journal.change(id) {
+            $0.conversationID = session
+            $0.background = .init(origin: f.origin, request: "执行中", deadline: Date().addingTimeInterval(60),
+                                  maxRounds: 10, tools: true)
+        }
+        f.tasks.publish(saved)
+        var context = DesktopRunContext(conversationID: session, toolsEnabled: true, approvalPolicy: .background)
+        context.restoringBackgroundID = id
+        let next = try provider.standaloneExecutor(id: id, context: context)
+        try original.transfer(to: next)
+        original.exposure.replaceFullCatalog(tools: next.exposure.fullToolDeclarations(), recipeSearchInfo: [:])
+        do { _ = try await callback("app_config", "{}"); XCTFail("foreground callback accepted") } catch {}
+        XCTAssertFalse(original.exposure.fullToolDeclarations().contains { $0.name == "app_config" })
+        XCTAssertFalse(original.exposure.visibleTools().contains { $0.name == "app_config" })
+        guard case .outcomeUnknown = original.unknownTerminalOutcome(timeout) else { return XCTFail("timed-out side effects require verification") }
+        XCTAssertNil(next.unknownTerminalOutcome(.init(output: "", exitCode: 0, truncated: false, timedOut: false, cancelled: false)))
+        await f.tasks.finish(id, status: .cancelled)
+    }
 
 }
 #endif

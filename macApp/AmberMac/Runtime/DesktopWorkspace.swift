@@ -1603,6 +1603,10 @@ final class DesktopWorkspace {
                     } else {
                         startGeneration(conversationID: owner, configuration: request.0, apiKey: request.1,
                             preparedResponseID: responseID)
+                        if let previous = original.messages.first(where: { $0.id == messageID && $0.role == .assistant }),
+                           let active = activeTasks.values.first(where: { $0.initialAssistantID == responseID }) {
+                            active.run.previousAssistant = previous
+                        }
                     }
                 }
             } catch { recordError("消息更改未保存，原分支已保留。\(error.localizedDescription)", owner: owner) }

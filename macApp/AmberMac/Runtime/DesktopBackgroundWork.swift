@@ -8,6 +8,9 @@ struct DesktopBackgroundWork: Codable, Equatable, Sendable {
     let deadline: Date
     let maxRounds: Int
     let tools: Bool
+    var originMessageID: UUID?
+    var requiresSourceAttachments: Bool?
+    var remainingMinutes: Int { max(1, Int(ceil(deadline.timeIntervalSinceNow / 60))) }
     var paused = false
     var checkpoint = ""
     var notes: [DesktopMessage] = []
@@ -38,16 +41,19 @@ struct DesktopBackgroundWork: Codable, Equatable, Sendable {
         String(redact(text).prefix(limit))
     }
 
-    static func output(_ turns: [DesktopMessage]) -> String {
+    static func output(_ turns: [DesktopMessage], excluding shown: [UUID: DesktopMessage] = [:]) -> String {
         var pieces: [String] = []
         for turn in turns where turn.role == .assistant {
-            if !turn.text.isEmpty { pieces.append(turn.plainDisplayText) }
-            pieces += turn.images.map(\.url) + turn.videos.map(\.url) + turn.audios.map(\.url)
-            pieces += turn.parts.compactMap(\.genUiSurfaceJSON)
-            for tool in turn.tools {
-                pieces += tool.images.map(\.url) + tool.videos.map(\.url) + tool.audios.map(\.url)
-                if let card = tool.genUiSurfaceJSON { pieces.append(card) }
+            let previous = shown[turn.id]
+            if !turn.text.isEmpty {
+                var body = turn.plainDisplayText
+                if let prefix = previous?.plainDisplayText, !prefix.isEmpty, body.hasPrefix(prefix) {
+                    body = String(body.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if !body.isEmpty { pieces.append(body) }
             }
+            let prior = Set(previous?.handoffArtifacts ?? [])
+            pieces += turn.handoffArtifacts.filter { !prior.contains($0) }
         }
         return pieces.map(redact).joined(separator: "\n\n")
     }
@@ -55,7 +61,7 @@ struct DesktopBackgroundWork: Codable, Equatable, Sendable {
 
 extension DesktopAgentTask {
     // Save outcome, full result and retryable delivery ID in one journal transaction.
-    mutating func settleBackground(result: String?) {
+    mutating func settleBackground(result: String?, delivery: String? = nil) {
         guard var work = background else { return }
         work.clearApprovalNotice()
         if status == .interrupted {
@@ -70,7 +76,13 @@ extension DesktopAgentTask {
         let text: String
         switch status {
         case .completed:
-            text = result.flatMap { $0.isEmpty ? nil : $0 } ?? "本轮已结束，未收到可展示的结果。"
+            if delivery == "", let result, !result.isEmpty {
+                resultText = result
+                work.resultDelivered = true
+                background = work
+                return
+            }
+            text = (delivery ?? result).flatMap { $0.isEmpty ? nil : $0 } ?? "本轮已结束，未收到可展示的结果。"
         case .failed: text = "后台任务受阻，" + DesktopBackgroundWork.redact(error ?? "请查看任务记录。")
         case .outcomeUnknown: text = "后台任务「\(title)」缺少执行回执，已停止自动续跑。"
         case .cancelled: text = "后台任务已停止。"
@@ -88,6 +100,32 @@ extension DesktopAgentTask {
 }
 
 extension DesktopWorkspace {
+    func transferableCall(_ active: ActiveGeneration) -> String? {
+        guard canDetach(active), !detaching.contains(active.token),
+              let source = handoffSource(active), !instruction(active, source).isEmpty,
+              existingBackground(source.id) == nil,
+              let task = agentTasks.records.first(where: { $0.responseID == active.initialAssistantID && $0.status == .running }),
+              let call = agentTasks.transferableCalls[task.id], task.approval == nil, task.route == nil,
+              task.transactions.filter({ $0.state == "started" }).map(\.id) == [call] else { return nil }
+        return call
+    }
+
+    func handoffSource(_ active: ActiveGeneration) -> DesktopMessage? {
+        conversations.first(where: { $0.id == active.conversationID })?.messages.first {
+            $0.id == active.userMessageID && $0.role == .user && !$0.isHiddenFromTimeline && $0.botRelay == nil
+        }
+    }
+
+    func instruction(_ active: ActiveGeneration, _ source: DesktopMessage) -> String {
+        active.run.submittedText ?? source.orderedContentParts.compactMap {
+            $0.kind == .text && !DesktopMessage.isAttachmentText($0.text) ? $0.text : nil
+        }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func existingBackground(_ messageID: UUID) -> UUID? {
+        agentTasks.records.first { $0.background?.originMessageID == messageID }?.id
+    }
+
     func canDetach(_ active: ActiveGeneration) -> Bool {
         active.conversationID == resolvedMainConversationID && active.voiceCallID == nil &&
             active.roundtripId == nil && active.autoGreetContinuityId == nil && !active.isPluginWake &&
@@ -100,11 +138,12 @@ extension DesktopWorkspace {
     /// A send accepted before acknowledgement remains a foreground follow-up.
     /// Abort the transfer instead of moving the queue (which may contain quotes and attachments).
     @discardableResult
-    func detachToBackground(_ token: UUID, fromTool: Bool = false) async throws -> UUID {
+    func detachToBackground(_ token: UUID, fromTool: Bool = false,
+                            startingCall: String? = nil, selectedCall: String? = nil) async throws -> UUID {
         guard let active = activeTasks[token], canDetach(active),
-              let user = conversations.first(where: { $0.id == active.conversationID })?.messages
-                .first(where: { $0.id == active.userMessageID && $0.role == .user && !$0.isHiddenFromTimeline && $0.botRelay == nil }),
-              !user.text.isEmpty, detaching.insert(token).inserted else {
+              selectedCall == nil || transferableCall(active) == selectedCall,
+              let user = handoffSource(active), !instruction(active, user).isEmpty,
+              existingBackground(user.id) == nil, detaching.insert(token).inserted else {
             throw DesktopRuntimeError.message("无法接管这轮任务，请先处理未送达的补充。")
         }
         defer { detaching.remove(token) }
@@ -116,14 +155,17 @@ extension DesktopWorkspace {
             throw DesktopRuntimeError.message("工具任务还在启动，请稍后再试。")
         }
         let id = existing?.id ?? UUID()
+        let inFlight = agentTasks.transferableCalls[id]
+        let allowedCall = startingCall ?? inFlight
         let session = UUID()
         agentTasks.handoffs[id] = []
         defer { agentTasks.handoffs.removeValue(forKey: id)?.forEach { $0.resume() } }
-        let work = DesktopBackgroundWork(origin: active.conversationID, request: DesktopBackgroundWork.excerpt(user.text),
+        let work = DesktopBackgroundWork(origin: active.conversationID, request: DesktopBackgroundWork.excerpt(instruction(active, user)),
             deadline: DesktopAgentRunLimits.deadline(minutes: settings.agentRunMinutes, from: active.startedAt),
-            maxRounds: settings.agentToolRoundLimit, tools: active.usesTools)
+            maxRounds: settings.agentToolRoundLimit, tools: active.usesTools, originMessageID: user.id,
+            requiresSourceAttachments: user.hasWorkAttachments)
         if existing == nil {
-            _ = try await agentTasks.begin(id: id, conversationID: session, title: DesktopBackgroundWork.excerpt(user.text, limit: 100),
+            _ = try await agentTasks.begin(id: id, conversationID: session, title: DesktopBackgroundWork.excerpt(work.request, limit: 100),
                 responseID: active.initialAssistantID, source: .background, independentPolicy: true,
                 cancel: { [run = active.run] in run.cancel() })
         }
@@ -135,7 +177,9 @@ extension DesktopWorkspace {
             }
             let record = try await agentTasks.journal.change(id) { record in
                 guard record.background == nil, record.route == nil, record.status == .running,
-                      !record.transactions.contains(where: { $0.state == "started" && !(fromTool && $0.name == DesktopTaskWatchTool.name) }) else {
+                      !record.transactions.contains(where: {
+                          $0.state == "started" && $0.id != allowedCall && !(fromTool && $0.name == DesktopTaskWatchTool.name)
+                      }) else {
                     throw DesktopRuntimeError.message("请等当前工具或审批结束后再转后台。")
                 }
                 var checkpoint = work
@@ -160,22 +204,8 @@ extension DesktopWorkspace {
             agentTasks.publish(record)
             backgroundTokens[token] = id
             trackBackground(id, stream: current.run, consumer: current.task, deadline: work.deadline)
-            let owned = Set(current.ownedMessageIDs)
-            var messages = conversations[index].messages
-            var handoff = DesktopMessage(role: .assistant, text: "已转到后台，可在右栏查看进展。")
-            handoff.createdAt = Date()
-            if let tail = messages.lastIndex(where: { owned.contains($0.id) && $0.role == .assistant && $0.state == .streaming }) {
-                let reply = messages[tail]
-                if reply.text.isEmpty && reply.reasoning.isEmpty && reply.tools.isEmpty && reply.parts.isEmpty &&
-                    reply.images.isEmpty && reply.videos.isEmpty && reply.audios.isEmpty && reply.unsupportedPartCount == 0 {
-                    messages[tail] = handoff
-                } else {
-                    messages[tail].state = .complete
-                    if !work.tools { backgroundResults[id] = [messages[tail]] }
-                    messages.insert(handoff, at: tail + 1)
-                }
-            } else { messages.append(handoff) }
-            conversations[index].messages = messages
+            Self.finishHandoffRows(current, in: &conversations[index].messages, moving: true)
+            if !work.tools { backgroundResults[id] = current.ownedMessageIDs.compactMap { current.run.shownBeforeHandoff[$0] } }
             clearTask(token: token, conversationID: work.origin)
             persist(conversations[index])
             startNextQueuedNewTasks(preferredOwner: work.origin)
@@ -199,6 +229,27 @@ extension DesktopWorkspace {
             }
             if existing == nil { await agentTasks.finish(id, status: .cancelled) }
             throw error
+        }
+    }
+
+    static func finishHandoffRows(_ active: ActiveGeneration, in messages: inout [DesktopMessage], moving: Bool = false) {
+        let owned = Set(active.ownedMessageIDs)
+        for i in messages.indices.reversed() where owned.contains(messages[i].id) && messages[i].role == .assistant {
+            var reply = messages[i]
+            reply.removeHandoffTools(known: active.run.handoffCallIDs, moving: moving)
+            if reply.isEmptyHandoffSlot {
+                if let previous = active.run.previousAssistant, reply.variantIDs.contains(previous.id) {
+                    var restored = previous
+                    restored.discardedCandidateID = reply.id
+                    messages[i] = restored
+                } else {
+                    messages.remove(at: i)
+                }
+            } else {
+                if reply.state == .streaming { reply.state = .complete }
+                messages[i] = reply
+                if moving { active.run.shownBeforeHandoff[reply.id] = reply }
+            }
         }
     }
 
@@ -231,7 +282,8 @@ extension DesktopWorkspace {
         for event in events {
             switch event {
             case let .snapshot(text, reasoning, _, _, tools):
-                var message = DesktopMessage(role: .assistant, text: text)
+                let responseID = agentTasks.records.first { $0.id == id }?.responseID ?? UUID()
+                var message = DesktopMessage(id: responseID, role: .assistant, text: text)
                 message.tools = tools
                 message.reasoning = reasoning
                 if !text.isEmpty || !tools.isEmpty { backgroundResults[id] = [message] }
@@ -261,8 +313,10 @@ extension DesktopWorkspace {
                     } else { status = .cancelled }
                 }
                 let output = permitted ? DesktopBackgroundWork.output(cached) : nil
+                let delivery = !permitted || stream.shownBeforeHandoff.isEmpty ? nil :
+                    DesktopBackgroundWork.output(cached, excluding: stream.shownBeforeHandoff)
                 backgroundDeadlines.removeValue(forKey: id)?.cancel()
-                await agentTasks.finish(id, status: status, error: error, result: output)
+                await agentTasks.finish(id, status: status, error: error, result: output, delivery: delivery)
                 backgroundGenerations[id] = nil
                 backgroundTokens[token] = nil
                 if let record, record.background?.tools == true, status != .interrupted {
@@ -277,7 +331,7 @@ extension DesktopWorkspace {
 
     func deliverBackgroundResult(_ id: UUID) async {
         guard let item = agentTasks.records.first(where: { $0.id == id }), let work = item.background,
-              let notice = work.noticeID, let text = work.notice, !work.paused,
+              work.approvalID == nil, let notice = work.noticeID, let text = work.notice, !work.paused,
               backgroundDeliveries.insert(id).inserted else { return }
         defer { backgroundDeliveries.remove(id) }
         if await postTaskBrief(id: notice, owner: work.origin, text: text, valid: { [weak self] in
@@ -342,7 +396,53 @@ extension DesktopWorkspace {
         }
     }
 
-    func recoverBackground(_ id: UUID) async throws {
+    // Mixed input gets a fresh run containing only the quoted assignment. The original
+    // provider keeps the chat and may finish it without waiting for a tool or approval.
+    func startBackgroundFragment(_ fragment: String, active: ActiveGeneration, record: DesktopAgentTask,
+                                 pendingCall: String? = nil, previousRead: String? = nil) async throws -> UUID {
+        guard canDetach(active), let source = handoffSource(active), active.usesTools,
+              !fragment.isEmpty, instruction(active, source).contains(fragment),
+              record.status == .running, record.route == nil, record.background == nil,
+              record.transactions.allSatisfy({
+                  $0.name == DesktopTaskWatchTool.name || $0.id == pendingCall || active.run.handoffCallIDs.contains($0.id) ||
+                  ($0.state == "finished" && ($0.id == previousRead || ["pure", "networkRead"].contains($0.effect)))
+              }),
+              fragment.count <= 4000, DesktopBackgroundWork.redact(fragment) == fragment,
+              detaching.insert(active.token).inserted else {
+            throw DesktopRuntimeError.message("无法单独交接这项工作，请核对原任务，不要重复派发。")
+        }
+        defer { detaching.remove(active.token) }
+        if let existing = existingBackground(source.id) { return existing }
+        let id = UUID(), session = UUID()
+        let work = DesktopBackgroundWork(origin: active.conversationID, request: fragment,
+            deadline: DesktopAgentRunLimits.deadline(minutes: settings.agentRunMinutes, from: active.startedAt),
+            maxRounds: settings.agentToolRoundLimit, tools: true, originMessageID: source.id,
+            requiresSourceAttachments: source.hasWorkAttachments)
+        let directory = try await files.commandDirectory(conversationID: active.conversationID)
+        try Task.checkCancellation()
+        try files.locations.bindExternal(directory, to: session)
+        do {
+            let now = Date()
+            let saved = try await agentTasks.journal.save(DesktopAgentTask(id: id, conversationID: session,
+                title: String(fragment.prefix(100)), status: .interrupted, createdAt: now, updatedAt: now,
+                responseID: UUID(), executionSource: .background, background: work))
+            agentTasks.publish(saved)
+            try Task.checkCancellation()
+            guard let current = activeTasks[active.token], canDetach(current) else { throw CancellationError() }
+            try await recoverBackground(id, initial: current)
+            guard backgroundGenerations[id] != nil else { throw DesktopRuntimeError.message("后台任务未能启动。") }
+            return id
+        } catch {
+            files.locations.forget(session)
+            if agentTasks.records.contains(where: { $0.id == id && $0.status == .interrupted }) {
+                await agentTasks.finish(id, status: .cancelled)
+                await agentTasks.updateBackground(id) { $0.originMessageID = nil; $0.noticeID = nil; $0.notice = nil }
+            }
+            throw error
+        }
+    }
+
+    func recoverBackground(_ id: UUID, initial: ActiveGeneration? = nil) async throws {
         guard let record = agentTasks.records.first(where: { $0.id == id }), let work = record.background,
               record.status == .interrupted, !work.paused, !isTerminating, work.origin == resolvedMainConversationID,
               backgroundGenerations[id] == nil else { return }
@@ -360,22 +460,53 @@ extension DesktopWorkspace {
         guard !work.tools || agentTasks.toolsEnabled else {
             throw DesktopRuntimeError.message("后台任务已中断，请启用工具后恢复。")
         }
-        let (configuration, key) = try requestConfiguration()
-        let history = [DesktopMessage(role: .user, text: work.request)] + (work.checkpoint.isEmpty ? [] :
+        var request = DesktopMessage(role: .user, text: work.request)
+        if work.requiresSourceAttachments == true {
+            var source = conversations.first { $0.id == work.origin }?.messages.first { $0.id == work.originMessageID }
+            if source == nil { source = try await storage.load(work.origin)?.messages.first { $0.id == work.originMessageID } }
+            guard let source, source.role == .user, source.hasWorkAttachments else {
+                throw DesktopRuntimeError.message("原任务附件不可用，请核对后再继续。")
+            }
+            request = try source.workRequest(work.request)
+        }
+        let configuration: DesktopProviderConfiguration
+        let key: String
+        if let initial {
+            guard let config = initial.generativeUiConfiguration, let routeKey = initial.generativeUiApiKey else {
+                throw DesktopRuntimeError.message("原任务的模型配置不可用。")
+            }
+            (configuration, key) = (config, routeKey)
+        } else {
+            (configuration, key) = try requestConfiguration(conversationID: work.origin,
+                submission: request.workMediaForValidation, chatText: work.request)
+        }
+        let history = [request] + (work.checkpoint.isEmpty ? [] :
             [DesktopMessage(role: .assistant, text: work.checkpoint)])
         let input = try requestMessages(history, conversationID: record.conversationID, historyIsCurrentTopic: true,
-            configuration: configuration, continuityContext: "续接原后台任务。已完成的步骤不可重复，缺回执时先核对。",
+            configuration: configuration, continuityContext: initial != nil
+                ? "仅执行本次委托。先发现工具，核对服务与授权，缺回执时不要重发。"
+                : "续接原后台任务。已完成的步骤不可重复，缺回执时先核对。",
             toolsEnabled: work.tools, subagentsEnabled: false, schedulingAllowed: false, interactiveToolsAllowed: false)
-        guard await agentTasks.updateBackground(id, { $0.resumes += 1 }),
-              backgroundGenerations[id] == nil, !isTerminating, !agentTasks.isCancelled(id),
+        if initial == nil, !(await agentTasks.updateBackground(id, { $0.resumes += 1 })) { return }
+        guard backgroundGenerations[id] == nil, !isTerminating, !agentTasks.isCancelled(id),
               agentTasks.records.contains(where: { $0.id == id && $0.status == .interrupted && $0.background?.paused == false })
         else { return }
         var context = DesktopRunContext(conversationID: record.conversationID, toolsEnabled: work.tools,
-            approvalPolicy: .background, toolRounds: work.maxRounds,
+            approvalPolicy: .background, toolRounds: work.maxRounds, runMinutes: work.remainingMinutes,
             taskTitle: record.title, persistTurns: { [weak self] turns in
                 await self?.agentTasks.checkpointBackground(id, turns: turns) ?? false
             }, drainSteer: { [weak self] in self?.agentTasks.backgroundNotes(id) ?? [] }, liveInterjections: true)
         context.restoringBackgroundID = id
+        context.mediaSource = request.workMediaSource
+        // Attachment loading can suspend. Only a fresh split still belongs to a foreground turn.
+        if let initial {
+            #if DEBUG
+            await beforeHandoffCommit?()
+            #endif
+            guard !Task.isCancelled, let current = activeTasks[initial.token], canDetach(current) else {
+                throw CancellationError()
+            }
+        }
         let stream = try provider.start(configuration: configuration, apiKey: key, messages: input,
             responseID: record.responseID ?? UUID(), context: context)
         let consumer = Task { [weak self] in
@@ -402,6 +533,122 @@ extension DesktopWorkspace {
                 }
             }
             await deliverBackgroundResult(record.id)
+        }
+    }
+}
+
+extension DesktopMessage {
+    fileprivate var handoffArtifacts: [String] {
+        var values = images.map(\.url) + videos.map(\.url) + audios.map(\.url)
+        values += parts.compactMap(\.genUiSurfaceJSON)
+        for tool in tools {
+            values += tool.images.map(\.url) + tool.videos.map(\.url) + tool.audios.map(\.url)
+            if let card = tool.genUiSurfaceJSON { values.append(card) }
+        }
+        return values
+    }
+
+    // Same document boundaries as DesktopMessageAttachments and DesktopChatSync.
+    static func isAttachmentText(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return value.hasPrefix("\n\n--- ") || value.hasPrefix("\n\n[原始文件：")
+    }
+
+    // Injected context adds text parts before the media. Use the original positions
+    // for watch_video references, even when chat and task prompts differ.
+    var workMediaSource: (id: String, positions: [Int])? {
+        guard !videos.isEmpty || !audios.isEmpty else { return nil }
+        return (id.uuidString.lowercased(), orderedContentParts.enumerated().compactMap {
+            $0.element.kind == .audio || $0.element.kind == .video ? $0.offset : nil
+        })
+    }
+
+    var hasWorkAttachments: Bool {
+        !mediaForValidation.isEmpty || unsupportedPartCount > 0 || orderedContentParts.contains { Self.isAttachmentText($0.text) }
+    }
+
+    // A resumed watch can address local recordings through watch_video even
+    // when the original chat model does not accept direct audio uploads.
+    var workMediaForValidation: [DesktopMessageAttachment] {
+        let urls = videos.map(\.url) + audios.map(\.url)
+        return mediaForValidation.enumerated().map { index, item in
+            guard urls.indices.contains(index), let url = Self.localWorkFile(urls[index]) else { return item }
+            return DesktopMessageAttachment(name: item.name, mimeType: item.mimeType, kind: item.kind,
+                                            localPath: url.path, byteCount: item.byteCount)
+        }
+    }
+
+    private static func localWorkFile(_ raw: String) -> URL? {
+        IOSConversationBlobResolver.resolvedFileURL(from: raw) ?? DesktopConversationBlobResolver.resolvedFileURL(from: raw)
+    }
+
+    func workRequest(_ fragment: String) throws -> DesktopMessage {
+        guard unsupportedPartCount == 0, let canonicalJSON,
+              var envelope = try JSONSerialization.jsonObject(with: Data(canonicalJSON.utf8)) as? [String: Any],
+              var raw = envelope["parts"] as? [[String: Any]] else {
+            throw DesktopRuntimeError.message("无法核对原附件，请在主聊确认。")
+        }
+        // Preserve the source ID and every part index used by watch_video.
+        var inserted = false
+        var result = self
+        result.text = ""
+        for i in raw.indices where raw[i]["type"] as? String == "text" {
+            if !Self.isAttachmentText(raw[i]["text"] as? String) {
+                raw[i] = ["type": "text", "text": inserted ? "" : fragment]
+                inserted = true
+            }
+            result.text += raw[i]["text"] as? String ?? ""
+        }
+        guard inserted else { throw DesktopRuntimeError.message("原附件缺少可核对的委托。") }
+        for i in raw.indices where ["video", "audio"].contains(raw[i]["type"] as? String ?? "") {
+            guard let url = raw[i]["url"] as? String else { throw DesktopRuntimeError.message("原任务附件缺少地址。") }
+            if let local = Self.localWorkFile(url) {
+                guard FileManager.default.isReadableFile(atPath: local.path) else {
+                    throw DesktopRuntimeError.message("原任务的音视频文件已不可用。")
+                }
+                raw[i]["url"] = local.absoluteString
+            } else if url.hasPrefix(DesktopConversationBlobResolver.schemePrefix) {
+                throw DesktopRuntimeError.message("原任务的音视频文件已不可用。")
+            }
+        }
+        envelope["parts"] = raw
+        result.canonicalJSON = String(decoding: try JSONSerialization.data(withJSONObject: envelope), as: UTF8.self)
+        result.editableText = fragment
+        result.parts = result.orderedContentParts
+        return result
+    }
+
+    mutating func removeHandoffTools(inFlight: String? = nil, known: Set<String> = [], moving: Bool = false) {
+        let hidden = Set(tools.compactMap { call -> String? in
+            if known.contains(call.id) || call.id == inFlight || (moving && [.running, .pending].contains(call.status)) ||
+                ((moving || !known.isEmpty) && DesktopTaskWatchTool.discovery.contains(call.name)) { return call.id }
+            guard call.name == DesktopTaskWatchTool.name,
+                  let input = try? JSONDecoder().decode(DesktopTaskWatchTool.Input.self, from: Data(call.input.utf8)),
+                  input.action == "background" || input.action == "start" else { return nil }
+            return call.id
+        })
+        guard !hidden.isEmpty else { return }
+        tools.removeAll { hidden.contains($0.id) }
+        parts.removeAll { $0.tool.map { hidden.contains($0.id) } == true }
+        // Keep prior tool receipts and media metadata in a mixed assistant message.
+        guard let raw = canonicalJSON,
+              var message = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let original = message["parts"] as? [[String: Any]] else {
+            canonicalJSON = nil
+            return
+        }
+        message["parts"] = original.filter { part in
+            guard part["type"] as? String == "tool", let id = part["toolCallId"] as? String else { return true }
+            return !hidden.contains(id)
+        }
+        canonicalJSON = (try? JSONSerialization.data(withJSONObject: message)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    var isEmptyHandoffSlot: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && tools.isEmpty && images.isEmpty &&
+        videos.isEmpty && audios.isEmpty && unsupportedPartCount == 0 && parts.allSatisfy {
+            $0.kind == .reasoning || ($0.kind == .text && $0.genUiSurfaceJSON == nil &&
+                ($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 }

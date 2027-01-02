@@ -5,6 +5,9 @@ import CryptoKit
 /// unconfigured server, or use the internal provider-session gateway.
 @MainActor final class DesktopSynaraWatchMCP {
     typealias Receipt = DesktopWatchReceipt
+    struct BindingMismatch: LocalizedError {
+        var errorDescription: String? { "Synara 项目、线程或隔离工作区不匹配。" }
+    }
     struct Message: Decodable {
         let messageId: String
         let role: String
@@ -57,6 +60,12 @@ import CryptoKit
         self.verification = verification
     }
 
+    func canRead(_ job: DesktopWatchBinding) -> Bool {
+        guard let id = job.mcpServerID, manager.hasDiscoveredTool("synara_read_task", serverID: id),
+              let server = manager.store.servers.first(where: { $0.id == id && $0.transport == .stdio }) else { return false }
+        return zip(server.arguments, server.arguments.dropFirst()).contains { $0 == "mcp" && $1 == "serve" }
+    }
+
     func canSend(_ job: DesktopWatchBinding) -> Bool {
         guard let id = job.mcpServerID, manager.statusByServer[id] == .connected,
               let server = manager.store.servers.first(where: { $0.id == id && $0.enabled && $0.transport == .stdio })
@@ -87,7 +96,7 @@ import CryptoKit
         let result: ThreadDetail = try await call(job, name: "synara_read_task", args: args)
         guard result.threadId == thread, result.projectId == job.projectID,
               thread == job.hubID ? result.parentThreadId == nil : result.envMode == "worktree"
-        else { throw DesktopRuntimeError.message("Synara 项目、线程或隔离工作区不匹配。") }
+        else { throw BindingMismatch() }
         return result
     }
 

@@ -129,13 +129,16 @@ struct DesktopInspectorTaskRow: View {
             }
             HStack(spacing: 12) {
                 if let token = item.token {
-                    if let active = workspace.activeTasks[token], workspace.canDetach(active) {
-                        Button("转后台") {
-                            Task {
-                                do { try await workspace.detachToBackground(token) }
-                                catch { workspace.errorMessage = error.localizedDescription }
+                    if let active = workspace.activeTasks[token], let call = workspace.transferableCall(active) {
+                        Menu("更多") {
+                            Button("转后台") {
+                                Task {
+                                    do { try await workspace.detachToBackground(token, selectedCall: call) }
+                                    catch { workspace.errorMessage = error.localizedDescription }
+                                }
                             }
                         }
+                        .fixedSize()
                     }
                     Button(workspace.selectedSupplementRunID == token ? "取消补充" : "补充") {
                         guard let active = workspace.activeTasks[token] else { return }

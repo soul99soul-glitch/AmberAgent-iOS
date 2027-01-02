@@ -219,6 +219,7 @@ internal data class DesktopMessage(
     val unsupportedPartCount: Int = 0,
     val nodeID: String? = null,
     val variantIDs: List<String> = emptyList(),
+    val discardedCandidateID: String? = null,
     val editableTextPartIndex: Int? = null,
     val editableText: String? = null,
     val estimatedTokens: Int? = null,
@@ -554,6 +555,15 @@ private fun Conversation.reconcileDesktopMessages(
             continue
         }
         val updatedMessages = existingNode.messages.toMutableList()
+        // Only undo the selected regeneration appended to this exact set of older replies.
+        val dto = desktopMessages[msgIndex]
+        if (dto.discardedCandidateID != null && message.role == MessageRole.ASSISTANT &&
+            existingIdx in 0 until updatedMessages.lastIndex && existingNode.selectIndex == updatedMessages.lastIndex &&
+            updatedMessages.last().id.toString().equals(dto.discardedCandidateID, ignoreCase = true) &&
+            updatedMessages.dropLast(1).map { it.id.toString() } == dto.variantIDs.map { it.lowercase() }
+        ) {
+            updatedMessages.removeAt(updatedMessages.lastIndex)
+        }
         val updatedSelectIndex = if (existingIdx >= 0) {
             updatedMessages[existingIdx] = message
             existingIdx

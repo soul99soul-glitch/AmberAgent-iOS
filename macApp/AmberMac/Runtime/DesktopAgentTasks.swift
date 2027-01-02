@@ -411,6 +411,8 @@ final class DesktopAgentTasks {
     @ObservationIgnored private var decisions: [UUID: [String: Bool]] = [:]
     @ObservationIgnored private var approvalAnswers: [UUID: [String: String]] = [:]
     @ObservationIgnored private var waiters: [UUID: [String: CheckedContinuation<Bool, Never>]] = [:]
+    // Only an authorized call actually being dispatched can be handed off from the inspector.
+    var transferableCalls: [UUID: String] = [:]
     @ObservationIgnored var handoffs: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     @ObservationIgnored private var cancellations: [UUID: @MainActor () -> Void] = [:]
     @ObservationIgnored private var deciding: Set<UUID> = []
@@ -422,7 +424,10 @@ final class DesktopAgentTasks {
     /// Approval lifecycle of unattended runs, for reporting to the Mac Gateway: (conversation, approval or nil when answered).
     @ObservationIgnored var onWorkspaceRead: (@MainActor (UUID, String, String) -> Void)?
     @ObservationIgnored weak var reportingBridge: DesktopCloudMacBridge?
-    @ObservationIgnored var onBackgroundApproval: ((DesktopAgentTask, DesktopToolApproval) -> Void)?
+    func showHandoffProblem(_ reason: String?) {
+        guard errorMessage == nil || errorMessage?.hasPrefix("接管未确认") == true else { return }
+        errorMessage = reason.map { "接管未确认，" + DesktopBackgroundWork.excerpt($0, limit: 150) }
+    }
     @ObservationIgnored var onUnattendedApproval: (@MainActor (UUID, DesktopToolApproval?) -> Void)?
     @ObservationIgnored var onUnattendedApprovalDecision: (@MainActor (UUID, String, Bool, String?) -> Void)?
 
@@ -541,17 +546,11 @@ final class DesktopAgentTasks {
             guard $0.status == .running, $0.approval == nil else { throw CancellationError() }
             $0.status = .waiting
             $0.approval = approval
-            if var work = $0.background {
-                work.noticeID = UUID()
-                work.approvalID = approval.id
-                work.notice = "「\(DesktopBackgroundWork.excerpt(work.request, limit: 36))」等待你在右栏确认这次操作。"
-                $0.background = work
-            }
+            $0.background?.clearApprovalNotice()
         }
         guard !invalidated.contains(runID) else { throw CancellationError() }
         endpointTargets[runID] = endpointTarget.map { (approval.id, $0) }
         publish(record)
-        if record.background != nil { onBackgroundApproval?(record, approval) }
         if record.route != nil || unattendedConversations[record.conversationID] != nil {
             reportingBridge?.reportApproval(record)
         }
@@ -668,13 +667,13 @@ final class DesktopAgentTasks {
     }
 
     // A transferred stream settles once, with its complete result, in consumeBackground.
-    func finishProvider(_ id: UUID, status: DesktopAgentStatus, error: String? = nil) async {
+    func finishProvider(_ id: UUID, status: DesktopAgentStatus, error: String? = nil, notify: Bool = true) async {
         await waitForHandoff(id)
         guard backgroundSession(id) == nil else { return }
-        await finish(id, status: status, error: error)
+        await finish(id, status: status, error: error, notify: notify)
     }
 
-    func finish(_ runID: UUID, status: DesktopAgentStatus, error: String? = nil, result: String? = nil) async {
+    func finish(_ runID: UUID, status: DesktopAgentStatus, error: String? = nil, result: String? = nil, delivery: String? = nil, notify: Bool = true) async {
         if status != .interrupted { invalidated.insert(runID) }
         resumeBackground(runID)
         do {
@@ -683,12 +682,12 @@ final class DesktopAgentTasks {
                 $0.error = error
                 $0.approval = nil
                 if $0.background != nil {
-                    $0.settleBackground(result: result)
+                    $0.settleBackground(result: result, delivery: delivery)
                 }
             }
             publish(record)
             notifications?.clearApproval(runID: runID)
-            if let notifications, record.background == nil, unattendedConversations[record.conversationID] == nil,
+            if notify, let notifications, record.background == nil, unattendedConversations[record.conversationID] == nil,
                status == .completed || status == .failed || status == .outcomeUnknown {
                 Task { await notifications.notify(runID: runID, conversationID: record.conversationID,
                     outcome: status == .completed ? .completed : .failed) }

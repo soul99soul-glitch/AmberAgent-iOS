@@ -462,6 +462,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     var unsupportedPartCount = 0
     var nodeID: String? = nil
     var variantIDs: [UUID] = []
+    var discardedCandidateID: UUID?
     var editableTextPartIndex: Int?
     var editableText: String?
     var estimatedTokens: Int?
@@ -1112,7 +1113,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, state, canonicalJSON, unsupportedPartCount, nodeID
-        case variantIDs, editableTextPartIndex, editableText, estimatedTokens
+        case variantIDs, discardedCandidateID, editableTextPartIndex, editableText, estimatedTokens
         case images, videos, audios, tools, parts, originRef, replyTo, reactions, botRelay
         case isHiddenFromTimeline, createdAt
     }
@@ -1167,6 +1168,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         try container.encode(unsupportedPartCount, forKey: .unsupportedPartCount)
         try container.encodeIfPresent(nodeID, forKey: .nodeID)
         try container.encode(variantIDs, forKey: .variantIDs)
+        try container.encodeIfPresent(discardedCandidateID, forKey: .discardedCandidateID)
         try container.encodeIfPresent(editableTextPartIndex, forKey: .editableTextPartIndex)
         try container.encodeIfPresent(editableText, forKey: .editableText)
         try container.encodeIfPresent(estimatedTokens, forKey: .estimatedTokens)

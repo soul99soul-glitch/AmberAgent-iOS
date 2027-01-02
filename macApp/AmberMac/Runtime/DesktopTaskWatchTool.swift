@@ -2,8 +2,10 @@ import Foundation
 
 enum DesktopTaskWatchTool {
     static let name = "task_watch"
+    static let discovery: Set<String> = ["tool_search", "tools_list", "mcp_list", "mcp_describe_tool"]
     static let declaration = DesktopToolDeclaration(name: name, description: """
-        用户已委托的普通耗时工作可自行调用 background 将当前轮转后台，接管后继续完成该工作。Synara 委托用 start。start 单独调用，接管后立即结束主聊，不轮询。
+        仅在用户明确委托耗时工作时使用。闲聊、咨询、讨论后台功能或快速问答不得交接。多轮 Synara MCP 或长等待在执行前单独调用 background，text 逐字摘录工作部分，不含聊天。混合输入只在主聊回答其余内容，禁止重复执行委托；纯工作在后台继续。不要为交接另发消息。
+        跟进已有 Synara 工作项用 start 单独调用，binding.requirement 只填委托原话，混合输入照常回答聊天部分，不轮询。回执未核实不得声称接管或重派。
         binding 填本轮委托原话、已确认的 Hub 和子线程网关会话键（如 codex:…）、原工作项、目标版本、回归项及观察秒数。已配对 Synara 外部 MCP 时传 mcpServerID 和 projectID，hubID/threadIDs 填真实线程 ID。
         禁止虚构、重派或用消息正文充当验收。status 查进度，明确点名才 supplement，暂停/恢复/停止只管盯守。
         多项时按 taskID 定向，歧义才询问。普通任务补充只进后台。Synara 外部 MCP 的补充须逐次批准，原任务审批和取消在来源处理。
@@ -42,9 +44,6 @@ extension DesktopWorkspace {
                 watches?.watches.contains(item) == true
             }
         }
-        agentTasks.onBackgroundApproval = { [weak self] task, _ in
-            Task { await self?.deliverBackgroundResult(task.id) }
-        }
         watches.flushBackground = { [weak self] in
             guard let self else { return false }
             let pending = agentTasks.records.filter { $0.background?.noticeID != nil && $0.background?.paused != true }
@@ -77,15 +76,33 @@ extension DesktopWorkspace {
         return !unsavedConversationIDs.contains(owner)
     }
 
+    func watchInstruction(runID: UUID) -> String? {
+        guard let record = agentTasks.records.first(where: { $0.id == runID }),
+              let active = activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }),
+              let source = handoffSource(active) else { return nil }
+        return instruction(active, source)
+    }
+
     func runTaskWatch(_ input: DesktopTaskWatchTool.Input, owner: UUID, prompt: String, runID: UUID? = nil) async throws -> String {
         guard let service = scheduler?.taskWatches, service.permitted(owner) else {
             throw DesktopRuntimeError.message("盯守仅限本机主聊，请检查工具与任务看板权限。")
         }
         if input.action == "background" {
             guard let runID, let record = agentTasks.records.first(where: { $0.id == runID }),
-                  let token = activeTasks.values.first(where: { $0.initialAssistantID == record.responseID })?.token
-            else { throw DesktopRuntimeError.message("找不到本轮前台任务。") }
-            let id = try await detachToBackground(token, fromTool: true)
+                  let active = activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }),
+                  let source = handoffSource(active), active.conversationID == owner,
+                  let work = input.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !work.isEmpty, instruction(active, source).contains(work)
+            else { throw DesktopRuntimeError.message("请用 text 逐字指定本轮明确委托的工作。未接管。") }
+            guard canDetach(active) else { throw DesktopRuntimeError.message("当前轮次不能转后台。") }
+            if let id = existingBackground(source.id) {
+                return try DesktopJSON.encode(["taskID": id.uuidString, "status": "已有记录，只答聊天，不重复执行。"])
+            }
+            if work != instruction(active, source) {
+                let id = try await startBackgroundFragment(work, active: active, record: record)
+                return try DesktopJSON.encode(["taskID": id.uuidString, "status": "独立任务已启动。只回答剩余聊天，不重复执行或播报交接。"])
+            }
+            let id = try await detachToBackground(active.token, fromTool: true)
             return try DesktopJSON.encode(["taskID": id.uuidString, "status": "已转后台，继续原委托，无需重新派工。"])
         }
         let local = agentTasks.records.filter { task in
@@ -97,10 +114,11 @@ extension DesktopWorkspace {
         }
         var result: [DesktopTaskWatch]
         if input.action == "start" {
-            guard let binding = input.binding, prompt.contains(binding.requirement) else {
+            let original = runID.map { watchInstruction(runID: $0) ?? "" } ?? prompt
+            guard let binding = input.binding, original.contains(binding.requirement) else {
                 throw DesktopRuntimeError.message("接管失败，缺少对应的本轮委托原话。未重派原任务。")
             }
-            result = [try await service.start(binding, origin: owner)]
+            result = [try await service.start(binding, origin: owner, checkRemotelyInBackground: true)]
         } else if input.action == "status" {
             result = input.taskID != nil ? selected :
                 selected.filter { !$0.phase.terminal } + selected.filter { $0.phase.terminal }.prefix(8)

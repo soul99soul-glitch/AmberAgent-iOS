@@ -526,7 +526,7 @@ extension DesktopWorkspace {
                     apiKey: request.1,
                     triggerUserMessageID: userMessage.id,
                     directComposerInput: item.originalDraft != nil,
-                    taskTitle: item.targetTitle
+                    taskTitle: item.targetTitle, statusInput: item.originalDraft?.text ?? item.text
                 )
             } catch {
                 recordError("排队任务未能开始，已保留在队列中。\(error.localizedDescription)", owner: owner)
@@ -829,6 +829,7 @@ extension DesktopWorkspace {
                 generativeUiOriginalHistory: originalHistory,
                 roundtripRepairOriginalAssistantIDs: roundtripRepairOriginalAssistantIDs
             )
+            run.submittedText = statusInput?.trimmingCharacters(in: .whitespacesAndNewlines)
             state.replyTools = replyTools
             #if !AMBER_MAC_PREVIEW && canImport(Shared)
             if directComposerInput, apiKey.isEmpty, run.requiresAgentJournal,
@@ -1022,8 +1023,17 @@ extension DesktopWorkspace {
                 }
             case .transcript(let turns):
                 guard !turns.isEmpty else { continue }
-                var effectiveTurns = turns
-                if let reply = turns.last(where: { $0.role == .assistant }) {
+                var effectiveTurns = turns.compactMap { turn -> DesktopMessage? in
+                    guard turn.tools.contains(where: { tool in
+                        tool.name == DesktopTaskWatchTool.name || (active.run.handoffCallIDs.contains(tool.id)
+                            && active.userMessageID.flatMap(existingBackground) != nil)
+                    }) else { return turn }
+                    var visible = turn
+                    visible.removeHandoffTools(known: active.run.handoffCallIDs)
+                    return visible.isEmptyHandoffSlot ? nil : visible
+                }
+                guard !effectiveTurns.isEmpty else { continue }
+                if let reply = effectiveTurns.last(where: { $0.role == .assistant }) {
                     if !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         active.hasMainVisibleBodyArrived = true
                         active.personaStatus?.markMainBodyArrived()
@@ -1084,6 +1094,9 @@ extension DesktopWorkspace {
                    conversations[index].messages[msgIdx].state == .streaming {
                     conversations[index].messages[msgIdx].state = resolvedTerminal == .complete ? .complete : resolvedTerminal
                 }
+            }
+            if active.run.silentWatchHandoff {
+                Self.finishHandoffRows(active, in: &conversations[index].messages)
             }
             let turnMessages = conversations[index].messages.filter {
                 $0.id == active.assistantID || ownedSet.contains($0.id)

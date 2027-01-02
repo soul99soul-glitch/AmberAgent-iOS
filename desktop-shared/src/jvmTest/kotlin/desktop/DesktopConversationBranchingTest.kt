@@ -113,6 +113,31 @@ class DesktopConversationBranchingTest {
     }
 
     @Test
+    fun handoffDiscardsOnlyTheNewRegenerationCandidate(): Unit = runBlocking {
+        val directory = Files.createTempDirectory("amber-handoff").toFile()
+        try {
+            val repo = DesktopConversationRepository(directory.path)
+            val saved = decode(repo.save(repo.normalizeImport(JsonInstant.encodeToString(fixture()))))
+            val old = saved.messages[1]
+            val id = "a1000000-0000-4000-8000-000000000001"
+            val candidate = decode(repo.regenerate(Json.encodeToString(saved), old.id, id))
+            val restored = candidate.copy(messages = candidate.messages.dropLast(1) + old.copy(discardedCandidateID = id))
+            repo.save(Json.encodeToString(restored))
+            repo.close()
+            val reopened = DesktopConversationRepository(directory.path)
+            var loaded = decode(reopened.load(saved.id)!!)
+            assertEquals(old.id, loaded.messages.last().id)
+            assertEquals(old.variantIDs, loaded.messages.last().variantIDs)
+            for (variant in old.variantIDs) {
+                loaded = decode(reopened.selectVariant(Json.encodeToString(loaded), loaded.messages.last().id, variant))
+                assertEquals(variant, loaded.messages.last().id)
+                assertEquals(canonical(saved).messageNodes[1].messages, canonical(loaded).messageNodes[1].messages)
+            }
+            reopened.close()
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test
     fun editChangesOnlyChosenTextAndRetainsUserSiblingAndMedia(): Unit = runBlocking {
         val directory = Files.createTempDirectory("amber-desktop-edit").toFile()
         try {
