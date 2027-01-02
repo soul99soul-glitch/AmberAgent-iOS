@@ -323,9 +323,17 @@ struct AutonomyState: Codable {
         let warming = (warmupRemaining ?? 0) > 0 && last?.run.intentId == nil
         if warming { warmupRemaining = (warmupRemaining ?? 0) - 1 }
         if let suggested, suggested > now {
-            nextWindow = min(now + Self.dayMillis, max(now + 60_000, suggested))
+            if progress {
+                backoff = 0
+                nextWindow = min(now + Self.dayMillis, max(now + 60_000, suggested))
+            } else {
+                let prior = backoff ?? 0
+                let nextBackoff = min(10, prior + 1)
+                backoff = nextBackoff
+                let floor = prior == 0 ? (now + 60_000) : (now + min(Self.dayMillis, Int64(60_000) << (nextBackoff - 1)))
+                nextWindow = min(now + Self.dayMillis, max(floor, suggested))
+            }
             windowReason = .suggested
-            backoff = 0
             return
         }
         let cadence = max(60_000, Self.dayMillis / Int64(max(1, budget.dailyRuns)))
@@ -773,7 +781,7 @@ extension Date {
 
     func recordRequestSnapshot(runId: String, snapshot: IOSRunRequestSnapshot) async -> Bool {
         guard runId == session.run.runId, UUID(uuidString: snapshot.providerId) == provider, snapshot.modelId == model,
-              !snapshot.requestDigest.isEmpty, Set(snapshot.toolNames) == (session.mayRead ? session.names : []),
+              !snapshot.requestDigest.isEmpty, Set(snapshot.toolNames) == session.exposedNames,
               snapshot.roundIndex + session.offset == session.round + 1 else { return false }
         do {
             try await session.check()

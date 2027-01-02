@@ -89,6 +89,7 @@ import Foundation
 // Mac uses URLSession directly; no WebMount browser or private-address fallback.
 @MainActor struct IOSURLSessionSearchHTTPTransport: IOSSearchHTTPTransport {
     var readingPage = false
+    var allowCrossHostRedirect = true
 
     func send(_ request: URLRequest) async throws -> (HTTPURLResponse, Data) {
         try await sendPublic(request, maximumResponseBytes: 8 * 1_024 * 1_024)
@@ -103,7 +104,11 @@ import Foundation
             config.urlCredentialStorage = nil
             config.urlCache = nil
         }
-        let session = URLSession(configuration: config, delegate: DesktopPublicSearchRedirect(readingPage: readingPage), delegateQueue: nil)
+        let redirect = DesktopPublicSearchRedirect(
+            readingPage: readingPage,
+            allowedOriginHost: (readingPage && !allowCrossHostRedirect) ? url.host : nil
+        )
+        let session = URLSession(configuration: config, delegate: redirect, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse else { throw IOSSearchExecutorError.invalidHTTPResponse }
@@ -132,14 +137,30 @@ import Foundation
 
 final class DesktopPublicSearchRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let readingPage: Bool
+    private let allowedOriginHost: String?
 
-    init(readingPage: Bool = false) { self.readingPage = readingPage }
+    init(readingPage: Bool = false, allowedOriginHost: String? = nil) {
+        self.readingPage = readingPage
+        self.allowedOriginHost = allowedOriginHost
+    }
+
+    static func sameRegistrableHost(_ a: String, _ b: String) -> Bool {
+        func norm(_ host: String) -> String {
+            let lower = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return lower.hasPrefix("www.") ? String(lower.dropFirst(4)) : lower
+        }
+        let lhs = norm(a), rhs = norm(b)
+        return !lhs.isEmpty && lhs == rhs
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
         guard let url = request.url, (try? await DesktopPublicSearchURL.validate(url)) != nil else { return nil }
         if readingPage {
             guard PageReading.safeURL(url.absoluteString) != nil, !PageReading.blockedPath(url) else { return nil }
+            if let origin = allowedOriginHost {
+                guard let host = url.host, Self.sameRegistrableHost(origin, host) else { return nil }
+            }
             var next = URLRequest(url: url)
             next.httpShouldHandleCookies = false
             return next

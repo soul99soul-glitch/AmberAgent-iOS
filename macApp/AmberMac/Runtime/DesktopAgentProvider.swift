@@ -2275,7 +2275,7 @@ extension DesktopAgentProvider {
             window: model.effectiveContextWindowTokens ?? .max, reasoning: model.reasoning.isEnabled)
         func attempt(event: Bool) async throws -> IOSAgentToolEngineResult {
             try await session.check()
-            let exposed = session.mayRead ? tools : []
+            let exposed = tools.filter { session.exposedNames.contains($0.name) }
             let exposure = IosToolExposureBridge(tools: exposed)
             exposure.exposeToolNames(names: exposed.map(\.name))
             let executor = makeExecutor(id: id, context: context, declarations: catalog, exposure: exposure, session: session)
@@ -2377,7 +2377,13 @@ private struct AutonomousTransport: IOSAgentTextProvider, IOSAgentStreamingProvi
             await engine.run(providerSetting: provider, messages: messages, params: params,
                 toolExposureBridge: executor.exposure, refreshToolExposure: {
                     session.afterBatch()
-                    if !session.mayRead { executor.exposure.replaceFullCatalog(tools: [], recipeSearchInfo: [:]) }
+                    let allowed = session.exposedNames
+                    if allowed.isEmpty {
+                        executor.exposure.replaceFullCatalog(tools: [], recipeSearchInfo: [:])
+                    } else if allowed != Set(params.tools.map(\.name)) {
+                        let remaining = params.tools.filter { allowed.contains($0.name) }
+                        executor.exposure.replaceFullCatalog(tools: remaining, recipeSearchInfo: [:])
+                    }
                 }, prepareRequestMessages: { messages in
                     try await session.check()
                     var projection = messages

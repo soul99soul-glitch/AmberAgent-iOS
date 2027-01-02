@@ -36,6 +36,7 @@ final class DesktopGeneration: @unchecked Sendable {
     @MainActor var requiresAgentJournal = false
     @MainActor var prepareAutonomyContext: (@MainActor () async -> String?)?
     @MainActor var autonomyContinuationHasWebLinks = false
+    @MainActor var autonomyContinuationIncludesLocalNote = false
     // The run survives a transfer to background. Keep the live permission
     // check with it, without putting the note or its sources in the journal.
     @MainActor var permitsAutonomyOutput: (@MainActor (String) -> Bool)?

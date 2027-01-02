@@ -67,7 +67,8 @@ import XCTest
         XCTAssertEqual(f.host.store.state.last?.result, .blocked)
         XCTAssertTrue(seenReadQuestions.isEmpty)
 
-        // 2. Reading a URL verbatim from user chat is allowed, and media-requesting question is stripped by host.
+        // 2. Reading a URL verbatim from user chat is allowed; text question is preserved while DesktopPageReader
+        // structurally disables image/video fetching via allowImages: false, canWatch: false.
         f.now = try XCTUnwrap(f.host.nextDate)
         f.model.enqueue(
             .tool("read_page", #"{"url":"\#(userURL)","question":"请帮我看图和视频字幕"}"#),
@@ -76,8 +77,28 @@ import XCTest
         await f.tick()
         XCTAssertEqual(f.host.store.state.last?.result, .idle)
         XCTAssertEqual(seenReadQuestions.count, 1)
-        XCTAssertNil(seenReadQuestions[0])
+        XCTAssertEqual(seenReadQuestions[0], "请帮我看图和视频字幕")
         XCTAssertEqual(f.host.store.state.last?.webReads, 1)
+
+        // Structural verification on DesktopPageReader.run(allowImages: false, videoReader: nil)
+        final class Flag: @unchecked Sendable { var called = false }
+        let imageFlag = Flag()
+        let html = "<html><body><h1>展讯</h1><p>周六晚加开夜场。</p><img src=\"https://example.org/a.png\" alt=\"poster\"/></body></html>"
+        let resp = try XCTUnwrap(HTTPURLResponse(url: URL(string: userURL)!, statusCode: 200, httpVersion: nil,
+                                                 headerFields: ["Content-Type": "text/html; charset=utf-8"]))
+        let pageOut = await DesktopPageReader.run(
+            #"{"url":"\#(userURL)","question":"请看配图和视频说明"}"#,
+            conversation: f.owner.uuidString,
+            transport: { _ in (Data(html.utf8), resp) },
+            imageReader: { _, _ in imageFlag.called = true; return "img" },
+            videoReader: nil,
+            allowImages: false,
+            allowCrossHostRedirect: false,
+            includeFinalURL: true
+        )
+        XCTAssertFalse(imageFlag.called, "allowImages: false must structurally block imageReader even when question asks for images")
+        XCTAssertTrue(pageOut.contains("周六晚加开夜场"))
+        XCTAssertTrue(pageOut.contains("\"final_url\":\"\(userURL)\""))
     }
 
     func testWebTaintedInjectionGuardsAndLinksOnlyStorage() async throws {

@@ -104,13 +104,18 @@ import Observation
             let ownerID = workspace?.resolvedMainConversationID?.uuidString ?? ""
             var args: [String: String] = ["url": url]
             if let q = question?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
-                let probe = (try? DesktopJSON.encode(["url": url, "question": q])) ?? ""
-                if let req = PageReading.Request(probe), !req.wantsImages, !req.wantsVideo {
-                    args["question"] = q
-                }
+                args["question"] = q
             }
             let input = (try? DesktopJSON.encode(args)) ?? "{}"
-            return await DesktopPageReader.read(input, conversation: ownerID, settings: nil, canWatch: false)
+            return await DesktopPageReader.read(
+                input,
+                conversation: ownerID,
+                settings: nil,
+                canWatch: false,
+                allowImages: false,
+                allowCrossHostRedirect: false,
+                includeFinalURL: true
+            )
         }
         store = DesktopAutonomyStore(directory: directory, now: clock().autonomyMillis)
     }
@@ -286,11 +291,14 @@ import Observation
         var value = project(conversation.messages, owner: owner, workspace: w)
         // Only compute suggestions for a saved snapshot, never on the live output path.
         guard capabilities(w).contains("history_search") else { return value }
-        let eligibleUsers = value.history.filter { row in
-            row.ref.role == "user" && !row.stale && !value.answered.contains(row.ref.id) &&
-                !value.privateSources.contains(row.ref.id) && AutonomyFeedback(row) == nil &&
-                DesktopAutonomyNotes.safe(row.text) && !DesktopAutonomySession.isLowInformation(row.text) &&
-                !DesktopAutonomySession.isPureWithdrawal(row.text)
+        let eligibleUsers = value.history.enumerated().compactMap { idx, row -> AutonomousEvidence? in
+            let prev = idx > 0 ? value.history[idx - 1] : nil
+            guard row.ref.role == "user", !row.stale, !value.answered.contains(row.ref.id),
+                  !value.privateSources.contains(row.ref.id), AutonomyFeedback(row) == nil,
+                  DesktopAutonomyNotes.safe(row.text),
+                  !DesktopAutonomySession.isLowInformation(row.text, previousRow: prev),
+                  !DesktopAutonomySession.isPureWithdrawal(row.text) else { return nil }
+            return row
         }
         value.latestUserID = eligibleUsers.last?.ref.id ?? ""
         return value
@@ -314,8 +322,10 @@ import Observation
                 row.id == DesktopChatSyncMessage.stableID(row.remoteResultID ?? "")
             let isLocal = !isSynced && localIDs.contains(row.id)
             if isSynced, row.role == .assistant {
-                replies.insert(quote.originRef)
-                answerReplies.insert(row.id.uuidString)
+                if !DesktopAutonomySession.isDeferredOrPartialReply(row.text) {
+                    replies.insert(quote.originRef)
+                    answerReplies.insert(row.id.uuidString)
+                }
             } else if row.role == .user, (isLocal || (isSynced && verifiedUsers.contains(row.id.uuidString))),
                       row.text.firstMatch(of: /^\s*(?:更正|纠正|撤回)[：:]/) != nil {
                 corrections.insert(quote.originRef)
@@ -623,7 +633,7 @@ import Observation
                 try await route(decision, refs: refs, session: session, in: w)
                 try session.checkCurrent()
                 try store.finish(run, decision: decision, refs: refs, now: now, feedback: feedback,
-                                 seenClues: session.presentedClueDigests, ignoreBudgetChange: session.webTainted,
+                                 seenClues: session.consumedClueDigests, ignoreBudgetChange: session.webTainted,
                                  activeClueDigests: session.activeClueDigests)
             } catch {
                 if store.state.activeRun?.run == run {
@@ -816,8 +826,22 @@ import Observation
     private(set) var readNonShareableInput = false
     private(set) var webReads = 0
     private(set) var presentedClueDigests = [String]()
+    private var trimmedClueDigests = [String: String]()
+    private var fetchedRefIDs = Set<String>()
     private(set) var activeClueDigests: Set<String>? = nil
     private(set) var clueTruncationReason = "none"
+    var mayWebRead: Bool { !localReview && webReads < store.state.limit("webReads") }
+    var exposedNames: Set<String> {
+        guard mayRead else { return [] }
+        return mayWebRead ? names : names.subtracting(["search_web", "read_page"])
+    }
+    var consumedClueDigests: [String] {
+        var result = intent == nil ? presentedClueDigests : []
+        for (refID, digest) in trimmedClueDigests where fetchedRefIDs.contains(refID) {
+            if !result.contains(digest) { result.append(digest) }
+        }
+        return result
+    }
     private var remaining: Int
     private var recentClues = ""
     private var coverage = Set<String>()
@@ -924,7 +948,8 @@ import Observation
         let elapsed = (s.activeRun?.runningMillis(at: now) ?? 0) / 1000
         let wait = (s.activeRun?.waited(at: now) ?? 0) / 1000
         let webCount = s.activeRun?.webReads ?? 0
-        let webText = (webCount > 0 || names.contains("search_web")) ? "，网页 \(webCount) 次" : ""
+        let webLimitNote = (!localReview && names.contains("search_web") && !mayWebRead) ? "（已达网页读取锁定上限）" : ""
+        let webText = (webCount > 0 || names.contains("search_web")) ? "，网页 \(webCount) 次\(webLimitNote)" : ""
         return "已用 \(round) 轮，读 \(reads) 次 \(s.limit("characters") - remaining) 字\(webText)，约 \(s.activeRun?.tokens ?? 0) Token，运行 \(elapsed) 秒，外部等待 \(wait) 秒，工具共 \(s.activeRun?.tools ?? 0) 次。今日 \(s.runs) 次、约 \(s.tokens) Token。" +
             (wrapUp ? "重复检索没有新依据，可放下或延期。" : stalled ? "本次没找到新依据，可换词、换来源或放下。" : "")
     }
@@ -933,12 +958,20 @@ import Observation
         AutonomousSource.digest("\(ref.kind):\(ref.id):\(ref.version)")
     }
 
-    static func isLowInformation(_ text: String) -> Bool {
+    static func isLowInformation(_ text: String, previousRow: AutonomousEvidence? = nil) -> Bool {
         let stripped = text.unicodeScalars.filter {
             !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.punctuationCharacters.contains($0)
         }
         let clean = String(String.UnicodeScalarView(stripped)).lowercased()
         guard !clean.isEmpty else { return true }
+        let contextualConfirmations: Set<String> = [
+            "行", "好", "好的", "好滴", "好哒", "好呀", "收到", "ok", "okay", "yes", "yep",
+            "明白", "是的", "对", "对的", "可以", "没问题"
+        ]
+        if let prev = previousRow, prev.ref.role == "assistant", hasUnresolvedSignal(prev.text),
+           contextualConfirmations.contains(clean) {
+            return false
+        }
         let acks: Set<String> = [
             "嗯", "啊", "哦", "噢", "行", "好", "好的", "好滴", "好哒", "好呀", "收到",
             "ok", "okay", "yes", "yep", "明白", "知道了", "了解", "了解了", "已阅",
@@ -948,15 +981,27 @@ import Observation
         return acks.contains(clean)
     }
 
+    static func isDeferredOrPartialReply(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if text.contains("?") || text.contains("？") { return true }
+        return ["查不到", "回头", "稍后", "电脑上", "暂时", "待核实", "不确定", "再看", "先留着",
+                "later", "check later", "not sure", "can't check", "cannot check"]
+            .contains(where: lower.contains)
+    }
+
     static func isPureWithdrawal(_ text: String) -> Bool {
-        guard text.firstMatch(of: /^\s*撤回[：:]/) != nil else { return false }
-        return !hasUnresolvedSignal(text)
+        guard let prefix = text.firstMatch(of: /^\s*撤回[：:]/) else { return false }
+        let remainder = String(text[prefix.range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty else { return true }
+        if hasUnresolvedSignal(remainder) || hasCorrectionOrUpdateSignal(remainder) { return false }
+        return !["改", "换", "instead", "actually"].contains(where: remainder.lowercased().contains)
     }
 
     static func hasCorrectionOrUpdateSignal(_ text: String) -> Bool {
-        ["更正", "纠正", "改在", "改为", "改期", "改到", "推迟", "延期", "取消", "撤回",
-         "其实", "换成", "最新", "正式", "不对", "变成", "后来", "结果", "已定", "确定"]
-            .contains(where: text.contains)
+        let lower = text.lowercased()
+        return ["更正", "纠正", "改在", "改为", "改期", "改到", "改去", "推迟", "延期", "取消", "换成", "不对",
+                "correction", "rescheduled", "postponed", "canceled", "cancelled", "moved to", "instead"]
+            .contains(where: lower.contains)
     }
 
     static func hasUnresolvedSignal(_ text: String) -> Bool {
@@ -1017,6 +1062,21 @@ import Observation
         return false
     }
 
+    static func canonicalPublicURL(_ raw: String) -> URL? {
+        guard let parsed = PageReading.safeURL(raw), !PageReading.blockedPath(parsed),
+              var comps = URLComponents(url: parsed, resolvingAgainstBaseURL: true),
+              let scheme = comps.scheme?.lowercased(), let host = comps.host?.lowercased(),
+              !host.isEmpty else { return nil }
+        comps.scheme = scheme
+        comps.host = host
+        if (scheme == "http" && comps.port == 80) || (scheme == "https" && comps.port == 443) {
+            comps.port = nil
+        }
+        comps.fragment = nil
+        guard let canonical = comps.url, !PageReading.blockedPath(canonical) else { return nil }
+        return canonical
+    }
+
     static func extractPublicURLs(from text: String) -> Set<String> {
         guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return [] }
         let range = NSRange(text.startIndex..., in: text)
@@ -1034,8 +1094,8 @@ import Observation
                     break
                 }
             }
-            if let parsed = PageReading.safeURL(raw), !PageReading.blockedPath(parsed) {
-                urls.insert(parsed.absoluteString)
+            if let canonical = canonicalPublicURL(raw) {
+                urls.insert(canonical.absoluteString)
             }
         }
         return urls
@@ -1122,15 +1182,17 @@ import Observation
         var eligibleDigests = Set<String>()
         var chatCandidates = [ScoredChat]()
         for (idx, row) in value.history.enumerated() {
+            let prev = idx > 0 ? value.history[idx - 1] : nil
             guard !row.stale,
                   !value.answered.contains(row.ref.id),
                   !value.privateSources.contains(row.ref.id),
                   AutonomyFeedback(row) == nil,
                   DesktopAutonomyNotes.safe(row.text),
-                  !Self.isLowInformation(row.text),
+                  !Self.isLowInformation(row.text, previousRow: prev),
                   !Self.isPureWithdrawal(row.text) else { continue }
             if row.ref.role == "assistant", value.answerReplies.contains(row.ref.id),
-               !Self.hasUnresolvedSignal(row.text), !Self.hasCorrectionOrUpdateSignal(row.text) {
+               !Self.hasUnresolvedSignal(row.text), !Self.hasCorrectionOrUpdateSignal(row.text),
+               !Self.isDeferredOrPartialReply(row.text) {
                 continue
             }
             let digest = Self.clueDigest(row.ref)
@@ -1138,11 +1200,11 @@ import Observation
             eligibleDigests.insert(digest)
             if seenDigests.contains(digest) { continue }
             var score = 0
-            if Self.hasCorrectionOrUpdateSignal(row.text) { score += 100 }
-            if !intentSummaries.isEmpty && Self.sharesTerms(row.text, with: intentSummaries) { score += 60 }
-            if Self.hasUnresolvedSignal(row.text) { score += 40 }
+            if Self.hasCorrectionOrUpdateSignal(row.text) { score += 35 }
+            if !intentSummaries.isEmpty && Self.sharesTerms(row.text, with: intentSummaries) { score += 45 }
+            if Self.hasUnresolvedSignal(row.text) { score += 25 }
             if row.ref.role == "user" { score += 20 } else { score += 10 }
-            let recency = value.history.count > 1 ? Int(Double(idx) / Double(value.history.count - 1) * 15.0) : 15
+            let recency = value.history.count > 1 ? Int(Double(idx) / Double(value.history.count - 1) * 40.0) : 40
             score += recency
             chatCandidates.append(.init(index: idx, row: row, score: score, digest: digest))
         }
@@ -1211,7 +1273,12 @@ import Observation
             if value.shareableSourceIDs["history:" + item.row.ref.id] == nil {
                 readNonShareableInput = true
             }
-            presented.append(item.digest)
+            if trimmed.count < item.row.text.count {
+                // Trimmed clues are not marked permanently seen unless the model expands them via history_fetch.
+                trimmedClueDigests[item.row.ref.id] = item.digest
+            } else {
+                presented.append(item.digest)
+            }
             actualUsed += trimmed.count
             chatCharRemaining -= trimmed.count
             var entry: [String: String] = [
@@ -1436,7 +1503,7 @@ import Observation
             guard !localReview, webReads < store.state.limit("webReads"),
                   Set(object.keys).isSubset(of: ["url", "question"]),
                   let args = try? JSONDecoder().decode(ReadArgs.self, from: Data(call.input.utf8)),
-                  let parsed = PageReading.safeURL(args.url), !PageReading.blockedPath(parsed) else { return nil }
+                  let parsed = Self.canonicalPublicURL(args.url) else { return nil }
             if let q = args.question {
                 guard DesktopAutonomyNotes.safe(q), !PageReading.sensitive(q) else { return nil }
             }
@@ -1501,7 +1568,7 @@ import Observation
                 guard finalData.count <= maxPayloadBytes else { throw CancellationError() }
                 for hit in hits {
                     guard remaining > 0 else { break }
-                    guard let parsed = PageReading.safeURL(hit.url), !PageReading.blockedPath(parsed) else { continue }
+                    guard let parsed = Self.canonicalPublicURL(hit.url) else { continue }
                     let canonical = parsed.absoluteString
                     let wid = registerWebURL(canonical)
                     let rawText = [hit.title, hit.snippet].filter { !$0.isEmpty }.joined(separator: " — ")
@@ -1554,25 +1621,30 @@ import Observation
                     }
                 }
                 guard fromSearch || fromUserChat else { throw CancellationError() }
-                // Strip media-triggering questions on the host side as well.
-                var safeQuestion = op.question?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let q = safeQuestion, !q.isEmpty,
-                   let probe = try? DesktopJSON.encode(["url": canonical, "question": q]),
-                   let req = PageReading.Request(probe), (req.wantsImages || req.wantsVideo) {
-                    safeQuestion = nil
-                }
+                // Media is blocked structurally via allowImages: false, canWatch: false; keep legitimate text questions intact.
+                let safeQuestion = op.question?.trimmingCharacters(in: .whitespacesAndNewlines)
                 try beginWait()
-                let rawOutput = await webRead(canonical, safeQuestion)
+                let rawOutput = await webRead(canonical, safeQuestion?.isEmpty == true ? nil : safeQuestion)
                 try endWait()
                 try checkCurrent()
+                var landedURL = canonical
+                if let obj = try? JSONSerialization.jsonObject(with: Data(rawOutput.utf8)) as? [String: Any],
+                   let rawFinal = obj["final_url"] as? String {
+                    guard let origParsed = URL(string: canonical), let origHost = origParsed.host,
+                          let finalParsed = Self.canonicalPublicURL(rawFinal), let finalHost = finalParsed.host,
+                          DesktopPublicSearchRedirect.sameRegistrableHost(origHost, finalHost) else {
+                        throw CancellationError()
+                    }
+                    landedURL = finalParsed.absoluteString
+                }
                 webReads += 1
                 webTainted = true
-                let wid = registerWebURL(canonical)
+                let wid = registerWebURL(landedURL)
                 let cleanText = DesktopHistoryTools.redactField(rawOutput)
                 let envelope = 96
                 let maxPayloadBytes = max(0, replyBytes - envelope)
                 func encodeRead(_ text: String) -> Data? {
-                    try? JSONSerialization.data(withJSONObject: ["untrusted": true, "id": wid, "url": canonical, "text": text],
+                    try? JSONSerialization.data(withJSONObject: ["untrusted": true, "id": wid, "url": landedURL, "text": text],
                                                 options: [.sortedKeys, .withoutEscapingSlashes])
                 }
                 let chars = Array(cleanText.prefix(remaining))
@@ -1644,6 +1716,7 @@ import Observation
                 if snap.shareableSourceIDs["\(row.ref.kind):\(row.ref.id)"] == nil {
                     readNonShareableInput = true
                 }
+                if op.query == nil { fetchedRefIDs.insert(row.ref.id) }
                 if !handles.contains(row.ref) { handles.append(row.ref) }
                 guard let index = handles.firstIndex(of: row.ref) else { throw CancellationError() }
                 replyBytes -= 160 + text.utf8.count
@@ -2174,6 +2247,7 @@ import Observation
     struct Continuation {
         let text: String
         let hasWebLinks: Bool
+        let includesLocalNote: Bool
         let permits: @MainActor (String) -> Bool
     }
 
@@ -2216,7 +2290,8 @@ import Observation
             return .followSuggestion
         }) else { return nil }
         let version = store.state.policyVersion
-        return Continuation(text: offer.systemContext, hasWebLinks: offer.hasWebLinks) { [weak self, weak w] text in
+        return Continuation(text: offer.systemContext, hasWebLinks: offer.hasWebLinks,
+                            includesLocalNote: offer.includesLocalNote) { [weak self, weak w] text in
             guard let self, let w, self.permits(.continuation), self.store.state.policyVersion == version,
                   self.store.state.binding == bound,
                   let currentProvider = w.settings.selectedProvider,

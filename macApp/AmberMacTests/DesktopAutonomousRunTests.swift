@@ -155,6 +155,7 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         tokens.store(key: "cloudSelf.deviceToken", value: "tok")
         let cloud = DesktopCloudSelfStore(settings: workspace.settings, searchSettings: workspace.searchSettings,
                                           defaults: workspace.settings.defaults, tokens: tokens)
+        cloud.chatSync.workspace = workspace
         cloud.setChatSync(chatSyncEnabled)
         let accepted = acceptedMessages.compactMap { msg -> (String, String)? in
             guard let row = DesktopChatSyncMessage.upload(msg, botID: nil, name: DesktopCloudSelfStore.deviceName) else { return nil }
@@ -597,6 +598,18 @@ extension DesktopAutonomousRunTests {
         let after5Body = try record("correction_after_5th", XCTUnwrap(after5.model.requests.first))
         XCTAssertTrue(after5Body.contains("周日下午三点"))
         XCTAssertFalse(after5Body.contains("\"text\":\"收到\""))
+
+        // 8. Over-budget (>32 items & >8000 chars) real competition: English correction must survive budget pressure.
+        let bulk = (1...36).map { i in
+            DesktopMessage(role: .user, text: "历史讨论条目\(i)：" + String(repeating: "普通日程背景说明。", count: 30))
+        }
+        let engCorrection = DesktopMessage(role: .user, text: "Correction: the design review moved to Sunday 3pm.")
+        let compete = try await AutonomyFixture(bulk + [engCorrection])
+        defer { compete.cleanup() }
+        compete.model.enqueue(.idle)
+        await compete.enable()
+        let competeBody = try record("over_budget_competition", XCTUnwrap(compete.model.requests.first))
+        XCTAssertTrue(competeBody.contains("moved to Sunday 3pm"), "Correction must survive >32 items / >8000 chars competition")
     }
 
     func testIntentThreeDayReviewIndependentFromFreeWakeupRhythm() async throws {

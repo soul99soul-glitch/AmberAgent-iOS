@@ -74,9 +74,19 @@ import Foundation
     struct OutboxEntry: Codable, Equatable, Sendable {
         let workId: String
         let noteId: UUID
+        let sharedIdentity: String?
         let revision: Int64
         let updatedAt: Int64
         let state: State
+
+        init(workId: String, noteId: UUID, sharedIdentity: String? = nil, revision: Int64, updatedAt: Int64, state: State) {
+            self.workId = workId
+            self.noteId = noteId
+            self.sharedIdentity = sharedIdentity
+            self.revision = revision
+            self.updatedAt = updatedAt
+            self.state = state
+        }
     }
 
     struct Note: Codable, Identifiable, Equatable {
@@ -201,6 +211,7 @@ import Foundation
         fileprivate let states: [UUID: State]
         let systemContext: String
         let hasWebLinks: Bool
+        let includesLocalNote: Bool
     }
 
     enum SaveResult: Equatable {
@@ -222,11 +233,19 @@ import Foundation
         return try JSONDecoder().decode([OutboxEntry].self, from: Data(contentsOf: outboxFile))
     }
 
+    func outbox(for sharedIdentity: String) throws -> [OutboxEntry] {
+        try outbox().filter { $0.sharedIdentity == sharedIdentity }
+    }
+
     private func enqueueOutbox(_ note: Note, now: Int64) throws {
-        guard note.share == .account, let workId = note.workId, !workId.isEmpty else { return }
-        var entries = (try? outbox()) ?? []
-        entries.removeAll { $0.workId == workId }
-        entries.append(.init(workId: workId, noteId: note.id, revision: note.revision, updatedAt: now, state: note.state))
+        guard note.share == .account,
+              let workId = note.workId, !workId.isEmpty,
+              let sharedId = note.sharedIdentity, !sharedId.isEmpty else { return }
+        // Do not swallow decode errors and silently wipe a corrupted outbox file.
+        var entries = try outbox()
+        entries.removeAll { $0.workId == workId && ($0.sharedIdentity == nil || $0.sharedIdentity == sharedId) }
+        entries.append(.init(workId: workId, noteId: note.id, sharedIdentity: sharedId,
+                             revision: note.revision, updatedAt: now, state: note.state))
         var folder = outboxFile.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -332,6 +351,36 @@ import Foundation
                 let textFields = [wf.goal, wf.progress, wf.blocker, wf.nextStep, wf.acceptance].compactMap { $0 }
                 guard textFields.allSatisfy(Self.safe) else { return .invalid }
             }
+            if let workId, !workId.isEmpty, let idx = notes.firstIndex(where: { $0.workId == workId }) {
+                let existing = notes[idx]
+                // One-way terminal rule: never resurrect a declined or resolved work note.
+                if existing.state == .declined || existing.state == .resolved {
+                    return .duplicate(existing.id)
+                }
+                let limits = context.limits
+                let checks = [(limits.characters, text.count), (limits.days, 1)]
+                if checks.contains(where: { $1 > ($0.userLock ?? .max) }) { return .locked }
+                let end = limits.days.requested == nil && limits.days.userLock == nil
+                    ? Int64.max : deadline(context.now, days: limits.days.value)
+                guard end > context.now else { return .invalid }
+                let updated = Note(
+                    id: existing.id, scope: existing.scope, kind: kind, summary: text, uncertainty: uncertainty,
+                    sources: sources, createdAt: existing.createdAt, expiresAt: max(existing.expiresAt, end),
+                    state: forLater ? .forLater : existing.state,
+                    offeredTo: existing.offeredTo,
+                    topic: cleanTopic?.isEmpty == false ? cleanTopic : existing.topic,
+                    topicDigest: topicDigest ?? existing.topicDigest,
+                    share: share, workId: workId, verified: verified,
+                    webTainted: (existing.webTainted == true || webTainted == true) ? true : nil,
+                    form: form ?? (forLater ? .later : existing.form),
+                    sharedIdentity: share == .account ? sharedIdentity : nil,
+                    links: links?.isEmpty == false ? links : existing.links,
+                    workFields: workFields, revision: existing.revision + 1
+                )
+                notes[idx] = updated
+                queued = updated
+                return .stored(updated.id)
+            }
             if let prior = notes.first(where: {
                 $0.summary.localizedCaseInsensitiveCompare(text) == .orderedSame && Set($0.sources) == Set(sources)
             }) { return .duplicate(prior.id) }
@@ -398,7 +447,8 @@ import Foundation
                       allowShared: (Note) -> Bool = { _ in true },
                       assess: (Note) -> Match) throws -> Offer? {
         guard turn.isDirectUserInput, turn.conversation == context.scope.owner else { return nil }
-        return try update(context) { notes in
+        var terminalUpdated = [Note]()
+        let offer: Offer? = try update(context) { notes in
             var selected = [Note]()
             let repeated = notes.contains { $0.offeredTo.contains(turn.id) }
             let limits = context.limits
@@ -407,8 +457,14 @@ import Foundation
                 guard current(notes[i].sources, in: context) else { continue }
                 let choice = assess(notes[i])
                 switch choice {
-                case .declined: notes[i].state = .declined
-                case .resolved: notes[i].state = .resolved
+                case .declined:
+                    notes[i].state = .declined
+                    notes[i].revision += 1
+                    terminalUpdated.append(notes[i])
+                case .resolved:
+                    notes[i].state = .resolved
+                    notes[i].revision += 1
+                    terminalUpdated.append(notes[i])
                 case .skip: continue
                 case .setAside: notes[i].state = .privateNote
                 case .followSuggestion, .offer:
@@ -440,8 +496,13 @@ import Foundation
             return Offer(turn: turn.id, ids: selected.map(\.id),
                          states: Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0.state) }),
                          systemContext: header + "\n" + String(decoding: data, as: UTF8.self),
-                         hasWebLinks: selected.contains(where: \.isWebDerived))
+                         hasWebLinks: selected.contains(where: \.isWebDerived),
+                         includesLocalNote: selected.contains(where: { $0.share != .account }))
         }
+        for note in terminalUpdated where note.share == .account {
+            try enqueueOutbox(note, now: context.now)
+        }
+        return offer
     }
 
     /// Recheck after generation and before releasing any output based on this
