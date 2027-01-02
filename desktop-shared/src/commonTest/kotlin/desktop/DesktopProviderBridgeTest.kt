@@ -114,6 +114,28 @@ class DesktopProviderBridgeTest {
     }
 
     @Test
+    fun nearTenThousandCharManualToolOutputSurvivesProjectionAndCanonicalReload() {
+        val sentinel = "MANUAL_TAIL_SENTINEL_10K"
+        val body = "手册长章节内容含参数与端间差异说明。".repeat(540) + sentinel
+        assertTrue(body.length in 9_500..10_000)
+        val payload = """{"ok":true,"name":"amber-manual","allowedTools":[],"content":"$body"}"""
+        val manualCall = app.amber.ai.ui.UIMessagePart.Tool(
+            toolCallId = "manual-10k",
+            toolName = "use_skill",
+            input = """{"name":"amber-manual","path":"references/04-proactive-and-tasks.md"}""",
+            output = listOf(app.amber.ai.ui.UIMessagePart.Text(payload)),
+        )
+        val message = canonicalConversationFixture().currentMessages.last().copy(parts = listOf(manualCall))
+        val projectedJSON = DesktopProviderBridge.projectMessages(listOf(message))
+        val reloaded = DesktopProviderBridge.messages(projectedJSON).single()
+        val requestHistory = DesktopProviderBridge.agentRequestHistory(listOf(reloaded)).single()
+        val restoredText = (requestHistory.parts.single() as app.amber.ai.ui.UIMessagePart.Tool)
+            .output.filterIsInstance<app.amber.ai.ui.UIMessagePart.Text>().single().text
+        assertEquals(payload, restoredText)
+        assertTrue(restoredText.contains(sentinel))
+    }
+
+    @Test
     fun attachmentsBuildOrderedOriginalMessagePartsAndSurviveProviderAndStorageProjection() {
         val image = "data:image/png;base64,aGVsbG8="
         val attachmentJSON = """[{"name":"photo.png","mimeType":"image/png","kind":"image","dataURL":"$image"},{"name":"notes.txt","mimeType":"text/plain","kind":"text","text":"reference text"}]"""

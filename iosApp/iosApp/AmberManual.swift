@@ -5,12 +5,18 @@ enum AmberManual {
     static let name = "amber-manual"
     static let index = try? read("SKILL.md")
 
-    static func read(_ path: String) throws -> String {
-        guard path == "SKILL.md" || path.range(of: #"\Areferences/[a-z0-9-]+\.md\z"#, options: .regularExpression) != nil,
-              let resources = Bundle.main.resourceURL else {
+    static func read(_ path: String, root manualRoot: URL? = nil) throws -> String {
+        guard path == "SKILL.md" || path.range(of: #"\Areferences/[a-z0-9-]+\.md\z"#, options: .regularExpression) != nil else {
             throw CocoaError(.fileReadInvalidFileName)
         }
-        let root = resources.resolvingSymlinksInPath().appendingPathComponent(name, isDirectory: true)
+        let root: URL
+        if let manualRoot {
+            root = manualRoot.resolvingSymlinksInPath()
+        } else if let resources = Bundle.main.resourceURL {
+            root = resources.resolvingSymlinksInPath().appendingPathComponent(name, isDirectory: true)
+        } else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
         let file = root.appendingPathComponent(path)
         guard file.resolvingSymlinksInPath().path == file.path else {
             throw CocoaError(.fileReadNoPermission)

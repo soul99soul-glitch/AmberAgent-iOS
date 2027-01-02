@@ -435,6 +435,31 @@ import XCTest
         XCTAssertThrowsError(try store.executeTool(name: "use_skill", argumentsJSON: #"{"name":"amber-manual"}"#))
     }
 
+    func testManualNearTenThousandCharChapterSurvivesRead() throws {
+        let directory = temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manualRoot = directory.appendingPathComponent("custom-manual", isDirectory: true)
+        let refsDir = manualRoot.appendingPathComponent("references", isDirectory: true)
+        try FileManager.default.createDirectory(at: refsDir, withIntermediateDirectories: true)
+        let sentinel = "MANUAL_TAIL_SENTINEL_10K"
+        let body = String(repeating: "手册长章节内容含参数与端间差异说明。", count: 540) + sentinel
+        XCTAssertGreaterThanOrEqual(body.count, 9_500)
+        XCTAssertLessThanOrEqual(body.count, 10_000)
+        try body.write(to: refsDir.appendingPathComponent("04-proactive-and-tasks.md"), atomically: true, encoding: .utf8)
+
+        let store = DesktopKnowledgeStore(directory: directory)
+        store.manualRootURL = manualRoot
+        let result = try store.executeTool(
+            name: "use_skill",
+            argumentsJSON: #"{"name":"amber-manual","path":"references/04-proactive-and-tasks.md"}"#
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        XCTAssertEqual(json["ok"] as? Bool, true)
+        let content = try XCTUnwrap(json["content"] as? String)
+        XCTAssertEqual(content, body)
+        XCTAssertTrue(content.hasSuffix(sentinel))
+    }
+
     func testBuiltInPluginDevelopmentSkillListsLoadsAndToggles() throws {
         let directory = temporary()
         defer { try? FileManager.default.removeItem(at: directory) }

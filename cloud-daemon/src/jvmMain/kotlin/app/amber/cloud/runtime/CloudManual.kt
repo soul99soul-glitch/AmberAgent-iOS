@@ -4,6 +4,8 @@ import app.amber.ai.core.InputSchema
 import kotlinx.serialization.json.*
 
 internal object CloudManual {
+    const val REGULAR_OUTPUT_CHARS = 8_000
+    const val MAX_OUTPUT_CHARS = 10_000
     const val hint = "遇到 Amber 用法、参数、多端差异或排障，先用 use_skill(name=amber-manual) 查目录，再按 path 读章。"
     private val chapter = Regex("references/[a-z0-9-]+[.]md")
 
