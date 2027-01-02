@@ -399,7 +399,7 @@ enum DesktopToolRegistry {
         }
     }
 
-    static func isHighRisk(_ name: String, arguments: String = "{}") -> Bool {
+    static func isHighRisk(_ name: String, arguments: String = "{}", mcpEffect: DesktopToolEffect? = nil) -> Bool {
         if name == DesktopMacUITools.run || name == DesktopMacUITools.act || requiresControlConfirmation(name, arguments: arguments) { return true }
         if name == "app_config",
            let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
@@ -415,7 +415,11 @@ enum DesktopToolRegistry {
             let declared = effect(for: name, arguments: "{}")
             return declared == .sideEffect || declared == .idempotent
         }
-        return name == "terminal_exec" || name == "workspace_artifact_delete" || name == "mcp_call_tool"
+        if name == "mcp_call_tool" {
+            let resolved = effect(for: name, arguments: arguments, mcpEffect: mcpEffect)
+            return resolved == .sideEffect || resolved == .idempotent
+        }
+        return name == "terminal_exec" || name == "workspace_artifact_delete"
             || name == "interrupt_agent" || name == "plugin_install" || name == "plugin_import"
             || name == "plugin_enable" || name == "plugin_disable" || name == "plugin_delete"
     }
@@ -522,11 +526,16 @@ enum DesktopToolRegistry {
     }
 
     /// Static L1/L2/L3 risk table. Unknown tools fail closed to L3.
-    static func riskLevel(for name: String, arguments: String = "{}", pluginEffect: ((String) -> DesktopToolEffect)? = nil) -> DesktopToolRiskLevel {
-        if isHighRisk(name, arguments: arguments) {
+    static func riskLevel(
+        for name: String,
+        arguments: String = "{}",
+        pluginEffect: ((String) -> DesktopToolEffect)? = nil,
+        mcpEffect: DesktopToolEffect? = nil
+    ) -> DesktopToolRiskLevel {
+        if isHighRisk(name, arguments: arguments, mcpEffect: mcpEffect) {
             return .l3
         }
-        let resolvedEffect = effect(for: name, arguments: arguments, pluginEffect: pluginEffect)
+        let resolvedEffect = effect(for: name, arguments: arguments, pluginEffect: pluginEffect, mcpEffect: mcpEffect)
         if resolvedEffect == .pure || resolvedEffect == .networkRead {
             return .l1
         }
@@ -540,9 +549,10 @@ enum DesktopToolRegistry {
         for name: String,
         arguments: String,
         targetDevice: String? = nil,
-        pluginEffect: ((String) -> DesktopToolEffect)? = nil
+        pluginEffect: ((String) -> DesktopToolEffect)? = nil,
+        mcpEffect: DesktopToolEffect? = nil
     ) -> DesktopToolApprovalMetadata {
-        let level = riskLevel(for: name, arguments: arguments, pluginEffect: pluginEffect)
+        let level = riskLevel(for: name, arguments: arguments, pluginEffect: pluginEffect, mcpEffect: mcpEffect)
         let device = (targetDevice?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? Host.current().localizedName
             ?? "Mac"
@@ -601,7 +611,15 @@ enum DesktopToolRegistry {
         return raw.flatMap { sanitizeAndTruncate($0, limit: diffPreviewLimit) }
     }
 
-    static func effect(for name: String, arguments: String, pluginEffect: ((String) -> DesktopToolEffect)? = nil) -> DesktopToolEffect {
+    static func effect(
+        for name: String,
+        arguments: String,
+        pluginEffect: ((String) -> DesktopToolEffect)? = nil,
+        mcpEffect: DesktopToolEffect? = nil
+    ) -> DesktopToolEffect {
+        if name == "mcp_call_tool" {
+            return mcpEffect ?? .sideEffect
+        }
         if name.hasPrefix("plugin__") {
             if let pluginEffect { return pluginEffect(name) }
             if let registered = pluginEffectsLock.withLock({ registeredPluginEffects[name] }) {

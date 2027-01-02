@@ -367,6 +367,7 @@ struct DesktopRunContext: Sendable {
     let isDeviceToolTask: Bool
     var canManageWatches = false
     var restoringBackgroundID: UUID?
+    var isBackgroundTask: Bool { restoringBackgroundID != nil }
     var mediaSource: (id: String, positions: [Int])?
     /// 长程任务的轮数上限（设置里的「工具轮数」）；nil 用默认值。
     let toolRounds: Int?

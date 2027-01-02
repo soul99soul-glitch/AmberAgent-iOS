@@ -57,12 +57,13 @@ enum DesktopTaintGuard {
     static func isProtectedSink(
         toolName: String,
         arguments: String = "{}",
-        pluginEffect: ((String) -> DesktopToolEffect)? = nil
+        pluginEffect: ((String) -> DesktopToolEffect)? = nil,
+        mcpEffect: DesktopToolEffect? = nil
     ) -> Bool {
         if protectedOutboundSinks.contains(toolName) {
             return true
         }
-        if DesktopToolRegistry.isHighRisk(toolName, arguments: arguments) {
+        if DesktopToolRegistry.isHighRisk(toolName, arguments: arguments, mcpEffect: mcpEffect) {
             return true
         }
         if toolName == VoiceCallTool.name {
@@ -122,10 +123,16 @@ final class DesktopTurnTaintState: @unchecked Sendable {
     func requiresForcedApproval(
         for toolName: String,
         arguments: String = "{}",
-        pluginEffect: ((String) -> DesktopToolEffect)? = nil
+        pluginEffect: ((String) -> DesktopToolEffect)? = nil,
+        mcpEffect: DesktopToolEffect? = nil
     ) -> Bool {
         guard isTainted else { return false }
-        return DesktopTaintGuard.isProtectedSink(toolName: toolName, arguments: arguments, pluginEffect: pluginEffect)
+        return DesktopTaintGuard.isProtectedSink(
+            toolName: toolName,
+            arguments: arguments,
+            pluginEffect: pluginEffect,
+            mcpEffect: mcpEffect
+        )
     }
 
     func approvalReason(for toolName: String) -> String {

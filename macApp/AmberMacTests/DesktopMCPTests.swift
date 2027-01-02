@@ -564,6 +564,101 @@ import XCTest
         XCTAssertNotEqual(Darwin.kill(pid, 0), 0)
         XCTAssertNotEqual(Darwin.kill(childPID, 0), 0)
     }
+
+    func testEffectForCallClassifiesOnlyEnabledDiscoveredReadOnlyHintTrueAsNetworkRead() throws {
+        let suite = "amber.mcp.effect.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let store = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var server = DesktopMCPServer(name: "Synara", transport: .stdio, command: "/usr/bin/true")
+        server.tools = [
+            IOSMcpTool(name: "synara_read_task", description: "read", enabled: true, readOnlyHint: true),
+            IOSMcpTool(name: "synara_overview", description: "overview", enabled: true, readOnlyHint: true),
+            IOSMcpTool(name: "synara_send_message", description: "send", enabled: true, readOnlyHint: false),
+            IOSMcpTool(name: "synara_unannotated", description: "unknown", enabled: true, readOnlyHint: nil),
+        ]
+        try store.upsert(server)
+        let manager = DesktopMCPManager(store: store)
+        func callArgs(_ name: String, serverID: String = server.id.uuidString) -> String {
+            #"{"server_id":"\#(serverID)","name":"\#(name)","arguments":{}}"#
+        }
+
+        // Enabled server + discovered enabled tool + readOnlyHint == true -> .networkRead, not high risk, not protected sink, still untrusted source
+        let readArgs = callArgs("synara_read_task")
+        let readEffect = manager.effect(forCall: readArgs)
+        XCTAssertEqual(readEffect, .networkRead)
+        XCTAssertEqual(DesktopToolRegistry.effect(for: "mcp_call_tool", arguments: readArgs, mcpEffect: readEffect), .networkRead)
+        XCTAssertFalse(DesktopToolRegistry.isHighRisk("mcp_call_tool", arguments: readArgs, mcpEffect: readEffect))
+        XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "mcp_call_tool", arguments: readArgs, mcpEffect: readEffect), .l1)
+        XCTAssertFalse(DesktopTaintGuard.isProtectedSink(toolName: "mcp_call_tool", arguments: readArgs, mcpEffect: readEffect))
+        XCTAssertTrue(DesktopTaintGuard.isUntrustedSource(toolName: "mcp_call_tool", arguments: readArgs))
+        XCTAssertEqual(manager.effect(forCall: callArgs("synara_overview")), .networkRead)
+
+        // Explicit readOnlyHint == false -> .sideEffect, high risk, L3, protected sink
+        let writeArgs = callArgs("synara_send_message")
+        let writeEffect = manager.effect(forCall: writeArgs)
+        XCTAssertEqual(writeEffect, .sideEffect)
+        XCTAssertTrue(DesktopToolRegistry.isHighRisk("mcp_call_tool", arguments: writeArgs, mcpEffect: writeEffect))
+        XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "mcp_call_tool", arguments: writeArgs, mcpEffect: writeEffect), .l3)
+        XCTAssertTrue(DesktopTaintGuard.isProtectedSink(toolName: "mcp_call_tool", arguments: writeArgs, mcpEffect: writeEffect))
+
+        // Missing readOnlyHint, undiscovered tool, malformed args -> fail closed to .sideEffect
+        XCTAssertEqual(manager.effect(forCall: callArgs("synara_unannotated")), .sideEffect)
+        XCTAssertEqual(manager.effect(forCall: callArgs("synara_missing")), .sideEffect)
+        XCTAssertEqual(manager.effect(forCall: "{not-json"), .sideEffect)
+        XCTAssertEqual(manager.effect(forCall: #"{"server_id":"not-a-uuid","name":"synara_read_task"}"#), .sideEffect)
+        XCTAssertEqual(manager.effect(forCall: #"{"server_id":"\#(server.id.uuidString)","name":""}"#), .sideEffect)
+
+        // Default (no mcpEffect supplied) stays fail-closed
+        XCTAssertTrue(DesktopToolRegistry.isHighRisk("mcp_call_tool", arguments: readArgs))
+
+        // Disabling the tool or the server fails closed to .sideEffect
+        try store.setToolEnabled(serverID: server.id, toolName: "synara_read_task", enabled: false)
+        XCTAssertEqual(manager.effect(forCall: readArgs), .sideEffect)
+        try store.setToolEnabled(serverID: server.id, toolName: "synara_read_task", enabled: true)
+        XCTAssertEqual(manager.effect(forCall: readArgs), .networkRead)
+        try store.setEnabled(id: server.id, enabled: false)
+        XCTAssertEqual(manager.effect(forCall: readArgs), .sideEffect)
+    }
+
+    func testInheritingSessionPolicyTracksOriginLiveAndLeavesUnattendedIsolated() {
+        let suite = "amber.policy.inherit.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let tasks = DesktopAgentTasks(defaults: defaults)
+        let origin = UUID()
+        let bgSession = UUID()
+        let policy = DesktopApprovalPolicy.inheritingSession(origin)
+
+        tasks.trustProfile = .fullAutonomy
+        let full = tasks.effectivePolicy(for: bgSession, policy: policy)
+        XCTAssertTrue(full.autoApproveOrdinary)
+        XCTAssertTrue(full.autoApproveHighRisk)
+        XCTAssertTrue(tasks.autoApproves("mcp_call_tool", policy: full, mcpEffect: .sideEffect))
+
+        // Tightening to dailyAuto immediately gates write MCP while allowing read-only MCP and ordinary writes
+        tasks.trustProfile = .dailyAuto
+        let daily = tasks.effectivePolicy(for: bgSession, policy: policy)
+        XCTAssertTrue(daily.autoApproveOrdinary)
+        XCTAssertFalse(daily.autoApproveHighRisk)
+        XCTAssertFalse(tasks.autoApproves("mcp_call_tool", policy: daily, mcpEffect: .sideEffect))
+        XCTAssertTrue(tasks.autoApproves("mcp_call_tool", policy: daily, mcpEffect: .networkRead))
+        XCTAssertTrue(tasks.autoApproves("workspace_file_write", policy: daily))
+
+        // Tightening to cautious immediately gates ordinary writes and write MCP
+        tasks.trustProfile = .cautious
+        let cautious = tasks.effectivePolicy(for: bgSession, policy: policy)
+        XCTAssertFalse(cautious.autoApproveOrdinary)
+        XCTAssertFalse(cautious.autoApproveHighRisk)
+        XCTAssertFalse(tasks.autoApproves("workspace_file_write", policy: cautious))
+        XCTAssertFalse(tasks.autoApproves("mcp_call_tool", policy: cautious, mcpEffect: .sideEffect))
+
+        // Unattended scheduled task policy never inherits global fullAutonomy
+        tasks.trustProfile = .fullAutonomy
+        let unattended = tasks.effectivePolicy(for: UUID(), policy: DesktopUnattendedApproval().policy)
+        XCTAssertFalse(unattended.autoApproveOrdinary)
+        XCTAssertFalse(unattended.autoApproveHighRisk)
+    }
 }
 
 @MainActor private final class MCPFixtureTransport: IOSMcpHTTPTransport {

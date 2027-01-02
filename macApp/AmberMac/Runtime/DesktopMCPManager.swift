@@ -99,6 +99,24 @@ final class DesktopMCPManager {
         return server.tools.contains { $0.name == name && $0.enabled }
     }
 
+    /// Classifies an `mcp_call_tool` invocation: `.networkRead` only when the target server is
+    /// enabled (with available credentials), the tool is discovered and enabled, and the server
+    /// declared `readOnlyHint == true`. Everything else fails closed to `.sideEffect`.
+    func effect(forCall argumentsJSON: String) -> DesktopToolEffect {
+        guard let arguments = try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any],
+              let rawID = arguments["server_id"] as? String,
+              let serverID = UUID(uuidString: rawID),
+              let toolName = arguments["name"] as? String,
+              !toolName.isEmpty,
+              let server = store.servers.first(where: { $0.id == serverID && $0.enabled }),
+              store.credentialsAvailable(id: serverID),
+              let tool = server.tools.first(where: { $0.name == toolName && $0.enabled }),
+              tool.readOnlyHint == true else {
+            return .sideEffect
+        }
+        return .networkRead
+    }
+
     func perform(name: String, argumentsJSON: String) async throws -> String {
         guard let arguments = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else {
             throw DesktopRuntimeError.message("MCP 工具参数必须是 JSON 对象。")

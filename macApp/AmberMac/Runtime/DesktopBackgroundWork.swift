@@ -492,7 +492,7 @@ extension DesktopWorkspace {
               agentTasks.records.contains(where: { $0.id == id && $0.status == .interrupted && $0.background?.paused == false })
         else { return }
         var context = DesktopRunContext(conversationID: record.conversationID, toolsEnabled: work.tools,
-            approvalPolicy: .background, toolRounds: work.maxRounds, runMinutes: work.remainingMinutes,
+            approvalPolicy: .inheritingSession(work.origin), toolRounds: work.maxRounds, runMinutes: work.remainingMinutes,
             taskTitle: record.title, persistTurns: { [weak self] turns in
                 await self?.agentTasks.checkpointBackground(id, turns: turns) ?? false
             }, drainSteer: { [weak self] in self?.agentTasks.backgroundNotes(id) ?? [] }, liveInterjections: true)

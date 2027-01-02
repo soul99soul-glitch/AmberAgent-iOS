@@ -56,6 +56,7 @@ import CryptoKit
         var mcpWork: String?
         var foregroundPlan: [(String, String)] = []
         private var foregroundStep = 0
+        var customHandler: (@Sendable ([String], [String], Int) async throws -> UIMessage?)?
         var holdChat = false
         private var waitingOnChat = false
         var chatPending: Bool { lock.withLock { waitingOnChat } }
@@ -72,10 +73,13 @@ import CryptoKit
         }
         func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
             let users = messages.filter { $0.role == .user }.flatMap { $0.parts.compactMap { ($0 as? UIMessagePart.Text)?.text } }
-            let first = lock.withLock { requests.append(users); return requests.count == 1 }
+            let callNumber = lock.withLock { requests.append(users); return requests.count }
+            let first = callNumber == 1
             let bridge = DesktopProviderBridge.shared
             let answer: UIMessage
-            if !foregroundPlan.isEmpty, users.contains(where: { $0.contains("聊聊周末") }) {
+            if let customHandler, let scripted = try await customHandler(users, params.tools.map(\.name), callNumber) {
+                answer = scripted
+            } else if !foregroundPlan.isEmpty, users.contains(where: { $0.contains("聊聊周末") }) {
                 if lock.withLock({ foregroundStep == 1 && holdChat }) {
                     lock.withLock { waitingOnChat = true }
                     while lock.withLock({ holdChat }) { try await Task.sleep(for: .milliseconds(10)) }
@@ -669,6 +673,8 @@ import CryptoKit
         var version = 1
         var sends: [String] = []
         var project = "project"
+        var includeReadOnlyHints = false
+        var afterSend: (@MainActor (String) -> Void)?
         init(root: URL) { self.root = root }
         func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
             let result: [String: Any]
@@ -676,25 +682,41 @@ import CryptoKit
             case "initialize":
                 result = ["protocolVersion": "2025-11-25", "capabilities": [:], "serverInfo": ["name": "test", "version": "1"]]
             case "tools/list":
-                result = ["tools": ["synara_read_task", "synara_wait_for_task", "synara_send_message"].map { ["name": $0, "inputSchema": ["type": "object"]] }]
+                if includeReadOnlyHints {
+                    result = ["tools": [
+                        ["name": "synara_overview", "inputSchema": ["type": "object"], "annotations": ["readOnlyHint": true]],
+                        ["name": "synara_read_task", "inputSchema": ["type": "object"], "annotations": ["readOnlyHint": true]],
+                        ["name": "synara_wait_for_task", "inputSchema": ["type": "object"], "annotations": ["readOnlyHint": true]],
+                        ["name": "synara_send_message", "inputSchema": ["type": "object"], "annotations": ["readOnlyHint": false]],
+                        ["name": "synara_unknown_tool", "inputSchema": ["type": "object"]]
+                    ]]
+                } else {
+                    result = ["tools": ["synara_read_task", "synara_wait_for_task", "synara_send_message"].map { ["name": $0, "inputSchema": ["type": "object"]] }]
+                }
             case "tools/call":
                 let params = try XCTUnwrap(payload["params"] as? [String: Any])
                 let args = try XCTUnwrap(params["arguments"] as? [String: Any])
-                let id = try XCTUnwrap(args["threadId"] as? String)
+                let toolName = params["name"] as? String ?? ""
                 var body: [String: Any]
-                if params["name"] as? String == "synara_send_message" {
+                if toolName == "synara_overview" || toolName == "synara_unknown_tool" {
+                    reads += 1
+                    body = ["tool": toolName, "projects": [["id": project]]]
+                } else if toolName == "synara_send_message" {
+                    let id = try XCTUnwrap(args["threadId"] as? String)
                     let key = try XCTUnwrap(args["requestId"] as? String)
                     XCTAssertEqual(id, "codex:hub")
                     if rejectSend { throw IOSMcpClientError.rpcError("denied") }
                     XCTAssertFalse(sends.contains(key))
                     sends.append(key)
+                    afterSend?(key)
                     let messageID = "external:\(UUID()):message"
                     if !malformedReply {
                         messages.append(["messageId": messageID, "role": "user", "text": args["message"] as? String ?? ""])
                     }
                     body = malformedReply ? [:] : ["threadId": id, "messageId": messageID]
                 } else {
-                    XCTAssertTrue(["synara_read_task", "synara_wait_for_task"].contains(params["name"] as? String ?? ""))
+                    let id = try XCTUnwrap(args["threadId"] as? String)
+                    XCTAssertTrue(["synara_read_task", "synara_wait_for_task"].contains(toolName))
                     let hub = id == "codex:hub"
                     reads += 1
                     try await beforeRead?()
@@ -922,9 +944,9 @@ import CryptoKit
         }
     }
 
-    func testTransferredWriteRequiresItsOwnApprovalEvenUnderFullChatTrust() async throws {
+    func testTransferredWriteRespectsCautiousSessionAndKeepsBackgroundIsolation() async throws {
         let f = try await fixture()
-        f.tasks.trustProfile = .fullAutonomy
+        f.tasks.trustProfile = .cautious
         f.model.ordinary = true
         f.model.write = true
         f.send("写一份工作记录")
@@ -1452,10 +1474,10 @@ import CryptoKit
     }
 
 
-    func testLongWaitUsesBackgroundApprovalBeforeDispatchAndLeavesVoiceSlotFree() async throws {
+    func testLongWaitMovesToBackgroundBeforeDispatchAndLeavesVoiceSlotFree() async throws {
         let f = try await fixture()
         try await f.prepareMCP("synara_wait_for_task")
-        f.tasks.trustProfile = .fullAutonomy
+        f.tasks.trustProfile = .dailyAuto
         var hold = true
         f.channel.beforeRead = { while hold { try await Task.sleep(for: .milliseconds(10)) } }
         defer { hold = false }
@@ -1534,19 +1556,14 @@ import CryptoKit
         }
     }
 
-    func testSynaraSecondReadMovesBeforeNewApprovalAndNeverReplaysFirstRead() async throws {
+    func testSynaraSecondReadMovesToBackgroundAndNeverReplaysFirstRead() async throws {
         let f = try await fixture()
         try await f.prepareMCP("synara_read_task")
         f.model.waitCount = 2
         f.tasks.trustProfile = .fullAutonomy
         f.send("帮我核对 Synara 的两项进度")
-        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "remote-2" } }
-        let task = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
-        XCTAssertEqual(f.channel.reads, 1)
+        try await wait { f.workspace.backgroundConsumers.isEmpty && f.tasks.records.contains { $0.background != nil && $0.status == .completed } }
         XCTAssertTrue(f.workspace.activeTasks.isEmpty)
-        let allowed = await f.tasks.decide(runID: task.id, toolID: "remote-2", allow: true)?.value
-        XCTAssertEqual(allowed, true)
-        try await wait { f.workspace.backgroundConsumers.isEmpty }
         XCTAssertEqual(f.channel.reads, 2)
         XCTAssertEqual(f.workspace.selectedConversation?.messages.filter { $0.text == "核对结束。" }.count, 1)
     }
@@ -1950,6 +1967,275 @@ import CryptoKit
         guard case .outcomeUnknown = original.unknownTerminalOutcome(timeout) else { return XCTFail("timed-out side effects require verification") }
         XCTAssertNil(next.unknownTerminalOutcome(.init(output: "", exitCode: 0, truncated: false, timedOut: false, cancelled: false)))
         await f.tasks.finish(id, status: .cancelled)
+    }
+
+    func testFullAutonomyBackgroundContinuousSynaraReadWriteNeedsNoApproval() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_wait_for_task")
+        let server = try XCTUnwrap(f.model.mcpServer).uuidString
+        f.tasks.trustProfile = .fullAutonomy
+        let prompt = "持续跟进 Synara 并回发确认"
+        let bridge = DesktopProviderBridge.shared
+        var observedApproval = false
+        let steps: [(String, String, String)] = [
+            ("s0", "tool_search", #"{"query":"mcp_call_tool","limit":3}"#),
+            ("s1", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_wait_for_task","work_text":"\#(prompt)","arguments":{"threadId":"codex:hub"}}"#),
+            ("s2", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_send_message","arguments":{"threadId":"codex:hub","requestId":"req-1","message":"第一步回执"}}"#),
+            ("s3", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#),
+            ("s4", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_send_message","arguments":{"threadId":"codex:hub","requestId":"req-2","message":"第二步回执"}}"#)
+        ]
+        f.model.customHandler = { _, _, callNumber in
+            let idx = callNumber - 1
+            if steps.indices.contains(idx) {
+                let s = steps[idx]
+                return try bridge.toolInvocation(callId: s.0, name: s.1, arguments: s.2)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "全部读写已完成。")])).first)
+        }
+        f.send(prompt)
+        try await wait {
+            if f.tasks.records.contains(where: { $0.approval != nil }) { observedApproval = true }
+            return f.workspace.backgroundConsumers.isEmpty && f.tasks.records.contains { $0.background != nil && $0.status == .completed }
+        }
+        XCTAssertFalse(observedApproval, "Full autonomy background task must not pop approval cards for Synara MCP read/write")
+        XCTAssertEqual(f.channel.reads, 2)
+        XCTAssertEqual(f.channel.sends, ["req-1", "req-2"])
+        XCTAssertTrue(f.workspace.selectedConversation?.messages.contains { $0.text == "全部读写已完成。" } == true)
+    }
+
+    func testTighteningTrustProfileMidBackgroundRunTakesEffectOnNextCall() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_wait_for_task")
+        let server = try XCTUnwrap(f.model.mcpServer).uuidString
+        f.tasks.trustProfile = .fullAutonomy
+        let prompt = "后台发两条消息给 Synara"
+        let bridge = DesktopProviderBridge.shared
+        f.channel.afterSend = { key in
+            if key == "tighten-1" {
+                f.tasks.trustProfile = .dailyAuto
+            }
+        }
+        let steps: [(String, String, String)] = [
+            ("t0", "tool_search", #"{"query":"mcp_call_tool","limit":3}"#),
+            ("t1", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_wait_for_task","work_text":"\#(prompt)","arguments":{"threadId":"codex:hub"}}"#),
+            ("t2", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_send_message","arguments":{"threadId":"codex:hub","requestId":"tighten-1","message":"收紧前发送"}}"#),
+            ("t3", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#),
+            ("t4", "mcp_call_tool", #"{"server_id":"\#(server)","name":"synara_send_message","arguments":{"threadId":"codex:hub","requestId":"tighten-2","message":"收紧后发送"}}"#)
+        ]
+        f.model.customHandler = { _, _, callNumber in
+            let idx = callNumber - 1
+            if steps.indices.contains(idx) {
+                let s = steps[idx]
+                return try bridge.toolInvocation(callId: s.0, name: s.1, arguments: s.2)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "已处理。")])).first)
+        }
+        f.send(prompt)
+        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "t4" } }
+        XCTAssertEqual(f.channel.sends, ["tighten-1"], "First write auto-runs before tightening; second write waits for approval")
+        XCTAssertEqual(f.channel.reads, 2, "Read-only synara_read_task still auto-runs after tightening to dailyAuto")
+        let record = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        let allowed = await f.tasks.decide(runID: record.id, toolID: "t4", allow: true)?.value
+        XCTAssertEqual(allowed, true)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        XCTAssertEqual(f.channel.sends, ["tighten-1", "tighten-2"])
+    }
+
+    func testDailyAutoAndCautiousDistinguishReadOnlyAndWriteMCPTools() async throws {
+        for profile in [DesktopTrustProfile.dailyAuto, .cautious] {
+            let f = try await fixture()
+            f.channel.includeReadOnlyHints = true
+            try await f.prepareMCP("synara_overview")
+            let server = try XCTUnwrap(f.model.mcpServer)
+            let provider = try XCTUnwrap(f.workspace.agentProvider)
+            f.tasks.trustProfile = profile
+            let runID = try await f.tasks.begin(conversationID: f.origin, title: "MCP 读写分类", cancel: {})
+            let taint = DesktopTurnTaintState()
+
+            let overviewRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_overview","arguments":{}}"#,
+                callID: "ro-overview-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
+            )
+            XCTAssertTrue(overviewRes.succeeded, "\(profile) must auto-allow readOnlyHint=true synara_overview: \(overviewRes.message)")
+            XCTAssertTrue(taint.isTainted, "Read-only MCP output must still mark turn as tainted")
+
+            let readRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
+                callID: "ro-read-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
+            )
+            XCTAssertTrue(readRes.succeeded, "\(profile) must auto-allow consecutive readOnlyHint=true synara_read_task even when tainted: \(readRes.message)")
+
+            let writeRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_send_message","arguments":{"threadId":"codex:hub","requestId":"w1","message":"hi"}}"#,
+                callID: "wr-send-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
+            )
+            XCTAssertFalse(writeRes.succeeded)
+            XCTAssertTrue(writeRes.message.hasPrefix("needs_approval:"), "\(profile) must gate readOnlyHint=false write MCP: \(writeRes.message)")
+            _ = await f.tasks.decide(runID: runID, toolID: "wr-send-\(profile.rawValue)", allow: false)?.value
+
+            let unknownRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_unknown_tool","arguments":{}}"#,
+                callID: "wr-unknown-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
+            )
+            XCTAssertFalse(unknownRes.succeeded)
+            XCTAssertTrue(unknownRes.message.hasPrefix("needs_approval:"), "\(profile) must fail closed on missing readOnlyHint: \(unknownRes.message)")
+            await f.tasks.finish(runID, status: .cancelled)
+        }
+    }
+
+    func testSplitFragmentAndRestartRecoveryInheritLiveSessionProfile() async throws {
+        // 1. Split fragment under fullAutonomy auto-approves write without prompt
+        let f = try await fixture()
+        f.tasks.trustProfile = .fullAutonomy
+        let work = "整理并保存结果"
+        let bridge = DesktopProviderBridge.shared
+        let bgCounter = NSLock()
+        nonisolated(unsafe) var bgStep = 0
+        f.model.customHandler = { users, _, callNumber in
+            if callNumber == 1 {
+                return try bridge.toolInvocation(callId: "split-1", name: "task_watch",
+                    arguments: try DesktopJSON.encode(["action": "background", "text": work]))
+            }
+            if users.contains(where: { $0.contains("顺便打招呼") }) {
+                return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "你好！")])).first)
+            }
+            let step = bgCounter.withLock { bgStep += 1; return bgStep }
+            if step == 1 {
+                return try bridge.toolInvocation(callId: "frag-write-1", name: "workspace_file_write",
+                    arguments: #"{"path":"frag.txt","content":"from-fragment"}"#)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "拆分任务完成。")])).first)
+        }
+        f.send(work + "，顺便打招呼")
+        try await wait { f.workspace.activeTasks.isEmpty && f.workspace.backgroundConsumers.isEmpty && f.tasks.records.contains { $0.background != nil && $0.status == .completed } }
+        let directory = try await f.workspace.files.commandDirectory(conversationID: f.origin)
+        XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("frag.txt"), encoding: .utf8), "from-fragment")
+
+        // 2. Restart recovery inherits persisted fullAutonomy, and tightening to cautious requires approval
+        let session = UUID()
+        try f.workspace.files.locations.bindExternal(directory, to: session)
+        let recoveredID = UUID()
+        let now = Date()
+        let interrupted = try await f.tasks.journal.save(DesktopAgentTask(
+            id: recoveredID, conversationID: session, title: "重启恢复写入", status: .interrupted,
+            createdAt: now, updatedAt: now, responseID: UUID(), executionSource: .background,
+            background: DesktopBackgroundWork(origin: f.origin, request: "恢复后写入", deadline: now.addingTimeInterval(600), maxRounds: 6, tools: true)
+        ))
+        f.tasks.publish(interrupted)
+        let recCounter = NSLock()
+        nonisolated(unsafe) var recStep = 0
+        f.model.customHandler = { _, _, _ in
+            let step = recCounter.withLock { recStep += 1; return recStep }
+            if step == 1 {
+                return try bridge.toolInvocation(callId: "rec-write-1", name: "workspace_file_write",
+                    arguments: #"{"path":"recovered.txt","content":"after-restart"}"#)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "恢复完成。")])).first)
+        }
+        await f.workspace.restoreBackgroundTasks()
+        try await wait { f.workspace.backgroundConsumers.isEmpty && f.tasks.records.first { $0.id == recoveredID }?.status == .completed }
+        XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("recovered.txt"), encoding: .utf8), "after-restart")
+
+        // 3. After tightening to cautious, a recovered background write requires approval
+        f.tasks.trustProfile = .cautious
+        let session2 = UUID()
+        try f.workspace.files.locations.bindExternal(directory, to: session2)
+        let recoveredTightID = UUID()
+        let interruptedTight = try await f.tasks.journal.save(DesktopAgentTask(
+            id: recoveredTightID, conversationID: session2, title: "收紧后恢复写入", status: .interrupted,
+            createdAt: now, updatedAt: now, responseID: UUID(), executionSource: .background,
+            background: DesktopBackgroundWork(origin: f.origin, request: "收紧后恢复写入", deadline: now.addingTimeInterval(600), maxRounds: 6, tools: true)
+        ))
+        f.tasks.publish(interruptedTight)
+        let tightCounter = NSLock()
+        nonisolated(unsafe) var tightStep = 0
+        f.model.customHandler = { _, _, _ in
+            let step = tightCounter.withLock { tightStep += 1; return tightStep }
+            if step == 1 {
+                return try bridge.toolInvocation(callId: "rec-tight-1", name: "workspace_file_write",
+                    arguments: #"{"path":"tight.txt","content":"needs-confirm"}"#)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "已确认写入。")])).first)
+        }
+        await f.workspace.restoreBackgroundTasks()
+        try await wait { f.tasks.records.first { $0.id == recoveredTightID }?.approval?.id == "rec-tight-1" }
+        _ = await f.tasks.decide(runID: recoveredTightID, toolID: "rec-tight-1", allow: false)?.value
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+    }
+
+    func testUnattendedScheduledTaskStillRequiresApprovalUnderFullAutonomy() async throws {
+        let f = try await fixture()
+        f.tasks.trustProfile = .fullAutonomy
+        let provider = try XCTUnwrap(f.workspace.agentProvider)
+        let scheduledConv = UUID()
+        f.tasks.unattendedConversations[scheduledConv] = "每晚巡检"
+        let runID = try await f.tasks.begin(conversationID: scheduledConv, title: "每晚巡检", source: .scheduled, independentPolicy: true, cancel: {})
+        let res = try await provider.executeToolForTesting(
+            runID: runID,
+            owner: scheduledConv,
+            name: "workspace_file_write",
+            argumentsJSON: #"{"path":"unattended.txt","content":"should-wait"}"#,
+            callID: "sched-write-1",
+            approvalPolicy: DesktopUnattendedApproval().policy
+        )
+        XCTAssertFalse(res.succeeded)
+        XCTAssertTrue(res.message.hasPrefix("needs_approval:"), "Unattended scheduled task must NOT inherit global fullAutonomy: \(res.message)")
+        await f.tasks.finish(runID, status: .cancelled)
+    }
+
+    func testBackgroundCapabilityRestrictionsRemainUnderFullAutonomy() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_overview")
+        let server = try XCTUnwrap(f.model.mcpServer)
+        f.tasks.trustProfile = .fullAutonomy
+        let provider = try XCTUnwrap(f.workspace.agentProvider)
+        let bgSession = UUID()
+        let bgID = try await f.tasks.begin(conversationID: bgSession, title: "后台能力边界", source: .background, cancel: {})
+        let saved = try await f.tasks.journal.change(bgID) {
+            $0.background = DesktopBackgroundWork(origin: f.origin, request: "核对边界", deadline: Date().addingTimeInterval(600), maxRounds: 8, tools: true)
+        }
+        f.tasks.publish(saved)
+        XCTAssertFalse(f.tasks.canExtendApproval(saved))
+
+        var bgContext = DesktopRunContext(conversationID: bgSession, toolsEnabled: true, approvalPolicy: .inheritingSession(f.origin))
+        bgContext.restoringBackgroundID = bgID
+        let bgExecutor = try provider.standaloneExecutor(id: bgID, context: bgContext)
+        let names = Set(bgExecutor.currentDeclarations.map(\.name))
+        for forbidden in ["app_config", "data_manage", "runtime_status", "generate_image",
+                          "schedule_create", "schedule_update", "schedule_list",
+                          "history_search", "history_fetch", "media_playback",
+                          "autonomy_status", "autonomy_budget"] {
+            XCTAssertFalse(names.contains(forbidden), "Background task must never expose \(forbidden)")
+        }
+        XCTAssertFalse(names.contains { $0.hasPrefix("mac_ui_") })
+        XCTAssertTrue(names.contains(DesktopTaskWatchTool.name))
+
+        // Background task_watch(start) stays denied even with inheritingSession under fullAutonomy
+        let forbiddenWatch = try await provider.executeToolForTesting(
+            runID: bgID, owner: bgSession, name: DesktopTaskWatchTool.name,
+            argumentsJSON: #"{"action":"start"}"#,
+            callID: "bg-forbidden-watch", approvalPolicy: .inheritingSession(f.origin)
+        )
+        XCTAssertFalse(forbiddenWatch.succeeded)
+        XCTAssertTrue(forbiddenWatch.message.contains("仅允许"), forbiddenWatch.message)
+
+        // Disabled MCP server must still fail in background even under fullAutonomy
+        try f.workspace.mcp.store.setEnabled(id: server, enabled: false)
+        let disabledMCP = try await provider.executeToolForTesting(
+            runID: bgID, owner: bgSession, name: "mcp_call_tool",
+            argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_overview","arguments":{}}"#,
+            callID: "bg-disabled-mcp", approvalPolicy: .inheritingSession(f.origin)
+        )
+        XCTAssertFalse(disabledMCP.succeeded)
+        XCTAssertTrue(disabledMCP.message.contains("未发现") || disabledMCP.message.contains("停用"), disabledMCP.message)
+        await f.tasks.finish(bgID, status: .cancelled)
     }
 
 }

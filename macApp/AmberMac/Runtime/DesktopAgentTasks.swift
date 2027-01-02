@@ -268,8 +268,16 @@ enum DesktopApprovalScope { case once, conversation, global }
 struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
     static let background = Self(autoApproveOrdinary: false, autoApproveHighRisk: false)
 
+    /// User-delegated background task: re-evaluates the initiating session's live execution mode on every call.
+    static func inheritingSession(_ origin: UUID) -> Self {
+        var policy = Self(autoApproveOrdinary: false, autoApproveHighRisk: false)
+        policy.followsOriginSession = origin
+        return policy
+    }
+
     // Delegated work has no scheduling tools. Permission is re-evaluated at each call.
     var followsMacProfile: Bool? = nil
+    var followsOriginSession: UUID? = nil
     var autoApproveOrdinary: Bool
     var autoApproveHighRisk: Bool
     /// When set, only these tools may auto-run; anything else still asks (and an unattended run will wait).
@@ -287,7 +295,13 @@ struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
         return !allowedTools.contains(toolName)
     }
 
-    func autoApproves(_ toolName: String, arguments: String = "{}", hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
+    func autoApproves(
+        _ toolName: String,
+        arguments: String = "{}",
+        hostRisk: DesktopToolRiskLevel? = nil,
+        localMacAction: Bool = false,
+        mcpEffect: DesktopToolEffect? = nil
+    ) -> Bool {
         if toolName == DesktopMacUITools.act || toolName == DesktopMacUITools.run {
             if hostRisk == .l3 {
                 return localMacAction && autoApproveHighRisk && followsMacProfile != true && allowedTools == nil
@@ -297,7 +311,8 @@ struct DesktopApprovalPolicy: Codable, Equatable, Sendable {
             return autoApproveOrdinary || autoApproveHighRisk
         }
         if let allowedTools, !allowedTools.contains(toolName) { return false }
-        return DesktopToolRegistry.isHighRisk(toolName, arguments: arguments) ? autoApproveHighRisk : (autoApproveOrdinary || autoApproveHighRisk)
+        return DesktopToolRegistry.isHighRisk(toolName, arguments: arguments, mcpEffect: mcpEffect)
+            ? autoApproveHighRisk : (autoApproveOrdinary || autoApproveHighRisk)
     }
 }
 
@@ -408,10 +423,17 @@ final class DesktopAgentTasks {
         return policy
     }
 
-    func effectivePolicy(for owner: UUID, policy: DesktopApprovalPolicy?) -> DesktopApprovalPolicy {
-        if let policy { return policy.followsMacProfile == true ? delegatedPolicy(for: owner) : policy }
+    func sessionPolicy(for owner: UUID) -> DesktopApprovalPolicy {
         let flags = effectiveProfile(for: owner).storageFlags
         return DesktopApprovalPolicy(autoApproveOrdinary: flags.autoApprove, autoApproveHighRisk: flags.autoApproveHighRisk)
+    }
+
+    func effectivePolicy(for owner: UUID, policy: DesktopApprovalPolicy?) -> DesktopApprovalPolicy {
+        if let policy {
+            if let origin = policy.followsOriginSession { return sessionPolicy(for: origin) }
+            return policy.followsMacProfile == true ? delegatedPolicy(for: owner) : policy
+        }
+        return sessionPolicy(for: owner)
     }
 
     var globalApprovalPolicy: DesktopApprovalPolicy {
@@ -420,8 +442,11 @@ final class DesktopAgentTasks {
 
     /// The single approval decision point. `policy` overrides the global switches (unattended runs pass their own).
     func autoApproves(_ toolName: String, arguments: String = "{}", policy: DesktopApprovalPolicy? = nil,
-                      hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false) -> Bool {
-        (policy ?? globalApprovalPolicy).autoApproves(toolName, arguments: arguments, hostRisk: hostRisk, localMacAction: localMacAction)
+                      hostRisk: DesktopToolRiskLevel? = nil, localMacAction: Bool = false,
+                      mcpEffect: DesktopToolEffect? = nil) -> Bool {
+        (policy ?? globalApprovalPolicy).autoApproves(
+            toolName, arguments: arguments, hostRisk: hostRisk, localMacAction: localMacAction, mcpEffect: mcpEffect
+        )
     }
 
     /// Lets the model dispatch read-only sub-agents mid-conversation; needs the tool loop, so it runs through it.

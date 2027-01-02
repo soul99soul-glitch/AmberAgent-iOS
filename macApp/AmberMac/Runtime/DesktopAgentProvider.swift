@@ -262,10 +262,10 @@ private extension DesktopRunContext {
                     genUiTurnArbiter: turnArbiter)
                 executor.automationChat = configuration
                 executor.generation = generation
-                generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled] session in
+                generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled, origin = context.conversationID] session in
                     guard let self, let executor else { throw CancellationError() }
                     var scoped = DesktopRunContext(conversationID: session, toolsEnabled: toolsEnabled,
-                        approvalPolicy: .background)
+                        approvalPolicy: .inheritingSession(origin))
                     scoped.restoringBackgroundID = id
                     let available = self.toolDeclarations(scoped).filter { tool in
                         declarations.contains { $0.name == tool.name }
@@ -481,7 +481,7 @@ private extension DesktopRunContext {
         if context.canManageWatches, context.toolsEnabled, !context.isSpecialistBot, !context.isDeviceToolTask,
            !context.isRoundtripTurn, context.approvalPolicy == nil, scheduler?.taskWatches != nil {
             declarations.append(DesktopTaskWatchTool.declaration)
-        } else if context.approvalPolicy == .background, context.toolsEnabled, !context.isSpecialistBot,
+        } else if context.isBackgroundTask, context.toolsEnabled, !context.isSpecialistBot,
                   !context.isDeviceToolTask, !context.isRoundtripTurn, scheduler?.taskWatches != nil {
             declarations.append(DesktopTaskWatchTool.backgroundDecisionDeclaration)
         }
@@ -510,7 +510,8 @@ private extension DesktopRunContext {
             collaborations: collaborations, searchSettings: searchSettings, plugins: context.autonomous == nil ? plugins : nil,
             blocks: context.toolsEnabled && context.autonomous == nil ? blocks : nil,
             autonomous: context.autonomous, session: session,
-            approvalPolicy: context.approvalPolicy, historySnapshot: context.historySnapshot,
+            approvalPolicy: context.approvalPolicy, isBackgroundTask: context.isBackgroundTask,
+            historySnapshot: context.historySnapshot,
             isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
             replyTools: context.canUseReplyTools ? context.replyTools : nil,
             executeBotTool: context.executeBotTool, applyLocalReaction: context.applyLocalReaction,
@@ -531,7 +532,7 @@ private extension DesktopRunContext {
             if !context.isSpecialistBot && !context.isDeviceToolTask && !context.isRoundtripTurn {
                 executor.controlWorkspace = controlWorkspace
             }
-        } else if context.approvalPolicy == .background,
+        } else if context.isBackgroundTask,
                   !context.isSpecialistBot && !context.isDeviceToolTask && !context.isRoundtripTurn {
             executor.backgroundDecisionWorkspace = controlWorkspace
         }
@@ -703,12 +704,14 @@ private extension DesktopRunContext {
         argumentsJSON: String,
         callID: String = UUID().uuidString,
         approvalPolicy: DesktopApprovalPolicy? = DesktopApprovalPolicy(autoApproveOrdinary: true, autoApproveHighRisk: true),
+        isBackgroundTask: Bool = false,
         executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         taintState: DesktopTurnTaintState? = nil
     ) async throws -> (succeeded: Bool, message: String) {
-        var declarations = DesktopToolRegistry.declarations + (plugins?.activeToolDeclarations ?? [])
-        if approvalPolicy == .background {
+        let isBackground = isBackgroundTask || approvalPolicy == .background || approvalPolicy?.followsOriginSession != nil
+        var declarations = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? [])
+        if isBackground {
             declarations.append(DesktopTaskWatchTool.backgroundDecisionDeclaration)
         }
         let tools = try DesktopProviderBridge.shared.declarations(json: Self.schemaJSON(declarations))
@@ -717,13 +720,13 @@ private extension DesktopRunContext {
         let executor = DesktopAgentExecutor(runID: runID, owner: owner, tasks: tasks, files: files,
             knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure, sourceMessageIDs: [],
             collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
-            approvalPolicy: approvalPolicy,
+            approvalPolicy: approvalPolicy, isBackgroundTask: isBackground,
             executeRelayTool: executeRelayTool,
             executeHealthTool: executeHealthTool,
             taintState: taintState)
         if approvalPolicy == nil {
             executor.controlWorkspace = controlWorkspace
-        } else if approvalPolicy == .background {
+        } else if isBackground {
             executor.backgroundDecisionWorkspace = controlWorkspace
         }
         let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: argumentsJSON)
@@ -1066,6 +1069,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     /// Read-only access to the stored transcript, including turns a summary folded away.
     let historySnapshot: DesktopHistorySnapshotProvider?
     let approvalPolicy: DesktopApprovalPolicy?
+    let isBackgroundTask: Bool
     let isSpecialistBot: Bool
     let relayHop: Int
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
@@ -1220,6 +1224,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         exposure: IosToolExposureBridge, sourceMessageIDs: [String], collaborations: DesktopCollaborations,
         searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, blocks: DesktopBlockCatalog? = nil,
         autonomous: AutonomousRun? = nil, session: DesktopAutonomySession? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
+        isBackgroundTask: Bool = false,
         historySnapshot: DesktopHistorySnapshotProvider? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0,
         replyTools: DesktopReplyTools? = nil,
@@ -1242,6 +1247,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         self.autonomous = autonomous
         self.session = session
         self.approvalPolicy = approvalPolicy
+        self.isBackgroundTask = isBackgroundTask
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
         self.executeBotTool = executeBotTool
@@ -1296,7 +1302,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             return await scoped.execute(tool: tool, isUserInitiated: isUserInitiated)
         }
         if let session = await tasks.backgroundSession(runID) {
-            guard session == owner, approvalPolicy == .background,
+            guard session == owner, isBackgroundTask,
                   await MainActor.run(body: {
                       // tool_search is provided by the exposure bridge, outside the native declarations.
                       tasks.toolsEnabled && (tool.toolName == "tool_search" || currentDeclarations.contains { $0.name == tool.toolName })
@@ -1306,20 +1312,28 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         }
         let startTime = Date()
         // Resolve the permission classification and its exact package in one actor turn.
-        let (resolvedPluginEffect, pathResult) = await MainActor.run {
+        let (resolvedPluginEffect, resolvedMCPEffect, pathResult) = await MainActor.run {
             let effect = tool.toolName.hasPrefix("plugin__") ? plugins?.toolEffect(for: tool.toolName) : nil
-            return (effect, Result { try blockPath(name: tool.toolName, callID: tool.toolCallId) })
+            let mcpEffect = tool.toolName == "mcp_call_tool" ? mcp.effect(forCall: tool.input) : nil
+            return (effect, mcpEffect, Result { try blockPath(name: tool.toolName, callID: tool.toolCallId) })
         }
         let effect = DesktopToolRegistry.effect(
             for: tool.toolName,
             arguments: tool.input,
-            pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
+            pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+            mcpEffect: resolvedMCPEffect
         )
         let outcome: IOSAgentToolOutcome
         do {
             let path = try pathResult.get()
             outcome = await DesktopBlockStack.$frames.withValue(path) {
-                await executeCore(tool: tool, isUserInitiated: isUserInitiated, resolvedPluginEffect: resolvedPluginEffect, effect: effect)
+                await executeCore(
+                    tool: tool,
+                    isUserInitiated: isUserInitiated,
+                    resolvedPluginEffect: resolvedPluginEffect,
+                    resolvedMCPEffect: resolvedMCPEffect,
+                    effect: effect
+                )
             }
         } catch {
             outcome = .denied(error.localizedDescription)
@@ -1476,6 +1490,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         tool: UIMessagePart.Tool,
         isUserInitiated: Bool,
         resolvedPluginEffect: DesktopToolEffect?,
+        resolvedMCPEffect: DesktopToolEffect?,
         effect: DesktopToolEffect
     ) async -> IOSAgentToolOutcome {
         guard !Task.isCancelled else { return .denied("任务已取消，工具未执行。") }
@@ -1503,18 +1518,23 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         }
         if tool.toolName == "mcp_call_tool" {
             do {
-                if approvalPolicy == .background, await tasks.backgroundSession(runID) != nil {
+                if isBackgroundTask, await tasks.backgroundSession(runID) != nil {
                     guard let args = try JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any],
                           let raw = args["server_id"] as? String, let server = UUID(uuidString: raw),
                           let name = args["name"] as? String, await mcp.hasDiscoveredTool(name, serverID: server) else {
                         return .failed("后台未发现可用的 MCP 工具，请先刷新目录并核对授权。未派发。")
                     }
-                } else if approvalPolicy == nil, try await moveLongCall(tool) {
+                } else if !isBackgroundTask, approvalPolicy == nil, try await moveLongCall(tool) {
                     guard let scoped = await backgroundExecutor else {
                         return .filled("委托已有独立任务，本次未另行派发。只答聊天。")
                     }
-                    return await scoped.executeCore(tool: tool, isUserInitiated: isUserInitiated,
-                        resolvedPluginEffect: resolvedPluginEffect, effect: effect)
+                    return await scoped.executeCore(
+                        tool: tool,
+                        isUserInitiated: isUserInitiated,
+                        resolvedPluginEffect: resolvedPluginEffect,
+                        resolvedMCPEffect: resolvedMCPEffect,
+                        effect: effect
+                    )
                 }
             } catch { return .failed(error.localizedDescription) }
         }
@@ -1559,13 +1579,14 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         } else { macPlan = nil; localMacAction = false }
         let isTurnTainted = taintState.isTainted || IOSTaintEgressGate.inheritedTaint
         let effective = await tasks.effectivePolicy(for: owner, policy: policy)
-        let interactive = policy == nil || policy?.followsMacProfile == true
+        let interactive = policy == nil || policy?.followsMacProfile == true || policy?.followsOriginSession != nil
         let globalHighRisk = await tasks.autoApproveHighRisk
         let enforceTaint = !effective.autoApproveHighRisk || (!interactive && !globalHighRisk)
         let taintForcedApproval = isTurnTainted && enforceTaint && macPlan?.level != .l2 && DesktopTaintGuard.isProtectedSink(
             toolName: tool.toolName,
             arguments: tool.input,
-            pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
+            pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+            mcpEffect: resolvedMCPEffect
         )
         let currentProfile = tool.toolName == "app_config" ? await tasks.trustProfile : .cautious
         let controlConfirmation = DesktopToolRegistry.requiresControlConfirmation(
@@ -1574,8 +1595,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         // Each child goes through this same gate. Shell scripts also need their own approval.
         let wrapper = await MainActor.run { isIsolatedWrapper(tool.toolName) }
-        let backgroundWrite = await tasks.backgroundSession(runID) != nil && (effect == .sideEffect || effect == .idempotent)
-        let approval = backgroundWrite || taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
+        let approval = taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
             && !wrapper && !Self.approvalFreeResidentTools.contains(tool.toolName))
         let isFullAutonomousInteractive = interactive && effective.autoApproveHighRisk && !taintForcedApproval
         var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
@@ -1606,7 +1626,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         } else if approval && !singleApproval && !egressApproval {
             autoApproved = await MainActor.run {
                 tasks.autoApproves(tool.toolName, arguments: tool.input, policy: effective,
-                                   hostRisk: macPlan?.level, localMacAction: localMacAction)
+                                   hostRisk: macPlan?.level, localMacAction: localMacAction,
+                                   mcpEffect: resolvedMCPEffect)
             }
         } else {
             autoApproved = false
@@ -2006,7 +2027,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                     // Background tasks may ONLY emit non-blocking decision reminders targeting themselves,
                     // without relaxing any approval boundaries.
                     guard let bgWorkspace = backgroundDecisionWorkspace,
-                          approvalPolicy == .background, input.action == "decision",
+                          isBackgroundTask, input.action == "decision",
                           input.taskID == nil || input.taskID == runID else {
                         return .denied("后台任务仅允许调用 task_watch(decision) 为本任务发出非阻塞拍板提醒。")
                     }
@@ -2231,8 +2252,13 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
 }
 
 extension DesktopToolRegistry {
-    static func effectClass(for name: String, arguments: String, pluginEffect: ((String) -> DesktopToolEffect)? = nil) -> IOSToolEffectClass {
-        switch effect(for: name, arguments: arguments, pluginEffect: pluginEffect) {
+    static func effectClass(
+        for name: String,
+        arguments: String,
+        pluginEffect: ((String) -> DesktopToolEffect)? = nil,
+        mcpEffect: DesktopToolEffect? = nil
+    ) -> IOSToolEffectClass {
+        switch effect(for: name, arguments: arguments, pluginEffect: pluginEffect, mcpEffect: mcpEffect) {
         case .pure: .pure
         case .networkRead: .networkRead
         case .idempotent: .idempotent
