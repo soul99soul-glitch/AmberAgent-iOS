@@ -2860,6 +2860,7 @@ extension DesktopWorkspace {
 
     func scheduleReturnResultFlushIfIdle(for conversationID: UUID) {
         guard !isConversationBusyForReturnResult(conversationID) else { return }
+        flushPendingDelegatedMiniRunResultsIfIdle(for: conversationID)
         let hex = conversationID.uuidString.lowercased()
         guard let cloudSelf, cloudSelf.hasPendingReturnResultHandoffs(for: hex) else { return }
         Task { @MainActor [weak self, weak cloudSelf] in

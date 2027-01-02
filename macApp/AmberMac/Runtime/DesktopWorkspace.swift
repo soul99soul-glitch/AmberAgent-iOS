@@ -170,6 +170,15 @@ final class DesktopWorkspace {
     }
 
     @ObservationIgnored var olderConversationLoads: [UUID: Task<Int, Never>] = [:]
+    struct PendingDelegatedMiniRunResult: Sendable {
+        let callID: String
+        let taskName: String
+        let toolName: String
+        let outcome: String
+        let result: String
+    }
+    @ObservationIgnored private var pendingDelegatedMiniRunResults: [UUID: [PendingDelegatedMiniRunResult]] = [:]
+    @ObservationIgnored private var deliveredDelegatedMiniRunCallIDs: Set<String> = []
     var errorMessage: String?
     /// Active interactive chat generations by conversation ID (sorted by start order via `generationOrder`).
     static let defaultMaxConcurrentTasks = 2
@@ -325,15 +334,61 @@ final class DesktopWorkspace {
         return try? validatedRequest(config)
     }
 
-    /// Appends a concise result message after a user-approved delegated mini-run finishes, only when the conversation is idle.
-    func appendDelegatedMiniRunResult(to conversationID: UUID, taskName: String, toolName: String, result: String) {
+    /// Appends a concise result message after a user-approved delegated mini-run finishes.
+    /// If the conversation is busy, queues once per `callID` and flushes when idle (P2-3).
+    func appendDelegatedMiniRunResult(
+        to conversationID: UUID,
+        callID: String = UUID().uuidString,
+        taskName: String,
+        toolName: String,
+        outcome: String = "succeeded",
+        result: String
+    ) {
+        guard !deliveredDelegatedMiniRunCallIDs.contains(callID) else { return }
+        let item = PendingDelegatedMiniRunResult(
+            callID: callID, taskName: taskName, toolName: toolName, outcome: outcome, result: result
+        )
+        if generatingConversationIDs.contains(conversationID)
+            || scheduledRunConversationIDs.contains(conversationID)
+            || mutatingBranchConversationIDs.contains(conversationID)
+            || hasBackgroundWriter(conversationID) {
+            var queue = pendingDelegatedMiniRunResults[conversationID] ?? []
+            if !queue.contains(where: { $0.callID == callID }) {
+                queue.append(item)
+                pendingDelegatedMiniRunResults[conversationID] = queue
+            }
+            return
+        }
+        deliverDelegatedMiniRunResult(item, to: conversationID)
+    }
+
+    func flushPendingDelegatedMiniRunResultsIfIdle(for conversationID: UUID) {
         guard !generatingConversationIDs.contains(conversationID),
               !scheduledRunConversationIDs.contains(conversationID),
               !mutatingBranchConversationIDs.contains(conversationID),
               !hasBackgroundWriter(conversationID),
-              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
-        let excerpt = DesktopDelegatedApprover.redactedPreview(result)
-        let body = "「\(taskName)」待确认操作（\(toolName)）已按你的批准执行完毕。\n\n\(excerpt)"
+              let queued = pendingDelegatedMiniRunResults.removeValue(forKey: conversationID),
+              !queued.isEmpty else { return }
+        for item in queued {
+            guard !deliveredDelegatedMiniRunCallIDs.contains(item.callID) else { continue }
+            deliverDelegatedMiniRunResult(item, to: conversationID)
+        }
+    }
+
+    private func deliverDelegatedMiniRunResult(_ item: PendingDelegatedMiniRunResult, to conversationID: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        deliveredDelegatedMiniRunCallIDs.insert(item.callID)
+        let excerpt = DesktopDelegatedApprover.redactedPreview(item.result)
+        let headline: String
+        switch item.outcome {
+        case "succeeded":
+            headline = "「\(item.taskName)」待确认操作（\(item.toolName)）已按你的批准执行完毕。"
+        case "unknown":
+            headline = "「\(item.taskName)」待确认操作（\(item.toolName)）执行结果未知，请先核对状态，避免重复执行。"
+        default:
+            headline = "「\(item.taskName)」待确认操作（\(item.toolName)）执行失败。"
+        }
+        let body = excerpt.isEmpty ? headline : "\(headline)\n\n\(excerpt)"
         conversations[index].messages.append(DesktopMessage(role: .assistant, text: body, state: .complete))
         conversations[index].updatedAt = Date()
         persist(conversations[index])

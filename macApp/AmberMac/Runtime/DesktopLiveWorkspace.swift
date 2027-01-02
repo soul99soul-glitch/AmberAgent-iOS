@@ -137,7 +137,10 @@ import Foundation
             }
         )
         let retentionDays = settings.delegatedApprovalRetentionDays
-        Task { await delegatedAuditStore.prune(olderThanDays: retentionDays) }
+        Task { [agentTasks] in
+            await delegatedAuditStore.prune(olderThanDays: retentionDays)
+            await agentTasks.reconcileInterruptedDelegatedAudits(into: delegatedAuditStore)
+        }
         // Outbound cloud pairing (Mac → cloud amberd). Independent of the local gateway above.
         let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         cloudSelf = DesktopCloudSelfStore(

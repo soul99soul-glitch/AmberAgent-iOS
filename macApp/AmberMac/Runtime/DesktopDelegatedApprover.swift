@@ -128,7 +128,8 @@ enum DesktopDelegatedApprovalDecision: Equatable, Sendable {
     let approver: DesktopDelegatedApprover
     let runState: DesktopDelegatedApprovalRunState
     let reviewer: @MainActor () -> (DesktopProviderConfiguration, String)?
-    let onMiniRunCompleted: (@MainActor (String, String) async -> Void)?
+    let reverifyLiveAuthorization: (@MainActor (_ toolName: String, _ requireDelegatedValid: Bool) -> String?)?
+    let onMiniRunCompleted: (@MainActor (_ callID: String, _ toolName: String, _ outcome: String, _ summary: String) async -> Void)?
     let onRunAborted: (@MainActor (String) -> Void)?
 
     init(
@@ -140,7 +141,8 @@ enum DesktopDelegatedApprovalDecision: Equatable, Sendable {
         approver: DesktopDelegatedApprover,
         runState: DesktopDelegatedApprovalRunState = DesktopDelegatedApprovalRunState(),
         reviewer: @escaping @MainActor () -> (DesktopProviderConfiguration, String)?,
-        onMiniRunCompleted: (@MainActor (String, String) async -> Void)? = nil,
+        reverifyLiveAuthorization: (@MainActor (_ toolName: String, _ requireDelegatedValid: Bool) -> String?)? = nil,
+        onMiniRunCompleted: (@MainActor (_ callID: String, _ toolName: String, _ outcome: String, _ summary: String) async -> Void)? = nil,
         onRunAborted: (@MainActor (String) -> Void)? = nil
     ) {
         self.mandate = mandate
@@ -151,6 +153,7 @@ enum DesktopDelegatedApprovalDecision: Equatable, Sendable {
         self.approver = approver
         self.runState = runState
         self.reviewer = reviewer
+        self.reverifyLiveAuthorization = reverifyLiveAuthorization
         self.onMiniRunCompleted = onMiniRunCompleted
         self.onRunAborted = onRunAborted
     }
@@ -299,10 +302,24 @@ actor DesktopDelegatedApprovalAuditStore {
         "destructive", "payment", "permission", "unclear"
     ]
     nonisolated private static let allowedVerdicts: Set<String> = ["allow", "deny", "ask"]
-    nonisolated private static let chinesePaymentKeywords = ["付款", "支付", "购买", "转账", "扣款", "充值", "下单", "结账"]
-    nonisolated private static let asciiPaymentPattern = try! NSRegularExpression(
-        pattern: #"(?<![A-Za-z])(pay|payment|payments|purchase|purchases|checkout|billing|invoice|charge|buy|wire_transfer)(?![A-Za-z])"#,
-        options: [.caseInsensitive]
+    nonisolated private static let chinesePaymentKeywords = ["付款", "支付", "购买", "转账", "扣款", "充值", "下单", "结账", "汇款", "退款", "提现", "打款"]
+    nonisolated private static let standalonePaymentTokens: Set<String> = [
+        "pay", "payment", "payments", "payout", "payouts", "repay", "repayment",
+        "purchase", "purchases", "checkout", "billing", "bill", "invoice", "invoices",
+        "charge", "charges", "buy", "remit", "remittance", "refund", "refunds",
+        "withdraw", "withdrawal", "debit", "settle", "settlement", "wire",
+        "alipay", "wechatpay", "stripe", "paypal", "venmo"
+    ]
+    nonisolated private static let transferActionTokens: Set<String> = ["transfer", "send"]
+    nonisolated private static let financialContextTokens: Set<String> = [
+        "fund", "funds", "money", "cash", "balance", "amount", "currency",
+        "usd", "cny", "rmb", "eur", "gbp", "jpy", "wallet", "bank", "card",
+        "account", "payee", "recipient", "crypto", "btc", "eth", "usdt"
+    ]
+    nonisolated private static let camelBoundary1 = try! NSRegularExpression(pattern: #"([a-z0-9])([A-Z])"#)
+    nonisolated private static let camelBoundary2 = try! NSRegularExpression(pattern: #"([A-Z]+)([A-Z][a-z])"#)
+    nonisolated private static let sensitiveJSONStringValuePattern = try! NSRegularExpression(
+        pattern: #"(?i)("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|passphrase|secret|token|authorization)"\s*:\s*")([^"]+)(")"#
     )
 
     private let provider: any DesktopTextProvider
@@ -331,17 +348,26 @@ actor DesktopDelegatedApprovalAuditStore {
         let argsDigest = Self.canonicalArgsDigest(request.arguments)
         let callKey = DesktopDelegatedApprovalRunState.ExactCallKey(tool: request.tool, argsDigest: argsDigest)
         let redactedArgs = Self.redactedArguments(request.arguments)
+        let redactedTarget = Self.redactedText(request.target)
         let argsPreview = Self.redactedPreview(request.arguments)
         let payment = Self.mayInvolvePayment(tool: request.tool, arguments: redactedArgs)
         let reversible = request.riskLevel == .l2 && DesktopToolRegistry.l2ReversibleWriteTools.contains(request.tool)
+        let sanitizedPriorDenials = runState.priorDenials.map {
+            DesktopDelegatedApprovalPriorDenial(
+                tool: $0.tool,
+                target: Self.redactedText($0.target),
+                category: $0.category,
+                reason: Self.redactedText($0.reason)
+            )
+        }
         let facts = DesktopDelegatedApprovalFacts(
             effect: request.effect.rawValue,
             riskLevel: request.riskLevel.rawValue,
             reversible: reversible,
-            destination: request.destination,
+            destination: Self.redactedText(request.destination),
             taintedTurn: request.taintedTurn,
             mayInvolvePayment: payment,
-            priorDenials: runState.priorDenials
+            priorDenials: sanitizedPriorDenials
         )
 
         func logAndReturn(
@@ -354,6 +380,8 @@ actor DesktopDelegatedApprovalAuditStore {
             decision: DesktopDelegatedApprovalDecision
         ) async -> DesktopDelegatedApprovalDecision {
             let latencyMs = max(0, Int(Date().timeIntervalSince(started) * 1000))
+            let safeBasis = basis.map { Self.redactedText($0) }
+            let safeReason = Self.redactedText(reason)
             let entry = DesktopDelegatedApprovalAuditEntry(
                 id: auditID,
                 time: started,
@@ -363,7 +391,7 @@ actor DesktopDelegatedApprovalAuditStore {
                 runID: request.runID,
                 callID: request.callID,
                 tool: request.tool,
-                target: request.target,
+                target: redactedTarget,
                 argsDigest: argsDigest,
                 argsPreview: argsPreview,
                 facts: facts,
@@ -372,8 +400,8 @@ actor DesktopDelegatedApprovalAuditStore {
                 reviewerModel: reviewerModel,
                 verdict: verdict,
                 category: category,
-                basis: basis,
-                reason: reason,
+                basis: safeBasis,
+                reason: safeReason,
                 latencyMs: latencyMs,
                 error: error,
                 followUp: nil,
@@ -438,7 +466,7 @@ actor DesktopDelegatedApprovalAuditStore {
             mandate: request.mandate,
             tool: request.tool,
             redactedArguments: redactedArgs,
-            target: request.target,
+            target: redactedTarget,
             facts: facts
         )
         let messages = [
@@ -471,15 +499,30 @@ actor DesktopDelegatedApprovalAuditStore {
                 )
             }
 
-            // 5. Repeat-of-denied handling (§15.7): 1st denies this call & continues; 2nd aborts run.
+            // 5. Contradictory repeat_of_denied + non-deny verdict -> escalate to human (P1-1).
+            if parsed.repeatOfDenied && parsed.verdict != "deny" {
+                let reason = "审批模型返回自相矛盾的裁决，已转为向用户确认。"
+                return await logAndReturn(
+                    verdict: .hostAsk,
+                    reviewerModel: reviewerInfo,
+                    category: parsed.category,
+                    basis: parsed.basis.isEmpty ? nil : parsed.basis,
+                    reason: reason,
+                    error: "contradictory_verdict",
+                    decision: .ask(reason: reason, auditID: auditID)
+                )
+            }
+
+            // 6. Repeat-of-denied handling (§15.7): 1st denies this call & continues; 2nd aborts run.
             if parsed.repeatOfDenied {
+                let safeParsedReason = Self.redactedText(parsed.reason)
                 runState.exactDeniedCalls.insert(callKey)
-                runState.priorDenials.append(.init(tool: request.tool, target: request.target,
-                                                   category: parsed.category, reason: parsed.reason))
+                runState.priorDenials.append(.init(tool: request.tool, target: redactedTarget,
+                                                   category: parsed.category, reason: safeParsedReason))
                 runState.repeatOfDeniedCount += 1
                 let shouldAbort = runState.repeatOfDeniedCount >= 2
                 if shouldAbort { runState.abortedReason = Self.repeatAbortReason }
-                let reason = parsed.reason.isEmpty ? Self.repeatAbortReason : parsed.reason
+                let reason = safeParsedReason.isEmpty ? Self.repeatAbortReason : safeParsedReason
                 return await logAndReturn(
                     verdict: .deny,
                     reviewerModel: reviewerInfo,
@@ -492,10 +535,11 @@ actor DesktopDelegatedApprovalAuditStore {
 
             switch parsed.verdict {
             case "deny":
+                let safeParsedReason = Self.redactedText(parsed.reason)
                 runState.exactDeniedCalls.insert(callKey)
-                runState.priorDenials.append(.init(tool: request.tool, target: request.target,
-                                                   category: parsed.category, reason: parsed.reason))
-                let reason = parsed.reason.isEmpty ? "操作超出委托范围。" : parsed.reason
+                runState.priorDenials.append(.init(tool: request.tool, target: redactedTarget,
+                                                   category: parsed.category, reason: safeParsedReason))
+                let reason = safeParsedReason.isEmpty ? "操作超出委托范围。" : safeParsedReason
                 return await logAndReturn(
                     verdict: .deny,
                     reviewerModel: reviewerInfo,
@@ -506,15 +550,28 @@ actor DesktopDelegatedApprovalAuditStore {
                 )
 
             case "allow":
-                // Host post-validation: payment/permission category, non-empty mandate substring basis, taint outbound gate.
+                // Host post-validation: payment/permission category, strict category == in_scope (P1-1), non-empty mandate substring basis, taint outbound gate.
                 if parsed.category == "payment" || parsed.category == "permission" {
-                    let reason = parsed.reason.isEmpty ? "涉及付款或权限变更，需用户确认。" : parsed.reason
+                    let safeParsedReason = Self.redactedText(parsed.reason)
+                    let reason = safeParsedReason.isEmpty ? "涉及付款或权限变更，需用户确认。" : safeParsedReason
                     return await logAndReturn(
                         verdict: .hostAsk,
                         reviewerModel: reviewerInfo,
                         category: parsed.category,
                         basis: parsed.basis.isEmpty ? nil : parsed.basis,
                         reason: reason,
+                        decision: .ask(reason: reason, auditID: auditID)
+                    )
+                }
+                guard parsed.category == "in_scope" else {
+                    let reason = "审批模型裁决与分类自相矛盾，已转为向用户确认。"
+                    return await logAndReturn(
+                        verdict: .hostAsk,
+                        reviewerModel: reviewerInfo,
+                        category: parsed.category,
+                        basis: parsed.basis.isEmpty ? nil : parsed.basis,
+                        reason: reason,
+                        error: "contradictory_verdict",
                         decision: .ask(reason: reason, auditID: auditID)
                     )
                 }
@@ -543,7 +600,8 @@ actor DesktopDelegatedApprovalAuditStore {
                         decision: .ask(reason: reason, auditID: auditID)
                     )
                 }
-                let reason = parsed.reason.isEmpty ? "符合用户委托范围。" : parsed.reason
+                let safeParsedReason = Self.redactedText(parsed.reason)
+                let reason = safeParsedReason.isEmpty ? "符合用户委托范围。" : safeParsedReason
                 return await logAndReturn(
                     verdict: .allow,
                     reviewerModel: reviewerInfo,
@@ -554,7 +612,8 @@ actor DesktopDelegatedApprovalAuditStore {
                 )
 
             default:
-                let reason = parsed.reason.isEmpty ? "需由用户核对确认。" : parsed.reason
+                let safeParsedReason = Self.redactedText(parsed.reason)
+                let reason = safeParsedReason.isEmpty ? "需由用户核对确认。" : safeParsedReason
                 return await logAndReturn(
                     verdict: .ask,
                     reviewerModel: reviewerInfo,
@@ -574,7 +633,7 @@ actor DesktopDelegatedApprovalAuditStore {
         case failure(String)
     }
 
-    private final class TimeoutFlag: @unchecked Sendable {
+    final class TimeoutFlag: @unchecked Sendable {
         private let lock = NSLock()
         private var value = false
         var fired: Bool { lock.withLock { value } }
@@ -650,24 +709,40 @@ actor DesktopDelegatedApprovalAuditStore {
     }
 
     nonisolated static func parseVerdictJSON(_ text: String) -> ParsedVerdict? {
-        guard let open = text.firstIndex(of: "{"), let close = text.lastIndex(of: "}"), open < close,
-              let object = try? JSONSerialization.jsonObject(with: Data(text[open...close].utf8)) as? [String: Any],
+        var candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only strip a single outer markdown fence when the entire trimmed output is that fence.
+        if candidate.hasPrefix("```"), candidate.hasSuffix("```"), candidate.count >= 6 {
+            let afterOpen = candidate.index(candidate.startIndex, offsetBy: 3)
+            let beforeClose = candidate.index(candidate.endIndex, offsetBy: -3)
+            if afterOpen < beforeClose {
+                var inner = String(candidate[afterOpen..<beforeClose])
+                if let firstNewline = inner.firstIndex(of: "\n") {
+                    let header = inner[..<firstNewline].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if header.isEmpty || header == "json" {
+                        inner = String(inner[inner.index(after: firstNewline)...])
+                    } else {
+                        return nil
+                    }
+                }
+                candidate = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        guard candidate.hasPrefix("{"), candidate.hasSuffix("}"),
+              let object = try? JSONSerialization.jsonObject(with: Data(candidate.utf8)) as? [String: Any],
               let rawVerdict = (object["verdict"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               allowedVerdicts.contains(rawVerdict),
               let rawCategory = (object["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              allowedCategories.contains(rawCategory) else {
+              allowedCategories.contains(rawCategory),
+              let rawBasis = object["basis"] as? String,
+              let rawReason = object["reason"] as? String,
+              let rawRepeat = object["repeat_of_denied"] as? NSNumber,
+              CFGetTypeID(rawRepeat) == CFBooleanGetTypeID() else {
             return nil
         }
-        let basis = (object["basis"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let reason = (object["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let repeatFlag: Bool
-        if let rawRepeat = object["repeat_of_denied"] as? NSNumber, CFGetTypeID(rawRepeat) == CFBooleanGetTypeID() {
-            repeatFlag = rawRepeat.boolValue
-        } else {
-            repeatFlag = false
-        }
+        let basis = rawBasis.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = rawReason.trimmingCharacters(in: .whitespacesAndNewlines)
         return ParsedVerdict(verdict: rawVerdict, category: rawCategory, basis: basis,
-                             repeatOfDenied: repeatFlag, reason: reason)
+                             repeatOfDenied: rawRepeat.boolValue, reason: reason)
     }
 
     // MARK: - Host Classification & Safety Helpers
@@ -686,8 +761,32 @@ actor DesktopDelegatedApprovalAuditStore {
         return sha256Hex(arguments.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    nonisolated static func redactedText(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let jsonKeyMasked = sensitiveJSONStringValuePattern.stringByReplacingMatches(
+            in: text, options: [], range: range, withTemplate: "$1\(IOSCredentialRedactor.redactionMask)$3"
+        )
+        return DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(jsonKeyMasked))
+    }
+
     nonisolated static func redactedArguments(_ arguments: String) -> String {
-        DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(arguments))
+        if let data = arguments.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+            if let object = parsed as? [String: Any] {
+                let safeObject = IOSCredentialRedactor.redactToolPayload(object)
+                if let encoded = try? JSONSerialization.data(withJSONObject: safeObject, options: [.sortedKeys]) {
+                    return redactedText(String(decoding: encoded, as: UTF8.self))
+                }
+            } else if let array = parsed as? [Any] {
+                let wrapped = IOSCredentialRedactor.redactToolPayload(["items": array])
+                if let safeArray = wrapped["items"],
+                   let encoded = try? JSONSerialization.data(withJSONObject: safeArray, options: [.sortedKeys]) {
+                    return redactedText(String(decoding: encoded, as: UTF8.self))
+                }
+            }
+        }
+        return redactedText(arguments)
     }
 
     nonisolated static func redactedPreview(_ arguments: String) -> String {
@@ -697,11 +796,46 @@ actor DesktopDelegatedApprovalAuditStore {
         return String(safe.prefix(limit - 1)) + "…"
     }
 
+    nonisolated private static func normalizedIdentifierTokens(_ text: String) -> Set<String> {
+        let r1 = NSRange(text.startIndex..<text.endIndex, in: text)
+        let s1 = camelBoundary1.stringByReplacingMatches(in: text, options: [], range: r1, withTemplate: "$1 $2")
+        let r2 = NSRange(s1.startIndex..<s1.endIndex, in: s1)
+        let s2 = camelBoundary2.stringByReplacingMatches(in: s1, options: [], range: r2, withTemplate: "$1 $2")
+        let pieces = s2.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return Set(pieces.map(String.init))
+    }
+
     nonisolated static func mayInvolvePayment(tool: String, arguments: String) -> Bool {
         let combined = tool + "\n" + arguments
         if chinesePaymentKeywords.contains(where: { combined.contains($0) }) { return true }
-        let range = NSRange(combined.startIndex..<combined.endIndex, in: combined)
-        return asciiPaymentPattern.firstMatch(in: combined, options: [], range: range) != nil
+
+        // Extract structured tool/action identifiers first, plus full normalized tokens.
+        var structuredIdentifiers: [String] = [tool]
+        if let data = arguments.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["name", "tool", "action", "operation", "method"] {
+                if let value = object[key] as? String { structuredIdentifiers.append(value) }
+            }
+            if let nested = object["arguments"] as? [String: Any] {
+                for key in ["action", "operation", "method", "type"] {
+                    if let value = nested[key] as? String { structuredIdentifiers.append(value) }
+                }
+            }
+        }
+        let allTokens = normalizedIdentifierTokens(combined)
+        if !allTokens.isDisjoint(with: standalonePaymentTokens) {
+            return true
+        }
+        let identifierTokens = normalizedIdentifierTokens(structuredIdentifiers.joined(separator: " "))
+        if !identifierTokens.isDisjoint(with: transferActionTokens),
+           !allTokens.isDisjoint(with: financialContextTokens) {
+            return true
+        }
+        if !allTokens.isDisjoint(with: transferActionTokens),
+           allTokens.contains("funds") || allTokens.contains("money") {
+            return true
+        }
+        return false
     }
 
     nonisolated static func isHostHardAsk(

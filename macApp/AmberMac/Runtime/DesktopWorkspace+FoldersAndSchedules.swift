@@ -611,18 +611,39 @@ extension DesktopWorkspace {
         let delegatedContext: DesktopDelegatedApprovalRunContext?
         if task.isDelegatedApprovalValid, let approver = delegatedApprover {
             let runConfig = request.0
+            let taskID = task.id
             let taskName = task.name
+            let initialDigest = task.approval.delegated?.promptDigest
             delegatedContext = DesktopDelegatedApprovalRunContext(
                 mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: task.prompt),
                 runKind: .scheduled,
-                taskID: task.id.uuidString,
+                taskID: taskID.uuidString,
                 taskName: taskName,
                 approvalWaitTimeout: .seconds(Double(task.approval.approvalTimeoutHours) * 3600),
                 approver: approver,
                 runState: delegatedRunState,
                 reviewer: { [weak self] in self?.delegatedReviewerRequest(for: runConfig) },
-                onMiniRunCompleted: { [weak self] toolName, summary in
-                    self?.appendDelegatedMiniRunResult(to: conversationID, taskName: taskName, toolName: toolName, result: summary)
+                reverifyLiveAuthorization: { [weak self] toolName, requireDelegatedValid in
+                    guard let self, let live = self.scheduler?.tasks.first(where: { $0.id == taskID }) else {
+                        return "定时任务已删除，操作未执行。"
+                    }
+                    guard live.toolsEnabled else {
+                        return "定时任务已关闭工具权限，操作未执行。"
+                    }
+                    if live.approval.policy.denies(toolName) {
+                        return "此工具已移出定时任务允许的工具范围，未执行。"
+                    }
+                    if requireDelegatedValid,
+                       (!live.isDelegatedApprovalValid || live.approval.delegated?.promptDigest != initialDigest) {
+                        return "定时任务代我审批授权已停用或变更，未执行。"
+                    }
+                    return nil
+                },
+                onMiniRunCompleted: { [weak self] callID, toolName, outcome, summary in
+                    self?.appendDelegatedMiniRunResult(
+                        to: conversationID, callID: callID, taskName: taskName,
+                        toolName: toolName, outcome: outcome, result: summary
+                    )
                 }
             )
         } else {

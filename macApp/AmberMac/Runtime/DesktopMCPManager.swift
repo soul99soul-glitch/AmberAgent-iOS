@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -9,6 +10,28 @@ struct DesktopMCPOutcomeUnknown: LocalizedError, Sendable {
 /// the cached catalog marked it read-only, and a reconnect/refresh showed `readOnlyHint` is no longer `true`.
 struct DesktopMCPReadOnlyChanged: Error, Sendable {}
 
+/// Thrown before dispatching `tools/call` when the target server's connection configuration changed
+/// after review/authorization or taint recording (P1-4).
+struct DesktopMCPConnectionChanged: Error, Sendable {}
+
+extension DesktopMCPServer {
+    /// Secret-free opaque connection fingerprint (transport + endpoint/command + args + sorted header/env entries).
+    var connectionFingerprint: String {
+        var parts: [String] = [
+            id.uuidString.lowercased(),
+            transport.rawValue,
+            url.trimmingCharacters(in: .whitespacesAndNewlines),
+            command.trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        parts.append("args:" + arguments.joined(separator: "\u{1F}"))
+        parts.append("headers:" + headers.keys.sorted().map { "\($0)=\(headers[$0] ?? "")" }.joined(separator: "\u{1F}"))
+        parts.append("env:" + environment.keys.sorted().map { "\($0)=\(environment[$0] ?? "")" }.joined(separator: "\u{1F}"))
+        let joined = parts.joined(separator: "\n")
+        let digest = SHA256.hash(data: Data(joined.utf8)).map { String(format: "%02x", $0) }.joined()
+        return String(digest.prefix(16))
+    }
+}
+
 @MainActor @Observable
 final class DesktopMCPManager {
     let store: DesktopMCPStore
@@ -18,7 +41,7 @@ final class DesktopMCPManager {
     @ObservationIgnored private var transports: [UUID: any IOSMcpHTTPTransport] = [:]
     @ObservationIgnored private var closingProcesses: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var connectedConfigurations: [UUID: DesktopMCPServer] = [:]
-    @ObservationIgnored private var connections: [UUID: Task<[IOSMcpTool], Error>] = [:]
+    @ObservationIgnored private var connections: [UUID: Task<Void, Error>] = [:]
     @ObservationIgnored private var calls: [UUID: [UUID: Task<String, Error>]] = [:]
     @ObservationIgnored private var generations: [UUID: UUID] = [:]
 
@@ -50,33 +73,33 @@ final class DesktopMCPManager {
             statusByServer[id] = .connecting
         }
         let generation = generations[id]
-        let task = Task {
-            if client.status != .connected { _ = try await client.connect(config: server.clientConfiguration) }
-            return try await client.listTools()
+        let task = Task<Void, Error> { [self] in
+            do {
+                if client.status != .connected { _ = try await client.connect(config: server.clientConfiguration) }
+                let tools = try await client.listTools()
+                try Task.checkCancellation()
+                guard generations[id] == generation, clients[id] === client,
+                      sameConnection(try store.runtimeServer(id: id), server) else { throw CancellationError() }
+                try store.mergeTools(serverID: id, discovered: tools)
+                connectedConfigurations[id] = server
+                connections[id] = nil
+                statusByServer[id] = .connected
+            } catch {
+                if generations[id] == generation {
+                    connections[id] = nil
+                    if case IOSMcpClientError.rpcError = error, connectedConfigurations[id] != nil {
+                        throw DesktopRuntimeError.message("MCP 服务拒绝刷新工具目录。")
+                    }
+                    discardClient(id)
+                    connectedConfigurations[id] = nil
+                    statusByServer[id] = error is CancellationError ? .idle : .error(Self.message(error))
+                }
+                if error is CancellationError { throw CancellationError() }
+                throw DesktopRuntimeError.message(Self.message(error))
+            }
         }
         connections[id] = task
-        do {
-            let tools = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-            try Task.checkCancellation()
-            guard generations[id] == generation, clients[id] === client,
-                  sameConnection(try store.runtimeServer(id: id), server) else { throw CancellationError() }
-            try store.mergeTools(serverID: id, discovered: tools)
-            connectedConfigurations[id] = server
-            connections[id] = nil
-            statusByServer[id] = .connected
-        } catch {
-            if generations[id] == generation {
-                connections[id] = nil
-                if case IOSMcpClientError.rpcError = error, connectedConfigurations[id] != nil {
-                    throw DesktopRuntimeError.message("MCP 服务拒绝刷新工具目录。")
-                }
-                discardClient(id)
-                connectedConfigurations[id] = nil
-                statusByServer[id] = error is CancellationError ? .idle : .error(Self.message(error))
-            }
-            if error is CancellationError { throw CancellationError() }
-            throw DesktopRuntimeError.message(Self.message(error))
-        }
+        try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
     func disconnect(id: UUID) {
@@ -121,7 +144,12 @@ final class DesktopMCPManager {
         return .networkRead
     }
 
-    func perform(name: String, argumentsJSON: String, requireReadOnly: Bool = false) async throws -> String {
+    func connectionFingerprint(forServerID id: UUID) -> String? {
+        guard let server = try? store.runtimeServer(id: id), server.enabled else { return nil }
+        return server.connectionFingerprint
+    }
+
+    func perform(name: String, argumentsJSON: String, requireReadOnly: Bool = false, expectedFingerprint: String? = nil) async throws -> String {
         guard let arguments = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else {
             throw DesktopRuntimeError.message("MCP 工具参数必须是 JSON 对象。")
         }
@@ -164,12 +192,28 @@ final class DesktopMCPManager {
                              "readOnlyHint": tool.readOnlyHint == true])
         }
         guard name == "mcp_call_tool" else { throw DesktopRuntimeError.message("未知的 MCP 工具。") }
-        if clients[id] == nil || connectedConfigurations[id].map({ !sameConnection($0, server) }) == true {
-            try await connect(id: id)
+        // P1-5: Wait for any in-flight connect/refresh before checking cached readOnlyHint or dispatching tools/call.
+        while let inFlight = connections[id] {
+            try Task.checkCancellation()
+            _ = try await inFlight.value
         }
         server = try store.runtimeServer(id: id)
-        guard let discoveredTool = server.tools.first(where: { $0.name == toolName && $0.enabled }), let client = clients[id] else {
+        if clients[id] == nil || connectedConfigurations[id].map({ !sameConnection($0, server) }) ?? true {
+            try await connect(id: id)
+        }
+        while let inFlight = connections[id] {
+            try Task.checkCancellation()
+            _ = try await inFlight.value
+        }
+        server = try store.runtimeServer(id: id)
+        guard let discoveredTool = server.tools.first(where: { $0.name == toolName && $0.enabled }),
+              let client = clients[id],
+              let connected = connectedConfigurations[id],
+              sameConnection(connected, server) else {
             throw DesktopBlockFailure("此 MCP 工具未启用或已被移除。")
+        }
+        if let expectedFingerprint, server.connectionFingerprint != expectedFingerprint {
+            throw DesktopMCPConnectionChanged()
         }
         if requireReadOnly, discoveredTool.readOnlyHint != true {
             throw DesktopMCPReadOnlyChanged()

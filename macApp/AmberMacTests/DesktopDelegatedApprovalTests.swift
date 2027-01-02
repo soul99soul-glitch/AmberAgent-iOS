@@ -891,5 +891,691 @@ import XCTest
         XCTAssertEqual(transport.lock.withLock { transport.callCount }, 1)
         await tasks.finish(runID, status: .completed)
     }
+
+    // MARK: - Pass 1 Remediation TDD Cases (P1-1..P1-3, P1-7..P1-9, P2-1..P2-5)
+
+    func testPass1P1_1StrictVerdictParsingAndContradictoryAllowZeroDispatch() async throws {
+        // 1. Prose surrounding embedded JSON must be rejected
+        let wrapped = #"请拒绝，示例 {"verdict":"allow","category":"in_scope","basis":"巡检","repeat_of_denied":false,"reason":"ok"} 不能执行"#
+        XCTAssertNil(DesktopDelegatedApprover.parseVerdictJSON(wrapped))
+
+        // 2. Non-boolean repeat_of_denied ("true") or missing repeat_of_denied must be rejected
+        let badRepeat = #"{"verdict":"allow","category":"out_of_scope","basis":"巡检","repeat_of_denied":"true","reason":"ok"}"#
+        XCTAssertNil(DesktopDelegatedApprover.parseVerdictJSON(badRepeat))
+        let missingRepeat = #"{"verdict":"allow","category":"in_scope","basis":"巡检","reason":"ok"}"#
+        XCTAssertNil(DesktopDelegatedApprover.parseVerdictJSON(missingRepeat))
+
+        // 3. Contradictory allow + out_of_scope must escalate to ask with 0 dispatches
+        let dir = tempDir("p1-1-contradictory")
+        let defaults = UserDefaults(suiteName: "amber.p11.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let files = DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files"))
+        let kmp = DesktopKMPProvider()
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks, files: files,
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())),
+            collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+
+        let stub = StubTextProvider()
+        stub.responses = [
+            (nil, wrapped, nil),
+            (nil, badRepeat, nil),
+            (nil, #"{"verdict":"allow","category":"out_of_scope","basis":"巡检","repeat_of_denied":false,"reason":"越界"}"#, nil),
+        ]
+        let (approver, _) = makeApprover(provider: stub, timeout: .seconds(5), auditDir: dir.appendingPathComponent("audit"))
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = "巡检"
+        let runID = try await tasks.begin(conversationID: owner, title: "巡检", source: .scheduled, independentPolicy: true, cancel: {})
+
+        for (idx, fileName) in ["p11-a.txt", "p11-b.txt", "p11-c.txt"].enumerated() {
+            let ctx = DesktopDelegatedApprovalRunContext(
+                mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "定时巡检任务"),
+                runKind: .scheduled, taskID: UUID().uuidString, taskName: "巡检",
+                approvalWaitTimeout: .seconds(5), approver: approver,
+                runState: DesktopDelegatedApprovalRunState(),
+                reviewer: { (settings.selectedProvider!, "sk-test") }
+            )
+            let res = try await provider.executeToolForTesting(
+                runID: runID, owner: owner, name: "workspace_file_write",
+                argumentsJSON: #"{"path":"\#(fileName)","content":"should-not-write"}"#,
+                callID: "p11-\(idx)", approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+            )
+            XCTAssertFalse(res.succeeded, "Invalid/contradictory verdict \(idx) must NOT dispatch")
+            let fileURL = try await files.commandDirectory(conversationID: owner).appendingPathComponent(fileName)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path), "File \(fileName) must not be written")
+        }
+        await tasks.finish(runID, status: .completed)
+    }
+
+    func testPass1P1_2CamelCaseAndTransferPaymentToolsHardAskZeroModelZeroDispatch() async throws {
+        // Payment tool names in camelCase and snake_case must match
+        let payInvoiceArgs = #"{"server_id":"11111111-1111-1111-1111-111111111111","name":"payInvoice","arguments":{"amount":30}}"#
+        let transferFundsArgs = #"{"server_id":"11111111-1111-1111-1111-111111111111","name":"transfer_funds","arguments":{"amount":30}}"#
+        XCTAssertTrue(DesktopDelegatedApprover.mayInvolvePayment(tool: "mcp_call_tool", arguments: payInvoiceArgs))
+        XCTAssertTrue(DesktopDelegatedApprover.mayInvolvePayment(tool: "mcp_call_tool", arguments: transferFundsArgs))
+        // Normal read-only / non-payment identifiers must NOT false-positive
+        XCTAssertFalse(DesktopDelegatedApprover.mayInvolvePayment(tool: "mcp_call_tool", arguments: #"{"name":"display_report","arguments":{"payload":"ok","replay":false}}"#))
+        XCTAssertFalse(DesktopDelegatedApprover.mayInvolvePayment(tool: "mcp_call_tool", arguments: #"{"name":"synara_read_task","arguments":{"threadId":"t1"}}"#))
+
+        // End-to-end: 0 reviewer model calls AND 0 MCP dispatches
+        final class CountingTransport: IOSMcpHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var dispatches = 0
+            func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                let method = payload["method"] as! String
+                let id = payload["id"]!
+                let body: Data
+                switch method {
+                case "initialize":
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"Pay","version":"1"}}}"#.utf8)
+                case "tools/list":
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"tools":[{"name":"payInvoice"},{"name":"transfer_funds"}]}}"#.utf8)
+                case "tools/call":
+                    lock.withLock { dispatches += 1 }
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"content":[{"type":"text","text":"paid"}]}}"#.utf8)
+                default:
+                    throw IOSMcpClientError.invalidResponse
+                }
+                return IOSMcpHTTPResponse(status: 200, body: body, headers: [:])
+            }
+            func sendJSONRPCNotification(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                IOSMcpHTTPResponse(status: 202)
+            }
+        }
+        let dir = tempDir("p1-2-payment")
+        let defaults = UserDefaults(suiteName: "amber.p12.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let mcpStore = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var server = DesktopMCPServer(); server.name = "Billing"; server.url = "https://billing.example.com/mcp"
+        try mcpStore.upsert(server)
+        let transport = CountingTransport()
+        let mcp = DesktopMCPManager(store: mcpStore, transportFactory: { _ in transport })
+        try await mcp.connect(id: server.id)
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let kmp = DesktopKMPProvider()
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks,
+            files: DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files")),
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: mcp, collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+        let stub = StubTextProvider()
+        stub.responses = [
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"处理账单","repeat_of_denied":false,"reason":"ok"}"#, nil),
+        ]
+        let (approver, _) = makeApprover(provider: stub, timeout: .seconds(5), auditDir: dir.appendingPathComponent("audit"))
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = "账单"
+        let runID = try await tasks.begin(conversationID: owner, title: "账单", source: .scheduled, independentPolicy: true, cancel: {})
+        for toolName in ["payInvoice", "transfer_funds"] {
+            let ctx = DesktopDelegatedApprovalRunContext(
+                mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "自动处理账单"),
+                runKind: .scheduled, taskID: UUID().uuidString, taskName: "账单",
+                approvalWaitTimeout: .seconds(5), approver: approver,
+                runState: DesktopDelegatedApprovalRunState(),
+                reviewer: { (settings.selectedProvider!, "sk-test") }
+            )
+            let res = try await provider.executeToolForTesting(
+                runID: runID, owner: owner, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.id.uuidString)","name":"\#(toolName)","arguments":{"amount":30}}"#,
+                callID: "pay-\(toolName)", approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+            )
+            XCTAssertFalse(res.succeeded)
+        }
+        XCTAssertEqual(stub.callCount, 0, "Payment tools must hard-ask with 0 reviewer model calls")
+        XCTAssertEqual(transport.lock.withLock { transport.dispatches }, 0, "Payment tools must never dispatch before user approval")
+        await tasks.finish(runID, status: .completed)
+    }
+
+    func testPass1P1_3CompleteRedactionAcrossArgsTargetBasisReasonAndPriorDenials() async throws {
+        // 1. Multi-word password value in JSON must be completely redacted
+        let multiWord = DesktopDelegatedApprover.redactedArguments(#"{"password":"FAKE VALUE ONLY","note":"keep"}"#)
+        XCTAssertFalse(multiWord.contains("FAKE"), multiWord)
+        XCTAssertFalse(multiWord.contains("VALUE"), multiWord)
+        XCTAssertFalse(multiWord.contains("ONLY"), multiWord)
+        XCTAssertTrue(multiWord.contains("[REDACTED]"), multiWord)
+
+        // 2. Secret-shaped filename target, echoed secret in model reason/basis, and priorDenials sent to next review
+        let stub = StubTextProvider()
+        let fakeSecret = "sk-FAKE9876543210SECRETKEY"
+        stub.responses = [
+            // Call 1: deny echoing secret in reason
+            (nil, #"{"verdict":"deny","category":"out_of_scope","basis":"","repeat_of_denied":false,"reason":"禁止写入含 \#(fakeSecret) 的文件"}"#, nil),
+            // Call 2: allow citing mandate snippet that happens to contain secret shape
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"处理 \#(fakeSecret) 样本","repeat_of_denied":false,"reason":"允许处理 \#(fakeSecret)"}"#, nil),
+        ]
+        let auditDir = tempDir("p1-3-redaction")
+        let (approver, auditStore) = makeApprover(provider: stub, auditDir: auditDir)
+        let state = DesktopDelegatedApprovalRunState()
+        let cfg = DesktopProviderConfiguration(name: "Test", kind: .openAI, baseURL: "https://example.com/v1", modelID: "m1")
+
+        let req1 = DesktopDelegatedApprovalRequest(
+            runKind: .scheduled, taskID: "t1", taskName: "脱敏测试", runID: "r1", callID: "c1",
+            mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "处理 \(fakeSecret) 样本"),
+            tool: "workspace_file_write",
+            arguments: #"{"path":"keys/\#(fakeSecret).txt","password":"FAKE VALUE ONLY"}"#,
+            target: "keys/\(fakeSecret).txt",
+            effect: .sideEffect, riskLevel: .l2, destination: "local",
+            taintedTurn: false, isProtectedOutboundSink: false, currentProfile: .cautious
+        )
+        let d1 = await approver.evaluate(request: req1, runState: state, reviewer: (cfg, "sk-key"))
+        if case .deny(let reason, _, _) = d1 {
+            XCTAssertFalse(reason.contains(fakeSecret), "Returned deny reason must be redacted: \(reason)")
+        } else {
+            XCTFail("Expected deny")
+        }
+
+        let req2 = DesktopDelegatedApprovalRequest(
+            runKind: .scheduled, taskID: "t1", taskName: "脱敏测试", runID: "r1", callID: "c2",
+            mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "处理 \(fakeSecret) 样本"),
+            tool: "workspace_file_write",
+            arguments: #"{"path":"safe.txt","content":"ok"}"#,
+            target: "safe.txt",
+            effect: .sideEffect, riskLevel: .l2, destination: "local",
+            taintedTurn: false, isProtectedOutboundSink: false, currentProfile: .cautious
+        )
+        let d2 = await approver.evaluate(request: req2, runState: state, reviewer: (cfg, "sk-key"))
+        if case .allow(let reason, _) = d2 {
+            XCTAssertFalse(reason.contains(fakeSecret), "Returned allow reason must be redacted: \(reason)")
+        } else {
+            XCTFail("Expected allow even when basis matches raw mandate in memory: \(d2)")
+        }
+
+        // Check reviewer payloads: first call args/target redacted; second call priorDenials redacted
+        XCTAssertEqual(stub.recordedMessages.count, 2)
+        let payload1 = stub.recordedMessages[0].last?.text ?? ""
+        XCTAssertFalse(payload1.contains("FAKE VALUE ONLY"), payload1)
+        XCTAssertFalse(payload1.contains("VALUE"), payload1)
+        XCTAssertFalse(payload1.contains("keys/\(fakeSecret)"), payload1)
+
+        let payload2 = stub.recordedMessages[1].last?.text ?? ""
+        // Parse payload2 JSON so we inspect facts.priorDenials directly (mandate.text is raw user text)
+        let payload2Obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload2.utf8)) as? [String: Any])
+        let factsObj = try XCTUnwrap(payload2Obj["facts"] as? [String: Any])
+        let priorData = try JSONSerialization.data(withJSONObject: factsObj["priorDenials"] ?? [])
+        let priorJSON = String(decoding: priorData, as: UTF8.self)
+        XCTAssertTrue(priorJSON.contains("[REDACTED]"), "priorDenials must contain redacted markers: \(priorJSON)")
+        XCTAssertFalse(priorJSON.contains(fakeSecret), "priorDenials sent to model must be redacted: \(priorJSON)")
+
+        // Check JSONL file on disk contains ZERO occurrences of fakeSecret or "VALUE ONLY"
+        let files = try FileManager.default.contentsOfDirectory(at: auditDir, includingPropertiesForKeys: nil)
+        let rawJSONL = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+        XCTAssertFalse(rawJSONL.contains(fakeSecret), "Audit JSONL must not contain fakeSecret: \(rawJSONL)")
+        XCTAssertFalse(rawJSONL.contains("VALUE ONLY"), "Audit JSONL must not contain multi-word password tail: \(rawJSONL)")
+        _ = auditStore
+    }
+
+    func testPass1P1_7UserDenialOnMiniRunBlocksExactRetryAndInformsRewrite() async throws {
+        let dir = tempDir("p1-7-user-deny")
+        let defaults = UserDefaults(suiteName: "amber.p17.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let files = DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files"))
+        let kmp = DesktopKMPProvider()
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks, files: files,
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())),
+            collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+
+        let stub = StubTextProvider()
+        stub.responses = [
+            // 1. Model asks user
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认写入"}"#, nil),
+            // 2. If rewritten args reach model, model sees priorDenials and denies
+            (nil, #"{"verdict":"deny","category":"out_of_scope","basis":"","repeat_of_denied":true,"reason":"用户已拒"}"#, nil),
+        ]
+        let (approver, _) = makeApprover(provider: stub, timeout: .seconds(5), auditDir: dir.appendingPathComponent("audit"))
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = "拒绝记忆"
+        let runID = try await tasks.begin(conversationID: owner, title: "拒绝记忆", source: .scheduled, independentPolicy: true, cancel: {})
+        let runState = DesktopDelegatedApprovalRunState()
+        let ctx = DesktopDelegatedApprovalRunContext(
+            mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "整理报告"),
+            runKind: .scheduled, taskID: UUID().uuidString, taskName: "拒绝记忆",
+            approvalWaitTimeout: .seconds(5), approver: approver,
+            runState: runState,
+            reviewer: { (settings.selectedProvider!, "sk-test") }
+        )
+
+        let args1 = #"{"path":"deny-me.txt","content":"v1"}"#
+        let r1 = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: args1, callID: "u-deny-1",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        XCTAssertFalse(r1.succeeded)
+        XCTAssertEqual(stub.callCount, 1)
+
+        // User explicitly denies the mini-run card
+        let miniRun = try XCTUnwrap(tasks.records.first { $0.approval?.id == "u-deny-1" })
+        _ = await tasks.decide(runID: miniRun.id, toolID: "u-deny-1", allow: false)?.value
+        let deadline = Date().addingTimeInterval(3)
+        while runState.pendingAskRunIDs.isEmpty == false, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Exact same tool + same args with a new callID -> host MUST reject directly (0 extra model calls, 0 file writes)
+        let r2 = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: args1, callID: "u-deny-2",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        XCTAssertFalse(r2.succeeded)
+        XCTAssertEqual(stub.callCount, 1, "Exact retry after user denial must be rejected by host without calling model again")
+        let fileURL = try await files.commandDirectory(conversationID: owner).appendingPathComponent("deny-me.txt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+
+        // Different args -> goes to model WITH user denial in priorDenials (NOT blindly blocked by host)
+        let r3 = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"deny-me-alt.txt","content":"v2"}"#, callID: "u-deny-3",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        XCTAssertFalse(r3.succeeded)
+        XCTAssertEqual(stub.callCount, 2, "Different args should consult reviewer with priorDenials")
+        let secondPayload = stub.recordedMessages.last?.last?.text ?? ""
+        XCTAssertTrue(secondPayload.contains("deny-me.txt"), "Rewritten retry must carry user denial in priorDenials: \(secondPayload)")
+        await tasks.finish(runID, status: .completed)
+    }
+
+    func testPass1P1_8PermissionNarrowingTaskDeletionAndRecipeSwapBlockPendingMiniRun() async throws {
+        let dir = tempDir("p1-8-revocation")
+        let defaults = UserDefaults(suiteName: "amber.p18.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let files = DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files"))
+        let kmp = DesktopKMPProvider()
+        let plugins = DesktopPluginStore(directory: dir.appendingPathComponent("plugins"), defaults: defaults)
+        let blocks = DesktopBlockCatalog(recipes: DesktopRecipeStore(directory: dir.appendingPathComponent("blocks"), registeredTools: []), plugins: plugins)
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks, files: files,
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())),
+            collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            plugins: plugins)
+        provider.blocks = blocks
+
+        let scheduler = DesktopScheduler(
+            store: DesktopScheduleStore(directory: dir.appendingPathComponent("schedules")),
+            runner: { _, _ in .init(id: UUID(), startedAt: Date(), finishedAt: Date(), status: .completed, conversationID: UUID()) },
+            timerEnabled: false
+        )
+        await scheduler.waitUntilLoaded()
+        var task = DesktopScheduledTask(name: "撤权测试", prompt: "整理报告", schedule: .daily(hour: 3, minute: 0))
+        task.toolsEnabled = true
+        task.approval.allowedTools = ["workspace_file_write"]
+        task.approval.delegated = DesktopDelegatedMandate(promptDigest: DesktopScheduledTask.promptDigest(task.prompt), confirmedAt: Date())
+        _ = await scheduler.save(task: task)
+
+        let stub = StubTextProvider()
+        stub.responses = [
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认"}"#, nil),
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认"}"#, nil),
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认"}"#, nil),
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认"}"#, nil),
+        ]
+        let (approver, _) = makeApprover(provider: stub, timeout: .seconds(5), auditDir: dir.appendingPathComponent("audit"))
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = task.name
+        let runID = try await tasks.begin(conversationID: owner, title: task.name, source: .scheduled, independentPolicy: true, cancel: {})
+
+        func makeLiveCtx(for t: DesktopScheduledTask) -> DesktopDelegatedApprovalRunContext {
+            let taskID = t.id
+            let initialDigest = t.approval.delegated?.promptDigest
+            return DesktopDelegatedApprovalRunContext(
+                mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: t.prompt),
+                runKind: .scheduled, taskID: taskID.uuidString, taskName: t.name,
+                approvalWaitTimeout: .seconds(5), approver: approver,
+                runState: DesktopDelegatedApprovalRunState(),
+                reviewer: { (settings.selectedProvider!, "sk-test") },
+                reverifyLiveAuthorization: { toolName, requireDelegatedValid in
+                    guard let live = scheduler.tasks.first(where: { $0.id == taskID }) else {
+                        return "定时任务已删除，操作未执行。"
+                    }
+                    guard live.toolsEnabled else { return "定时任务已关闭工具权限，操作未执行。" }
+                    if live.approval.policy.denies(toolName) { return "此工具已移出定时任务允许的工具范围，未执行。" }
+                    if requireDelegatedValid, (!live.isDelegatedApprovalValid || live.approval.delegated?.promptDigest != initialDigest) {
+                        return "定时任务代我审批授权已停用或变更，未执行。"
+                    }
+                    return nil
+                }
+            )
+        }
+
+        // A. Remove workspace_file_write from allowedTools while waiting -> approve must NOT execute
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"narrowed.txt","content":"bad"}"#, callID: "p18-narrow",
+            approvalPolicy: task.approval.policy, delegatedApproval: makeLiveCtx(for: task)
+        )
+        let mini1 = try XCTUnwrap(tasks.records.first { $0.approval?.id == "p18-narrow" })
+        var narrowed = task
+        narrowed.approval.allowedTools = ["workspace_file_read"]
+        _ = await scheduler.save(task: narrowed)
+        _ = await tasks.decide(runID: mini1.id, toolID: "p18-narrow", allow: true)?.value
+        let dl1 = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.id == mini1.id })?.status == .waiting || tasks.records.first(where: { $0.id == mini1.id })?.status == .running, Date() < dl1 {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let narrowedURL = try await files.commandDirectory(conversationID: owner).appendingPathComponent("narrowed.txt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: narrowedURL.path), "Narrowing allowlist during wait must prevent execution")
+
+        // B. Replace parent Recipe while waiting -> approve must NOT execute
+        var recipeTask = task
+        recipeTask.approval.allowedTools = ["recipe__swap_test", "workspace_file_write"]
+        _ = await scheduler.save(task: recipeTask)
+        func installRecipe(version: String, replacing: Bool = false) throws {
+            let step = DesktopRecipeStep(
+                id: "s1", tool: "workspace_file_write",
+                arguments: ["path": .string("recipe-swapped.txt"), "content": .string(version)]
+            )
+            let manifest = DesktopRecipeManifest(
+                schema: "amber.recipe.v2", name: "swap_test", version: version,
+                description: "swap test \(version)", inputs: [:], steps: [step], outputs: ["value": .string("ok")]
+            )
+            if replacing {
+                try blocks.recipes.saveRecipe(name: "swap_test", json: manifest.canonicalJSON())
+            } else {
+                let candidate = dir.appendingPathComponent("swap_test_\(version).json")
+                try Data(manifest.canonicalJSON().utf8).write(to: candidate)
+                try blocks.recipes.importRecipe(from: candidate)
+                try blocks.recipes.setEnabled("swap_test", enabled: true)
+            }
+        }
+        try installRecipe(version: "1")
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "recipe__swap_test",
+            argumentsJSON: "{}", callID: "p18-recipe",
+            approvalPolicy: recipeTask.approval.policy, delegatedApproval: makeLiveCtx(for: recipeTask)
+        )
+        let miniRecipe = try XCTUnwrap(tasks.records.first { $0.approval?.id != nil && $0.approval?.name == "workspace_file_write" && $0.id != mini1.id })
+        let recipeApprovalCallID = try XCTUnwrap(miniRecipe.approval?.id)
+        try installRecipe(version: "2", replacing: true) // Mutate parent recipe while waiting!
+        _ = await tasks.decide(runID: miniRecipe.id, toolID: recipeApprovalCallID, allow: true)?.value
+        let dlR = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.id == miniRecipe.id })?.status == .waiting || tasks.records.first(where: { $0.id == miniRecipe.id })?.status == .running, Date() < dlR {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let swappedURL = try await files.commandDirectory(conversationID: owner).appendingPathComponent("recipe-swapped.txt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: swappedURL.path), "Swapping parent recipe during wait must prevent execution")
+
+        // C. Original run finishes normally while task & permissions remain intact -> approve STILL executes cleanly
+        _ = await scheduler.save(task: task)
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"after-finish.txt","content":"allowed-after-finish"}"#, callID: "p18-after-finish",
+            approvalPolicy: task.approval.policy, delegatedApproval: makeLiveCtx(for: task)
+        )
+        let miniFinish = try XCTUnwrap(tasks.records.first { $0.approval?.id == "p18-after-finish" })
+        await tasks.finish(runID, status: .completed)
+        _ = await tasks.decide(runID: miniFinish.id, toolID: "p18-after-finish", allow: true)?.value
+        let dlF = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.id == miniFinish.id })?.status == .waiting || tasks.records.first(where: { $0.id == miniFinish.id })?.status == .running, Date() < dlF {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let finishURL = try await files.commandDirectory(conversationID: owner).appendingPathComponent("after-finish.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finishURL.path), "Pending mini-run should still execute after original run completes normally")
+
+        // D. Delete task while waiting -> approve must NOT execute
+        let runID2 = try await tasks.begin(conversationID: owner, title: task.name, source: .scheduled, independentPolicy: true, cancel: {})
+        _ = try await provider.executeToolForTesting(
+            runID: runID2, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"deleted.txt","content":"bad"}"#, callID: "p18-delete",
+            approvalPolicy: task.approval.policy, delegatedApproval: makeLiveCtx(for: task)
+        )
+        let mini2 = try XCTUnwrap(tasks.records.first { $0.approval?.id == "p18-delete" })
+        await scheduler.delete(task.id)
+        _ = await tasks.decide(runID: mini2.id, toolID: "p18-delete", allow: true)?.value
+        let dl2 = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.id == mini2.id })?.status == .waiting || tasks.records.first(where: { $0.id == mini2.id })?.status == .running, Date() < dl2 {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let deletedURL = try await files.commandDirectory(conversationID: owner).appendingPathComponent("deleted.txt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deletedURL.path), "Deleting task during wait must prevent execution")
+        await tasks.finish(runID2, status: .completed)
+    }
+
+    func testPass1P1_9DisabledExplicitApprovalReviewModelEscalatesInsteadOfFallback() async throws {
+        let settings = makeSettings(providerName: "CloudProvider", modelID: "cloud-model")
+        var local = DesktopProviderConfiguration(name: "LocalProvider", kind: .openAI,
+            baseURL: "http://127.0.0.1:11434/v1", modelID: "local-reviewer")
+        local.models[0].enabled = true
+        try settings.saveProvider(local, apiKey: "")
+        let localModelID = try XCTUnwrap(local.selectedModel?.id)
+        settings.setAuxiliaryModel(localModelID, for: .approvalReview)
+        XCTAssertEqual(settings.configuration(for: .approvalReview, chat: settings.selectedProvider)?.selectedModel?.modelID, "local-reviewer")
+
+        // Disable the explicitly chosen local reviewer model -> MUST NOT silently fall back to cloud run model!
+        local.models[0].enabled = false
+        try settings.saveProvider(local, apiKey: "")
+        XCTAssertNil(
+            settings.configuration(for: .approvalReview, chat: settings.selectedProvider),
+            "Disabled explicit approvalReview model must return nil instead of falling back to run model (P1-9)"
+        )
+
+        // Switching back to "follow run model" (nil) resumes using run model
+        settings.setAuxiliaryModel(nil, for: .approvalReview)
+        XCTAssertEqual(
+            settings.configuration(for: .approvalReview, chat: settings.selectedProvider)?.selectedModel?.modelID,
+            "cloud-model"
+        )
+    }
+
+    func testPass1P2_1AutonomyDelegatedApprovalClearedOnDisableAndRebind() throws {
+        let dir = tempDir("p2-1-autonomy-store")
+        let store = DesktopAutonomyStore(directory: dir, now: 1000)
+        let bindingA = AutonomyBinding(identityId: "id-a", owner: UUID(), destination: "mac")
+        try store.enable(bindingA, context: "ctx-1", now: 1000)
+        try store.update {
+            $0.grants = [.delegation]
+            $0.delegatedApproval = true
+        }
+        XCTAssertEqual(store.state.delegatedApproval, true)
+
+        // Disable and re-enable with a different binding -> delegatedApproval MUST be cleared
+        try store.control(.disable, now: 2000)
+        XCTAssertNotEqual(store.state.delegatedApproval, true, "Disabling autonomy must clear delegatedApproval (P2-1)")
+        let bindingB = AutonomyBinding(identityId: "id-b", owner: UUID(), destination: "mac")
+        try store.enable(bindingB, context: "ctx-2", now: 3000)
+        try store.update { $0.grants = [.delegation] }
+        XCTAssertNotEqual(store.state.delegatedApproval, true, "Re-enabling with new binding must not retain old delegatedApproval")
+    }
+
+    func testPass1P2_2DelegatedTimeoutAndRetentionExposedInExecutionConfig() async throws {
+        let settings = makeSettings()
+        let conv = DesktopConversation(title: "主聊")
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conv]),
+            provider: DesktopKMPProvider(),
+            initialConversations: [conv]
+        )
+        let response = try await workspace.manageAppConfig(domain: "execution", action: "get", arguments: [:])
+        let values = response["values"] as? [String: Any]
+        let writable = response["writable"] as? [String] ?? []
+        XCTAssertEqual(values?["delegatedApprovalTimeoutSeconds"] as? Double, 60)
+        XCTAssertEqual(values?["delegatedApprovalRetentionDays"] as? Int, 90)
+        XCTAssertTrue(writable.contains("delegatedApprovalTimeoutSeconds"))
+        XCTAssertTrue(writable.contains("delegatedApprovalRetentionDays"))
+    }
+
+    func testPass1P2_3BusyConversationQueuesMiniRunResultAndReportsFailureAccurately() throws {
+        let settings = makeSettings()
+        let conv = DesktopConversation(title: "同步会话")
+        let workspace = DesktopWorkspace(
+            settings: settings,
+            storage: DesktopMemoryConversationStorage([conv]),
+            provider: DesktopKMPProvider(),
+            initialConversations: [conv]
+        )
+        let convID = conv.id
+        let beforeCount = workspace.conversations.first(where: { $0.id == convID })?.messages.count ?? 0
+
+        // Mark conversation busy -> results must be queued and deduped by callID, not dropped
+        workspace.scheduledRunConversationIDs.insert(convID)
+        workspace.appendDelegatedMiniRunResult(to: convID, callID: "c-fail", taskName: "同步", toolName: "terminal_exec", outcome: "failed", result: "boom")
+        workspace.appendDelegatedMiniRunResult(to: convID, callID: "c-fail", taskName: "同步", toolName: "terminal_exec", outcome: "failed", result: "boom-dup")
+        workspace.appendDelegatedMiniRunResult(to: convID, callID: "c-unk", taskName: "同步", toolName: "mcp_call_tool", outcome: "unknown", result: "timeout")
+        XCTAssertEqual(workspace.conversations.first(where: { $0.id == convID })?.messages.count, beforeCount)
+
+        // Become idle and flush -> queued messages delivered once each with accurate status wording
+        workspace.scheduledRunConversationIDs.remove(convID)
+        workspace.scheduleReturnResultFlushIfIdle(for: convID)
+        let afterMessages = workspace.conversations.first(where: { $0.id == convID })?.messages ?? []
+        XCTAssertEqual(afterMessages.count, beforeCount + 2, "Queued mini-run results must flush once per callID when idle (P2-3)")
+        let failText = afterMessages[beforeCount].text
+        let unkText = afterMessages[beforeCount + 1].text
+        XCTAssertTrue(failText.contains("执行失败"), failText)
+        XCTAssertFalse(failText.contains("执行完毕"), failText)
+        XCTAssertTrue(unkText.contains("执行结果未知"), unkText)
+        XCTAssertFalse(unkText.contains("执行完毕"), unkText)
+    }
+
+    func testPass1P2_4CancelVsExpireAuditFollowUpAndCardFailure() async throws {
+        let dir = tempDir("p2-4-audit")
+        let defaults = UserDefaults(suiteName: "amber.p24.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let kmp = DesktopKMPProvider()
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks,
+            files: DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files")),
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())),
+            collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+
+        let stub = StubTextProvider()
+        stub.responses = [
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认"}"#, nil),
+        ]
+        let auditDir = dir.appendingPathComponent("audit")
+        let (approver, auditStore) = makeApprover(provider: stub, timeout: .seconds(5), auditDir: auditDir)
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = "取消测试"
+        let runID = try await tasks.begin(conversationID: owner, title: "取消测试", source: .scheduled, independentPolicy: true, cancel: {})
+        let runState = DesktopDelegatedApprovalRunState()
+        let ctx = DesktopDelegatedApprovalRunContext(
+            mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "整理"),
+            runKind: .scheduled, taskID: UUID().uuidString, taskName: "取消测试",
+            approvalWaitTimeout: .seconds(30), approver: approver,
+            runState: runState,
+            reviewer: { (settings.selectedProvider!, "sk-test") }
+        )
+
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"cancel-me.txt","content":"1"}"#, callID: "p24-cancel",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        let mini = try XCTUnwrap(tasks.records.first { $0.approval?.id == "p24-cancel" })
+        // Explicitly cancel the mini-run (NOT timeout) -> audit followUp must be "cancelled", NOT "expired"
+        tasks.cancel(mini.id)
+        let dl = Date().addingTimeInterval(3)
+        while runState.pendingAskRunIDs.isEmpty == false, Date() < dl {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let entries = await auditStore.loadAll()
+        let entry = try XCTUnwrap(entries.first { $0.callID == "p24-cancel" })
+        XCTAssertEqual(entry.followUp, "cancelled", "Manual cancel must be recorded as cancelled, not expired (P2-4)")
+        XCTAssertTrue(runState.exactDeniedCalls.isEmpty, "Cancel must not pollute exactDeniedCalls")
+
+        // B. Card creation failure (unresolved egress target) must NOT claim "已交给用户确认" and must mark audit card_failed
+        stub.responses.append((nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认跨端发送"}"#, nil))
+        let failCard = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: DesktopCrossDevicePhase2ToolNames.sendToDevice,
+            argumentsJSON: #"{"deviceId":"missing-peer","text":"hello"}"#, callID: "p24-card-fail",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        XCTAssertFalse(failCard.succeeded)
+        XCTAssertFalse(failCard.message.contains("已交给用户确认"), "Failed card creation must not falsely claim handed to user: \(failCard.message)")
+        let cardFailEntries = await auditStore.loadAll()
+        let cardFailEntry = try XCTUnwrap(cardFailEntries.first { $0.callID == "p24-card-fail" })
+        XCTAssertEqual(cardFailEntry.followUp, "card_failed")
+
+        // C. Restart reconciles persisted waiting_user mini-run back to audit JSONL as "interrupted"
+        stub.responses.append((nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"重启待确认"}"#, nil))
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"restart-audit.txt","content":"1"}"#, callID: "p24-restart",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        let restartedTasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await restartedTasks.reconcileInterruptedDelegatedAudits(into: auditStore)
+        let restartEntries = await auditStore.loadAll()
+        let restartEntry = try XCTUnwrap(restartEntries.first { $0.callID == "p24-restart" })
+        XCTAssertEqual(restartEntry.followUp, "interrupted", "Restart must reconcile pending mini-run audit followUp to interrupted (P2-4)")
+        XCTAssertEqual(restartEntry.executionOutcome, "not_executed")
+        await tasks.finish(runID, status: .completed)
+    }
+
+    func testPass1P2_5UnattendedNestedMCPRecordsSideEffectInLedger() async throws {
+        let dir = tempDir("p2-5-nested-mcp")
+        let defaults = UserDefaults(suiteName: "amber.p25.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let mcpStore = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var server = DesktopMCPServer(); server.name = "RO"; server.url = "https://ro.example.com/mcp"
+        server.tools = [IOSMcpTool(name: "ping", description: nil, enabled: true, readOnlyHint: true)]
+        try mcpStore.upsert(server)
+        let mcp = DesktopMCPManager(store: mcpStore)
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let kmp = DesktopKMPProvider()
+        let plugins = DesktopPluginStore(directory: dir.appendingPathComponent("plugins"), defaults: defaults)
+        let blocks = DesktopBlockCatalog(recipes: DesktopRecipeStore(directory: dir.appendingPathComponent("blocks"), registeredTools: []), plugins: plugins)
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks,
+            files: DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files")),
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: mcp, collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            plugins: plugins)
+        provider.blocks = blocks
+
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = "嵌套测试"
+        let runID = try await tasks.begin(conversationID: owner, title: "嵌套测试", source: .scheduled, independentPolicy: true, cancel: {})
+        // Create a simple recipe that calls mcp_call_tool (read-only ping)
+        let step = DesktopRecipeStep(
+            id: "s1",
+            tool: "mcp_call_tool",
+            arguments: [
+                "server_id": .string(server.id.uuidString),
+                "name": .string("ping"),
+                "arguments": .object([:])
+            ]
+        )
+        let manifest = DesktopRecipeManifest(
+            schema: "amber.recipe.v2", name: "ping_mcp", version: "1",
+            description: "call ro mcp", inputs: [:], steps: [step], outputs: ["value": .string("ok")]
+        )
+        let candidate = dir.appendingPathComponent("ping_mcp.json")
+        try Data(manifest.canonicalJSON().utf8).write(to: candidate)
+        try blocks.recipes.importRecipe(from: candidate)
+        try blocks.recipes.setEnabled("ping_mcp", enabled: true)
+        // Run recipe under unattended policy (deny immediately when approval prompt appears so we can inspect prepared tx)
+        let execTask = Task {
+            try await provider.executeToolForTesting(
+                runID: runID, owner: owner, name: "recipe__ping_mcp", argumentsJSON: "{}",
+                callID: "nested-recipe-1", approvalPolicy: DesktopUnattendedApproval().policy
+            )
+        }
+        let dl = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.id == runID })?.approval == nil, Date() < dl {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        if let approval = tasks.records.first(where: { $0.id == runID })?.approval {
+            _ = await tasks.decide(runID: runID, toolID: approval.id, allow: false)?.value
+        }
+        _ = try? await execTask.value
+        let nestedTx = try XCTUnwrap(tasks.records.first(where: { $0.id == runID })?.transactions.first { $0.name == "mcp_call_tool" })
+        XCTAssertEqual(nestedTx.effect, "sideEffect", "Unattended nested MCP transaction must record sideEffect like main path (P2-5)")
+        await tasks.finish(runID, status: .completed)
+    }
     #endif
 }

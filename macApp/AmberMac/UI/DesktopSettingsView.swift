@@ -1496,11 +1496,16 @@ struct DesktopDefaultModelRows: View {
             : "跟随聊天模型"
         let levels = task.map { settings.thinkingLevels(for: $0) } ?? []
         let current = choices.first { $0.id == id }
-        let empty = task == .imageGeneration && choices.isEmpty ? "请先在服务商中启用生图模型" : placeholder
+        let approvalUnavailable = task == .approvalReview && id != nil && current == nil
+        let empty = task == .imageGeneration && choices.isEmpty ? "请先在服务商中启用生图模型"
+            : approvalUnavailable ? "指定模型不可用（转人工确认）"
+            : placeholder
         let value = current.map { "\($0.providerName) · \($0.modelName)" } ?? empty
         let helpText: String
-        if task == .approvalReview, let current, current.providerID != settings.selectedProviderID {
-            helpText = "\(value)（工具参数会发给 \(current.providerName)）"
+        if task == .approvalReview, approvalUnavailable {
+            helpText = "已指定的审批模型已停用或删除，无人值守代我审批将转人工确认，直到改回「跟随运行模型」或重选可用模型。"
+        } else if task == .approvalReview, let current {
+            helpText = "独立审批模型：\(value)（工具参数会发给 \(current.providerName)，不同于任务执行模型时亦然）"
         } else {
             helpText = value
         }
@@ -1523,7 +1528,7 @@ struct DesktopDefaultModelRows: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
                 }
-                .foregroundStyle(current == nil ? DesktopTheme.inkSecondary : DesktopTheme.accent)
+                .foregroundStyle(approvalUnavailable ? DesktopTheme.danger : (current == nil ? DesktopTheme.inkSecondary : DesktopTheme.accent))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(DesktopTheme.field.opacity(0.7), in: RoundedRectangle(cornerRadius: 7))

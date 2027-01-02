@@ -31,7 +31,33 @@ struct DesktopScheduledTasksView: View {
                 Toggle("暂停全部", isOn: Binding(get: { scheduler.isPaused }, set: { scheduler.isPaused = $0 }))
                     .toggleStyle(.switch).fixedSize()
                 Menu {
+                    let currentTimeout = max(1, Int(workspace.settings.delegatedApprovalTimeoutSeconds.rounded()))
+                    let timeoutChoices = Array(Set([30, 60, 120, 180, 300, currentTimeout])).sorted()
+                    Picker("审批模型超时", selection: Binding(
+                        get: { max(1, Int(workspace.settings.delegatedApprovalTimeoutSeconds.rounded())) },
+                        set: { workspace.settings.delegatedApprovalTimeoutSeconds = Double($0) }
+                    )) {
+                        ForEach(timeoutChoices, id: \.self) { seconds in
+                            Text("\(seconds) 秒").tag(seconds)
+                        }
+                    }
+                    let currentRetention = max(1, workspace.settings.delegatedApprovalRetentionDays)
+                    let retentionChoices = Array(Set([7, 30, 90, 180, 365, currentRetention])).sorted()
+                    Picker("审批记录保留", selection: Binding(
+                        get: { workspace.settings.delegatedApprovalRetentionDays },
+                        set: { days in
+                            workspace.settings.delegatedApprovalRetentionDays = days
+                            if let store = workspace.delegatedApprover?.auditStore {
+                                Task { await store.prune(olderThanDays: days) }
+                            }
+                        }
+                    )) {
+                        ForEach(retentionChoices, id: \.self) { days in
+                            Text("\(days) 天").tag(days)
+                        }
+                    }
                     if let store = workspace.delegatedApprover?.auditStore {
+                        Divider()
                         Button("清除代我审批记录", role: .destructive) {
                             Task { await store.clearAll() }
                         }

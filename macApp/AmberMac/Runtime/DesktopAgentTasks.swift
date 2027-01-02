@@ -83,6 +83,9 @@ struct DesktopToolTransaction: Codable, Equatable, Sendable {
     var autoApproved: Bool?
     /// Set to `"delegate"` when approved by the unattended delegated reviewer model.
     var approvedBy: String?
+    /// Link from a pending `waiting_user` mini-run transaction back to its delegated audit entry (P2-4).
+    var delegatedAuditID: UUID?
+    var delegatedAuditTime: Date?
 }
 
 struct DesktopAgentTask: Identifiable, Codable, Equatable, Sendable {
@@ -132,6 +135,7 @@ actor DesktopAgentJournal {
     private var records: [UUID: DesktopAgentTask] = [:]
     private var loaded = false
     private var summariesOnDisk: Set<UUID> = []
+    private var interruptedDelegatedAudits: [(id: UUID, time: Date)] = []
 
     init(directory: URL? = nil) { self.directory = directory }
 
@@ -139,6 +143,12 @@ actor DesktopAgentJournal {
         try ensureLoaded()
         compactFinishedRecords()
         return records.values.sorted { $0.updatedAt.timeIntervalSince($1.updatedAt) > 0 }
+    }
+
+    func consumeInterruptedDelegatedAudits() -> [(id: UUID, time: Date)] {
+        let items = interruptedDelegatedAudits
+        interruptedDelegatedAudits.removeAll()
+        return items
     }
 
     private func ensureLoaded() throws {
@@ -160,6 +170,10 @@ actor DesktopAgentJournal {
                             case "waiting_user":
                                 record.transactions[index].state = "finished"
                                 record.transactions[index].outcome = "interrupted"
+                                if let auditID = record.transactions[index].delegatedAuditID,
+                                   let auditTime = record.transactions[index].delegatedAuditTime {
+                                    interruptedDelegatedAudits.append((auditID, auditTime))
+                                }
                             default: break
                             }
                         }
@@ -544,6 +558,14 @@ final class DesktopAgentTasks {
     }
 
     func waitUntilLoaded() async { await loading?.value }
+
+    func reconcileInterruptedDelegatedAudits(into auditStore: DesktopDelegatedApprovalAuditStore) async {
+        await waitUntilLoaded()
+        let items = await journal.consumeInterruptedDelegatedAudits()
+        for item in items {
+            await auditStore.updateFollowUp(id: item.id, at: item.time, followUp: "interrupted", executionOutcome: "not_executed")
+        }
+    }
 
     func begin(id: UUID = UUID(), conversationID: UUID, title: String, responseID: UUID? = nil, route: DesktopTaskRoute? = nil, source: DesktopAgentTask.ExecutionSource? = nil, independentPolicy: Bool = false, cancel: @escaping @MainActor () -> Void) async throws -> UUID {
         await loading?.value

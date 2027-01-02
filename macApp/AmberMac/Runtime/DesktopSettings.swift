@@ -457,6 +457,10 @@ final class DesktopSettings {
     }
 
     func configuration(for task: DesktopAuxiliaryModelTask, chat: DesktopProviderConfiguration? = nil) -> DesktopProviderConfiguration? {
+        // P1-9: Distinguish "follow run model" (nil) from "explicitly selected approvalReview model disabled/deleted" (non-nil ID that no longer resolves).
+        if task == .approvalReview, auxiliaryModelIDs[task.rawValue] != nil, configuredAuxiliaryModel(for: task) == nil {
+            return nil
+        }
         let auxiliary = configuredAuxiliaryModel(for: task)
         let fallback = chat ?? selectedProvider
         guard var provider = auxiliary ?? fallback else { return nil }
@@ -714,12 +718,13 @@ final class DesktopSettings {
         let available = Set(providers.flatMap(\.models).filter {
             $0.enabled && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.map(\.id))
-        for taskKey in [DesktopAuxiliaryModelTask.automation.rawValue, DesktopAuxiliaryModelTask.approvalReview.rawValue] {
-            if let id = auxiliaryModelIDs[taskKey], !available.contains(id) {
-                auxiliaryThinking[taskKey] = nil
-            }
+        if let id = auxiliaryModelIDs[DesktopAuxiliaryModelTask.automation.rawValue], !available.contains(id) {
+            auxiliaryThinking[DesktopAuxiliaryModelTask.automation.rawValue] = nil
         }
-        auxiliaryModelIDs = auxiliaryModelIDs.filter { available.contains($0.value) }
+        // P1-9: Preserve unavailable explicit `approvalReview` ID so unattended runs escalate to human instead of silently switching providers.
+        auxiliaryModelIDs = auxiliaryModelIDs.filter { key, value in
+            key == DesktopAuxiliaryModelTask.approvalReview.rawValue || available.contains(value)
+        }
     }
 }
 
@@ -936,6 +941,8 @@ final class DesktopSettings {
         case "execution":
             f.bind("agentToolRoundLimit", s, \.agentToolRoundLimit, valid: { (64...8192).contains($0) })
             f.bind("agentRunMinutes", s, \.agentRunMinutes, valid: { (30...720).contains($0) })
+            f.bind("delegatedApprovalTimeoutSeconds", s, \.delegatedApprovalTimeoutSeconds, valid: { $0.isFinite && $0 > 0 })
+            f.bind("delegatedApprovalRetentionDays", s, \.delegatedApprovalRetentionDays, valid: { $0 >= 1 })
         case "notifications":
             f.bind("enabled", s, \.notificationsEnabled)
         case "voice_tts":

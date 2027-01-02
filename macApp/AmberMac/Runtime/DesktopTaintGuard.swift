@@ -41,8 +41,12 @@ enum DesktopTaintGuard {
         return uuid.uuidString.lowercased()
     }
 
-    static func mcpServerSourceTag(_ serverID: String) -> String {
-        "mcp_server:\(serverID.lowercased())"
+    static func mcpServerSourceTag(_ serverID: String, connectionFingerprint: String? = nil) -> String {
+        let base = "mcp_server:\(serverID.lowercased())"
+        if let fp = connectionFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines), !fp.isEmpty {
+            return "\(base)#\(fp)"
+        }
+        return base
     }
 
     static func isUntrustedSource(
@@ -127,14 +131,15 @@ final class DesktopTurnTaintState: @unchecked Sendable {
     func recordToolCompletionIfUntrusted(
         toolName: String,
         arguments: String = "{}",
-        pluginEffect: ((String) -> DesktopToolEffect)? = nil
+        pluginEffect: ((String) -> DesktopToolEffect)? = nil,
+        mcpConnectionFingerprint: String? = nil
     ) {
         guard DesktopTaintGuard.isUntrustedSource(toolName: toolName, arguments: arguments, pluginEffect: pluginEffect) else {
             return
         }
         if (toolName == "mcp_call_tool" || toolName == "mcp_describe_tool"),
            let serverID = DesktopTaintGuard.mcpServerID(from: arguments) {
-            recordSource(DesktopTaintGuard.mcpServerSourceTag(serverID))
+            recordSource(DesktopTaintGuard.mcpServerSourceTag(serverID, connectionFingerprint: mcpConnectionFingerprint))
             return
         }
         recordSource(toolName)
@@ -142,22 +147,25 @@ final class DesktopTurnTaintState: @unchecked Sendable {
 
     func isOnlyTaintedByMCPServer(
         _ serverID: String,
+        connectionFingerprint: String? = nil,
         inheritedTaint: Bool = false,
         inheritedSources: Set<String>? = nil
     ) -> Bool {
         guard let uuid = UUID(uuidString: serverID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return false
         }
-        let expectedTag = DesktopTaintGuard.mcpServerSourceTag(uuid.uuidString)
+        let baseTag = DesktopTaintGuard.mcpServerSourceTag(uuid.uuidString)
+        let expectedTag = DesktopTaintGuard.mcpServerSourceTag(uuid.uuidString, connectionFingerprint: connectionFingerprint)
         if inheritedTaint {
             guard let inheritedSources, !inheritedSources.isEmpty,
-                  inheritedSources.allSatisfy({ $0 == expectedTag }) else {
+                  inheritedSources.allSatisfy({ $0 == expectedTag || $0 == baseTag }) else {
                 return false
             }
         }
         return lock.withLock {
             if recordedSources.isEmpty {
-                return inheritedTaint
+                // When a connection fingerprint is required, inherited-only taint lacks endpoint verification -> fail closed.
+                return connectionFingerprint == nil && inheritedTaint
             }
             return recordedSources.allSatisfy { $0 == expectedTag }
         }
@@ -167,6 +175,7 @@ final class DesktopTurnTaintState: @unchecked Sendable {
         toolName: String,
         arguments: String = "{}",
         mcpEffect: DesktopToolEffect? = nil,
+        mcpConnectionFingerprint: String? = nil,
         interactive: Bool = true,
         inheritedTaint: Bool = false,
         inheritedSources: Set<String>? = nil
@@ -179,6 +188,7 @@ final class DesktopTurnTaintState: @unchecked Sendable {
         }
         return isOnlyTaintedByMCPServer(
             serverID,
+            connectionFingerprint: mcpConnectionFingerprint,
             inheritedTaint: inheritedTaint,
             inheritedSources: inheritedSources
         )
@@ -189,6 +199,7 @@ final class DesktopTurnTaintState: @unchecked Sendable {
         arguments: String = "{}",
         pluginEffect: ((String) -> DesktopToolEffect)? = nil,
         mcpEffect: DesktopToolEffect? = nil,
+        mcpConnectionFingerprint: String? = nil,
         interactive: Bool = true,
         inheritedTaint: Bool = false,
         inheritedSources: Set<String>? = nil
@@ -198,6 +209,7 @@ final class DesktopTurnTaintState: @unchecked Sendable {
             toolName: toolName,
             arguments: arguments,
             mcpEffect: mcpEffect,
+            mcpConnectionFingerprint: mcpConnectionFingerprint,
             interactive: interactive,
             inheritedTaint: inheritedTaint,
             inheritedSources: inheritedSources

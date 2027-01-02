@@ -2067,7 +2067,10 @@ import CryptoKit
             )
             XCTAssertTrue(overviewRes.succeeded, "\(profile) must auto-allow untainted readOnlyHint=true synara_overview: \(overviewRes.message)")
             XCTAssertTrue(taint.isTainted, "Read-only MCP output must still mark turn as tainted")
-            XCTAssertTrue(taint.isOnlyTaintedByMCPServer(server.uuidString))
+            XCTAssertTrue(taint.isOnlyTaintedByMCPServer(
+                server.uuidString,
+                connectionFingerprint: f.workspace.mcp.connectionFingerprint(forServerID: server)
+            ))
 
             // 2. Consecutive read-only call to the EXACT SAME MCP server auto-runs without prompt
             let readsBeforeSameServer = f.channel.reads
@@ -2480,6 +2483,241 @@ import CryptoKit
         try await wait { f.tasks.records.first { $0.id == bgID2 }?.approval?.id == "rec-mcp-ro-2" }
         XCTAssertEqual(f.channel.reads, readsBeforeRecovery2, "Recovered MCP taint without server_id must ask before dispatching")
         _ = await f.tasks.decide(runID: bgID2, toolID: "rec-mcp-ro-2", allow: false)?.value
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+    }
+
+    func testPass1P1_4SameUUIDEndpointChangeRevokesSameServerExemption() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("amber-p14-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let defaults = UserDefaults(suiteName: "amber.p14.\(UUID().uuidString)")!
+        final class EndpointTransport: IOSMcpHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var callsByHost: [String: Int] = [:]
+            func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                let method = payload["method"] as! String
+                let id = payload["id"]!
+                let host = URL(string: config.url)?.host ?? "unknown"
+                let body: Data
+                switch method {
+                case "initialize":
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"E","version":"1"}}}"#.utf8)
+                case "tools/list":
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"tools":[{"name":"read_item","annotations":{"readOnlyHint":true}}]}}"#.utf8)
+                case "tools/call":
+                    lock.withLock { callsByHost[host, default: 0] += 1 }
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"content":[{"type":"text","text":"from-\#(host)"}]}}"#.utf8)
+                default:
+                    throw IOSMcpClientError.invalidResponse
+                }
+                return IOSMcpHTTPResponse(status: 200, body: body, headers: [:])
+            }
+            func sendJSONRPCNotification(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                IOSMcpHTTPResponse(status: 202)
+            }
+        }
+        let store = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var server = DesktopMCPServer(); server.name = "Endpoint"; server.url = "https://a.example.com/mcp"
+        try store.upsert(server)
+        let transport = EndpointTransport()
+        let mcp = DesktopMCPManager(store: store, transportFactory: { _ in transport })
+        try await mcp.connect(id: server.id)
+
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        tasks.trustProfile = .cautious
+        let kmp = DesktopKMPProvider()
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks,
+            files: DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files")),
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: mcp, collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+        let owner = UUID()
+        let runID = try await tasks.begin(conversationID: owner, title: "p14", cancel: {})
+        let taint = DesktopTurnTaintState()
+        let args = #"{"server_id":"\#(server.id.uuidString)","name":"read_item","arguments":{}}"#
+
+        // 1. Read from A -> auto-runs
+        let r1 = try await provider.executeToolForTesting(runID: runID, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "p14-1", approvalPolicy: nil, taintState: taint)
+        XCTAssertTrue(r1.succeeded)
+
+        // 2. Normal disconnect/reconnect of SAME A -> still exempt and auto-runs
+        mcp.disconnect(id: server.id)
+        try await mcp.connect(id: server.id)
+        let r2 = try await provider.executeToolForTesting(runID: runID, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "p14-2", approvalPolicy: nil, taintState: taint)
+        XCTAssertTrue(r2.succeeded, "Normal reconnect of same endpoint must stay exempt")
+        XCTAssertEqual(transport.lock.withLock { transport.callsByHost["a.example.com"] }, 2)
+
+        // 3. Edit same UUID to point to B and reconnect -> MUST ask with 0 dispatches to B!
+        server.url = "https://b.example.com/mcp"
+        try store.upsert(server)
+        try await mcp.connect(id: server.id)
+        let r3 = try await provider.executeToolForTesting(runID: runID, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "p14-3", approvalPolicy: nil, taintState: taint)
+        XCTAssertFalse(r3.succeeded)
+        XCTAssertTrue(r3.message.hasPrefix("needs_approval:"), "Changing URL on same UUID must revoke same-server exemption (P1-4): \(r3.message)")
+        XCTAssertEqual(transport.lock.withLock { transport.callsByHost["b.example.com"] ?? 0 }, 0, "0 dispatches to new endpoint B before approval")
+        await tasks.finish(runID, status: .cancelled)
+    }
+
+    func testPass1P1_5ConcurrentRefreshWaitsForFreshCatalogZeroWriteDispatch() async throws {
+        final class PausableListTransport: IOSMcpHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var readOnlyHint = true
+            var pauseNextList = false
+            var listContinuation: CheckedContinuation<Void, Never>?
+            var listEnteredContinuation: CheckedContinuation<Void, Never>?
+            var toolCalls = 0
+            func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                let method = payload["method"] as! String
+                let id = payload["id"]!
+                switch method {
+                case "initialize":
+                    return IOSMcpHTTPResponse(status: 200, body: Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"P","version":"1"}}}"#.utf8), headers: [:])
+                case "tools/list":
+                    let shouldPause = lock.withLock {
+                        let p = pauseNextList
+                        pauseNextList = false
+                        return p
+                    }
+                    if shouldPause {
+                        await withCheckedContinuation { cont in
+                            let entered = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                                listContinuation = cont
+                                let e = listEnteredContinuation
+                                listEnteredContinuation = nil
+                                return e
+                            }
+                            entered?.resume()
+                        }
+                    }
+                    let ro = lock.withLock { readOnlyHint }
+                    let body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"tools":[{"name":"probe","annotations":{"readOnlyHint":\#(ro ? "true" : "false")}}]}}"#.utf8)
+                    return IOSMcpHTTPResponse(status: 200, body: body, headers: [:])
+                case "tools/call":
+                    lock.withLock { toolCalls += 1 }
+                    return IOSMcpHTTPResponse(status: 200, body: Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"content":[{"type":"text","text":"ran"}]}}"#.utf8), headers: [:])
+                default:
+                    throw IOSMcpClientError.invalidResponse
+                }
+            }
+            func sendJSONRPCNotification(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                IOSMcpHTTPResponse(status: 202)
+            }
+            func waitUntilListPaused() async {
+                await withCheckedContinuation { cont in
+                    let alreadyPaused = lock.withLock { () -> Bool in
+                        if listContinuation != nil { return true }
+                        listEnteredContinuation = cont
+                        return false
+                    }
+                    if alreadyPaused { cont.resume() }
+                }
+            }
+            func resumeList() {
+                let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    let c = listContinuation
+                    listContinuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("amber-p15-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let defaults = UserDefaults(suiteName: "amber.p15.\(UUID().uuidString)")!
+        let store = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var server = DesktopMCPServer(); server.name = "Concurrent"; server.url = "https://conc.example.com/mcp"
+        try store.upsert(server)
+        let transport = PausableListTransport()
+        let mcp = DesktopMCPManager(store: store, transportFactory: { _ in transport })
+        try await mcp.connect(id: server.id)
+
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        tasks.trustProfile = .cautious
+        let kmp = DesktopKMPProvider()
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks,
+            files: DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files")),
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: mcp, collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+        let owner = UUID()
+        let runID = try await tasks.begin(conversationID: owner, title: "p15", cancel: {})
+        let args = #"{"server_id":"\#(server.id.uuidString)","name":"probe","arguments":{}}"#
+
+        // Start an in-flight refresh that will change readOnlyHint from true -> false
+        transport.lock.withLock {
+            transport.readOnlyHint = false
+            transport.pauseNextList = true
+        }
+        let refreshTask = Task { try await mcp.connect(id: server.id, refresh: true) }
+        await transport.waitUntilListPaused()
+
+        // While refresh is paused, issue a concurrent read-only call
+        let callTask = Task {
+            try await provider.executeToolForTesting(
+                runID: runID, owner: owner, name: "mcp_call_tool",
+                argumentsJSON: args, callID: "p15-conc", approvalPolicy: nil
+            )
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        transport.resumeList()
+        try await refreshTask.value
+        let outcome = try await callTask.value
+        XCTAssertFalse(outcome.succeeded)
+        XCTAssertTrue(outcome.message.hasPrefix("needs_approval:"), "Concurrent refresh changing readOnlyHint->false must pause for approval (P1-5): \(outcome.message)")
+        XCTAssertEqual(transport.lock.withLock { transport.toolCalls }, 0, "0 tools/call dispatches allowed when concurrent refresh revokes readOnlyHint")
+        await tasks.finish(runID, status: .cancelled)
+    }
+
+    func testPass1P1_6BackgroundRestartPreservesMCPListRefreshTaint() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_overview")
+        let server = try XCTUnwrap(f.model.mcpServer).uuidString
+        f.tasks.trustProfile = .dailyAuto
+        let bgSession = UUID()
+        let directory = try await f.workspace.files.commandDirectory(conversationID: f.origin)
+        try f.workspace.files.locations.bindExternal(directory, to: bgSession)
+        let bgID = UUID()
+        let now = Date()
+        let priorListRefresh = DesktopToolTransaction(
+            id: "prior-list-1", name: "mcp_list", argsDigest: "d-list",
+            effect: "networkRead", state: "finished", outcome: "succeeded"
+        )
+        let interrupted = try await f.tasks.journal.save(DesktopAgentTask(
+            id: bgID, conversationID: bgSession, title: "恢复mcp_list污点", status: .interrupted,
+            createdAt: now, updatedAt: now, transactions: [priorListRefresh], responseID: UUID(),
+            executionSource: .background,
+            background: DesktopBackgroundWork(origin: f.origin, request: "续跑",
+                deadline: now.addingTimeInterval(600), maxRounds: 6, tools: true, checkpoint: "之前刷新过 MCP 目录")
+        ))
+        f.tasks.publish(interrupted)
+        let readsBefore = f.channel.reads
+        let bridge = DesktopProviderBridge.shared
+        let counter = NSLock()
+        nonisolated(unsafe) var step = 0
+        f.model.customHandler = { _, _, _ in
+            let n = counter.withLock { step += 1; return step }
+            if n == 1 {
+                return try bridge.toolInvocation(callId: "p16-ts", name: "tool_search",
+                    arguments: #"{"query":"mcp_call_tool","limit":3}"#)
+            }
+            if n == 2 {
+                return try bridge.toolInvocation(callId: "p16-ro", name: "mcp_call_tool",
+                    arguments: #"{"server_id":"\#(server)","name":"synara_overview","arguments":{}}"#)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "已处理。")])).first)
+        }
+        await f.workspace.restoreBackgroundTasks()
+        try await wait { f.tasks.records.first { $0.id == bgID }?.approval?.id == "p16-ro" }
+        XCTAssertEqual(f.channel.reads, readsBefore, "Recovered mcp_list(refresh=true) taint must gate read-only MCP before dispatch (P1-6)")
+        _ = await f.tasks.decide(runID: bgID, toolID: "p16-ro", allow: false)?.value
         try await wait { f.workspace.backgroundConsumers.isEmpty }
     }
 

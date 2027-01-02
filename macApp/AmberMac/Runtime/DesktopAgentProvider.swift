@@ -240,9 +240,16 @@ private extension DesktopRunContext {
                     try await tasks.reopenBackground(restored, cancel: { generation.cancel() })
                     id = restored
                     if let record = try? await tasks.journal.value(restored) {
-                        let untrusted = record.transactions
-                            .filter { ["finished", "started", "outcome_unknown"].contains($0.state) && DesktopTaintGuard.isUntrustedSource(toolName: $0.name) }
+                        var untrusted = record.transactions
+                            .filter {
+                                ["finished", "started", "outcome_unknown"].contains($0.state)
+                                && (DesktopTaintGuard.isUntrustedSource(toolName: $0.name)
+                                    || (record.background?.hasExternalTaint == nil && $0.name == "mcp_list"))
+                            }
                             .map(\.name)
+                        if record.background?.hasExternalTaint == true {
+                            untrusted.append("recovered_external_taint")
+                        }
                         if !untrusted.isEmpty { restoredTaint = DesktopTurnTaintState(initialSources: untrusted) }
                     }
                 } else {
@@ -281,6 +288,11 @@ private extension DesktopRunContext {
                         let next = self.makeExecutor(id: id, context: scoped, declarations: available, exposure: exposure,
                             prompt: executor.turnUserPrompt, taintState: executor.taintState)
                         next.generation = executor.generation
+                        if executor.taintState.isTainted {
+                            Task { @MainActor [tasks = self.tasks] in
+                                _ = await tasks.updateBackground(id) { $0.hasExternalTaint = true }
+                            }
+                        }
                         try executor.transfer(to: next)
                     }
                 }
@@ -721,7 +733,7 @@ private extension DesktopRunContext {
         delegatedApproval: DesktopDelegatedApprovalRunContext? = nil
     ) async throws -> (succeeded: Bool, message: String) {
         let isBackground = isBackgroundTask || approvalPolicy?.followsOriginSession != nil
-        var declarations = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? [])
+        var declarations = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? []) + (blocks?.declarations ?? [])
         if isBackground {
             declarations.append(DesktopTaskWatchTool.backgroundDecisionDeclaration)
         }
@@ -730,7 +742,7 @@ private extension DesktopRunContext {
         exposure.exposeToolNames(names: [name])
         let executor = DesktopAgentExecutor(runID: runID, owner: owner, tasks: tasks, files: files,
             knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure, sourceMessageIDs: [],
-            collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
+            collaborations: collaborations, searchSettings: searchSettings, plugins: plugins, blocks: blocks,
             approvalPolicy: approvalPolicy, isBackgroundTask: isBackground,
             delegatedApproval: delegatedApproval,
             executeRelayTool: executeRelayTool,
@@ -1621,10 +1633,17 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         let effectiveEffect: DesktopToolEffect = tool.toolName == "mcp_call_tool" && !interactive ? .sideEffect : effect
         let globalHighRisk = await tasks.autoApproveHighRisk
         let enforceTaint = !effective.autoApproveHighRisk || (!interactive && !globalHighRisk)
+        let currentMCPFingerprint: String? = await MainActor.run {
+            guard tool.toolName == "mcp_call_tool",
+                  let rawID = DesktopTaintGuard.mcpServerID(from: tool.input),
+                  let serverID = UUID(uuidString: rawID) else { return nil }
+            return mcp.connectionFingerprint(forServerID: serverID)
+        }
         let sameServerReadOnlyMCPExempt = taintState.isSameServerReadOnlyMCPExempt(
             toolName: tool.toolName,
             arguments: tool.input,
             mcpEffect: effectiveMCPEffect,
+            mcpConnectionFingerprint: currentMCPFingerprint,
             interactive: interactive,
             inheritedTaint: IOSTaintEgressGate.inheritedTaint,
             inheritedSources: IOSTaintEgressGate.inheritedTaintSources
@@ -1686,6 +1705,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             }) { await tasks.publish(record) }
         }
         var approvedEgressAuthorization: CrossDeviceEgressAuthorization? = nil
+        var expectedMCPFingerprint: String? = sameServerReadOnlyMCPExempt ? currentMCPFingerprint : nil
         if egressApproval && allowCrossDeviceUnattended {
             // H-01 outbound gate stays intact: still bind a one-use host authorization to exact conversation/target/args.
             guard let grant = CrossDeviceEgressAuthorization(
@@ -1737,8 +1757,9 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     macPlan: macPlan
                 )
                 switch delegatedResult {
-                case .proceed(let grant):
+                case .proceed(let grant, let boundMCPFingerprint):
                     approvedEgressAuthorization = grant
+                    expectedMCPFingerprint = boundMCPFingerprint
                 case .terminal(let outcome):
                     return outcome
                 }
@@ -1814,12 +1835,13 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             approval: approval,
             autoApproved: autoApproved,
             macPlan: macPlan,
-            approvedEgressAuthorization: approvedEgressAuthorization
+            approvedEgressAuthorization: approvedEgressAuthorization,
+            expectedMCPFingerprint: expectedMCPFingerprint
         )
     }
 
     private enum DelegatedApprovalStepResult {
-        case proceed(CrossDeviceEgressAuthorization?)
+        case proceed(CrossDeviceEgressAuthorization?, String?)
         case terminal(IOSAgentToolOutcome)
     }
 
@@ -1838,12 +1860,12 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
     ) async -> DelegatedApprovalStepResult {
         let resolvedEgress = egressApproval ? await MainActor.run { resolveEgressTarget?(tool.toolName, tool.input) } : nil
         let pairedIDs = await MainActor.run { currentPairedDeviceIDs?() ?? [] }
-        let mcpServerName: String? = await MainActor.run {
+        let (mcpServerName, capturedMCPFingerprint): (String?, String?) = await MainActor.run {
             guard tool.toolName == "mcp_call_tool",
-                  let args = try? JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any],
-                  let rawID = args["server_id"] as? String,
-                  let serverID = UUID(uuidString: rawID) else { return nil }
-            return mcp.store.servers.first(where: { $0.id == serverID })?.name
+                  let rawID = DesktopTaintGuard.mcpServerID(from: tool.input),
+                  let serverID = UUID(uuidString: rawID) else { return (nil, nil) }
+            let name = mcp.store.servers.first(where: { $0.id == serverID })?.name
+            return (name, mcp.connectionFingerprint(forServerID: serverID))
         }
         let target = DesktopDelegatedApprover.normalizedTarget(
             tool: tool.toolName, arguments: tool.input, resolvedDeviceName: resolvedEgress?.displayName
@@ -1886,6 +1908,22 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
 
         switch decision {
         case .allow:
+            // P1-8 + P1-4: Re-verify live task authorization, block chain, and MCP endpoint fingerprint right before dispatch.
+            if let revokedReason = await MainActor.run(body: { delegated.reverifyLiveAuthorization?(tool.toolName, true) }) {
+                return .terminal(.denied(revokedReason))
+            }
+            do { try await checkBlockAccess(name: tool.toolName) }
+            catch { return .terminal(.denied(error.localizedDescription)) }
+            if tool.toolName == "mcp_call_tool", let boundFP = capturedMCPFingerprint {
+                let liveFP: String? = await MainActor.run {
+                    guard let rawID = DesktopTaintGuard.mcpServerID(from: tool.input),
+                          let serverID = UUID(uuidString: rawID) else { return nil }
+                    return mcp.connectionFingerprint(forServerID: serverID)
+                }
+                guard liveFP == boundFP else {
+                    return .terminal(.denied("MCP 服务连接配置已变化，已中止执行，请重新确认。"))
+                }
+            }
             var grant: CrossDeviceEgressAuthorization? = nil
             if egressApproval {
                 guard let constructed = CrossDeviceEgressAuthorization(
@@ -1916,7 +1954,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     ))
                 }
             }) { await tasks.publish(record) }
-            return .proceed(grant)
+            return .proceed(grant, capturedMCPFingerprint)
 
         case .deny(let reason, let abortRun, _):
             if abortRun {
@@ -1928,10 +1966,11 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             return .terminal(.denied(DesktopDelegatedApprover.deniedExecutionMessage(reason)))
 
         case .ask(let askReason, let auditID):
-            await launchDelegatedAskMiniRun(
+            let launched = await launchDelegatedAskMiniRun(
                 delegated: delegated,
                 tool: tool,
                 argsDigest: argsDigest,
+                requestTarget: target,
                 askReason: askReason,
                 auditID: auditID,
                 auditTime: auditTime,
@@ -1941,8 +1980,12 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 effectiveEffect: effectiveEffect,
                 egressApproval: egressApproval,
                 resolvedEgress: resolvedEgress,
-                macPlan: macPlan
+                macPlan: macPlan,
+                expectedMCPFingerprint: capturedMCPFingerprint
             )
+            guard launched else {
+                return .terminal(.failed("无法创建待确认项，操作未执行。请稍后检查或改为手动处理。"))
+            }
             return .terminal(.denied(DesktopDelegatedApprover.askUserExecutionMessage))
         }
     }
@@ -1951,6 +1994,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         delegated: DesktopDelegatedApprovalRunContext,
         tool: UIMessagePart.Tool,
         argsDigest: String,
+        requestTarget: String,
         askReason: String,
         auditID: UUID,
         auditTime: Date,
@@ -1960,21 +2004,26 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         effectiveEffect: DesktopToolEffect,
         egressApproval: Bool,
         resolvedEgress: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)?,
-        macPlan: DesktopMacUITools.Prepared?
-    ) async {
+        macPlan: DesktopMacUITools.Prepared?,
+        expectedMCPFingerprint: String?
+    ) async -> Bool {
         let callKey = DesktopDelegatedApprovalRunState.ExactCallKey(tool: tool.toolName, argsDigest: argsDigest)
         let alreadyPending = await MainActor.run { delegated.runState.pendingAskRunIDs[callKey] != nil }
-        if alreadyPending { return }
+        if alreadyPending { return true }
 
+        let capturedBlockFrames = DesktopBlockStack.frames
         var preparedEgressGrant: CrossDeviceEgressAuthorization? = nil
-        var approvalReason = "\(delegated.taskName)：\(askReason)"
+        var approvalReason = "\(delegated.taskName)：\(DesktopDelegatedApprover.redactedText(askReason))"
         if egressApproval {
             preparedEgressGrant = CrossDeviceEgressAuthorization(
                 name: tool.toolName, arguments: tool.input, conversationId: owner.uuidString.lowercased(),
                 target: resolvedEgress?.deviceId, targetConversationId: resolvedEgress?.targetConversationId,
                 pairingDeviceId: resolvedEgress?.pairingDeviceId
             )
-            guard preparedEgressGrant != nil else { return }
+            guard preparedEgressGrant != nil else {
+                await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "card_failed", executionOutcome: "not_executed")
+                return false
+            }
         } else if ["plugin_install", "plugin_import"].contains(tool.toolName), let plugins {
             if let workspaceDir = try? await files.commandDirectory(conversationID: owner) {
                 if let preparedReason = try? await MainActor.run(body: {
@@ -1984,12 +2033,12 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     pendingImports[tool.toolCallId] = item
                     return item.prepared.approvalReason
                 }) {
-                    approvalReason = "\(delegated.taskName)：\(askReason)（\(preparedReason)）"
+                    approvalReason = "\(delegated.taskName)：\(DesktopDelegatedApprover.redactedText(askReason))（\(preparedReason)）"
                 }
             }
         }
 
-        var preview = macPlan == nil ? tool.input : "{}"
+        var preview = macPlan == nil ? DesktopDelegatedApprover.redactedPreview(tool.input) : "{}"
         if tool.toolName == "app_config" { preview = DesktopMCPConfig.publicArguments(tool.input) }
         var endpointTarget: DesktopMacUIDecision.EndpointTarget? = nil
         if tool.toolName == "app_config", let controlWorkspace,
@@ -2015,7 +2064,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             if let initialized = try? await tasks.journal.change(miniRunID, {
                 $0.transactions.append(DesktopToolTransaction(
                     id: callID, name: toolName, argsDigest: argsDigest,
-                    effect: effectRaw, state: "waiting_user"
+                    effect: effectRaw, state: "waiting_user",
+                    delegatedAuditID: auditID, delegatedAuditTime: auditTime
                 ))
             }) { await tasks.publish(initialized) }
             try await tasks.requestApproval(
@@ -2032,7 +2082,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             )
         } catch {
             await MainActor.run { tasks.unattendedConversations[miniConversationID] = nil }
-            return
+            await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "card_failed", executionOutcome: "not_executed")
+            return false
         }
 
         await MainActor.run { delegated.runState.pendingAskRunIDs[callKey] = miniRunID }
@@ -2040,6 +2091,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         let capturedArgs = tool.input
         let capturedName = tool.toolName
         let capturedCallID = tool.toolCallId
+        let redactedTarget = DesktopDelegatedApprover.redactedText(requestTarget)
 
         Task { [self] in
             defer {
@@ -2048,19 +2100,19 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     delegated.runState.pendingAskRunIDs[callKey] = nil
                 }
             }
+            let timeoutFlag = DesktopDelegatedApprover.TimeoutFlag()
             let decisionTask = Task { await tasks.awaitDecision(runID: miniRunID, toolID: capturedCallID) }
             let timerTask = Task {
                 try? await Task.sleep(for: waitTimeout)
-                guard !Task.isCancelled else { return true }
+                guard !Task.isCancelled else { return }
+                timeoutFlag.fire()
                 await MainActor.run { tasks.cancel(miniRunID) }
                 decisionTask.cancel()
-                return true
             }
             let allowed = await decisionTask.value
-            let expired = timerTask.isCancelled ? false : (await MainActor.run { tasks.isCancelled(miniRunID) })
             timerTask.cancel()
 
-            if expired && !allowed {
+            if timeoutFlag.fired && !allowed {
                 if let updated = try? await tasks.journal.change(miniRunID, {
                     if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
                         $0.transactions[idx].state = "finished"
@@ -2072,61 +2124,104 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 return
             }
             guard allowed else {
+                let explicitDecision = await tasks.decision(runID: miniRunID, toolID: capturedCallID)
+                let isExplicitDeny = explicitDecision == false
+                if isExplicitDeny {
+                    // P1-7: Record explicit user denial BEFORE clearing pendingAskRunIDs.
+                    await MainActor.run {
+                        delegated.runState.exactDeniedCalls.insert(callKey)
+                        delegated.runState.priorDenials.append(
+                            DesktopDelegatedApprovalPriorDenial(
+                                tool: capturedName,
+                                target: redactedTarget,
+                                category: "user_denied",
+                                reason: "用户亲自拒绝了此次操作。"
+                            )
+                        )
+                    }
+                }
+                let followUpTag = isExplicitDeny ? "user_denied" : "cancelled"
                 if let updated = try? await tasks.journal.change(miniRunID, {
                     if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
                         $0.transactions[idx].state = "finished"
-                        $0.transactions[idx].outcome = "user_denied"
+                        $0.transactions[idx].outcome = followUpTag
                     }
                 }) { await tasks.publish(updated) }
                 await tasks.finish(miniRunID, status: .cancelled, notify: false)
-                await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "user_denied", executionOutcome: "not_executed")
+                await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: followUpTag, executionOutcome: "not_executed")
                 return
             }
 
-            // Re-verify hard boundaries and exact argument digest before executing once (§6 + §11.10).
+            // Re-verify live task authorization, block parent chain, MCP endpoint fingerprint, and exact argument digest (§6 + §11.10 + P1-4 + P1-8).
             let digestMatches = DesktopDelegatedApprover.canonicalArgsDigest(capturedArgs) == argsDigest
             let allowedByPolicy = approvalPolicy?.denies(capturedName) != true
+            let liveAuthError = await MainActor.run { delegated.reverifyLiveAuthorization?(capturedName, false) }
             let coreEnabled = await MainActor.run { plugins?.disabledCorePlugin(governing: capturedName) == nil }
             let scopePermits = scopeLock.withLock { skillScope.permits(capturedName) }
             let exposed = await MainActor.run { exposure.visibleTools().contains { $0.name == capturedName } }
-            guard digestMatches, allowedByPolicy, coreEnabled, scopePermits, exposed else {
+            let blockValid: Bool = await DesktopBlockStack.$frames.withValue(capturedBlockFrames) {
+                do {
+                    try await checkBlockAccess(name: capturedName)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            let mcpEndpointMatches: Bool
+            if capturedName == "mcp_call_tool", let expectedMCPFingerprint {
+                let liveFP: String? = await MainActor.run {
+                    guard let rawID = DesktopTaintGuard.mcpServerID(from: capturedArgs),
+                          let serverID = UUID(uuidString: rawID) else { return nil }
+                    return mcp.connectionFingerprint(forServerID: serverID)
+                }
+                mcpEndpointMatches = liveFP == expectedMCPFingerprint
+            } else {
+                mcpEndpointMatches = true
+            }
+            guard digestMatches, allowedByPolicy, liveAuthError == nil, coreEnabled, scopePermits, exposed, blockValid, mcpEndpointMatches else {
                 if let updated = try? await tasks.journal.change(miniRunID, {
                     if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
                         $0.transactions[idx].state = "finished"
                         $0.transactions[idx].outcome = "blocked"
                     }
                 }) { await tasks.publish(updated) }
-                await tasks.finish(miniRunID, status: .failed, error: "审批前安全边界或参数校验未通过，未执行。", notify: false)
+                await tasks.finish(miniRunID, status: .failed, error: liveAuthError ?? "审批前安全边界或参数校验未通过，未执行。", notify: false)
                 await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "user_approved", executionOutcome: "aborted_boundary_mismatch")
                 return
             }
 
-            let execOutcome = await self.dispatchToolExecution(
-                tool: tool,
-                isUserInitiated: isUserInitiated,
-                resolvedPluginEffect: resolvedPluginEffect,
-                resolvedMCPEffect: resolvedMCPEffect,
-                effect: effectiveEffect,
-                approval: true,
-                autoApproved: false,
-                macPlan: nil,
-                approvedEgressAuthorization: preparedEgressGrant,
-                skipRunCancellationCheck: true
-            )
-            let succeeded: Bool
+            let execOutcome = await DesktopBlockStack.$frames.withValue(capturedBlockFrames) {
+                await self.dispatchToolExecution(
+                    tool: tool,
+                    isUserInitiated: isUserInitiated,
+                    resolvedPluginEffect: resolvedPluginEffect,
+                    resolvedMCPEffect: resolvedMCPEffect,
+                    effect: effectiveEffect,
+                    approval: true,
+                    autoApproved: false,
+                    macPlan: nil,
+                    approvedEgressAuthorization: preparedEgressGrant,
+                    skipRunCancellationCheck: true,
+                    expectedMCPFingerprint: expectedMCPFingerprint
+                )
+            }
+            let outcomeTag: String
             let summaryText: String
             switch execOutcome {
             case .filled(let text):
-                succeeded = true; summaryText = text
+                outcomeTag = "succeeded"; summaryText = text
             case .filledParts(let parts):
-                succeeded = true
+                outcomeTag = "succeeded"
                 summaryText = parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
             case .denied(let msg), .failed(let msg), .durabilityFailure(let msg):
-                succeeded = false; summaryText = msg
+                outcomeTag = "failed"; summaryText = msg
+            case .outcomeUnknown(let parts), .replanRequired(let parts):
+                outcomeTag = "unknown"
+                let text = parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
+                summaryText = text.isEmpty ? "执行结果未知。" : text
             default:
-                succeeded = false; summaryText = "执行结果未知。"
+                outcomeTag = "unknown"; summaryText = "执行结果未知。"
             }
-            let outcomeTag = succeeded ? "succeeded" : "failed"
             if let updated = try? await tasks.journal.change(miniRunID, {
                 if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
                     $0.transactions[idx].state = "finished"
@@ -2139,11 +2234,12 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     $0.transactions[idx].outcome = outcomeTag
                 }
             }) { await tasks.publish(updatedMain) }
-            await tasks.finish(miniRunID, status: succeeded ? .completed : .failed,
-                               error: succeeded ? nil : summaryText, result: summaryText, notify: false)
+            await tasks.finish(miniRunID, status: outcomeTag == "succeeded" ? .completed : (outcomeTag == "unknown" ? .outcomeUnknown : .failed),
+                               error: outcomeTag == "succeeded" ? nil : summaryText, result: summaryText, notify: false)
             await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "user_approved", executionOutcome: outcomeTag)
-            await delegated.onMiniRunCompleted?(capturedName, summaryText)
+            await delegated.onMiniRunCompleted?(capturedCallID, capturedName, outcomeTag, summaryText)
         }
+        return true
     }
 
     private func dispatchToolExecution(
@@ -2156,7 +2252,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         autoApproved: Bool,
         macPlan: DesktopMacUITools.Prepared?,
         approvedEgressAuthorization: CrossDeviceEgressAuthorization?,
-        skipRunCancellationCheck: Bool = false
+        skipRunCancellationCheck: Bool = false,
+        expectedMCPFingerprint: String? = nil
     ) async -> IOSAgentToolOutcome {
         let policy = approvalPolicy
         do {
@@ -2399,7 +2496,14 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             case "mcp_list", "mcp_describe_tool", "mcp_call_tool":
                 let requireReadOnlyMCP = tool.toolName == "mcp_call_tool" && !approval
                 do {
-                    output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input, requireReadOnly: requireReadOnlyMCP)
+                    output = try await mcp.perform(
+                        name: tool.toolName,
+                        argumentsJSON: tool.input,
+                        requireReadOnly: requireReadOnlyMCP,
+                        expectedFingerprint: expectedMCPFingerprint
+                    )
+                } catch is DesktopMCPConnectionChanged {
+                    return .denied("MCP 服务连接配置已变化，已中止执行，请重新确认。")
                 } catch is DesktopMCPReadOnlyChanged {
                     // P1-2: Reconnect/catalog refresh dropped readOnlyHint=true before dispatch; downgrade ledger & re-evaluate as write.
                     let callID = tool.toolCallId
@@ -2416,8 +2520,16 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                         effect: .sideEffect
                     )
                 }
-                if tool.toolName == "mcp_list", args["refresh"] as? Bool == true { taintState.recordSource("mcp_list") }
+                if tool.toolName == "mcp_list", args["refresh"] as? Bool == true {
+                    taintState.recordSource("mcp_list")
+                    if isBackgroundTask { _ = await tasks.updateBackground(runID) { $0.hasExternalTaint = true } }
+                }
                 if tool.toolName == "mcp_call_tool" {
+                    let completedMCPFingerprint: String? = await MainActor.run {
+                        guard let rawID = DesktopTaintGuard.mcpServerID(from: tool.input),
+                              let serverID = UUID(uuidString: rawID) else { return nil }
+                        return mcp.connectionFingerprint(forServerID: serverID)
+                    }
                     if let name = args["name"] as? String, name.hasPrefix("synara_"),
                        let raw = args["server_id"] as? String {
                         await MainActor.run {
@@ -2425,7 +2537,14 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                             previousSynaraRead = name == "synara_read_task" ? tool.toolCallId : nil
                         }
                     }
-                    taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
+                    taintState.recordToolCompletionIfUntrusted(
+                        toolName: tool.toolName,
+                        arguments: tool.input,
+                        mcpConnectionFingerprint: completedMCPFingerprint
+                    )
+                    if isBackgroundTask, taintState.isTainted {
+                        _ = await tasks.updateBackground(runID) { $0.hasExternalTaint = true }
+                    }
                     return .filledParts(try await MainActor.run {
                         guard let object = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
                             throw DesktopRuntimeError.message("MCP结果不是JSON对象。")
@@ -2610,11 +2729,21 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             if ["plugin_install", "plugin_import", "plugin_enable", "plugin_disable", "plugin_delete"].contains(tool.toolName) {
                 try await refreshToolCatalog()
             }
+            let describeMCPFingerprint: String? = await MainActor.run {
+                guard tool.toolName == "mcp_describe_tool",
+                      let rawID = DesktopTaintGuard.mcpServerID(from: tool.input),
+                      let serverID = UUID(uuidString: rawID) else { return nil }
+                return mcp.connectionFingerprint(forServerID: serverID)
+            }
             taintState.recordToolCompletionIfUntrusted(
                 toolName: tool.toolName,
                 arguments: tool.input,
-                pluginEffect: resolvedPluginEffect.map { val in { _ in val } }
+                pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+                mcpConnectionFingerprint: describeMCPFingerprint
             )
+            if isBackgroundTask, taintState.isTainted {
+                _ = await tasks.updateBackground(runID) { $0.hasExternalTaint = true }
+            }
             if genUIPolicy.toolDirectBinding,
                GenUiToolDirectBinder.shared.isDirectBindableTool(toolName: tool.toolName, platform: DesktopGenUIWave2Runtime.platformName) {
                 let boundParts = genUiLock.withLock {
@@ -2643,7 +2772,16 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         } catch is CancellationError { return .denied("任务已取消。") }
         catch {
             if tool.toolName == "mcp_call_tool" {
-                taintState.recordToolCompletionIfUntrusted(toolName: tool.toolName, arguments: tool.input)
+                let errFP: String? = await MainActor.run {
+                    guard let rawID = DesktopTaintGuard.mcpServerID(from: tool.input),
+                          let serverID = UUID(uuidString: rawID) else { return nil }
+                    return mcp.connectionFingerprint(forServerID: serverID)
+                }
+                taintState.recordToolCompletionIfUntrusted(
+                    toolName: tool.toolName,
+                    arguments: tool.input,
+                    mcpConnectionFingerprint: errFP
+                )
             }
             let preservesMessage = error is DesktopRuntimeError || error is DesktopCalendarError ||
                 error is ChatImageGenerationReference.EnrichmentError

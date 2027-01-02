@@ -47,15 +47,9 @@ extension DesktopAgentExecutor {
         let invocation = try DesktopJSON.decode([DesktopMessage].self,
             from: DesktopProviderBridge.shared.projectMessages(messages: [DesktopEngineTranscript.history(message)])).first?.canonicalJSON
         let ledger = DesktopEngineLedger(tasks: tasks, runID: runID)
-        let pluginEffect = plugins?.toolEffect(for: name)
-        let mcpEffect = name == "mcp_call_tool" ? mcp.effect(forCall: tool.input) : nil
         let prepared = await ledger.recordToolCallPrepared(runId: runID.uuidString, toolCallId: tool.toolCallId,
             toolName: tool.toolName, argsDigest: chatInputDigest(for: tool.input),
-            effectClass: DesktopToolRegistry.effectClass(
-                for: name, arguments: tool.input,
-                pluginEffect: pluginEffect.map { val in { _ in val } },
-                mcpEffect: mcpEffect
-            ))
+            effectClass: classifyEffectClass(for: name, arguments: tool.input))
         guard case .ready = prepared else { throw DesktopBlockFailure("无法保存工具调用或已经执行，未再次派发。", kind: .durability) }
         let callID = tool.toolCallId
         do {

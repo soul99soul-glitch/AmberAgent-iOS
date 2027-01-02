@@ -474,6 +474,7 @@ extension Date {
             s.warmupRemaining = 2
             s.backoff = 0
             s.grants = []
+            s.delegatedApproval = false
             s.confirmedLocalChat = nil
             s.sharedIdentity = sharedIdentity
             s.binding = binding
@@ -494,7 +495,7 @@ extension Date {
             if action != .stop || s.activeRun == nil || s.pendingWork?.runId == s.activeRun?.run.runId {
                 s.pendingWork?.stopRequested = true
             }
-            if action == .disable { s.enabled = false; s.grants = []; s.confirmedLocalChat = nil }
+            if action == .disable { s.enabled = false; s.grants = []; s.delegatedApproval = false; s.confirmedLocalChat = nil }
             if action == .clear { s.last = nil; s.seenClueDigests = nil; s.intents.removeAll { $0.identityId == s.binding?.identityId } }
             for i in s.intents.indices where s.intents[i].pending && !s.intents[i].frozen {
                 if action == .disable {

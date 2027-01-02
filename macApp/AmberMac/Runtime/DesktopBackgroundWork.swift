@@ -10,6 +10,8 @@ struct DesktopBackgroundWork: Codable, Equatable, Sendable {
     let tools: Bool
     var originMessageID: UUID?
     var requiresSourceAttachments: Bool?
+    /// Persisted flag indicating untrusted external content (including `mcp_list(refresh=true)`) entered this background run (P1-6).
+    var hasExternalTaint: Bool?
     var remainingMinutes: Int { max(1, Int(ceil(deadline.timeIntervalSinceNow / 60))) }
     var paused = false
     var checkpoint = ""
