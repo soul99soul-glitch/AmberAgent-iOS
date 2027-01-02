@@ -157,6 +157,10 @@ struct DesktopAutonomyPanelView: View {
                             Text(note.subtitle).font(.caption).foregroundStyle(.secondary)
                             Text("来源  \(note.sourceLabels)" + (note.expiresAt == .max ? "" : "  ·  \(Date(autonomyMillis: note.expiresAt).formatted()) 到期"))
                                 .font(.caption).foregroundStyle(.secondary)
+                            if let links = note.links, !links.isEmpty {
+                                Text("网页参考  \(links.joined(separator: "、"))")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
                         }
                         Spacer()
                         forget(.note(note.id))

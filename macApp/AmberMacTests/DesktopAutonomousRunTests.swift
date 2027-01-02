@@ -131,10 +131,14 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         await restart()
     }
 
+    var webSearch: DesktopAutonomy.WebSearchHandler?
+    var webRead: DesktopAutonomy.WebReadHandler?
+
     func restart(mailbox: (@MainActor () -> DesktopAutonomy.Mailbox?)? = nil) async {
         host = DesktopAutonomy(workspace: workspace, directory: directory, clock: { [unowned self] in now },
             calendar: { [unowned self] in calendar }, transport: model, mailbox: mailbox,
-            restraint: { [unowned self] in restraint }, verifiedSync: { [unowned self] in verified })
+            restraint: { [unowned self] in restraint }, verifiedSync: { [unowned self] in verified },
+            webSearch: webSearch, webRead: webRead)
         workspace.autonomy = host
         scheduler.autonomy = host
         host.reconcile()

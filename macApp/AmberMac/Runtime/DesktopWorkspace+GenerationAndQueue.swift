@@ -858,6 +858,7 @@ extension DesktopWorkspace {
                                                                   model: configuration, apiKeyIsEmpty: apiKey.isEmpty)
                     else { return nil }
                     self.activeTasks[token]?.run.permitsAutonomyOutput = offer.permits
+                    self.activeTasks[token]?.run.autonomyContinuationHasWebLinks = offer.hasWebLinks
                     return offer.text
                 }
             }

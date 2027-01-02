@@ -400,7 +400,10 @@ private extension DesktopRunContext {
     }
 
     private func toolDeclarations(_ context: DesktopRunContext) -> [DesktopToolDeclaration] {
-        if context.autonomous != nil { return context.toolsEnabled ? DesktopToolRegistry.autonomousReads : [] }
+        if context.autonomous != nil {
+            guard context.toolsEnabled else { return [] }
+            return DesktopToolRegistry.autonomousReads + (context.autonomousWebRead ? DesktopToolRegistry.autonomousWebReads : [])
+        }
         // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
         let scheduling = scheduler != nil && context.approvalPolicy == nil
         var declarations = DesktopToolRegistry.agentDeclarations(
@@ -631,6 +634,9 @@ private extension DesktopRunContext {
                    let context = try await wiring.sink.initialLocalContext(
                        count: values.count, trailingUsers: values.reversed().prefix { $0.role == .user }.count
                    ) {
+                    if await wiring.sink.hasWebLinksContext {
+                        executor.taintState.recordSource("autonomy_web_note")
+                    }
                     let note = DesktopMessage(role: .system, text: context)
                     projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([note])), at: 0)
                 }
@@ -931,6 +937,7 @@ final class DesktopEngineTranscript: @unchecked Sendable {
     }
 
     @MainActor var allowsAutomationRoute: Bool { generation.permitsAutonomyOutput == nil }
+    @MainActor var hasWebLinksContext: Bool { generation.autonomyContinuationHasWebLinks }
 
     // Superseding the first upload adds user turns but no assistant or tool turns.
     // Reuse its one-time offer only for that upload, never in the durable transcript.
@@ -2257,8 +2264,11 @@ extension DesktopAgentProvider {
         if let cap = session.store.state.locks?["outputTokens"] {
             model.maxOutputTokens = min(model.maxOutputTokens ?? cap, cap)
         }
-        let context = DesktopRunContext(conversationID: owner, toolsEnabled: !session.names.isEmpty, autonomous: session.run)
-        let catalog = toolDeclarations(context).filter { session.names.contains($0.name) }
+        var context = DesktopRunContext(conversationID: owner, toolsEnabled: !session.names.isEmpty, autonomous: session.run)
+        context.autonomousWebRead = !session.localReview && (session.names.contains("search_web") || session.names.contains("read_page"))
+        let catalog = toolDeclarations(context).filter { decl in
+            session.names.contains(decl.name) && (!session.localReview || !["search_web", "read_page"].contains(decl.name))
+        }
         let tools = try bridge.declarations(json: Self.schemaJSON(catalog))
         let ledger = DesktopAutonomyLedger(session, model: model.modelID, provider: configuration.id)
         let route = AutonomousTransport(base: transport ?? DesktopEngineTransport(), ledger: ledger,

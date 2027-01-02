@@ -794,4 +794,10 @@ extension DesktopToolRegistry {
         .init(name: "memory_tool", description: "search 用 query 查有效记忆，read 用本轮引用 id 展开。",
               parametersJSON: #"{"type":"object","properties":{"action":{"enum":["search","read"],"type":"string"},"query":{"type":"string"},"id":{"type":"string"}},"required":["action"],"additionalProperties":false}"#, needsApproval: false)
     ]
+    static let autonomousWebReads: [DesktopToolDeclaration] = [
+        .init(name: "search_web", description: "搜索公开互联网（只读）。传 query 与可选 max_results（1–50），返回不可信摘要和 w 编号。",
+              parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":50}},"required":["query"],"additionalProperties":false}"#, needsApproval: false),
+        .init(name: "read_page", description: "匿名只读公开网页文字。url 须来自本轮搜索结果或本人消息原文，不含读图与视频。",
+              parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"},"question":{"type":"string"}},"required":["url"],"additionalProperties":false}"#, needsApproval: false)
+    ]
 }

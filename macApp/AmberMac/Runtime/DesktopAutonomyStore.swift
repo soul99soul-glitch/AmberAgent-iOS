@@ -26,6 +26,7 @@ struct AutonomyBudget: Codable, Equatable, Sendable {
     var clueCharacters = 8_000
     var continuationPerTurn = 2
     var continuationPerNote = 5
+    var webReads = 4
 
     static var fields: [(key: String, title: String, path: WritableKeyPath<Self, Int>)] { [
         ("runTokens","单次 Token",\.runTokens), ("dailyTokens","每日 Token",\.dailyTokens),
@@ -36,7 +37,8 @@ struct AutonomyBudget: Codable, Equatable, Sendable {
         ("cooldownMinutes","冷却分钟",\.cooldownMinutes), ("intentCount","关注数量",\.intentCount),
         ("retentionDays","关注天数",\.retentionDays), ("reviews","复评次数",\.reviews),
         ("clueItems","线索条数",\.clueItems), ("clueCharacters","线索字数",\.clueCharacters),
-        ("continuationPerTurn","每轮接续条数",\.continuationPerTurn), ("continuationPerNote","单条接续回合",\.continuationPerNote)
+        ("continuationPerTurn","每轮接续条数",\.continuationPerTurn), ("continuationPerNote","单条接续回合",\.continuationPerNote),
+        ("webReads","网页读取次数",\.webReads)
     ] }
     var values: [String:Int] { Dictionary(uniqueKeysWithValues: Self.fields.map { ($0.key, self[keyPath: $0.path]) }) }
 
@@ -107,7 +109,7 @@ struct AutonomyBinding: Codable, Equatable {
 }
 
 enum AutonomyGrant: String, Codable, CaseIterable {
-    case continuation, contact, delegation, drafts
+    case continuation, contact, delegation, drafts, webRead
 
     var title: String {
         switch self {
@@ -115,6 +117,7 @@ enum AutonomyGrant: String, Codable, CaseIterable {
         case .contact: "允许在本机动态给我留言"
         case .delegation: "允许申请跨端协作（逐次确认）"
         case .drafts: "允许在本机存开发需求草稿"
+        case .webRead: "允许自主运行搜索和阅读公开网页（只读）"
         }
     }
 }
@@ -157,6 +160,7 @@ struct AutonomyState: Codable {
         var waitingSince: Int64?
         var waitMillis: Int64?
         var extraTools: Int?
+        var webReads: Int?
         var searches: Int?
         var matchedSearches: Int?
         var searchYield: Double? {
@@ -639,7 +643,7 @@ extension Date {
     }
 
     func finish(_ run: AutonomousRun, decision: AutonomousDecision, refs: [AutonomousSource], now: Int64,
-                feedback: [AutonomousSource] = [], seenClues: [String] = []) throws {
+                feedback: [AutonomousSource] = [], seenClues: [String] = [], ignoreBudgetChange: Bool = false) throws {
         try update { s in
             guard s.valid(run, now: now), (decision.revisitAfter ?? .max) > now, s.activeRun?.rounds.last?.sent == true,
                   (s.activeRun?.tokens ?? 0) <= s.limit("runTokens"), s.tokens <= s.limit("dailyTokens") else { throw CancellationError() }
@@ -707,7 +711,7 @@ extension Date {
                 s.undoHabit(trial, now: now, reason: "同场景实际检索命中率未改善，已恢复原建议。", result: run.runId)
             }
             s.retire(decision.result == .blocked ? "model" : nil, now: now, result: decision.result)
-            if let patch = decision.budgetChange {
+            if !ignoreBudgetChange, let patch = decision.budgetChange {
                 guard s.permits(patch) else { throw CocoaError(.coderInvalidValue) }
                 try s.changeBudget(s.budget.changing(patch), id: run.runId, now: now, reason: decision.reason)
             }

@@ -35,6 +35,7 @@ enum DesktopProviderEvent: Sendable {
 final class DesktopGeneration: @unchecked Sendable {
     @MainActor var requiresAgentJournal = false
     @MainActor var prepareAutonomyContext: (@MainActor () async -> String?)?
+    @MainActor var autonomyContinuationHasWebLinks = false
     // The run survives a transfer to background. Keep the live permission
     // check with it, without putting the note or its sources in the journal.
     @MainActor var permitsAutonomyOutput: (@MainActor (String) -> Bool)?
@@ -237,6 +238,7 @@ struct AutonomousDecision: Decodable, Sendable {
     let keepDays: Int?
     let privateNote: Bool?
     let verified: Bool?
+    let links: [String]?
     struct WorkFields: Decodable, Sendable {
         let goal: String?
         let progress: String?
@@ -257,7 +259,7 @@ struct AutonomousDecision: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case result, operation, summary, revisitAfter, sourceRefs, budgetChange, nextOpportunityAt
-        case reason, topic, target, url, expected, keepDays, verified, workFields, trial, appliedTrial
+        case reason, topic, target, url, expected, keepDays, verified, links, workFields, trial, appliedTrial
         case privateNote = "private"
     }
 
@@ -308,10 +310,15 @@ struct AutonomousDecision: Decodable, Sendable {
         switch (review, d.result, d.operation) {
         case (_, .idle, nil), (_, .blocked, nil): break
         case (_, .note, nil), (_, .later, nil), (_, .contact, nil):
-            keys.formUnion(["summary", "topic", "sourceRefs", "keepDays", "private", "verified", "workFields"])
+            keys.formUnion(["summary", "topic", "sourceRefs", "keepDays", "private", "verified", "links", "workFields"])
             guard let body = d.summary, DesktopHistoryTools.safeAutonomyText(body),
                   d.topic.map(DesktopHistoryTools.safeAutonomyText) ?? true,
                   d.keepDays.map({ (1...Int(Int32.max)).contains($0) }) ?? true else { throw CocoaError(.coderInvalidValue) }
+            if let links = d.links {
+                guard Set(links).count == links.count,
+                      links.allSatisfy({ $0.hasPrefix("w") && Int($0.dropFirst()).map({ $0 > 0 }) == true })
+                else { throw CocoaError(.coderInvalidValue) }
+            }
             if let wf = d.workFields {
                 guard [wf.goal, wf.progress, wf.blocker, wf.nextStep, wf.acceptance]
                     .compactMap({ $0 }).allSatisfy(DesktopHistoryTools.safeAutonomyText)
@@ -345,6 +352,7 @@ struct AutonomousDecision: Decodable, Sendable {
 
 struct DesktopRunContext: Sendable {
     let autonomous: AutonomousRun?
+    var autonomousWebRead = false
     let localChat: Bool
     let conversationID: UUID
     let toolsEnabled: Bool
