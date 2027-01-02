@@ -868,7 +868,7 @@ extension DesktopWorkspace {
             run.submittedText = statusInput?.trimmingCharacters(in: .whitespacesAndNewlines)
             state.replyTools = replyTools
             #if !AMBER_MAC_PREVIEW && canImport(Shared)
-            if directComposerInput, apiKey.isEmpty, run.requiresAgentJournal,
+            if directComposerInput, run.requiresAgentJournal,
                !isPluginWake, !isSpecialistBotForPlanning, !resolvedIsVoiceDelegation, voiceCallID == nil,
                transientUserPrompt == nil, roundtripId == nil, autoGreetContinuityId == nil,
                !generativeUiRepairAttempted, let user = resolvedUserMessage, triggerUserMessageID == user.id,
@@ -883,9 +883,12 @@ extension DesktopWorkspace {
                           !self.stoppingTaskIDs.contains(token), self.backgroundTokens[token] == nil,
                           let current = self.conversations.first(where: { $0.id == conversationID })?.messages
                             .first(where: { $0.id == user.id }), current.text == user.text,
-                          let offer = self.autonomy?.continuation(owner: conversationID, user: current, model: configuration)
+                          let offer = self.autonomy?.continuation(owner: conversationID, user: current,
+                                                                  model: configuration, apiKeyIsEmpty: apiKey.isEmpty)
                     else { return nil }
                     self.activeTasks[token]?.run.permitsAutonomyOutput = offer.permits
+                    self.activeTasks[token]?.run.autonomyContinuationHasWebLinks = offer.hasWebLinks
+                    self.activeTasks[token]?.run.autonomyContinuationIncludesLocalNote = offer.includesLocalNote
                     return offer.text
                 }
             }
@@ -1176,6 +1179,7 @@ extension DesktopWorkspace {
                       !isTerminating,
                       !stoppingTaskIDs.contains(completedToken),
                       !pendingSupplement,
+                      active.run.permitsAutonomyOutput == nil,
                       active.generativeUiRequirement.required,
                       !DesktopGenerativeUiRequestPolicy.hasUnresolvedToolCall(in: turnAssistants),
                       let issue = DesktopGenerativeUiRequestPolicy.widgetIssue(
@@ -1256,13 +1260,23 @@ extension DesktopWorkspace {
                     }
                 }
             }
+            if active.run.autonomyContinuationIncludesLocalNote {
+                for position in conversations[index].messages.indices {
+                    let message = conversations[index].messages[position]
+                    if message.role == .assistant, message.id == active.assistantID || ownedSet.contains(message.id) {
+                        conversations[index].messages[position].markLocalOnlyAutonomyReply()
+                    }
+                }
+            }
             conversations[index].updatedAt = Date()
             persist(conversations[index])
             if !active.isPluginWake, active.roundtripId == nil, let cloudSelf, cloudSelf.cloudChatSyncEnabled {
                 // An accepted supplement survives a failed or cancelled assistant turn.
+                // Never upload an assistant reply that continued a local-only work note.
+                let skipAssistantSync = active.run.autonomyContinuationIncludesLocalNote
                 let completed = conversations[index].messages.filter {
                     ($0.id == active.assistantID || ownedSet.contains($0.id)) &&
-                        ($0.role == .user || ($0.role == .assistant && resolvedTerminal == .complete))
+                        ($0.role == .user || (!skipAssistantSync && $0.role == .assistant && resolvedTerminal == .complete))
                 }
                 cloudSelf.chatSync.enqueue(completed, owner: conversationID, store: cloudSelf)
             }

@@ -527,6 +527,13 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         applyCanonicalTextMetadata(["amber.voice_provisional": "1"])
     }
 
+    // Assistant replies continuing a local-only autonomy note must never upload via immediate sync or 7-day backfill.
+    var isLocalOnlyAutonomyReply: Bool { canonicalTextMetadataValue(forKey: "amber.autonomy.local_only_reply") == "1" }
+
+    mutating func markLocalOnlyAutonomyReply() {
+        applyCanonicalTextMetadata(["amber.autonomy.local_only_reply": "1"])
+    }
+
     mutating func markVoiceCallTranscript(callID: String, timestamp: Date = Date()) {
         let trimmedCallID = callID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCallID.isEmpty else { return }
@@ -894,7 +901,7 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     /// Legacy local chat has no envelope. A known non-chat source always wins over wire metadata.
     var ordinaryChatKind: String? {
         guard state == .complete, !isHiddenFromTimeline, !isCrossDeviceCard, !isVoiceCallSummary,
-              !isProvisionalVoiceTranscript, botRelay == nil, originRef?.isLocalLedger != false,
+              !isProvisionalVoiceTranscript, !isLocalOnlyAutonomyReply, botRelay == nil, originRef?.isLocalLedger != false,
               remoteSourceLabel == nil, remoteResultID == nil,
               tools.allSatisfy({ $0.status != .pending && $0.status != .running }) else { return nil }
         let expected: String

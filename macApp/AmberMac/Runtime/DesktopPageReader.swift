@@ -6,34 +6,60 @@ enum DesktopPageReader {
     typealias ImageReader = @Sendable (Data, String) async throws -> String
     typealias VideoReader = @Sendable (URL, String?, String?) async -> VideoReading.Report?
 
-    @MainActor static func read(_ input: String, conversation: String, settings: DesktopSettings?, canWatch: Bool) async -> String {
+    @MainActor static func read(_ input: String, conversation: String, settings: DesktopSettings?, canWatch: Bool,
+                                allowImages: Bool = true, allowCrossHostRedirect: Bool = true,
+                                includeFinalURL: Bool = false) async -> String {
         let video = DesktopVideoWatchService.configured(settings)
+        let imageReader: ImageReader?
+        if allowImages {
+            imageReader = DesktopVideoWatchService.configured(settings, pageImage: true).describe
+        } else {
+            imageReader = nil
+        }
+        let videoReader: VideoReader?
+        if canWatch {
+            videoReader = { url, question, focus in
+                var args: DesktopVideoWatchService.Arguments = ["url": .string(url.absoluteString)]
+                if let question { args["question"] = .string(question) }
+                if let focus { args["focus"] = .string(focus) }
+                return await video.watch(args, remote: false, conversationId: conversation).wire
+            }
+        } else {
+            videoReader = nil
+        }
         return await run(input, conversation: conversation, transport: { request in
-            let (response, data) = try await IOSURLSessionSearchHTTPTransport(readingPage: true).sendPublic(request, maximumResponseBytes: 4 * 1024 * 1024)
+            let (response, data) = try await IOSURLSessionSearchHTTPTransport(
+                readingPage: true,
+                allowCrossHostRedirect: allowCrossHostRedirect
+            ).sendPublic(request, maximumResponseBytes: 4 * 1024 * 1024)
             return (data, response)
-        }, imageReader: DesktopVideoWatchService.configured(settings, pageImage: true).describe, videoReader: { url, question, focus in
-            guard canWatch else { return nil }
-            var args: DesktopVideoWatchService.Arguments = ["url": .string(url.absoluteString)]
-            if let question { args["question"] = .string(question) }
-            if let focus { args["focus"] = .string(focus) }
-            return await video.watch(args, remote: false, conversationId: conversation).wire
-        })
+        }, imageReader: imageReader,
+           videoReader: videoReader,
+           allowImages: allowImages, allowCrossHostRedirect: allowCrossHostRedirect, includeFinalURL: includeFinalURL)
     }
 
     static func run(_ input: String, conversation: String?, transport: DesktopSearchHTTPHandler,
-                    imageReader: ImageReader? = nil, videoReader: VideoReader? = nil) async -> String {
+                    imageReader: ImageReader? = nil, videoReader: VideoReader? = nil,
+                    allowImages: Bool = true, allowCrossHostRedirect: Bool = true,
+                    includeFinalURL: Bool = false) async -> String {
         let executor = "mac_local"
         guard let request = PageReading.Request(input) else { return PageReading.failure(executor) }
         do {
             // Recheck public access before every read, including when reusing a parsed page.
             let (final, html) = try await DesktopSearchEngine.fetchScrapePage(request.url.absoluteString,
                 anonymous: true, transport: transport)
+            if !allowCrossHostRedirect {
+                guard let origHost = request.url.host, let finalHost = final.host,
+                      DesktopPublicSearchRedirect.sameRegistrableHost(origHost, finalHost) else {
+                    return PageReading.failure(executor, "跨站重定向已被拒绝。")
+                }
+            }
             try Task.checkCancellation()
             let scope = VideoReading.Scope(device: executor, conversation: conversation,
                 source: ["read_page", request.url.absoluteString, final.absoluteString, html])
             let cached = await VideoReadingCache.shared.page(request.ref, scope: scope)
             var page: Parsed
-            if let cached, !request.wantsImages, !request.wantsVideo {
+            if let cached, !(allowImages && request.wantsImages), !(videoReader != nil && request.wantsVideo) {
                 page = Parsed(document: cached)
             } else {
                 page = try parse(html, base: final)
@@ -49,7 +75,7 @@ enum DesktopPageReader {
                 return report.json(focused: request.focus != nil)
             }
             let chapter = request.focus.flatMap { $0.hasPrefix("chapter:") ? $0 : nil }
-            if request.wantsImages {
+            if allowImages && request.wantsImages {
                 var analysis: String?
                 let image = page.images.first { chapter == nil || chapter == $0.chapter }
                 if image == nil, chapter != nil { report.limitations.append("本章没有可读取的配图。") }
@@ -59,7 +85,7 @@ enum DesktopPageReader {
                 }
                 PageReading.mergeImage(analysis, into: &report)
             }
-            if request.wantsVideo {
+            if videoReader != nil && request.wantsVideo {
                 try Task.checkCancellation()
                 var video: VideoReading.Report?
                 if let candidate = page.videos.first(where: { chapter == nil || chapter == $0.chapter }) {
@@ -72,7 +98,15 @@ enum DesktopPageReader {
             }
             try Task.checkCancellation()
             report.source_ref = cached != nil ? request.ref : await VideoReadingCache.shared.putPage(page.document, scope: scope)
-            return report.json(focused: request.focus != nil)
+            let rawJSON = report.json(focused: request.focus != nil)
+            if includeFinalURL,
+               var obj = try? JSONSerialization.jsonObject(with: Data(rawJSON.utf8)) as? [String: Any] {
+                obj["final_url"] = final.absoluteString
+                if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]) {
+                    return String(decoding: data, as: UTF8.self)
+                }
+            }
+            return rawJSON
         } catch {
             return PageReading.failure(executor, Task.isCancelled ? "已停止阅读。" : "无法读取公开网页，请检查地址、登录要求或访问限制。")
         }

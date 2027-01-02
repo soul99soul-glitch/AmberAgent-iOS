@@ -1735,10 +1735,14 @@ private struct DesktopAutonomyControls: View {
                 ForEach(AutonomyGrant.allCases, id: \.self) { grant in
                     Toggle(grant.title, isOn: Binding(get: { autonomy.permits(grant) },
                         set: { autonomy.setGrant(grant, allowed: $0) }))
-                        .disabled(grant == .continuation && !autonomy.canConfirmLocalChat)
                     if grant == .continuation {
-                        Text("接续限本机 Ollama 或 LM Studio。使用云模型或转发服务时请保持关闭。")
+                        Text("共享工作笔记可由当前主聊模型接续；仅本机工作笔记和旧笔记仍只给已确认的本机模型。")
                             .font(.caption).foregroundStyle(.secondary)
+                        Toggle("确认当前模型仅在本机推理（允许接续仅本机工作笔记）", isOn: Binding(
+                            get: { autonomy.isLocalInferenceConfirmed },
+                            set: { autonomy.setConfirmedLocalChat($0) }
+                        ))
+                        .disabled(!autonomy.canConfirmLocalChat || !autonomy.permits(.continuation))
                     }
                 }
             }

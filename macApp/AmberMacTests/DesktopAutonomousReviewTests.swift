@@ -20,21 +20,34 @@ import XCTest
         for authorized in [true, false] {
             let f = try await AutonomyFixture()
             defer { f.cleanup() }
-            f.model.enqueue(f.create(), .tool("history_search", #"{"query":"散步"}"#),
+            f.model.enqueue(f.create(summary: "午饭后散步"), .tool("history_search", #"{"query":"散步"}"#),
                             .text(#"{"result":"internal_update","operation":"complete"}"#))
             await f.enable()
             let initial = try XCTUnwrap(f.host.store.state.intents.first)
+            let initialVersion = f.host.store.state.contextVersion
             try await merge(f, authorized: authorized)
             let changed = try XCTUnwrap(f.host.store.state.intents.first)
-            XCTAssertEqual(changed.revision, initial.revision + 1)
-            XCTAssertTrue(changed.needsReview)
+            XCTAssertNotEqual(f.host.store.state.contextVersion, initialVersion)
             XCTAssertEqual(changed.summary, initial.summary)
             XCTAssertEqual(changed.reviewCount, 0)
             XCTAssertEqual(changed.expiresAt, initial.expiresAt)
             XCTAssertEqual(f.model.requests.count, 1)
-            await f.tick()
-            XCTAssertEqual(f.model.requests.last?.text.contains("已吃完"), authorized)
-            XCTAssertEqual(f.host.store.state.intents.first?.status, .completed)
+            if authorized {
+                XCTAssertEqual(changed.revision, initial.revision + 1)
+                XCTAssertTrue(changed.needsReview)
+                await f.tick()
+                XCTAssertEqual(f.model.requests.last?.text.contains("已吃完"), true)
+                XCTAssertEqual(f.host.store.state.intents.first?.status, .completed)
+            } else {
+                // P1-6: Unverified sync markers update contextVersion without advancing future intents or exposing unverified text.
+                XCTAssertEqual(changed.revision, initial.revision)
+                XCTAssertFalse(changed.needsReview)
+                XCTAssertEqual(changed.revisitAfter, initial.revisitAfter)
+                f.now = try XCTUnwrap(changed.revisitAfter.map(Date.init(autonomyMillis:)))
+                await f.tick()
+                XCTAssertEqual(f.model.requests.last?.text.contains("已吃完"), false)
+                XCTAssertEqual(f.host.store.state.intents.first?.status, .completed)
+            }
             XCTAssertEqual(f.workspace.conversations.first?.messages.count, 1)
             XCTAssertTrue(f.workspace.agentTasks.records.isEmpty)
         }
@@ -140,12 +153,16 @@ import XCTest
             XCTAssertEqual(after.status, .deferred)
             XCTAssertEqual(after.expiresAt, before.expiresAt)
             await f.tick(3600)
-            await f.tick(3600)
             XCTAssertEqual(f.model.requests.count, 3)
             XCTAssertEqual(f.host.store.state.last?.result, .internalUpdate)
             XCTAssertEqual(f.host.store.state.intents.first?.status, operation == "abandon" ? .abandoned : .completed)
             XCTAssertEqual(f.host.store.state.intents.first?.summary, "")
             XCTAssertNil(f.host.store.state.intents.first?.revisitAfter)
+            // P1-5: The preserved free wakeup window from t0+5400s runs as a free wakeup (intentId == nil), never re-running the closed intent.
+            f.model.enqueue(.idle)
+            await f.tick(3600)
+            XCTAssertEqual(f.model.requests.count, 4)
+            XCTAssertNil(f.host.store.state.last?.run.intentId)
             XCTAssertGreaterThan(try XCTUnwrap(f.host.nextDate), f.now)
             try f.verifyQuiet()
         }

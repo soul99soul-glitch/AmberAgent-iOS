@@ -81,6 +81,7 @@ import XCTest
         let initial = await f.host.panel()
         XCTAssertTrue(initial.notes.isEmpty)
         f.host.setGrant(.continuation, allowed: true)
+        f.host.setConfirmedLocalChat(true)
         let next = try XCTUnwrap(f.host.nextDate)
         f.model.enqueue(.tool("history_search", #"{"query":"山河"}"#),
                         .text(#"{"result":"later","summary":"聊聊韩微的转变"}"#))
@@ -167,6 +168,7 @@ import XCTest
         f.model.enqueue(.text(#"{"result":"later","summary":"接续线索甲"}"#), .text("聊聊新的理解。"))
         await f.enable()
         f.host.setGrant(.continuation, allowed: true)
+        f.host.setConfirmedLocalChat(true)
         f.workspace.draft = "继续聊"
         f.workspace.send()
         try await f.waitForRequest(2)
@@ -190,6 +192,7 @@ import XCTest
         f.model.enqueue(.text(#"{"result":"later","summary":"只在本机的接续线索"}"#), .wait, .wait)
         await f.enable()
         f.host.setGrant(.continuation, allowed: true)
+        f.host.setConfirmedLocalChat(true)
         let w = f.workspace
         w.draft = "接着说"
         w.send()
@@ -220,6 +223,7 @@ import XCTest
         f.model.enqueue(.text(#"{"result":"later","summary":"本机待聊线索"}"#), .wait)
         await f.enable()
         f.host.setGrant(.continuation, allowed: true)
+        f.host.setConfirmedLocalChat(true)
         w.draft = "继续说"
         w.send()
         try await f.waitForRequest(2)
@@ -264,6 +268,7 @@ import XCTest
             f.model.enqueue(.text(#"{"result":"later","summary":"本机待聊"}"#), .wait)
             await f.enable()
             f.host.setGrant(.continuation, allowed: true)
+            f.host.setConfirmedLocalChat(true)
             w.draft = "继续"
             w.send()
             try await f.waitForRequest(2)
@@ -299,6 +304,7 @@ import XCTest
         f.model.enqueue(.text(#"{"result":"later","summary":"待聊"}"#), .wait)
         await f.enable()
         f.host.setGrant(.continuation, allowed: true)
+        f.host.setConfirmedLocalChat(true)
         w.draft = "今天"
         w.send()
         try await f.waitForRequest(2)
@@ -506,18 +512,21 @@ import XCTest
             let f = try await AutonomyFixture(localChat: local)
             defer { f.cleanup() }
             f.provider.testTransport = f.model
+            // Ungrounded note (no verified shareable sources) stays share=.local.
             f.model.enqueue(.text(#"{"result":"later","summary":"只在本机出现的线索"}"#), .text("正常聊天"))
             await f.enable()
             if local {
                 try f.host.store.update { $0.grants = [.continuation] }
             } else { f.host.setGrant(.continuation, allowed:true) }
-            XCTAssertFalse(f.host.permits(.continuation))
+            XCTAssertTrue(f.host.permits(.continuation))
+            XCTAssertFalse(f.host.isLocalInferenceConfirmed)
             f.workspace.draft = "继续"
             f.workspace.send()
             try await f.waitForRequest(2)
             for _ in 0..<200 where f.workspace.isGenerating { try await Task.sleep(for:.milliseconds(5)) }
             XCTAssertFalse(try XCTUnwrap(f.model.requests.last).text.contains("只在本机出现的线索"))
             let panel = await f.host.panel()
+            XCTAssertEqual(panel.notes.first?.share, .local)
             XCTAssertTrue(try XCTUnwrap(panel.notes.first).offeredTo.isEmpty)
         }
         for endpoint in ["http://127.0.0.1:3425/v1", "http://localhost:9000/v1", "https://example.invalid/v1"] {
@@ -525,6 +534,98 @@ import XCTest
         }
         XCTAssertFalse(DesktopAutonomy.localCandidate(.init(name:"Ollama",kind:.openAI,
             baseURL:"http://localhost:11434/v1",modelID:"chat:cloud")))
+    }
+
+    func testCloudMainChatContinuesAccountNotesWhileBlockingLocalAndLegacyNotes() async throws {
+        let user = DesktopMessage(role: .user, text: "周六去上海看宋代绘画展", createdAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let f = try await AutonomyFixture([user], localChat: false)
+        defer { f.cleanup() }
+        try f.pairCloudSync(acceptedMessages: [user])
+        await f.restart()
+        f.provider.testTransport = f.model
+        f.model.enqueue(
+            .tool("history_search", #"{"query":"宋代绘画"}"#),
+            .text(#"{"result":"later","summary":"宋代绘画展加开了夜场","verified":false}"#),
+            .tool("history_search", #"{"query":"宋代绘画"}"#),
+            .text(#"{"result":"later","summary":"仅留本机的随想","private":true}"#),
+            .text("好的，我们聊聊夜场。")
+        )
+        await f.enable()
+        f.host.setGrant(.continuation, allowed: true)
+        XCTAssertTrue(f.host.permits(.continuation))
+        XCTAssertFalse(f.host.isLocalInferenceConfirmed)
+        f.now = try XCTUnwrap(f.host.nextDate)
+        await f.tick()
+        let panel = await f.host.panel()
+        XCTAssertEqual(panel.notes.count, 2)
+        let accountNote = try XCTUnwrap(panel.notes.first { $0.summary.contains("夜场") })
+        let localNote = try XCTUnwrap(panel.notes.first { $0.summary.contains("仅留本机") })
+        XCTAssertEqual(accountNote.share, .account)
+        XCTAssertEqual(accountNote.verified, false)
+        XCTAssertEqual(localNote.share, .local)
+
+        // Inject a legacy note JSON (no share field) on disk to confirm it stays local-only.
+        let notesFile = f.directory.appendingPathComponent("autonomy/notes/v1.json")
+        var rawArray = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: notesFile)) as? [[String: Any]])
+        rawArray.append([
+            "id": UUID().uuidString,
+            "scope": ["identityID": accountNote.scope.identityID.uuidString, "owner": f.owner.uuidString],
+            "kind": "share",
+            "summary": "旧版遗留本机笔记",
+            "uncertainty": "medium",
+            "sources": [["role": "user", "id": user.id.uuidString, "version": AutonomousSource.digest(user.text)]],
+            "createdAt": f.now.autonomyMillis,
+            "expiresAt": Int64.max,
+            "state": "forLater",
+            "offeredTo": []
+        ])
+        try JSONSerialization.data(withJSONObject: rawArray).write(to: notesFile, options: .atomic)
+
+        f.workspace.draft = "周末有什么安排？"
+        f.workspace.send()
+        try await f.waitForRequest(5)
+        for _ in 0..<200 where f.workspace.isGenerating { try await Task.sleep(for: .milliseconds(5)) }
+        let mainRequest = try XCTUnwrap(f.model.requests.last).text
+        XCTAssertTrue(mainRequest.contains("宋代绘画展加开了夜场"))
+        XCTAssertTrue(mainRequest.contains("待核实"))
+        XCTAssertFalse(mainRequest.contains("仅留本机的随想"))
+        XCTAssertFalse(mainRequest.contains("旧版遗留本机笔记"))
+    }
+
+    func testFourWaySplitAndTunableContinuationDefaults() async throws {
+        let user = DesktopMessage(role: .user, text: "记录一场音乐会", createdAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let f = try await AutonomyFixture([user], localChat: false)
+        defer { f.cleanup() }
+        try f.pairCloudSync(acceptedMessages: [user])
+        await f.restart()
+        f.model.enqueue(
+            .tool("history_search", #"{"query":"音乐会"}"#),
+            .text(#"{"result":"later","summary":"音乐会曲目已公布"}"#)
+        )
+        await f.enable()
+        let panel = await f.host.panel()
+        let note = try XCTUnwrap(panel.notes.first)
+        XCTAssertEqual(note.share, .account)
+        // 1. Cross-device share requires pairing + chat sync.
+        XCTAssertTrue(f.host.canShareWorkNoteCrossDevice(note))
+        // 2. Continuation requires .continuation grant, independent of .contact and .delegation.
+        let model = try XCTUnwrap(f.workspace.settings.selectedProvider)
+        XCTAssertNil(f.host.continuation(owner: f.owner, user: .init(role: .user, text: "聊点啥"), model: model))
+        f.host.setGrant(.continuation, allowed: true)
+        XCTAssertFalse(f.host.permits(.contact))
+        XCTAssertFalse(f.host.permits(.delegation))
+        // Default continuationPerNote is 5 (tunable in budget).
+        XCTAssertEqual(f.host.store.state.budget.continuationPerTurn, 2)
+        XCTAssertEqual(f.host.store.state.budget.continuationPerNote, 5)
+        for i in 1...5 {
+            let offer = f.host.continuation(owner: f.owner, user: .init(role: .user, text: "回合\(i)"), model: model)
+            XCTAssertNotNil(offer, "Expected offer on turn \(i)")
+        }
+        XCTAssertNil(f.host.continuation(owner: f.owner, user: .init(role: .user, text: "回合6"), model: model))
+        // Disabling chat sync immediately revokes cross-device shareability and cloud continuation.
+        f.workspace.cloudSelf?.setChatSync(false)
+        XCTAssertFalse(f.host.canShareWorkNoteCrossDevice(note))
+        XCTAssertNil(f.host.continuation(owner: f.owner, user: .init(role: .user, text: "音乐会曲目"), model: model))
     }
 
     func testExistingUserTurnCannotBeReusedByAnAutomaticGeneration() async throws {

@@ -22,6 +22,11 @@ struct AutonomyBudget: Codable, Equatable, Sendable {
     var activeNotes = 100
     var retentionDays = 30
     var reviews = 12
+    var clueItems = 32
+    var clueCharacters = 8_000
+    var continuationPerTurn = 2
+    var continuationPerNote = 5
+    var webReads = 4
 
     static var fields: [(key: String, title: String, path: WritableKeyPath<Self, Int>)] { [
         ("runTokens","单次 Token",\.runTokens), ("dailyTokens","每日 Token",\.dailyTokens),
@@ -30,7 +35,10 @@ struct AutonomyBudget: Codable, Equatable, Sendable {
         ("toolCalls","工具总次数",\.toolCalls), ("summaryCharacters","意图摘要字数",\.summaryCharacters),
         ("activeNotes","活跃笔记",\.activeNotes), ("characters","读取字数",\.characters), ("outputTokens","每轮输出 Token",\.outputTokens),
         ("cooldownMinutes","冷却分钟",\.cooldownMinutes), ("intentCount","关注数量",\.intentCount),
-        ("retentionDays","关注天数",\.retentionDays), ("reviews","复评次数",\.reviews)
+        ("retentionDays","关注天数",\.retentionDays), ("reviews","复评次数",\.reviews),
+        ("clueItems","线索条数",\.clueItems), ("clueCharacters","线索字数",\.clueCharacters),
+        ("continuationPerTurn","每轮接续条数",\.continuationPerTurn), ("continuationPerNote","单条接续回合",\.continuationPerNote),
+        ("webReads","网页读取次数",\.webReads)
     ] }
     var values: [String:Int] { Dictionary(uniqueKeysWithValues: Self.fields.map { ($0.key, self[keyPath: $0.path]) }) }
 
@@ -72,15 +80,17 @@ struct AutonomousIntent: Codable, Equatable, Sendable {
     var scope = "local"
     var summary: String
     var sourceRefs: [AutonomousSource]
-    let createdAt: Int64
+    var createdAt: Int64
     var updatedAt: Int64
     var revisitAfter: Int64?
+    var scheduledRevisitAfter: Int64?
     var expiresAt: Int64
     var status: Status = .pending
     var revision: Int64 = 1
     var reviewCount = 0
     var needsReview = false
     var frozen = false
+    var webTainted: Bool? = nil
 
     var pending: Bool { status == .pending || status == .deferred }
     mutating func close(_ newStatus: Status, now: Int64) {
@@ -88,6 +98,7 @@ struct AutonomousIntent: Codable, Equatable, Sendable {
         summary = ""
         sourceRefs = []
         revisitAfter = nil
+        scheduledRevisitAfter = nil
         needsReview = false
         updatedAt = now
         revision += 1
@@ -101,14 +112,15 @@ struct AutonomyBinding: Codable, Equatable {
 }
 
 enum AutonomyGrant: String, Codable, CaseIterable {
-    case continuation, contact, delegation, drafts
+    case continuation, contact, delegation, drafts, webRead
 
     var title: String {
         switch self {
-        case .continuation: "确认主聊仅在本机推理，允许接续待聊笔记"
+        case .continuation: "允许主聊自然接续工作笔记"
         case .contact: "允许在本机动态给我留言"
         case .delegation: "允许申请跨端协作（逐次确认）"
         case .drafts: "允许在本机存开发需求草稿"
+        case .webRead: "允许自主运行搜索和阅读公开网页（只读）"
         }
     }
 }
@@ -151,6 +163,7 @@ struct AutonomyState: Codable {
         var waitingSince: Int64?
         var waitMillis: Int64?
         var extraTools: Int?
+        var webReads: Int?
         var searches: Int?
         var matchedSearches: Int?
         var searchYield: Double? {
@@ -205,8 +218,10 @@ struct AutonomyState: Codable {
         (budget.values[key] != nil || Self.contactLockLabels[key] != nil) && (0...Int(Int32.max)).contains(value)
     }
     var grants: Set<AutonomyGrant>?
-    // A legacy grant to share a summary did not confirm local inference.
+    // Separate local-inference confirmation for local-only work notes.
     var confirmedLocalChat: AutonomyBinding?
+    var sharedIdentity: String?
+    var seenClueDigests: [String]?
     var refused: Set<String>?
     struct PendingWork: Codable, Equatable {
         let id: UUID
@@ -218,8 +233,14 @@ struct AutonomyState: Codable {
     }
     var pendingWork: PendingWork?
     var windowID: UUID?
+    enum WindowReason: String, Codable { case suggested, warmup, cadence, backoff }
     var nextWindow: Int64?
+    var windowReason: WindowReason?
+    var warmupRemaining: Int?
+    var lastUserID: String?
+    var conversationWindow: Int64?
     var backoff: Int?
+    var backoffLevel: Int { max(0, (backoff ?? 0) - 1) }
     var lastDispatch: Int64?
     var audit = [Audit]()
     var day: Int64 = 0
@@ -292,17 +313,44 @@ struct AutonomyState: Codable {
         budget = new
     }
 
-    // Persist one jittered date, never a timer per missed slot. A suggested
-    // earlier date is honoured until repeated empty decisions warrant backoff.
+    static let dayMillis: Int64 = 86_400_000
+    var cooldownMillis: Int64 { Int64(max(1, budget.cooldownMinutes)) * 60_000 }
+
+    // Keep the model's plan separate from the trailing edge of a chat burst.
+    // A user lock is applied to the actual claim, regardless of either plan.
     mutating func planWindow(now: Int64, progress: Bool, suggested: Int64? = nil) {
         guard enabled else { nextWindow = nil; return }
-        backoff = progress ? 0 : min(10, (backoff ?? 0) + 1)
-        let level = max(0, (backoff ?? 0) - 1)
-        let base = max(1, Double(budget.cooldownMinutes)) * 8
-        let interval = min(1440, base * pow(2, Double(level))) * Double.random(in: 0.9...1.1)
-        let target = now + Int64(interval * 60_000)
         windowID = UUID()
-        nextWindow = suggested.map { level == 0 ? $0 : max($0, target) } ?? target
+        let warming = (warmupRemaining ?? 0) > 0 && last?.run.intentId == nil
+        if warming { warmupRemaining = (warmupRemaining ?? 0) - 1 }
+        if let suggested, suggested > now {
+            if progress {
+                backoff = 0
+                nextWindow = min(now + Self.dayMillis, max(now + 60_000, suggested))
+            } else {
+                let prior = backoff ?? 0
+                let nextBackoff = min(10, prior + 1)
+                backoff = nextBackoff
+                let floor = prior == 0 ? (now + 60_000) : (now + min(Self.dayMillis, Int64(60_000) << (nextBackoff - 1)))
+                nextWindow = min(now + Self.dayMillis, max(floor, suggested))
+            }
+            windowReason = .suggested
+            return
+        }
+        let cadence = max(60_000, Self.dayMillis / Int64(max(1, budget.dailyRuns)))
+        if warming && last?.result == .idle && !hasOpenIntents {
+            nextWindow = now + min(cooldownMillis, cadence)
+            windowReason = .warmup
+            backoff = 0
+            return
+        }
+        backoff = progress || warming || conversationWindow != nil ? 0 : min(10, (backoff ?? 0) + 1)
+        nextWindow = now + min(Self.dayMillis, cadence << backoffLevel)
+        windowReason = backoffLevel == 0 ? .cadence : .backoff
+    }
+
+    var hasOpenIntents: Bool {
+        intents.contains { $0.pending && !$0.frozen && $0.identityId == binding?.identityId }
     }
 
     mutating func retire(_ reason: String?, now: Int64, result: RunResult = .blocked) {
@@ -328,14 +376,16 @@ struct AutonomyState: Codable {
         last = receipt
         activeRun = nil
         if result == .blocked {
-            planWindow(now: now, progress: false)
-            // Only keep the original question after interruption. Never replay
-            // a partial reply, a provider request or a downstream operation.
-            if let i = intents.firstIndex(where: { $0.intentId == receipt.run.intentId }),
-               canReview(intents[i], now: now), intents[i].revision == receipt.run.expectedRevision {
-                intents[i].revision += 1
-                intents[i].needsReview = true
-                intents[i].revisitAfter = nextWindow
+            if let i = intents.firstIndex(where: { $0.intentId == receipt.run.intentId }) {
+                // Keep free-wakeup cadence & backoff independent from an interrupted intent review.
+                if canReview(intents[i], now: now), intents[i].revision == receipt.run.expectedRevision {
+                    intents[i].revision += 1
+                    intents[i].needsReview = true
+                    intents[i].revisitAfter = now + cooldownMillis
+                }
+                if nextWindow == nil { planWindow(now: now, progress: false) }
+            } else {
+                planWindow(now: now, progress: false)
             }
         }
     }
@@ -361,7 +411,7 @@ extension Date {
     private(set) var state = AutonomyState()
     private(set) var error: String?
     private let file: URL
-    private static let dayLength: Int64 = 86_400_000
+    static let dayLength = AutonomyState.dayMillis
     @ObservationIgnored var write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }
 
     init(directory: URL, now: Int64) {
@@ -409,15 +459,21 @@ extension Date {
         }
     }
 
-    func enable(_ binding: AutonomyBinding, context: String, now: Int64) throws {
+    func enable(_ binding: AutonomyBinding, context: String, now: Int64, lastUserID: String = "",
+                sharedIdentity: String? = nil) throws {
         try update { s in
             guard !s.enabled, s.activeRun == nil else { throw CancellationError() }
-            if s.binding?.identityId != binding.identityId { s.budget = AutonomyBudget(); s.locks = nil }
+            if s.binding?.identityId != binding.identityId { s.budget = AutonomyBudget(); s.locks = nil; s.seenClueDigests = nil }
             s.nextWindow = nil
             s.windowID = UUID()
+            s.windowReason = nil
+            s.conversationWindow = nil
+            s.lastUserID = lastUserID
+            s.warmupRemaining = 2
             s.backoff = 0
             s.grants = []
             s.confirmedLocalChat = nil
+            s.sharedIdentity = sharedIdentity
             s.binding = binding
             s.policyVersion += 1
             s.enabled = true
@@ -431,12 +487,13 @@ extension Date {
         try update { s in
             let current = s.activeRun?.run.intentId
             s.consumed = s.opportunity
+            s.conversationWindow = nil
             if action != .stop { s.policyVersion += 1 }
             if action != .stop || s.activeRun == nil || s.pendingWork?.runId == s.activeRun?.run.runId {
                 s.pendingWork?.stopRequested = true
             }
             if action == .disable { s.enabled = false; s.grants = []; s.confirmedLocalChat = nil }
-            if action == .clear { s.last = nil; s.intents.removeAll { $0.identityId == s.binding?.identityId } }
+            if action == .clear { s.last = nil; s.seenClueDigests = nil; s.intents.removeAll { $0.identityId == s.binding?.identityId } }
             for i in s.intents.indices where s.intents[i].pending && !s.intents[i].frozen {
                 if action == .disable {
                     s.intents[i].frozen = true
@@ -461,11 +518,25 @@ extension Date {
         }
     }
 
-    func input(_ version: String, now: Int64) throws {
-        guard state.enabled, state.contextVersion != version else { return }
+    func input(_ version: String, now: Int64, lastUserID: String, newConversation: Bool,
+               relevantIntentIDs: Set<String> = []) throws {
+        guard state.enabled, state.contextVersion != version || state.lastUserID != lastUserID || !relevantIntentIDs.isEmpty else { return }
         try update { s in
+            let changed = s.contextVersion != version
             s.contextVersion = version
-            for i in s.intents.indices where s.canReview(s.intents[i], now: now) {
+            if s.lastUserID != lastUserID { s.conversationWindow = nil }
+            s.lastUserID = lastUserID
+            guard changed || !relevantIntentIDs.isEmpty else { return }
+            if changed, newConversation {
+                s.backoff = 0
+                if !s.hasOpenIntents {
+                    s.conversationWindow = now + s.cooldownMillis
+                }
+            }
+            for i in s.intents.indices where relevantIntentIDs.contains(s.intents[i].intentId) && s.canReview(s.intents[i], now: now) {
+                if s.intents[i].scheduledRevisitAfter == nil, let existing = s.intents[i].revisitAfter, existing > now {
+                    s.intents[i].scheduledRevisitAfter = existing
+                }
                 s.intents[i].revision += 1
                 s.intents[i].needsReview = true
                 s.intents[i].revisitAfter = now
@@ -473,23 +544,33 @@ extension Date {
         }
     }
 
-    func next(now: Int64, calendar: Calendar) -> Int64? {
+    func plan(now: Int64) -> (date: Int64?, reason: String) {
         let s = state
-        guard error == nil, s.enabled, s.activeRun == nil else { return nil }
-        guard s.limit("seconds") > 0, s.limit("rounds") > 0, s.limit("runTokens") > 0,
-              s.limit("outputTokens") > 0, s.limit("dailyRuns") > 0, s.limit("dailyTokens") > 0 else { return nil }
-        let review = s.intents.filter { s.canReview($0, now: now) }.compactMap(\.revisitAfter).min()
-        let window = s.opportunity > s.consumed ? now : s.nextWindow
-        guard let due = [review, window].compactMap({ $0 }).min() else { return nil }
-        var date = max(now, due)
+        guard error == nil else { return (nil, "storage_error") }
+        guard s.enabled else { return (nil, "disabled") }
+        guard s.activeRun == nil else { return (nil, "running") }
+        for key in ["seconds", "rounds", "runTokens", "outputTokens", "dailyRuns", "dailyTokens"] where s.limit(key) == 0 {
+            return (nil, "locked_" + key)
+        }
+        var date = s.nextWindow
+        var reason = s.windowReason?.rawValue ?? "scheduled"
+        if s.opportunity > s.consumed { date = now; reason = "enabled" }
+        if let chat = s.conversationWindow, chat < (date ?? .max) { date = chat; reason = "conversation" }
+        if let review = s.intents.filter({ s.canReview($0, now: now) }).compactMap(\.revisitAfter).min(),
+           review <= (date ?? .max) { date = review; reason = "review" }
+        guard var due = date else { return (nil, "unscheduled") }
         if let last = s.lastDispatch, let minutes = s.locks?["cooldownMinutes"] {
-            date = max(date, last + Int64(minutes) * 60_000)
+            let floor = last + Int64(minutes) * 60_000
+            if floor > max(due, now) { due = floor; reason = "cooldown_lock" }
         }
         if s.runs >= s.limit("dailyRuns") || s.tokens >= s.limit("dailyTokens") {
-            date = max(date, (s.day + 1) * Self.dayLength)
+            let tomorrow = (s.day + 1) * Self.dayLength
+            if tomorrow > max(due, now) { due = tomorrow; reason = "daily_limit" }
         }
-        return date
+        return (max(now, due), reason)
     }
+
+    func next(now: Int64, calendar: Calendar) -> Int64? { plan(now: now).date }
 
     func claim(now: Int64, calendar: Calendar) throws -> AutonomousRun? {
         guard next(now: now, calendar: calendar) == now, let binding = state.binding else { return nil }
@@ -509,11 +590,15 @@ extension Date {
             }
             if let i = s.intents.firstIndex(where: { $0.intentId == item?.intentId }) {
                 s.intents[i].revisitAfter = nil
+            } else {
+                // Only consume the free wakeup window when actually claiming a free wakeup.
+                s.opportunity = serial
+                s.consumed = serial
+                s.nextWindow = nil
+                s.windowReason = nil
+                s.conversationWindow = nil
+                s.windowID = nil
             }
-            s.opportunity = serial
-            s.consumed = serial
-            s.nextWindow = nil
-            s.windowID = nil
             s.activeRun = .init(run: run, started: now)
         }
         return run
@@ -576,7 +661,9 @@ extension Date {
         }
     }
 
-    func finish(_ run: AutonomousRun, decision: AutonomousDecision, refs: [AutonomousSource], now: Int64, feedback: [AutonomousSource] = []) throws {
+    func finish(_ run: AutonomousRun, decision: AutonomousDecision, refs: [AutonomousSource], now: Int64,
+                feedback: [AutonomousSource] = [], seenClues: [String] = [], ignoreBudgetChange: Bool = false,
+                activeClueDigests: Set<String>? = nil, webTainted: Bool = false) throws {
         try update { s in
             guard s.valid(run, now: now), (decision.revisitAfter ?? .max) > now, s.activeRun?.rounds.last?.sent == true,
                   (s.activeRun?.tokens ?? 0) <= s.limit("runTokens"), s.tokens <= s.limit("dailyTokens") else { throw CancellationError() }
@@ -596,10 +683,15 @@ extension Date {
                         if let summary = decision.summary { s.intents[i].summary = summary }
                         s.intents[i].sourceRefs = refs
                         s.intents[i].revisitAfter = decision.revisitAfter
+                        s.intents[i].scheduledRevisitAfter = decision.revisitAfter
                         if progress, s.locks?["retentionDays"] == nil {
                             s.intents[i].expiresAt = now + Int64(s.budget.retentionDays) * Self.dayLength
                         }
+                    } else if decision.result == .idle, let scheduled = s.intents[i].scheduledRevisitAfter, scheduled > now {
+                        // Early review returned idle: restore original scheduled review date.
+                        s.intents[i].revisitAfter = scheduled
                     }
+                    if webTainted { s.intents[i].webTainted = true }
                     s.intents[i].revision += 1
                     s.intents[i].updatedAt = now
                     s.intents[i].needsReview = false
@@ -610,21 +702,25 @@ extension Date {
                 let topic = summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if let i = s.intents.firstIndex(where: { !$0.frozen && $0.identityId == run.identityId &&
                     $0.summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == topic && Set($0.sourceRefs) == Set(refs) }) {
+                    if webTainted { s.intents[i].webTainted = true }
                     s.intents[i].revision += 1
                     s.intents[i].updatedAt = now
                     s.intents[i].revisitAfter = decision.revisitAfter
+                    s.intents[i].scheduledRevisitAfter = decision.revisitAfter
                 } else {
                     progress = true
                     guard s.intents.filter({ $0.identityId == run.identityId }).count < s.limit("intentCount"),
                           s.limit("retentionDays") > 0 else { throw CocoaError(.coderInvalidValue) }
                     s.intents.append(.init(identityId: run.identityId, summary: summary, sourceRefs: refs,
-                        createdAt: now, updatedAt: now, revisitAfter: decision.revisitAfter, expiresAt: now + Int64(s.budget.retentionDays) * Self.dayLength))
+                        createdAt: now, updatedAt: now, revisitAfter: decision.revisitAfter,
+                        scheduledRevisitAfter: decision.revisitAfter, expiresAt: now + Int64(s.budget.retentionDays) * Self.dayLength,
+                        webTainted: webTainted ? true : nil))
                 }
             }
             if decision.result != .contact, let key = decision.topic ?? decision.summary, s.refused?.contains(s.topicID(key)) == true {
                 throw CancellationError()
             }
-            s.activeRun?.explanation = decision.reason ?? (progress ? "核对新材料后保留关注。" : "根据当前情况重新判断。")
+            s.activeRun?.explanation = decision.reason ?? "模型未给出理由。"
             if let trial = decision.trial {
                 guard let owner = s.binding?.owner, feedback.count == trial.sourceRefs.count,
                       Set(feedback.map(\.id)).count == feedback.count,
@@ -644,16 +740,30 @@ extension Date {
                 s.undoHabit(trial, now: now, reason: "同场景实际检索命中率未改善，已恢复原建议。", result: run.runId)
             }
             s.retire(decision.result == .blocked ? "model" : nil, now: now, result: decision.result)
-            if let patch = decision.budgetChange {
+            if !ignoreBudgetChange, let patch = decision.budgetChange {
                 guard s.permits(patch) else { throw CocoaError(.coderInvalidValue) }
                 try s.changeBudget(s.budget.changing(patch), id: run.runId, now: now, reason: decision.reason)
             }
             if decision.result != .blocked {
-                s.planWindow(now: now, progress: progress, suggested: decision.nextOpportunityAt)
-                if decision.operation == "defer", !progress, (s.backoff ?? 0) > 1,
-                   let i = s.intents.firstIndex(where: { $0.intentId == run.intentId }),
-                   let proposed = s.intents[i].revisitAfter, let retry = s.nextWindow {
-                    s.intents[i].revisitAfter = max(proposed, retry)
+                if !seenClues.isEmpty || activeClueDigests != nil {
+                    var seen = s.seenClueDigests ?? []
+                    for digest in seenClues where !digest.isEmpty && !seen.contains(digest) {
+                        seen.append(digest)
+                    }
+                    if let active = activeClueDigests {
+                        // Prune only digests no longer present in the eligible snapshot, preventing static-history wrap-around.
+                        seen.removeAll { !active.contains($0) }
+                    } else if seen.count > 4096 {
+                        seen.removeFirst(seen.count - 4096)
+                    }
+                    s.seenClueDigests = seen
+                }
+                let advanced = progress || [.note, .later, .contact, .proposal, .delegate].contains(decision.result)
+                    || decision.operation == "complete" || decision.operation == "abandon"
+                // Free wakeup cadence (1m–24h) is planned independently: an intent review does not overwrite
+                // an existing free wakeup window or backoff unless the model explicitly schedules nextOpportunityAt.
+                if run.intentId == nil || decision.nextOpportunityAt != nil || s.nextWindow == nil {
+                    s.planWindow(now: now, progress: advanced, suggested: decision.nextOpportunityAt)
                 }
             }
         }
@@ -675,7 +785,7 @@ extension Date {
 
     func recordRequestSnapshot(runId: String, snapshot: IOSRunRequestSnapshot) async -> Bool {
         guard runId == session.run.runId, UUID(uuidString: snapshot.providerId) == provider, snapshot.modelId == model,
-              !snapshot.requestDigest.isEmpty, Set(snapshot.toolNames) == (session.mayRead ? session.names : []),
+              !snapshot.requestDigest.isEmpty, Set(snapshot.toolNames) == session.exposedNames,
               snapshot.roundIndex + session.offset == session.round + 1 else { return false }
         do {
             try await session.check()

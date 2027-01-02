@@ -15,7 +15,9 @@ read-resources:
 
 # Amber 使用手册
 
-回答产品问题前必须读对应章节。先分清用户手里的设备、对话所在端和实际执行端。用户问另一端时按所问端回答。目标不清且答案有差异时，分端列明或询问端别。
+回答产品问题先读对应章节。分清用户设备、对话端和执行端。用户问另一端时按所问端回答。目标不清且答案有差异时，分端列明或询问端别。
+
+Mac主聊和自主运行可用`autonomy_status`只读查上次结果、用量、计划、阻塞、授权和退避，不含工作笔记正文和推理。
 
 用 `use_skill(name="amber-manual", path="references/01-voice-and-tts.md")` 查语音。其他主题替换为下表完整相对路径。一次读一章，跨主题依次查。
 
@@ -24,7 +26,7 @@ read-resources:
 | 没人说话多久挂断、陪聊续时、打断、伴读、语音条、外放隐私、iSH、音视频转写、在线优先、本机优先、仅本机、TinyASR | 01 语音与朗读 | `references/01-voice-and-tts.md` |
 | 聊天和语音模型、识图、生图、思考档位、Magpie 换线、桌面操作决策、mac_ui_run、手机快速判断、操作主导、runtime_status | 02 模型与思考 | `references/02-models-and-thinking.md` |
 | 扫码、本机与云端、派活与回传、iOS 跨端任务看板入口与红点、读网页、配图、看视频、音频、播客、`read_page`、`watch_video`、精读、`focus`、`source_ref`、B 站登录态、YouTube、跨端动态、跨端与来信、静默与来信、全部记录、去重、原文直达、默认静默交付、重试汇总、正文保留期、同步范围、锁屏交接、工具超时 | 03 多终端 | `references/03-cloud-and-cross-device.md` |
-| 盯进展、定时提醒、心跳预算、专职 Bot、任务超时和停止、`data_manage`、主动消息收件箱 | 04 主动关注与任务 | `references/04-proactive-and-tasks.md` |
+| Mac自主运行、自检、盯进展、定时提醒、心跳预算、专职 Bot、任务超时和停止、`data_manage`、主动消息收件箱 | 04 主动关注与任务 | `references/04-proactive-and-tasks.md` |
 | Mac 外部来信、回车换行、多气泡、单行状态、历史、`memory_tool`、记忆归档、Wiki、上下文压缩 | 05 聊天与记忆 | `references/05-chat-memory-context.md` |
 | 日常自动、完全托管、风控、批准、站点授权、仅本机内容、视觉权限、设备撤权、本机手机控制、操作主导、虚拟屏与看屏、桌面急停 | 06 权限与操控 | `references/06-permissions-and-control.md` |
 | 插件触发与凭据槽、技能导入、MCP、Recipes、小应用更新与回滚、生成式 UI | 07 扩展与应用 | `references/07-plugins-skills-apps.md` |

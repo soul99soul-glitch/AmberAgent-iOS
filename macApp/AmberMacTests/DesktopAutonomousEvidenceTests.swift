@@ -22,7 +22,7 @@ import XCTest
         await f.enable()
         let requests = f.model.requests
         XCTAssertEqual(requests.count, 4)
-        XCTAssertEqual(requests.first?.tools, ["history_search","history_fetch","memory_tool"])
+        XCTAssertEqual(requests.first?.tools, ["history_search","history_fetch","memory_tool","autonomy_status"])
         XCTAssertEqual(requests.last?.tools, requests.first?.tools)
         XCTAssertTrue(requests.allSatisfy { !$0.text.contains("PRIVATE_FIXTURE") && !$0.roles.contains("user") })
         XCTAssertTrue(requests.last?.text.contains("《山河更鼓》") == true)

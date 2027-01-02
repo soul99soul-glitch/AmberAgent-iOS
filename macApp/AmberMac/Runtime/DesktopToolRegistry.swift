@@ -624,7 +624,7 @@ enum DesktopToolRegistry {
         }
         switch name {
         case DesktopMacUITools.act where (try? DesktopMacUITools.Request(arguments).action) == .wait_until: return .pure
-        case DesktopMacUITools.snapshot, "runtime_status", "quote_reply", "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
+        case DesktopMacUITools.snapshot, "runtime_status", "autonomy_status", "quote_reply", "tool_search", "tools_list", "ask_user", "workspace_file_list", "workspace_file_read", "skills_list", "use_skill",
              "mcp_list", "mcp_describe_tool", "list_agents", "schedule_list", "history_search", "history_fetch",
              "recipes_list", "scripts_list", "script_read", "exec", "plugin_read", "plugin_list", "plugins_list", "plugin_sdk", "plugin_validate", "plugin_test",
              "agent_soul_get", "bot_list", "get_time_info", CurrentLocationTool.name, "todo_list",
@@ -782,12 +782,22 @@ extension DesktopToolRegistry {
 }
 
 extension DesktopToolRegistry {
+    static let autonomyStatus = DesktopToolDeclaration(name: "autonomy_status",
+        description: "只读查询本机自主运行、上次结果与用量、下次计划、阻塞、授权和退避。时间为 UTC 毫秒。不含私密正文。",
+        parametersJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#, needsApproval: false)
     static let autonomousReads: [DesktopToolDeclaration] = [
+        autonomyStatus,
         .init(name: "history_search", description: "关键词查主聊正文，返回本轮引用 id。",
               parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"#, needsApproval: false),
-        .init(name: "history_fetch", description: "按本轮引用 id 展开主聊正文。",
-              parametersJSON: #"{"type":"object","properties":{"message_id":{"type":"string"}},"required":["message_id"],"additionalProperties":false}"#, needsApproval: false),
+        .init(name: "history_fetch", description: "按本轮引用 id（r 或 c 编号）展开主聊正文，可选 around（非负整数）按剩余容量展开获准前后文。",
+              parametersJSON: #"{"type":"object","properties":{"message_id":{"type":"string"},"around":{"type":"integer","minimum":0}},"required":["message_id"],"additionalProperties":false}"#, needsApproval: false),
         .init(name: "memory_tool", description: "search 用 query 查有效记忆，read 用本轮引用 id 展开。",
               parametersJSON: #"{"type":"object","properties":{"action":{"enum":["search","read"],"type":"string"},"query":{"type":"string"},"id":{"type":"string"}},"required":["action"],"additionalProperties":false}"#, needsApproval: false)
+    ]
+    static let autonomousWebReads: [DesktopToolDeclaration] = [
+        .init(name: "search_web", description: "搜索公开互联网（只读）。传 query 与可选 max_results（1–50），返回不可信摘要和 w 编号。",
+              parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":50}},"required":["query"],"additionalProperties":false}"#, needsApproval: false),
+        .init(name: "read_page", description: "匿名只读公开网页文字。url 须来自本轮搜索结果或本人消息原文，不含读图与视频。",
+              parametersJSON: #"{"type":"object","properties":{"url":{"type":"string"},"question":{"type":"string"}},"required":["url"],"additionalProperties":false}"#, needsApproval: false)
     ]
 }

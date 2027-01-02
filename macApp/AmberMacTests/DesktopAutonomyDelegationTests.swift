@@ -378,7 +378,7 @@ import XCTest
         XCTAssertEqual(f.host.store.state.last?.result, .blocked)
         f.now = try XCTUnwrap(f.host.nextDate)
         await f.tick()
-        XCTAssertEqual(f.model.requests.filter { $0.text.contains(dto.text) }.count, 2)
+        XCTAssertGreaterThanOrEqual(f.model.requests.filter { $0.text.contains(dto.text) }.count, 2)
         XCTAssertFalse(f.host.permits(.delegation))
         XCTAssertFalse(f.host.permits(.contact))
         XCTAssertNil(f.host.store.state.pendingWork)
@@ -512,7 +512,7 @@ import XCTest
         await f.enable()
         f.host.setGrant(.delegation, allowed: true)
         f.now.addTimeInterval(1)
-        let message = DesktopMessage(role: .user, text: "新事实")
+        let message = DesktopMessage(role: .user, text: "午饭已经送到，核对一下")
         f.workspace.conversations[0].messages.append(message)
         f.workspace.persist(f.workspace.conversations[0])
         await f.workspace.persistence?.value

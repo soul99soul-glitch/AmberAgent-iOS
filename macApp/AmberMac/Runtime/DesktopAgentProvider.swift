@@ -188,7 +188,7 @@ private extension DesktopRunContext {
             }
             if context.canAskUser { residentTools.append("ask_user") }
             if context.canManageWatches { residentTools.append(DesktopTaskWatchTool.name) }
-            residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status", "generate_image"].contains($0) }
+            residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status", "autonomy_status", "generate_image"].contains($0) }
             if !context.isSpecialistBot {
                 residentTools.append("agent_soul_update")
                 residentTools.append(DesktopBotCollaborationConstants.botCreateToolName)
@@ -400,7 +400,10 @@ private extension DesktopRunContext {
     }
 
     private func toolDeclarations(_ context: DesktopRunContext) -> [DesktopToolDeclaration] {
-        if context.autonomous != nil { return context.toolsEnabled ? DesktopToolRegistry.autonomousReads : [] }
+        if context.autonomous != nil {
+            guard context.toolsEnabled else { return [] }
+            return DesktopToolRegistry.autonomousReads + (context.autonomousWebRead ? DesktopToolRegistry.autonomousWebReads : [])
+        }
         // Scheduled runs carry their own policy; they never see the tools that create or edit tasks.
         let scheduling = scheduler != nil && context.approvalPolicy == nil
         var declarations = DesktopToolRegistry.agentDeclarations(
@@ -460,8 +463,10 @@ private extension DesktopRunContext {
         if context.toolsEnabled, context.persistTurns != nil, context.localChat,
            !context.isRoundtripTurn, !context.isSpecialistBot, !context.isDeviceToolTask,
            context.approvalPolicy == nil, context.relayHop == 0,
-           let budget = controlWorkspace?.autonomy?.budgetTool(owner: context.conversationID) {
-            declarations.append(budget)
+           let workspace = controlWorkspace, context.conversationID == workspace.resolvedMainConversationID,
+           let autonomy = workspace.autonomy {
+            declarations.append(DesktopToolRegistry.autonomyStatus)
+            if let budget = autonomy.budgetTool(owner: context.conversationID) { declarations.append(budget) }
         }
         if let card = context.genUIPolicy.scheduledCard,
            let index = declarations.firstIndex(where: { $0.name == GenUINativeSurface.renderNativeToolName }) {
@@ -635,6 +640,9 @@ private extension DesktopRunContext {
                    let context = try await wiring.sink.initialLocalContext(
                        count: values.count, trailingUsers: values.reversed().prefix { $0.role == .user }.count
                    ) {
+                    if await wiring.sink.hasWebLinksContext {
+                        executor.taintState.recordSource("autonomy_web_note")
+                    }
                     let note = DesktopMessage(role: .system, text: context)
                     projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([note])), at: 0)
                 }
@@ -942,6 +950,7 @@ final class DesktopEngineTranscript: @unchecked Sendable {
     }
 
     @MainActor var allowsAutomationRoute: Bool { generation.permitsAutonomyOutput == nil }
+    @MainActor var hasWebLinksContext: Bool { generation.autonomyContinuationHasWebLinks }
 
     // Superseding the first upload adds user turns but no assistant or tool turns.
     // Reuse its one-time offer only for that upload, never in the durable transcript.
@@ -1270,7 +1279,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     }
 
     func permitsNested(_ name: String) -> Bool {
-        autonomous == nil && name != "autonomy_budget" && name != "generate_image" && !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
+        autonomous == nil && name != "autonomy_budget" && name != "autonomy_status" && name != "generate_image" && !DesktopMacUITools.contains(name) && scopeLock.withLock { skillScope.permits(name) } && approvalPolicy?.denies(name) != true
     }
 
     func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
@@ -1735,6 +1744,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             case "runtime_status":
                 guard let controlWorkspace else { return .denied("此操作仅限本机主助手。") }
                 output = try await MainActor.run { try controlWorkspace.automationRuntimeStatus(chat: self.automationChat) }
+            case "autonomy_status":
+                guard let controlWorkspace, declarations.contains(where: { $0.name == "autonomy_status" }),
+                      let autonomy = await controlWorkspace.autonomy else { return .denied("此操作仅限本机主聊。") }
+                output = try await autonomy.status(owner: owner, arguments: tool.input)
             case "autonomy_budget":
                 guard let controlWorkspace, declarations.contains(where: { $0.name == "autonomy_budget" }),
                       let autonomy = await controlWorkspace.autonomy else { return .denied("此操作仅限本机主聊。") }
@@ -2303,15 +2316,18 @@ extension DesktopAgentProvider {
         if let cap = session.store.state.locks?["outputTokens"] {
             model.maxOutputTokens = min(model.maxOutputTokens ?? cap, cap)
         }
-        let context = DesktopRunContext(conversationID: owner, toolsEnabled: !session.names.isEmpty, autonomous: session.run)
-        let catalog = toolDeclarations(context).filter { session.names.contains($0.name) }
+        var context = DesktopRunContext(conversationID: owner, toolsEnabled: !session.names.isEmpty, autonomous: session.run)
+        context.autonomousWebRead = !session.localReview && (session.names.contains("search_web") || session.names.contains("read_page"))
+        let catalog = toolDeclarations(context).filter { decl in
+            session.names.contains(decl.name) && (!session.localReview || !["search_web", "read_page"].contains(decl.name))
+        }
         let tools = try bridge.declarations(json: Self.schemaJSON(catalog))
         let ledger = DesktopAutonomyLedger(session, model: model.modelID, provider: configuration.id)
         let route = AutonomousTransport(base: transport ?? DesktopEngineTransport(), ledger: ledger,
             window: model.effectiveContextWindowTokens ?? .max, reasoning: model.reasoning.isEnabled)
         func attempt(event: Bool) async throws -> IOSAgentToolEngineResult {
             try await session.check()
-            let exposed = session.mayRead ? tools : []
+            let exposed = tools.filter { session.exposedNames.contains($0.name) }
             let exposure = IosToolExposureBridge(tools: exposed)
             exposure.exposeToolNames(names: exposed.map(\.name))
             let executor = makeExecutor(id: id, context: context, declarations: catalog, exposure: exposure, session: session)
@@ -2413,7 +2429,13 @@ private struct AutonomousTransport: IOSAgentTextProvider, IOSAgentStreamingProvi
             await engine.run(providerSetting: provider, messages: messages, params: params,
                 toolExposureBridge: executor.exposure, refreshToolExposure: {
                     session.afterBatch()
-                    if !session.mayRead { executor.exposure.replaceFullCatalog(tools: [], recipeSearchInfo: [:]) }
+                    let allowed = session.exposedNames
+                    if allowed.isEmpty {
+                        executor.exposure.replaceFullCatalog(tools: [], recipeSearchInfo: [:])
+                    } else if allowed != Set(params.tools.map(\.name)) {
+                        let remaining = params.tools.filter { allowed.contains($0.name) }
+                        executor.exposure.replaceFullCatalog(tools: remaining, recipeSearchInfo: [:])
+                    }
                 }, prepareRequestMessages: { messages in
                     try await session.check()
                     var projection = messages

@@ -162,6 +162,55 @@ private extension DesktopCloudClient {
         needsRetry = false
     }
 
+    private var acceptedSeq: Int64 = 0
+
+    func acceptedChatVersions(for store: DesktopCloudSelfStore) -> [String: String] {
+        guard store.connection != nil, store.cloudChatSyncEnabled else { return [:] }
+        let raw = store.defaults.dictionary(forKey: store.syncKey("chat.accepted")) as? [String: String] ?? [:]
+        var versions = [String: String]()
+        versions.reserveCapacity(raw.count)
+        for (k, v) in raw {
+            if let colon = v.firstIndex(of: ":") {
+                versions[k] = String(v[v.index(after: colon)...])
+            } else {
+                versions[k] = v
+            }
+        }
+        return versions
+    }
+
+    func recordAccepted(_ entries: [(clientMessageId: String, text: String)], for store: DesktopCloudSelfStore,
+                        nowMs: Int64? = nil) {
+        guard store.connection != nil, !entries.isEmpty else { return }
+        let key = store.syncKey("chat.accepted")
+        var accepted = store.defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        let baseMs = nowMs ?? Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        for item in entries {
+            acceptedSeq += 1
+            let stamp = max(baseMs, acceptedSeq)
+            accepted[item.clientMessageId.lowercased()] = "\(stamp):\(AutonomousSource.digest(item.text))"
+        }
+        if accepted.count > 2000 {
+            let overflow = accepted.count - 2000
+            let oldest = accepted.sorted { lhs, rhs in
+                let lt = lhs.value.firstIndex(of: ":").flatMap { Int64(lhs.value[..<$0]) } ?? 0
+                let rt = rhs.value.firstIndex(of: ":").flatMap { Int64(rhs.value[..<$0]) } ?? 0
+                if lt != rt { return lt < rt }
+                return lhs.key < rhs.key
+            }
+            for item in oldest.prefix(overflow) { accepted.removeValue(forKey: item.key) }
+        }
+        store.defaults.set(accepted, forKey: key)
+    }
+
+    func recordRejected(_ clientMessageIDs: [String], for store: DesktopCloudSelfStore) {
+        guard store.connection != nil, !clientMessageIDs.isEmpty else { return }
+        let key = store.syncKey("chat.accepted")
+        guard var accepted = store.defaults.dictionary(forKey: key) as? [String: String], !accepted.isEmpty else { return }
+        for id in clientMessageIDs { accepted.removeValue(forKey: id.lowercased()) }
+        store.defaults.set(accepted, forKey: key)
+    }
+
     func schedule(_ store: DesktopCloudSelfStore) {
         guard store.cloudChatSyncEnabled, workspace != nil, store.client != nil else { return }
         requested = true
@@ -207,6 +256,8 @@ private extension DesktopCloudClient {
         let pendingKey = store.syncKey("chat.pending")
         let cursorKey = store.syncKey("chat.cursor")
         let backfillKey = store.syncKey("chat.backfilled")
+        let acceptedKey = store.syncKey("chat.accepted")
+        let acceptedReconciledKey = store.syncKey("chat.acceptedReconciled")
         let cutoff = Int64(Date().addingTimeInterval(-7 * 86400).timeIntervalSince1970 * 1000)
         func check() throws {
             guard !Task.isCancelled, generation == epoch, store.cloudChatSyncEnabled, store.client === client,
@@ -237,6 +288,7 @@ private extension DesktopCloudClient {
             let targets = workspace.chatTargets
             let pending = defaults.dictionary(forKey: pendingKey) as? [String: String] ?? [:]
             let backfill = !defaults.bool(forKey: backfillKey)
+            let needsLegacyAcceptedReconcile = !backfill && defaults.object(forKey: acceptedKey) == nil && !defaults.bool(forKey: acceptedReconciledKey)
             var history: [DesktopChatSyncMessage] = []
             var outgoing: [DesktopChatSyncMessage] = []
             let liveOwners = Set(workspace.summaries.map(\.id)).union(workspace.conversations.map(\.id))
@@ -296,6 +348,14 @@ private extension DesktopCloudClient {
                 if receipt.results.contains(where: { $0.status == "rejected" }) {
                     store.notice = .init(text: "部分消息未被云端接收，原消息仍保留在本机。", isError: true)
                 }
+                let acceptedBatch = zip(rows.prefix(count), receipt.results).compactMap { row, res -> (String, String)? in
+                    ["accepted", "deduplicated"].contains(res.status) ? (row.clientMessageId, row.text) : nil
+                }
+                let rejectedBatch = zip(rows.prefix(count), receipt.results).compactMap { row, res -> String? in
+                    res.status == "rejected" ? row.clientMessageId : nil
+                }
+                recordAccepted(acceptedBatch, for: store)
+                recordRejected(rejectedBatch, for: store)
                 store.recordDeliveryActivity("sync_export", count: receipt.results.count { $0.status == "accepted" })
                 rows = rows.dropFirst(count)
             }
@@ -303,8 +363,12 @@ private extension DesktopCloudClient {
             var remaining = defaults.dictionary(forKey: pendingKey) as? [String: String] ?? [:]
             for id in cleared where remaining[id] == pending[id] { remaining[id] = nil }
             defaults.set(remaining, forKey: pendingKey)
-            if backfill { defaults.set(true, forKey: backfillKey) }
+            if backfill {
+                defaults.set(true, forKey: backfillKey)
+                defaults.set(true, forKey: acceptedReconciledKey)
+            }
 
+            var earliestPulledSeq: Int64?
             while true {
                 try check()
                 let page = try await client.chatPage(after: cursor)
@@ -315,9 +379,19 @@ private extension DesktopCloudClient {
                     cursor = max(0, page.latestSeq - 200)
                     continue
                 }
+                if earliestPulledSeq == nil || cursor < earliestPulledSeq! {
+                    earliestPulledSeq = cursor
+                }
                 guard page.items.count <= 200, page.nextSeq >= cursor, page.nextSeq <= page.latestSeq,
                       !page.hasMore || page.nextSeq > cursor else {
                     throw DesktopCloudError.invalidResponse
+                }
+                let ownAccepted = page.items.compactMap { row -> (String, String)? in
+                    guard row.originDeviceId == connection.deviceId, !row.clientMessageId.isEmpty else { return nil }
+                    return (row.clientMessageId, row.text)
+                }
+                if !ownAccepted.isEmpty {
+                    recordAccepted(ownAccepted, for: store)
                 }
                 let items = page.items.filter { row in
                     guard let initialLatest, (row.seq ?? 0) <= initialLatest else { return true }
@@ -338,7 +412,27 @@ private extension DesktopCloudClient {
                 cursor = page.nextSeq
                 defaults.set(cursor, forKey: cursorKey)
                 defaults.removeObject(forKey: initialKey)
-                if !page.hasMore { needsRetry = false; break }
+                if !page.hasMore {
+                    // Legacy upgrade one-shot read-only reconciliation: populate chat.accepted for recent
+                    // server-confirmed own messages without re-uploading history via POST.
+                    if needsLegacyAcceptedReconcile {
+                        let reconcileStart = max(0, cursor - 200)
+                        if cursor > 0 && (earliestPulledSeq ?? cursor) > reconcileStart {
+                            let recentPage = try await client.chatPage(after: reconcileStart, limit: 200)
+                            try check()
+                            let confirmed = recentPage.items.compactMap { row -> (String, String)? in
+                                guard row.originDeviceId == connection.deviceId, !row.clientMessageId.isEmpty else { return nil }
+                                return (row.clientMessageId, row.text)
+                            }
+                            if !confirmed.isEmpty {
+                                recordAccepted(confirmed, for: store)
+                            }
+                        }
+                        defaults.set(true, forKey: acceptedReconciledKey)
+                    }
+                    needsRetry = false
+                    break
+                }
             }
         } catch is CancellationError {
         } catch {
