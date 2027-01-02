@@ -1009,6 +1009,87 @@ private struct DesktopRowActions<Content: View>: View {
     }
 }
 
+/// Presentation-only grouping for a single user message (`role == .user`).
+/// Keeps images from the same send together on top in original order and merges all text parts
+/// below into one bubble by direct verbatim concatenation (no added or removed characters).
+/// Never merges distinct sends and never mutates storage, `parts`, or model input order.
+struct DesktopUserMessagePresentation: Equatable, Sendable {
+    let images: [DesktopMessageImage]
+    let videos: [DesktopVideoMedia]
+    let audios: [DesktopAudioMedia]
+    let text: String?
+
+    var isEmpty: Bool {
+        images.isEmpty && videos.isEmpty && audios.isEmpty && text == nil
+    }
+
+    static func from(_ message: DesktopMessage, streaming: Bool = false) -> DesktopUserMessagePresentation {
+        var images: [DesktopMessageImage] = []
+        var videos: [DesktopVideoMedia] = []
+        var audios: [DesktopAudioMedia] = []
+        var textSegments: [String] = []
+
+        for part in message.orderedContentParts {
+            switch part.kind {
+            case .reasoning, .tool:
+                break
+            case .image:
+                if let image = part.image {
+                    images.append(image)
+                }
+            case .video:
+                if let video = part.video {
+                    videos.append(video)
+                }
+            case .audio:
+                if let audio = part.audio {
+                    audios.append(audio)
+                }
+            case .text:
+                guard let raw = part.text, !raw.isEmpty else { continue }
+                if raw.contains("![") || raw.contains("](") {
+                    let parsed = DesktopMarkdownParser.splitParagraphMedia(raw, streaming: streaming)
+                    let hasExtractedMedia = parsed.contains { item in
+                        switch item {
+                        case .images, .video, .audio: return true
+                        default: return false
+                        }
+                    }
+                    if hasExtractedMedia {
+                        for item in parsed {
+                            switch item {
+                            case .paragraph(let segment):
+                                if !segment.isEmpty { textSegments.append(segment) }
+                            case .images(let imgs):
+                                images.append(contentsOf: imgs)
+                            case .video(let vid):
+                                videos.append(vid)
+                            case .audio(let aud):
+                                audios.append(aud)
+                            default:
+                                textSegments.append(raw)
+                            }
+                        }
+                    } else {
+                        textSegments.append(raw)
+                    }
+                } else {
+                    textSegments.append(raw)
+                }
+            }
+        }
+
+        let combined = textSegments.joined()
+        let visibleText: String? = combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : combined
+        return DesktopUserMessagePresentation(
+            images: images,
+            videos: videos,
+            audios: audios,
+            text: visibleText
+        )
+    }
+}
+
 /// Reserve the controls even while hidden, so hovering never reflows the last block.
 struct DesktopUserBubbleRow<Actions: View, Bubble: View>: View {
     @ViewBuilder let actions: () -> Actions
@@ -1260,6 +1341,8 @@ private struct DesktopMessageRow: View, Equatable {
                     expanded: Binding(get: { reasoningExpansion[message.id] }, set: { reasoningExpansion[message.id] = $0 }))
             }
             if message.role == .user {
+                let userGroup = DesktopUserMessagePresentation.from(message, streaming: message.state == .streaming)
+                let userContentMaxWidth = min(500, max(200, min(layoutWidth - 58, layoutWidth * 0.74)))
                 if let source = message.remoteSourceLabel, !source.isEmpty {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.down.left.circle")
@@ -1271,21 +1354,64 @@ private struct DesktopMessageRow: View, Equatable {
                     .padding(.trailing, 4)
                     .accessibilityIdentifier("incoming-remote-source-\(message.id.uuidString)")
                 }
-                if !blocks.isEmpty {
+                if !userGroup.isEmpty {
+                    let hasText = userGroup.text != nil
+                    let hasAudios = !userGroup.audios.isEmpty
+                    let hasVideos = !userGroup.videos.isEmpty
                     VStack(alignment: .trailing, spacing: 10) {
-                        ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                            if index == blocks.count - 1 {
+                        if !userGroup.images.isEmpty {
+                            let imagesAreBottom = !hasText && !hasAudios && !hasVideos
+                            if imagesAreBottom {
                                 DesktopUserBubbleRow {
                                     DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
                                 } bubble: {
-                                    userBlockView(block)
+                                    DesktopUserImageGroupView(
+                                        images: userGroup.images,
+                                        maxWidth: userContentMaxWidth,
+                                        alignment: .trailing
+                                    )
                                 }
                             } else {
-                                userBlockView(block)
+                                DesktopUserImageGroupView(
+                                    images: userGroup.images,
+                                    maxWidth: userContentMaxWidth,
+                                    alignment: .trailing
+                                )
+                            }
+                        }
+                        ForEach(Array(userGroup.videos.enumerated()), id: \.offset) { index, video in
+                            let isBottom = !hasText && !hasAudios && index == userGroup.videos.count - 1
+                            if isBottom {
+                                DesktopUserBubbleRow {
+                                    DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
+                                } bubble: {
+                                    DesktopVideoCard(video: video, maxWidth: min(420, userContentMaxWidth))
+                                }
+                            } else {
+                                DesktopVideoCard(video: video, maxWidth: min(420, userContentMaxWidth))
+                            }
+                        }
+                        ForEach(Array(userGroup.audios.enumerated()), id: \.offset) { index, audio in
+                            let isBottom = !hasText && index == userGroup.audios.count - 1
+                            if isBottom {
+                                DesktopUserBubbleRow {
+                                    DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
+                                } bubble: {
+                                    DesktopAudioCard(audio: audio, maxWidth: min(380, userContentMaxWidth))
+                                }
+                            } else {
+                                DesktopAudioCard(audio: audio, maxWidth: min(380, userContentMaxWidth))
+                            }
+                        }
+                        if let text = userGroup.text {
+                            DesktopUserBubbleRow {
+                                DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
+                            } bubble: {
+                                userTextBubble(text, maxWidth: userContentMaxWidth)
                             }
                         }
                     }
-                    .frame(maxWidth: min(500, max(300, layoutWidth * 0.74)) + 58, alignment: .trailing)
+                    .frame(maxWidth: userContentMaxWidth + 58, alignment: .trailing)
                     .modifier(DesktopBubbleEntrance(arrival))
                 }
             } else {
@@ -1405,47 +1531,24 @@ private struct DesktopMessageRow: View, Equatable {
         } message: { Text(speechError ?? "") }
     }
 
-    @ViewBuilder
-    private func userBlockView(_ block: DesktopMessageDisplayBlock) -> some View {
-        switch block {
-        case .text(let segment):
-            let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-            Text(segment)
-                .font(settings.messageFontFamily.swiftUIFont(size: settings.messageFontSize + 0.5))
-                .foregroundStyle(DesktopTheme.ink)
-                .lineSpacing(4.5)
-                .textSelection(.enabled)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-                .background {
-                    shape.fill(DesktopTheme.paperDeep)
-                        .overlay(shape.fill(DesktopTheme.honeySoft.opacity(scheme == .dark ? 0.52 : 0.42)))
-                }
-                .overlay(shape.strokeBorder(highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong.opacity(0.72), lineWidth: 0.75))
-                .shadow(color: .black.opacity(scheme == .dark ? 0.2 : 0.028), radius: 8, y: 2)
-                .fixedSize(horizontal: false, vertical: true)
-        case .images(let images):
-            if images.count == 1, let first = images.first {
-                DesktopMessageImageView(
-                    source: first,
-                    maxWidth: min(360, max(220, layoutWidth * 0.56)),
-                    maxHeight: 260,
-                    alignment: .trailing
-                )
-            } else if !images.isEmpty {
-                DesktopMessageImageGallery(
-                    images: images,
-                    maxWidth: min(440, max(240, layoutWidth * 0.68)),
-                    alignment: .trailing
-                )
+    private func userTextBubble(_ segment: String, maxWidth: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return Text(segment)
+            .font(settings.messageFontFamily.swiftUIFont(size: settings.messageFontSize + 0.5))
+            .foregroundStyle(DesktopTheme.ink)
+            .lineSpacing(4.5)
+            .textSelection(.enabled)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background {
+                shape.fill(DesktopTheme.paperDeep)
+                    .overlay(shape.fill(DesktopTheme.honeySoft.opacity(scheme == .dark ? 0.52 : 0.42)))
             }
-        case .video(let video):
-            DesktopVideoCard(video: video, maxWidth: min(420, max(240, layoutWidth * 0.62)))
-        case .audio(let audio):
-            DesktopAudioCard(audio: audio, maxWidth: min(380, max(240, layoutWidth * 0.58)))
-        case .tool, .genUiSurface:
-            EmptyView()
-        }
+            .overlay(shape.strokeBorder(highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong.opacity(0.72), lineWidth: 0.75))
+            .shadow(color: .black.opacity(scheme == .dark ? 0.2 : 0.028), radius: 8, y: 2)
+            .frame(maxWidth: maxWidth, alignment: .trailing)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("amber.chat.userTextBubble")
     }
 
     @ViewBuilder
@@ -1572,15 +1675,7 @@ private struct DesktopMessageRow: View, Equatable {
                 .accessibilityLabel(isReadingThis ? "停止朗读" : "朗读回复")
             }
             if !copyText.isEmpty || !message.images.isEmpty {
-                Button {
-                    if !copyText.isEmpty {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(copyText, forType: .string)
-                        copied = true
-                    } else if let firstImage = message.images.first {
-                        Task { copied = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: firstImage.url) }
-                    }
-                } label: {
+                Button(action: copyMessageContent) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 12)).frame(width: 24, height: 24)
                         .contentTransition(.symbolEffect(.replace.downUp))
                         .foregroundStyle(copied ? DesktopTheme.accent : DesktopTheme.inkTertiary)
@@ -1625,6 +1720,17 @@ private struct DesktopMessageRow: View, Equatable {
             })
     }
 
+    private func copyMessageContent() {
+        let copyText = message.plainDisplayText
+        if !copyText.isEmpty {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(copyText, forType: .string)
+            copied = true
+        } else if let firstImage = message.images.first {
+            Task { copied = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: firstImage.url) }
+        }
+    }
+
     @ViewBuilder private var messageActions: some View {
         DesktopMessageActionItems(message: message, speech: speech, mutationsDisabled: mutationsDisabled,
             isPinned: pinnedMessage != nil,
@@ -1632,6 +1738,7 @@ private struct DesktopMessageRow: View, Equatable {
                 if let pin = pinnedMessage { shelf.unpin(pin.id, in: conversationID) }
                 else { shelf.pin(messageID: message.id, kind: .message, text: message.plainDisplayText, in: conversationID) }
             },
+            onCopy: copyMessageContent,
             onReply: onReply,
             onToggleReaction: onToggleReaction,
             onExport: onExport,

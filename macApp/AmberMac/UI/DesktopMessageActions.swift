@@ -6,6 +6,7 @@ struct DesktopMessageActionItems: View {
     let mutationsDisabled: Bool
     let isPinned: Bool
     let onTogglePin: () -> Void
+    let onCopy: (() -> Void)?
     let onReply: (() -> Void)?
     let onToggleReaction: ((String) -> Void)?
     let onExport: () -> Void
@@ -21,6 +22,7 @@ struct DesktopMessageActionItems: View {
         mutationsDisabled: Bool,
         isPinned: Bool,
         onTogglePin: @escaping () -> Void,
+        onCopy: (() -> Void)? = nil,
         onReply: (() -> Void)? = nil,
         onToggleReaction: ((String) -> Void)? = nil,
         onExport: @escaping () -> Void,
@@ -35,6 +37,7 @@ struct DesktopMessageActionItems: View {
         self.mutationsDisabled = mutationsDisabled
         self.isPinned = isPinned
         self.onTogglePin = onTogglePin
+        self.onCopy = onCopy
         self.onReply = onReply
         self.onToggleReaction = message.role == .assistant ? onToggleReaction : nil
         self.onExport = onExport
@@ -47,6 +50,10 @@ struct DesktopMessageActionItems: View {
 
     var body: some View {
         Group {
+            let readableText = message.plainDisplayText
+            if let onCopy, !readableText.isEmpty || !message.images.isEmpty {
+                Button(readableText.isEmpty ? "复制图片" : "复制消息", systemImage: "doc.on.doc", action: onCopy)
+            }
             if let onReply, message.role == .user || message.role == .assistant {
                 Button("引用回复", systemImage: "arrowshape.turn.up.left", action: onReply)
             }
@@ -62,7 +69,6 @@ struct DesktopMessageActionItems: View {
                     }
                 }
             }
-            let readableText = message.plainDisplayText
             if message.role == .user || message.role == .assistant, !readableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if speech.isSpeaking && speech.currentMessageID == message.id {
                     Button("停止朗读", systemImage: "speaker.slash") { speech.stop(messageID: message.id) }
