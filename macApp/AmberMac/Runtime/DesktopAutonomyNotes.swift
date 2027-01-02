@@ -237,30 +237,13 @@ import Foundation
         try outbox().filter { $0.sharedIdentity == sharedIdentity }
     }
 
-    private func enqueueOutbox(_ note: Note, now: Int64) throws {
-        guard note.share == .account,
-              let workId = note.workId, !workId.isEmpty,
-              let sharedId = note.sharedIdentity, !sharedId.isEmpty else { return }
-        // Do not swallow decode errors and silently wipe a corrupted outbox file.
-        var entries = try outbox()
-        entries.removeAll { $0.workId == workId && ($0.sharedIdentity == nil || $0.sharedIdentity == sharedId) }
-        entries.append(.init(workId: workId, noteId: note.id, sharedIdentity: sharedId,
-                             revision: note.revision, updatedAt: now, state: note.state))
-        var folder = outboxFile.deletingLastPathComponent()
+    private func ensureNotesFolder() throws {
+        var folder = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
         try folder.setResourceValues(flags)
-        try JSONEncoder().encode(entries).write(to: outboxFile, options: .atomic)
-    }
-
-    private func removeOutbox(noteIDs: Set<UUID>) {
-        guard !noteIDs.isEmpty, var entries = try? outbox() else { return }
-        let before = entries.count
-        entries.removeAll { noteIDs.contains($0.noteId) }
-        guard entries.count != before else { return }
-        try? JSONEncoder().encode(entries).write(to: outboxFile, options: .atomic)
     }
 
     static func safe(_ text: String) -> Bool {
@@ -288,9 +271,9 @@ import Foundation
         return start + min(Int64(days), (Int64.max - start) / day) * day
     }
 
-    /// Re-read before changing anything. No long-lived copy can overwrite a
-    /// deletion. Commit invalidations even if the operation ultimately declines.
-    private func update<T>(_ context: Context, _ body: (inout [Note]) throws -> T) throws -> T {
+    /// Re-read before changing anything. Pre-validate outbox before mutating v1.json so
+    /// notes and outbox never diverge on corruption or write error.
+    private func update<T>(_ context: Context, _ body: (inout [Note], inout [Note]) throws -> T) throws -> T {
         let existing = FileManager.default.fileExists(atPath: file.path)
             ? try JSONDecoder().decode([Note].self, from: Data(contentsOf: file)) : []
         guard Set(existing.map(\.id)).count == existing.count else { throw CocoaError(.coderInvalidValue) }
@@ -301,27 +284,57 @@ import Foundation
             if let lock = context.limits.days.userLock, deadline(note.createdAt, days: max(0, lock)) <= context.now { return false }
             return !context.isComplete || current(note.sources, in: context)
         }
-        let result = try body(&notes)
+        var outboxUpserts = [Note]()
+        let result = try body(&notes, &outboxUpserts)
         let survivingIDs = Set(others.map(\.id)).union(notes.map(\.id))
         let removedIDs = Set(existing.map(\.id)).subtracting(survivingIDs)
         others.append(contentsOf: notes)
+
+        let validUpserts = outboxUpserts.filter { note in
+            note.share == .account && note.workId?.isEmpty == false && note.sharedIdentity?.isEmpty == false
+        }
+        let needsOutboxCheck = !removedIDs.isEmpty || !validUpserts.isEmpty
+        var outboxDataToWrite: Data?
+        if needsOutboxCheck {
+            let initialOutbox = try outbox()
+            var nextOutbox = initialOutbox
+            if !removedIDs.isEmpty {
+                nextOutbox.removeAll { removedIDs.contains($0.noteId) }
+            }
+            for note in validUpserts {
+                guard let workId = note.workId, let sharedId = note.sharedIdentity else { continue }
+                nextOutbox.removeAll { $0.workId == workId && ($0.sharedIdentity == nil || $0.sharedIdentity == sharedId) }
+                nextOutbox.append(.init(workId: workId, noteId: note.id, sharedIdentity: sharedId,
+                                        revision: note.revision, updatedAt: context.now, state: note.state))
+            }
+            if nextOutbox != initialOutbox {
+                outboxDataToWrite = try JSONEncoder().encode(nextOutbox)
+            }
+        }
+
+        let notesDataToWrite: Data?
         if others != existing {
-            var folder = file.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            var flags = URLResourceValues()
-            flags.isExcludedFromBackup = true
-            try folder.setResourceValues(flags)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.withoutEscapingSlashes]
-            try encoder.encode(others).write(to: file, options: .atomic)
+            notesDataToWrite = try encoder.encode(others)
+        } else {
+            notesDataToWrite = nil
         }
-        if !removedIDs.isEmpty { removeOutbox(noteIDs: removedIDs) }
+
+        if outboxDataToWrite != nil || notesDataToWrite != nil {
+            try ensureNotesFolder()
+        }
+        if let outboxDataToWrite {
+            try outboxDataToWrite.write(to: outboxFile, options: .atomic)
+        }
+        if let notesDataToWrite {
+            try notesDataToWrite.write(to: file, options: .atomic)
+        }
         return result
     }
 
     func list(in context: Context) throws -> [Note] {
-        try update(context) { $0 }
+        try update(context) { notes, _ in notes }
     }
 
     static func activeCount(_ notes: [Note]) -> Int {
@@ -330,7 +343,7 @@ import Foundation
 
     /// Advisory only. The caller may save a longer or extra summary directly.
     func withinSuggestion(summary: String, in context: Context) throws -> Bool {
-        try update(context) { notes in
+        try update(context) { notes, _ in
             Self.activeCount(notes) < context.limits.count.value && summary.count <= context.limits.characters.value
         }
     }
@@ -342,8 +355,7 @@ import Foundation
               workFields: WorkFields? = nil, in context: Context) throws -> SaveResult {
         let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var queued: Note?
-        let result: SaveResult = try update(context) { notes in
+        return try update(context) { notes, outboxUpserts in
             guard context.now >= 0, Self.safe(text), current(sources, in: context),
                   Set(sources).count == sources.count else { return .invalid }
             if let cleanTopic, !cleanTopic.isEmpty { guard Self.safe(cleanTopic) else { return .invalid } }
@@ -353,8 +365,8 @@ import Foundation
             }
             if let workId, !workId.isEmpty, let idx = notes.firstIndex(where: { $0.workId == workId }) {
                 let existing = notes[idx]
-                // One-way terminal rule: never resurrect a declined or resolved work note.
-                if existing.state == .declined || existing.state == .resolved {
+                // One-way terminal rule: never resurrect or revert a sent, declined, or resolved work note.
+                if existing.state == .sent || existing.state == .declined || existing.state == .resolved {
                     return .duplicate(existing.id)
                 }
                 let limits = context.limits
@@ -378,7 +390,7 @@ import Foundation
                     workFields: workFields, revision: existing.revision + 1
                 )
                 notes[idx] = updated
-                queued = updated
+                if updated.share == .account { outboxUpserts.append(updated) }
                 return .stored(updated.id)
             }
             if let prior = notes.first(where: {
@@ -402,31 +414,22 @@ import Foundation
                             links: links?.isEmpty == false ? links : nil,
                             workFields: workFields, revision: 1)
             notes.insert(note, at: 0)
-            queued = note
+            if note.share == .account { outboxUpserts.append(note) }
             return .stored(note.id)
         }
-        if let queued, queued.share == .account { try enqueueOutbox(queued, now: context.now) }
-        return result
     }
 
     func forget(_ id: UUID, in context: Context) throws {
-        try update(context) { $0.removeAll { $0.id == id } }
-        removeOutbox(noteIDs: [id])
+        try update(context) { notes, _ in notes.removeAll { $0.id == id } }
     }
 
     func clear(in context: Context) throws {
-        var removed = Set<UUID>()
-        try update(context) { notes in
-            removed = Set(notes.map(\.id))
-            notes.removeAll()
-        }
-        removeOutbox(noteIDs: removed)
+        try update(context) { notes, _ in notes.removeAll() }
     }
 
     /// Only the host may record .sent, after a confirmed delivery receipt.
     func finish(_ id: UUID, as outcome: Outcome, in context: Context) throws {
-        var updated: Note?
-        try update(context) { notes in
+        try update(context) { notes, outboxUpserts in
             guard let i = notes.firstIndex(where: { $0.id == id }),
                   notes[i].state != .declined, notes[i].state != .resolved else { return }
             switch outcome {
@@ -435,9 +438,8 @@ import Foundation
             case .sent: notes[i].state = .sent
             }
             notes[i].revision += 1
-            updated = notes[i]
+            if notes[i].share == .account { outboxUpserts.append(notes[i]) }
         }
-        if let updated, updated.share == .account { try enqueueOutbox(updated, now: context.now) }
     }
 
     /// Call on the transient system projection only, after transcript checkpointing.
@@ -447,8 +449,7 @@ import Foundation
                       allowShared: (Note) -> Bool = { _ in true },
                       assess: (Note) -> Match) throws -> Offer? {
         guard turn.isDirectUserInput, turn.conversation == context.scope.owner else { return nil }
-        var terminalUpdated = [Note]()
-        let offer: Offer? = try update(context) { notes in
+        return try update(context) { notes, outboxUpserts in
             var selected = [Note]()
             let repeated = notes.contains { $0.offeredTo.contains(turn.id) }
             let limits = context.limits
@@ -460,11 +461,11 @@ import Foundation
                 case .declined:
                     notes[i].state = .declined
                     notes[i].revision += 1
-                    terminalUpdated.append(notes[i])
+                    if notes[i].share == .account { outboxUpserts.append(notes[i]) }
                 case .resolved:
                     notes[i].state = .resolved
                     notes[i].revision += 1
-                    terminalUpdated.append(notes[i])
+                    if notes[i].share == .account { outboxUpserts.append(notes[i]) }
                 case .skip: continue
                 case .setAside: notes[i].state = .privateNote
                 case .followSuggestion, .offer:
@@ -497,19 +498,15 @@ import Foundation
                          states: Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0.state) }),
                          systemContext: header + "\n" + String(decoding: data, as: UTF8.self),
                          hasWebLinks: selected.contains(where: \.isWebDerived),
-                         includesLocalNote: selected.contains(where: { $0.share != .account }))
+                         includesLocalNote: selected.contains(where: { $0.share != .account || !allowShared($0) }))
         }
-        for note in terminalUpdated where note.share == .account {
-            try enqueueOutbox(note, now: context.now)
-        }
-        return offer
     }
 
     /// Recheck after generation and before releasing any output based on this
     /// offer. If false, discard the affected projection, including cached text.
     func permitsOutput(_ offer: Offer, for turn: Turn, text: String, in context: Context,
                        allowShared: (Note) -> Bool = { _ in true }) throws -> Bool {
-        try update(context) { notes in
+        try update(context) { notes, _ in
             turn.isDirectUserInput && turn.id == offer.turn &&
             turn.conversation == context.scope.owner && (text.isEmpty || Self.safe(text)) &&
             offer.ids.count <= (context.limits.perTurn.userLock ?? .max) && offer.ids.allSatisfy { id in

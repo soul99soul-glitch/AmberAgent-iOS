@@ -1231,6 +1231,14 @@ extension DesktopWorkspace {
                     }
                 }
             }
+            if active.run.autonomyContinuationIncludesLocalNote {
+                for position in conversations[index].messages.indices {
+                    let message = conversations[index].messages[position]
+                    if message.role == .assistant, message.id == active.assistantID || ownedSet.contains(message.id) {
+                        conversations[index].messages[position].markLocalOnlyAutonomyReply()
+                    }
+                }
+            }
             conversations[index].updatedAt = Date()
             persist(conversations[index])
             if !active.isPluginWake, active.roundtripId == nil, let cloudSelf, cloudSelf.cloudChatSyncEnabled {

@@ -90,6 +90,7 @@ struct AutonomousIntent: Codable, Equatable, Sendable {
     var reviewCount = 0
     var needsReview = false
     var frozen = false
+    var webTainted: Bool? = nil
 
     var pending: Bool { status == .pending || status == .deferred }
     mutating func close(_ newStatus: Status, now: Int64) {
@@ -662,7 +663,7 @@ extension Date {
 
     func finish(_ run: AutonomousRun, decision: AutonomousDecision, refs: [AutonomousSource], now: Int64,
                 feedback: [AutonomousSource] = [], seenClues: [String] = [], ignoreBudgetChange: Bool = false,
-                activeClueDigests: Set<String>? = nil) throws {
+                activeClueDigests: Set<String>? = nil, webTainted: Bool = false) throws {
         try update { s in
             guard s.valid(run, now: now), (decision.revisitAfter ?? .max) > now, s.activeRun?.rounds.last?.sent == true,
                   (s.activeRun?.tokens ?? 0) <= s.limit("runTokens"), s.tokens <= s.limit("dailyTokens") else { throw CancellationError() }
@@ -690,6 +691,7 @@ extension Date {
                         // Early review returned idle: restore original scheduled review date.
                         s.intents[i].revisitAfter = scheduled
                     }
+                    if webTainted { s.intents[i].webTainted = true }
                     s.intents[i].revision += 1
                     s.intents[i].updatedAt = now
                     s.intents[i].needsReview = false
@@ -700,6 +702,7 @@ extension Date {
                 let topic = summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if let i = s.intents.firstIndex(where: { !$0.frozen && $0.identityId == run.identityId &&
                     $0.summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == topic && Set($0.sourceRefs) == Set(refs) }) {
+                    if webTainted { s.intents[i].webTainted = true }
                     s.intents[i].revision += 1
                     s.intents[i].updatedAt = now
                     s.intents[i].revisitAfter = decision.revisitAfter
@@ -710,7 +713,8 @@ extension Date {
                           s.limit("retentionDays") > 0 else { throw CocoaError(.coderInvalidValue) }
                     s.intents.append(.init(identityId: run.identityId, summary: summary, sourceRefs: refs,
                         createdAt: now, updatedAt: now, revisitAfter: decision.revisitAfter,
-                        scheduledRevisitAfter: decision.revisitAfter, expiresAt: now + Int64(s.budget.retentionDays) * Self.dayLength))
+                        scheduledRevisitAfter: decision.revisitAfter, expiresAt: now + Int64(s.budget.retentionDays) * Self.dayLength,
+                        webTainted: webTainted ? true : nil))
                 }
             }
             if decision.result != .contact, let key = decision.topic ?? decision.summary, s.refused?.contains(s.topicID(key)) == true {

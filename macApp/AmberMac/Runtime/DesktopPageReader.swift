@@ -10,19 +10,32 @@ enum DesktopPageReader {
                                 allowImages: Bool = true, allowCrossHostRedirect: Bool = true,
                                 includeFinalURL: Bool = false) async -> String {
         let video = DesktopVideoWatchService.configured(settings)
+        let imageReader: ImageReader?
+        if allowImages {
+            imageReader = DesktopVideoWatchService.configured(settings, pageImage: true).describe
+        } else {
+            imageReader = nil
+        }
+        let videoReader: VideoReader?
+        if canWatch {
+            videoReader = { url, question, focus in
+                var args: DesktopVideoWatchService.Arguments = ["url": .string(url.absoluteString)]
+                if let question { args["question"] = .string(question) }
+                if let focus { args["focus"] = .string(focus) }
+                return await video.watch(args, remote: false, conversationId: conversation).wire
+            }
+        } else {
+            videoReader = nil
+        }
         return await run(input, conversation: conversation, transport: { request in
             let (response, data) = try await IOSURLSessionSearchHTTPTransport(
                 readingPage: true,
                 allowCrossHostRedirect: allowCrossHostRedirect
             ).sendPublic(request, maximumResponseBytes: 4 * 1024 * 1024)
             return (data, response)
-        }, imageReader: allowImages ? DesktopVideoWatchService.configured(settings, pageImage: true).describe : nil, videoReader: { url, question, focus in
-            guard canWatch else { return nil }
-            var args: DesktopVideoWatchService.Arguments = ["url": .string(url.absoluteString)]
-            if let question { args["question"] = .string(question) }
-            if let focus { args["focus"] = .string(focus) }
-            return await video.watch(args, remote: false, conversationId: conversation).wire
-        }, allowImages: allowImages, allowCrossHostRedirect: allowCrossHostRedirect, includeFinalURL: includeFinalURL)
+        }, imageReader: imageReader,
+           videoReader: videoReader,
+           allowImages: allowImages, allowCrossHostRedirect: allowCrossHostRedirect, includeFinalURL: includeFinalURL)
     }
 
     static func run(_ input: String, conversation: String?, transport: DesktopSearchHTTPHandler,
@@ -46,7 +59,7 @@ enum DesktopPageReader {
                 source: ["read_page", request.url.absoluteString, final.absoluteString, html])
             let cached = await VideoReadingCache.shared.page(request.ref, scope: scope)
             var page: Parsed
-            if let cached, !(allowImages && request.wantsImages), !request.wantsVideo {
+            if let cached, !(allowImages && request.wantsImages), !(videoReader != nil && request.wantsVideo) {
                 page = Parsed(document: cached)
             } else {
                 page = try parse(html, base: final)

@@ -604,7 +604,7 @@ extension DesktopAutonomousRunTests {
             DesktopMessage(role: .user, text: "历史讨论条目\(i)：" + String(repeating: "普通日程背景说明。", count: 30))
         }
         let engCorrection = DesktopMessage(role: .user, text: "Correction: the design review moved to Sunday 3pm.")
-        let compete = try await AutonomyFixture(bulk + [engCorrection])
+        let compete = try await AutonomyFixture([engCorrection] + bulk)
         defer { compete.cleanup() }
         compete.model.enqueue(.idle)
         await compete.enable()
