@@ -2005,6 +2005,240 @@ final class DesktopWorkBarPass1FixTests: XCTestCase {
         try watches.control(.resume, id: watch.id)
         XCTAssertNil(watches.watches.first(where: { $0.id == watch.id })?.pausedAt)
     }
+
+    // MARK: - Re-Review ac47fe193 Fix Test (R2-P1-1)
+
+    @MainActor
+    private final class ExternalMCPTestChannel: IOSMcpHTTPTransport {
+        let root: URL
+        let project = "project-r2"
+        let hubID = "codex:hub"
+        let workItemID: String
+        var messages: [[String: String]] = []
+        var reads = 0
+        var sends: [String] = []
+
+        init(root: URL, workItemID: String) {
+            self.root = root
+            self.workItemID = workItemID
+        }
+
+        func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+            let result: [String: Any]
+            switch payload["method"] as? String {
+            case "initialize":
+                result = ["protocolVersion": "2025-11-25", "capabilities": [:], "serverInfo": ["name": "test", "version": "1"]]
+            case "tools/list":
+                result = ["tools": ["synara_read_task", "synara_wait_for_task", "synara_send_message"].map { ["name": $0, "inputSchema": ["type": "object"]] }]
+            case "tools/call":
+                let params = try XCTUnwrap(payload["params"] as? [String: Any])
+                let args = try XCTUnwrap(params["arguments"] as? [String: Any])
+                let id = try XCTUnwrap(args["threadId"] as? String)
+                var body: [String: Any]
+                if params["name"] as? String == "synara_send_message" {
+                    let key = try XCTUnwrap(args["requestId"] as? String)
+                    sends.append(key)
+                    let messageID = "external:\(UUID()):message"
+                    messages.append(["messageId": messageID, "role": "user", "text": args["message"] as? String ?? ""])
+                    body = ["threadId": id, "messageId": messageID]
+                } else {
+                    let isHub = id == hubID
+                    reads += 1
+                    let rows: [[String: Any]] = messages.map {
+                        ["messageId": $0["messageId"]!, "role": $0["role"]!, "text": $0["text"]!, "truncated": false]
+                    }
+                    body = [
+                        "threadId": id,
+                        "projectId": project,
+                        "status": isHub ? "idle" : "working",
+                        "latestTurnState": "completed",
+                        "archived": false,
+                        "envMode": "worktree",
+                        "worktreePath": root.appendingPathComponent(id).path,
+                        "updatedAt": Date(timeIntervalSince1970: Double(1_800_000_000 + reads)).ISO8601Format(),
+                        "messages": isHub ? rows : []
+                    ]
+                    if !isHub {
+                        body["creationSource"] = "synara_mcp"
+                        body["sourceThreadId"] = hubID
+                        body["workItemId"] = workItemID
+                    }
+                }
+                let text = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
+                result = ["content": [["type": "text", "text": text]]]
+            default:
+                throw IOSMcpClientError.invalidResponse
+            }
+            return IOSMcpHTTPResponse(status: 200, body: try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0", "id": payload["id"]!, "result": result
+            ]))
+        }
+
+        func sendJSONRPCNotification(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+            IOSMcpHTTPResponse(status: 202)
+        }
+    }
+
+    private func waitUntil(_ condition: @escaping @MainActor () -> Bool, timeoutSeconds: Double = 4.0) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition() {
+            if Date() >= deadline {
+                XCTFail("Timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+    }
+
+    // R2-P1-1: 暂停再恢复、以及退出重启期间撤回审批，不得把 `.pendingApproval` 误退为未答；恢复/重启后再批准并收 ACK 应正常记为已答
+    func testReReview2_P1_01_PauseResumeAndRestartPreservePendingApprovalUntilAck() async throws {
+        // --- Scenario A: Pause -> withdrawApproval -> Resume -> Re-approve -> ACK ---
+        do {
+            let dir = try makeTempDir()
+            var now = Date(timeIntervalSince1970: 1_800_000_000)
+            let (workspace, watches, _, origin) = try await makeFixture(tempDir: dir, clock: { now })
+            let suiteName = "amber.test.r2.mcp.a.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defaults.removePersistentDomain(forName: suiteName)
+            let channel = ExternalMCPTestChannel(root: dir, workItemID: "work:r2-pause")
+            let mcpStore = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+            let server = DesktopMCPServer(name: "synara-r2", transport: .stdio, command: "/test", arguments: ["mcp", "serve"])
+            try mcpStore.upsert(server)
+            let mcpManager = DesktopMCPManager(store: mcpStore, transportFactory: { _ in channel })
+            try await mcpManager.connect(id: server.id)
+            watches.external = DesktopSynaraWatchMCP(manager: mcpManager, deviceID: "mac-local-test", clock: { now })
+
+            let binding = DesktopWatchBinding(
+                requirement: "外部盯守暂停恢复验证",
+                hubID: channel.hubID,
+                workItemID: channel.workItemID,
+                threadIDs: ["codex:child-r2"],
+                targetVersion: "v2",
+                regression: "reg",
+                observationSeconds: 30,
+                mcpServerID: server.id,
+                projectID: channel.project
+            )
+            let watch = try await watches.start(binding, origin: origin)
+            // First approval is claim ownership; approve it so watch enters working state
+            try await waitUntil { workspace.agentTasks.records.first(where: { $0.id == watch.id })?.approval != nil }
+            _ = await workspace.agentTasks.decide(runID: watch.id, allow: true)?.value
+            try await waitUntil { channel.sends.count == 1 }
+            watches.tick(event: true)
+            try await waitUntil { watches.watches.first(where: { $0.id == watch.id })?.awaitingReceipt == nil }
+
+            // Raise decision reminder & user answers -> enters `.pendingApproval` and pops supplement send approval
+            guard case .created(let reminder) = workspace.workDecisions.raise(
+                taskID: watch.id,
+                workItemID: binding.workItemID,
+                explicitKey: "r2-pause-choice",
+                question: "暂停恢复测试选择？",
+                options: ["方案甲", "方案乙"],
+                recommendation: "方案甲",
+                rationale: "理由"
+            ) else { return XCTFail("Expected reminder") }
+
+            let queued = try await workspace.answerWorkDecision(reminder, answer: "方案甲")
+            XCTAssertEqual(queued, .queuedForApproval)
+            let supID = try XCTUnwrap(watches.watches.first(where: { $0.id == watch.id })?.supplementID)
+            try await waitUntil { workspace.agentTasks.records.first(where: { $0.id == watch.id })?.approval != nil }
+
+            // Pause withdraws approval -> reminder MUST stay `.pendingApproval` with same `supID`!
+            try watches.control(.pause, id: watch.id)
+            try await waitUntil { workspace.agentTasks.records.first(where: { $0.id == watch.id })?.approval == nil }
+            try await Task.sleep(for: .milliseconds(40))
+            let afterPause = try XCTUnwrap(workspace.workDecisions.reminders.first { $0.id == reminder.id })
+            XCTAssertEqual(afterPause.status, .pendingApproval, "Pausing watch must keep reminder in .pendingApproval")
+            XCTAssertEqual(afterPause.pendingSupplementID, supID)
+
+            // Resume re-pops approval -> approve -> receipt ACK -> MUST record as answered!
+            now.addTimeInterval(10)
+            try watches.control(.resume, id: watch.id)
+            try await waitUntil { workspace.agentTasks.records.first(where: { $0.id == watch.id })?.approval != nil }
+            _ = await workspace.agentTasks.decide(runID: watch.id, allow: true)?.value
+            try await waitUntil { channel.sends.count == 2 }
+            watches.tick(event: true)
+            try await waitUntil { workspace.workDecisions.answeredDecision(forKey: reminder.decisionKey) != nil }
+            XCTAssertEqual(workspace.workDecisions.answeredDecision(forKey: reminder.decisionKey)?.answer, "方案甲")
+            XCTAssertFalse(workspace.workDecisions.reminders.contains { $0.id == reminder.id })
+        }
+
+        // --- Scenario B: Shutdown -> Restart -> Re-approve -> ACK ---
+        do {
+            let dir = try makeTempDir()
+            var now = Date(timeIntervalSince1970: 1_800_010_000)
+            let (workspace1, watches1, _, origin) = try await makeFixture(tempDir: dir, clock: { now })
+            let suiteName = "amber.test.r2.mcp.b.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defaults.removePersistentDomain(forName: suiteName)
+            let channel = ExternalMCPTestChannel(root: dir, workItemID: "work:r2-restart")
+            let mcpStore = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+            let server = DesktopMCPServer(name: "synara-r2-b", transport: .stdio, command: "/test", arguments: ["mcp", "serve"])
+            try mcpStore.upsert(server)
+            let mcpManager = DesktopMCPManager(store: mcpStore, transportFactory: { _ in channel })
+            try await mcpManager.connect(id: server.id)
+            watches1.external = DesktopSynaraWatchMCP(manager: mcpManager, deviceID: "mac-local-test", clock: { now })
+
+            let binding = DesktopWatchBinding(
+                requirement: "外部盯守重启恢复验证",
+                hubID: channel.hubID,
+                workItemID: channel.workItemID,
+                threadIDs: ["codex:child-r2-b"],
+                targetVersion: "v2",
+                regression: "reg",
+                observationSeconds: 30,
+                mcpServerID: server.id,
+                projectID: channel.project
+            )
+            let watch = try await watches1.start(binding, origin: origin)
+            try await waitUntil { workspace1.agentTasks.records.first(where: { $0.id == watch.id })?.approval != nil }
+            _ = await workspace1.agentTasks.decide(runID: watch.id, allow: true)?.value
+            try await waitUntil { channel.sends.count == 1 }
+            watches1.tick(event: true)
+            try await waitUntil { watches1.watches.first(where: { $0.id == watch.id })?.awaitingReceipt == nil }
+
+            guard case .created(let reminder) = workspace1.workDecisions.raise(
+                taskID: watch.id,
+                workItemID: binding.workItemID,
+                explicitKey: "r2-restart-choice",
+                question: "重启恢复测试选择？",
+                options: ["保留", "重建"],
+                recommendation: "保留",
+                rationale: "理由"
+            ) else { return XCTFail("Expected reminder") }
+
+            _ = try await workspace1.answerWorkDecision(reminder, answer: "保留")
+            let supID = try XCTUnwrap(watches1.watches.first(where: { $0.id == watch.id })?.supplementID)
+            try await waitUntil { workspace1.agentTasks.records.first(where: { $0.id == watch.id })?.approval != nil }
+
+            // Shutdown withdraws approval -> must NOT revert `.pendingApproval` on disk!
+            watches1.shutdown()
+            try await waitUntil { workspace1.agentTasks.records.first(where: { $0.id == watch.id })?.approval == nil }
+            try await Task.sleep(for: .milliseconds(40))
+            XCTAssertEqual(workspace1.workDecisions.reminders.first(where: { $0.id == reminder.id })?.status, .pendingApproval)
+
+            // Restart with fresh workspace, decision store, and watches reading from the same `dir`
+            now.addTimeInterval(15)
+            let (workspace2, watches2, _, _) = try await makeFixture(tempDir: dir, clock: { now })
+            workspace2.primaryConversationID = origin
+            watches2.external = DesktopSynaraWatchMCP(manager: mcpManager, deviceID: "mac-local-test", clock: { now })
+            watches2.permitted = { _ in true }
+            await watches2.restore()
+
+            let reloadedReminder = try XCTUnwrap(workspace2.workDecisions.reminders.first { $0.id == reminder.id })
+            XCTAssertEqual(reloadedReminder.status, .pendingApproval, "Reloaded reminder after restart must stay .pendingApproval")
+            XCTAssertEqual(reloadedReminder.pendingSupplementID, supID)
+
+            // Approval re-pops after restore -> approve -> ACK -> MUST record as answered!
+            try await waitUntil { workspace2.agentTasks.records.first(where: { $0.id == watch.id })?.approval != nil }
+            _ = await workspace2.agentTasks.decide(runID: watch.id, allow: true)?.value
+            try await waitUntil { channel.sends.count == 2 }
+            watches2.tick(event: true)
+            try await waitUntil { workspace2.workDecisions.answeredDecision(forKey: reminder.decisionKey) != nil }
+            XCTAssertEqual(workspace2.workDecisions.answeredDecision(forKey: reminder.decisionKey)?.answer, "保留")
+            XCTAssertFalse(workspace2.workDecisions.reminders.contains { $0.id == reminder.id })
+        }
+    }
 }
 
 #if !AMBER_MAC_PREVIEW

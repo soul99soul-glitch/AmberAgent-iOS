@@ -671,9 +671,13 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
             var handedOffOrSettled = false
             defer {
                 if approvals[id]?.call == call { approvals[id] = nil }
-                if !handedOffOrSettled, request.action == .supplement, let supID = watch.supplementID {
-                    let currentAwaiting = watches.first(where: { $0.id == id })?.awaitingReceipt
-                    if currentAwaiting != request.id {
+                if !handedOffOrSettled, !shuttingDown, request.action == .supplement, let supID = watch.supplementID {
+                    let latest = watches.first(where: { $0.id == id })
+                    let abandoned = latest == nil
+                        || latest?.phase.terminal == true
+                        || latest?.supplementID != supID
+                        || latest?.denied == request.id
+                    if abandoned && latest?.awaitingReceipt != request.id {
                         onSupplementSettled?(id, supID, false, "外发审批未完成")
                     }
                 }
