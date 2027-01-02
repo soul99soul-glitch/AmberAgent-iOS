@@ -587,7 +587,9 @@ extension DesktopWorkspace {
             } else { configuration = try DesktopAuxiliaryRouting.chatConfiguration(settings: settings, hasImages: hasImages) }
             guard let configuration else { throw DesktopRuntimeError.message("请先在设置中添加并选择服务商。") }
             request = try validatedRequest(configuration)
-            user = try provider.userMessage(id: UUID(), text: task.executionPrompt, attachments: [])
+            var scheduledUser = try provider.userMessage(id: UUID(), text: task.executionPrompt, attachments: [])
+            scheduledUser.markScheduledPrompt(taskID: task.id, runID: record.id)
+            user = scheduledUser
         } catch {
             if isNew { removeLoadedConversation(conversationID) }
             return failed(error.localizedDescription)

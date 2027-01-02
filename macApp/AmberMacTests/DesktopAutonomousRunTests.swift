@@ -82,7 +82,7 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
     func begin() { starts += 1 }
     func end() {}
 
-    init(_ messages: [DesktopMessage] = [], persistTestNotes: Bool = false, localChat: Bool = false, diskBacked: Bool = false) async throws {
+    init(_ messages: [DesktopMessage] = [], persistTestNotes: Bool = false, localChat: Bool = false, diskBacked: Bool = false, insightsDirectory: URL? = nil) async throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let credentials = DesktopMemoryCredentials()
         let settings = DesktopSettings(defaults: defaults, credentials: credentials,
@@ -116,6 +116,7 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         provider = DesktopAgentProvider(text: text, tasks: tasks, files: files, knowledge: knowledge, mcp: mcp,
             collaborations: collaborations, searchSettings: search)
         workspace = DesktopWorkspace(settings: settings, storage: chatStore, provider: provider, initialConversations: [chat],
+            insights: insightsDirectory.map { DesktopConversationInsights(directory: $0) },
             files: files, agentTasks: tasks, knowledge: knowledge,
             agentNotes: persistTestNotes ? DesktopAgentNotesStore(storageFile: directory.appendingPathComponent("test-notes.json")) : nil,
             mcp: mcp, collaborations: collaborations, searchSettings: search)

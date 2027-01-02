@@ -304,9 +304,10 @@ import Observation
         return value
     }
 
-    private func project(_ messages: [DesktopMessage], owner: UUID, workspace w: DesktopWorkspace) -> Snapshot {
+    private func project(_ messages: [DesktopMessage], owner: UUID, workspace w: DesktopWorkspace,
+                         coveredOverride: Set<UUID>? = nil) -> Snapshot {
         let conversation = DesktopConversation(id: owner, messages: messages)
-        let covered = Set(w.insights.checkpoint(for: conversation, completeHistory: true)?.coveredMessageIDs ?? [])
+        let covered = coveredOverride ?? Set(w.insights.checkpoint(for: conversation, completeHistory: true)?.coveredMessageIDs ?? [])
         let verified = verifiedSync()
         var history = DesktopHistoryTools.autonomousHistory(messages, owner: owner, covered: covered, verifiedSync: verified)
         // Only full ledger references resolve a reply or correction. Incoming chat without
@@ -1875,9 +1876,10 @@ import Observation
         )
     }
 
-    /// Resolves ONLY genuine, live, unarchived, un-withdrawn, non-conflicting user utterances
-    /// explicitly cited by the current autonomous delegation decision. Never fabricates text
-    /// from permission toggles, assistant turns, memories, work notes, or archived history.
+    /// Resolves ONLY genuine, live, unarchived, un-withdrawn, verified direct-user utterances
+    /// explicitly cited by the current autonomous delegation decision, alongside the host-curated
+    /// active conversation context (earlier standing restrictions, linked replies, and subsequent
+    /// user messages including image-bearing messages) so the reviewer model sees the full picture.
     func resolveDelegatedApprovalMandate(
         explicitRefs: [AutonomousSource],
         owner: UUID
@@ -1897,51 +1899,249 @@ import Observation
         guard stillVerified(userRefs) else {
             return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
         }
-        guard let live = try? await snapshot(owner) else {
+        guard !w.unsavedConversationIDs.contains(owner),
+              let conversation = try? await w.storage.load(owner) else {
             return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
         }
-        var matchedIndices = [Int]()
-        var matchedRows = [AutonomousEvidence]()
+        // P1-4: Authoritative fail-closed archive & topic check. Never treat unread/unreadable
+        // insight records as "not archived".
+        let archiveState: DesktopConversationInsights.VerifiedArchiveState
+        do {
+            archiveState = try await w.insights.verifiedArchiveState(for: conversation)
+        } catch {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .archiveUnverifiable)
+        }
+
+        let live = project(conversation.messages, owner: owner, workspace: w,
+                           coveredOverride: archiveState.coveredMessageIDs)
+        let verified = verifiedSync()
+        let rawMessages = conversation.messages
+        var rawIndexByID: [String: Int] = [:]
+        rawIndexByID.reserveCapacity(rawMessages.count)
+        for (idx, msg) in rawMessages.enumerated() {
+            rawIndexByID[msg.id.uuidString] = idx
+        }
+
+        var citedRawIndices: [Int] = []
+        var citedRowsByRawIdx: [Int: AutonomousEvidence] = [:]
         for ref in userRefs {
-            guard let idx = live.history.firstIndex(where: { $0.ref == ref }) else {
+            guard let histIdx = live.history.firstIndex(where: { $0.ref == ref }) else {
                 return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
             }
-            let row = live.history[idx]
-            if row.stale {
+            let row = live.history[histIdx]
+            guard let rawIdx = rawIndexByID[row.ref.id] else {
+                return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+            }
+            let rawMsg = rawMessages[rawIdx]
+            // P1-4: Archived via compaction checkpoint OR separated by a "new topic" boundary.
+            if row.stale
+                || archiveState.coveredMessageIDs.contains(rawMsg.id)
+                || !archiveState.currentTopicMessageIDs.contains(rawMsg.id) {
                 return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .archived)
             }
-            guard !live.privateSources.contains(row.ref.id),
+            // P1-2: Require verifiable direct-user provenance; exclude scheduled execution prompts
+            // and escalate unverifiable legacy messages to human confirmation.
+            if ref.device == nil {
+                guard !rawMsg.isScheduledExecutionPrompt, rawMsg.hasVerifiedDirectUserProvenance else {
+                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .unverifiedSource)
+                }
+            } else {
+                guard let dto = verified[rawMsg.id],
+                      dto.scope == "chat", dto.messageKind == "user_direct" else {
+                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .unverifiedSource)
+                }
+            }
+            guard !live.privateSources.contains(row.ref.id.uppercased()),
                   DesktopAutonomyNotes.safe(row.text) else {
                 return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
             }
-            if !matchedIndices.contains(idx) {
-                matchedIndices.append(idx)
-                matchedRows.append(row)
+            if DesktopAutonomySession.isPureWithdrawal(row.text) {
+                return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+            }
+            if citedRowsByRawIdx[rawIdx] == nil {
+                citedRawIndices.append(rawIdx)
+                citedRowsByRawIdx[rawIdx] = row
             }
         }
-        let sortedPairs = zip(matchedIndices, matchedRows).sorted { $0.0 < $1.0 }
-        guard let earliestIndex = sortedPairs.first?.0 else {
+        citedRawIndices.sort()
+        guard let earliestRawIndex = citedRawIndices.first,
+              let latestRawIndex = citedRawIndices.last else {
             return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
         }
-        for (_, row) in sortedPairs {
-            if DesktopDelegatedApprover.containsAutonomyMandateConflictOrRevocation(row.text) {
-                return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .conflicting)
-            }
+        let citedIndexSet = Set(citedRawIndices)
+
+        // P1-1 + P1-3: Assemble host-curated chronological context from ALL active current-topic
+        // messages (earlier standing restrictions, linked replies, and all subsequent user messages
+        // including image/attachment-bearing messages that autonomousHistory omits).
+        var originToRawIndex: [DesktopMessageOriginRef: Int] = [:]
+        for (idx, msg) in rawMessages.enumerated() {
+            originToRawIndex[msg.resolvedOrigin(in: owner)] = idx
         }
-        if earliestIndex + 1 < live.history.count {
-            for laterRow in live.history[(earliestIndex + 1)...] where laterRow.ref.role == "user" && !laterRow.stale {
-                if DesktopAutonomySession.isPureWithdrawal(laterRow.text)
-                    || DesktopAutonomySession.hasCorrectionOrUpdateSignal(laterRow.text)
-                    || DesktopDelegatedApprover.containsAutonomyMandateConflictOrRevocation(laterRow.text) {
-                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .conflicting)
+
+        // First collect all active user message indices in the current topic and validate inspectability.
+        var activeUserIndices: [Int] = []
+        var linkedAssistantIndices = Set<Int>()
+        for (idx, msg) in rawMessages.enumerated() {
+            guard archiveState.currentTopicMessageIDs.contains(msg.id),
+                  !archiveState.coveredMessageIDs.contains(msg.id),
+                  msg.state == .complete, !msg.isHiddenFromTimeline, msg.botRelay == nil,
+                  !msg.isScheduledExecutionPrompt, !msg.isCrossDeviceCard, !msg.isVoiceCallSummary,
+                  !msg.isProvisionalVoiceTranscript, !msg.hasScheduledCard, !msg.isLocalOnlyAutonomyReply else {
+                continue
+            }
+            if msg.role == .user {
+                let isSynced = msg.remoteResultID?.hasPrefix("chat.sync:") == true
+                if isSynced {
+                    guard let dto = verified[msg.id], let key = dto.autonomySourceKey,
+                          msg.remoteResultID == key, msg.id == DesktopChatSyncMessage.stableID(key),
+                          dto.role == "user" else {
+                        return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .contextUnverifiable)
+                    }
+                } else if msg.remoteResultID != nil || msg.remoteSourceLabel != nil {
+                    // Inbound cross-device collaboration roundtrip prompt: not a direct user utterance.
+                    continue
+                }
+                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if idx > earliestRawIndex && DesktopAutonomySession.isPureWithdrawal(trimmed) {
+                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+                }
+                let hasAttachments = !msg.images.isEmpty || !msg.audios.isEmpty || !msg.videos.isEmpty || msg.unsupportedPartCount > 0
+                if live.privateSources.contains(msg.id.uuidString.uppercased())
+                    || (!trimmed.isEmpty && !DesktopHistoryTools.safeAutonomyText(trimmed)) {
+                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .contextUnverifiable)
+                }
+                if trimmed.isEmpty && hasAttachments && idx > earliestRawIndex {
+                    // Subsequent media-only user message cannot be safely inspected for revocation.
+                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .contextUnverifiable)
+                }
+                activeUserIndices.append(idx)
+                if let quote = msg.replyTo, !quote.unavailable, quote.originRef.isValid,
+                   let targetIdx = originToRawIndex[quote.originRef],
+                   rawMessages[targetIdx].role == .assistant {
+                    linkedAssistantIndices.insert(targetIdx)
+                }
+            } else if msg.role == .assistant {
+                if let quote = msg.replyTo, !quote.unavailable, quote.originRef.isValid,
+                   let targetIdx = originToRawIndex[quote.originRef],
+                   rawMessages[targetIdx].role == .user,
+                   archiveState.currentTopicMessageIDs.contains(rawMessages[targetIdx].id),
+                   !archiveState.coveredMessageIDs.contains(rawMessages[targetIdx].id) {
+                    linkedAssistantIndices.insert(idx)
                 }
             }
         }
-        let verbatim = sortedPairs.map(\.1.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !verbatim.isEmpty else {
+        // Include immediate preceding assistant turn for cited or subsequent user messages so
+        // contextual replies ("那个不用了" / "就按刚才说的") remain interpretable.
+        for userIdx in activeUserIndices where userIdx >= earliestRawIndex && userIdx > 0 {
+            let prevIdx = userIdx - 1
+            let prev = rawMessages[prevIdx]
+            if prev.role == .assistant,
+               archiveState.currentTopicMessageIDs.contains(prev.id),
+               !archiveState.coveredMessageIDs.contains(prev.id),
+               prev.state == .complete, !prev.isHiddenFromTimeline, prev.botRelay == nil,
+               !prev.isCrossDeviceCard, !prev.isVoiceCallSummary, !prev.hasScheduledCard {
+                linkedAssistantIndices.insert(prevIdx)
+            }
+        }
+
+        let includedAssistantIndices = linkedAssistantIndices.filter { idx in
+            let msg = rawMessages[idx]
+            let body = stripAssistantBubbleSplitMarkers(text: msg.text)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return !body.isEmpty
+                && !live.privateSources.contains(msg.id.uuidString.uppercased())
+                && DesktopAutonomyNotes.safe(body)
+        }
+
+        let allContextRawIndices = Array(Set(activeUserIndices).union(includedAssistantIndices)).sorted()
+        let maxContextMessages = 60
+        let maxContextChars = 24_000
+        if activeUserIndices.count > maxContextMessages {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .contextUnverifiable)
+        }
+        // Assign deterministic chronological handles m1, m2, ...
+        let selectedRawIndices: [Int]
+        if allContextRawIndices.count <= maxContextMessages {
+            selectedRawIndices = allContextRawIndices
+        } else {
+            // Keep all active user messages first, then fill remaining slots with nearest linked replies.
+            let remainingSlots = max(0, maxContextMessages - activeUserIndices.count)
+            let nearestAssistants = includedAssistantIndices
+                .sorted { abs($0 - earliestRawIndex) < abs($1 - earliestRawIndex) }
+                .prefix(remainingSlots)
+            selectedRawIndices = Array(Set(activeUserIndices).union(nearestAssistants)).sorted()
+        }
+
+        var handleByRawIndex: [Int: String] = [:]
+        for (offset, rawIdx) in selectedRawIndices.enumerated() {
+            handleByRawIndex[rawIdx] = "m\(offset + 1)"
+        }
+
+        var contextMessages: [DesktopDelegatedApprovalMandate.ContextMessage] = []
+        var citedMessages: [DesktopDelegatedApprovalMandate.CitedMessage] = []
+        var totalChars = 0
+        for rawIdx in selectedRawIndices {
+            let msg = rawMessages[rawIdx]
+            guard let handle = handleByRawIndex[rawIdx] else { continue }
+            let replyHandle: String? = {
+                guard let quote = msg.replyTo, !quote.unavailable, quote.originRef.isValid,
+                      let targetIdx = originToRawIndex[quote.originRef] else { return nil }
+                return handleByRawIndex[targetIdx]
+            }()
+            let text: String
+            let hasAttachments: Bool
+            if let citedRow = citedRowsByRawIdx[rawIdx] {
+                text = citedRow.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                hasAttachments = false
+                citedMessages.append(.init(id: handle, text: text, replyToID: replyHandle))
+            } else if msg.role == .user {
+                text = DesktopHistoryTools.redactField(msg.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                hasAttachments = !msg.images.isEmpty || !msg.audios.isEmpty || !msg.videos.isEmpty || msg.unsupportedPartCount > 0
+            } else {
+                text = stripAssistantBubbleSplitMarkers(text: msg.text)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                hasAttachments = false
+            }
+            totalChars += text.count
+            if totalChars > maxContextChars {
+                if msg.role == .user {
+                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .contextUnverifiable)
+                }
+                continue
+            }
+            let relation: DesktopDelegatedApprovalMandate.ContextMessage.Relation
+            if citedIndexSet.contains(rawIdx) {
+                relation = .cited
+            } else if msg.role == .assistant {
+                relation = .linkedReply
+            } else if rawIdx < earliestRawIndex {
+                relation = .beforeCited
+            } else if rawIdx > latestRawIndex {
+                relation = .afterCited
+            } else {
+                relation = .betweenCited
+            }
+            contextMessages.append(.init(
+                id: handle,
+                role: msg.role.rawValue,
+                relation: relation,
+                text: text,
+                replyToID: replyHandle,
+                hasAttachments: hasAttachments
+            ))
+        }
+
+        let verbatim = citedMessages.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !verbatim.isEmpty, !citedMessages.isEmpty else {
             return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
         }
-        return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: verbatim, state: .active)
+        return DesktopDelegatedApprovalMandate(
+            source: .autonomyUserMessage,
+            text: verbatim,
+            state: .active,
+            citedMessages: citedMessages,
+            contextMessages: contextMessages
+        )
     }
 
     func setGrant(_ grant: AutonomyGrant, allowed: Bool) {
@@ -2153,12 +2353,15 @@ import Observation
     }
 
     // A synced row's ID is the host's deterministic UUID for (origin, clientMessageId).
-    // Routes and wording can change without minting a second claim. Keep the
-    // original event key only when the work has no cited chat source.
+    // Routes, wording, and incidental non-user references (e.g. assistant replies) must not mint
+    // a second claim for the same underlying user mandate (P2-1). Keep the original event key
+    // only when the work has no cited chat source.
     private func sharedID(_ session: DesktopAutonomySession, refs: [AutonomousSource], local: String,
                           operation: DesktopAutonomyDelegation.Operation) -> UUID? {
-        let anchors = Set(refs.compactMap { ref -> String? in
-            guard ref.kind == "history" else { return nil }
+        let historyRefs = refs.filter { $0.kind == "history" }
+        let userHistoryRefs = historyRefs.filter { $0.role == "user" }
+        let effectiveRefs = userHistoryRefs.isEmpty ? historyRefs : userHistoryRefs
+        let anchors = Set(effectiveRefs.map { ref -> String in
             if ref.device != nil { return ref.id }
             // Identical to DesktopChatSyncMessage.upload + incoming(local:).
             let key = "chat.sync:\(local.utf8.count):\(local):\(ref.id.lowercased())"
@@ -2365,9 +2568,11 @@ import Observation
                 throw CancellationError()
             }
             let local = connection.deviceId
+            let initialArchiveRevision = w.insights.archiveStateRevision(for: bound.owner)
             let currentCheck: () -> Bool = {
                 session.current && self.permits(.delegation) && self.chatCaughtUp(w) &&
-                    self.mailbox()?.connection == connection && self.stillVerified(refs)
+                    self.mailbox()?.connection == connection && self.stillVerified(refs) &&
+                    w.insights.archiveStateRevision(for: bound.owner) == initialArchiveRevision
             }
             let explicitRefs = try session.explicitReferences(for: decision)
             let approval: DesktopAutonomyAuthorization
@@ -2394,6 +2599,15 @@ import Observation
                     reviewer: { [weak w] in w?.delegatedReviewerRequest(for: selected) },
                     isLocalReviewer: { config, key in key.isEmpty && Self.localCandidate(config) },
                     pairedDeviceIDs: { [weak w] in Set(w?.cloudSelf?.pairedDevicesCapabilities.map(\.deviceId) ?? []) },
+                    targetPeer: { [weak w] deviceID in
+                        w?.cloudSelf?.pairedDevicesCapabilities.first(where: { $0.deviceId == deviceID }).map {
+                            DesktopDelegatedApprovalTargetPeer(
+                                deviceId: $0.deviceId,
+                                deviceName: $0.deviceName,
+                                platform: $0.platform
+                            )
+                        }
+                    },
                     current: currentCheck
                 )
             } else {

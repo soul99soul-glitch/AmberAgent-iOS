@@ -534,6 +534,56 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
         applyCanonicalTextMetadata(["amber.autonomy.local_only_reply": "1"])
     }
 
+    /// Scheduled execution prompts (which may append event trigger context) must never be mistaken
+    /// for direct user chat utterances during sync, autonomous history projection, or delegated approval.
+    var isScheduledExecutionPrompt: Bool {
+        canonicalTextMetadataValue(forKey: "scope") == "schedule"
+            && canonicalTextMetadataValue(forKey: "messageKind") == "scheduled_prompt"
+    }
+
+    mutating func markScheduledPrompt(taskID: UUID, runID: UUID) {
+        applyCanonicalTextMetadata([
+            "scope": "schedule",
+            "messageKind": "scheduled_prompt",
+            "amber.schedule.task_id": taskID.uuidString.lowercased(),
+            "amber.schedule.run_id": runID.uuidString.lowercased()
+        ])
+    }
+
+    /// Explicitly marks a genuine user-authored direct chat utterance at creation time so delegated
+    /// approval can verify provenance without guessing from text formatting.
+    mutating func markDirectUserInput() {
+        guard role == .user else { return }
+        let hadCanonical = canonicalJSON != nil
+        applyCanonicalTextMetadata([
+            "scope": "chat",
+            "messageKind": "user_direct"
+        ])
+        if !hadCanonical, editableTextPartIndex == nil {
+            editableTextPartIndex = 0
+            editableText = editableText ?? text
+        }
+    }
+
+    /// Verifiable local provenance required for autonomy delegated-approval mandates.
+    /// Legacy untagged messages with neither `scope/messageKind` nor a local ledger `originRef`
+    /// cannot be reliably distinguished from historical scheduled execution prompts appended to
+    /// main chat and therefore return `false` (escalating to human confirmation).
+    var hasVerifiedDirectUserProvenance: Bool {
+        guard role == .user, ordinaryChatKind == "user_direct", !isScheduledExecutionPrompt else {
+            return false
+        }
+        let scope = canonicalTextMetadataValue(forKey: "scope")
+        let kind = canonicalTextMetadataValue(forKey: "messageKind")
+        if scope == "chat" && kind == "user_direct" {
+            return true
+        }
+        if scope == nil && kind == nil, let ref = originRef, ref.isValid, ref.isLocalLedger {
+            return true
+        }
+        return false
+    }
+
     mutating func markVoiceCallTranscript(callID: String, timestamp: Date = Date()) {
         let trimmedCallID = callID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCallID.isEmpty else { return }
@@ -901,7 +951,8 @@ struct DesktopMessage: Codable, Equatable, Identifiable, Sendable {
     /// Legacy local chat has no envelope. A known non-chat source always wins over wire metadata.
     var ordinaryChatKind: String? {
         guard state == .complete, !isHiddenFromTimeline, !isCrossDeviceCard, !isVoiceCallSummary,
-              !isProvisionalVoiceTranscript, !isLocalOnlyAutonomyReply, botRelay == nil, originRef?.isLocalLedger != false,
+              !isProvisionalVoiceTranscript, !isLocalOnlyAutonomyReply, !isScheduledExecutionPrompt,
+              botRelay == nil, originRef?.isLocalLedger != false,
               remoteSourceLabel == nil, remoteResultID == nil,
               tools.allSatisfy({ $0.status != .pending && $0.status != .running }) else { return nil }
         let expected: String

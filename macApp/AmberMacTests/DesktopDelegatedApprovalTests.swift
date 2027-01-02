@@ -687,12 +687,25 @@ import XCTest
         }
         XCTAssertEqual(stub.callCount, 1)
 
-        // Case 3 (冲突): conflicting / per-request-confirmation wording must NOT carry over prior allow (0 model calls)
+        // Case 3 (冲突): explicit conflicting state must NOT carry over prior allow (0 model calls)
         liveMandate = DesktopDelegatedApprovalMandate(
             source: .autonomyUserMessage,
-            text: "请帮我查询 peer-1 的设备状态，但先别自动执行，改成逐次确认"
+            text: "",
+            state: .conflicting
         )
         try await expectInteractiveFallbackDenied(callID: "reg-conflict",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1)
+
+        // Case 3b (来源未验证 / 归档无法确认 / 上下文无法安全核对): fail closed at host with 0 model calls
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .unverifiedSource)
+        try await expectInteractiveFallbackDenied(callID: "reg-unverified-source",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .archiveUnverifiable)
+        try await expectInteractiveFallbackDenied(callID: "reg-archive-unverifiable",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .contextUnverifiable)
+        try await expectInteractiveFallbackDenied(callID: "reg-context-unverifiable",
             arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
         XCTAssertEqual(stub.callCount, 1)
 
@@ -736,7 +749,181 @@ import XCTest
         XCTAssertEqual(audits.first(where: { $0.callID == "reg-missing" })?.error, "missing_user_mandate")
         XCTAssertEqual(audits.first(where: { $0.callID == "reg-revoked" })?.error, "mandate_revoked")
         XCTAssertEqual(audits.first(where: { $0.callID == "reg-conflict" })?.error, "mandate_conflicting")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-unverified-source" })?.error, "unverified_mandate_source")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-archive-unverifiable" })?.error, "archive_state_unverifiable")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-context-unverifiable" })?.error, "mandate_context_unverifiable")
         XCTAssertEqual(audits.first(where: { $0.callID == "reg-archived" })?.error, "mandate_archived")
+    }
+
+    func testAutonomyHostBlocksUnrelatedQuoteWrongTargetAndCrossMessageBasisEvenWhenReviewerAllows() async throws {
+        let stub = StubTextProvider()
+        stub.responses = [
+            // P1-1 Input A: unrelated weather quote; buggy reviewer returns allow with basis "请帮我查询"
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"请帮我查询","repeat_of_denied":false,"reason":"用户授权查询"}"#, nil),
+            // P1-1 Input A (1-char basis): buggy reviewer returns allow with basis "查"
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"查","repeat_of_denied":false,"reason":"ok"}"#, nil),
+            // P1-1 Wrong deviceId: mandate mentions peer-1, call targets peer-2; buggy reviewer returns allow
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"查询 peer-1 的设备状态","repeat_of_denied":false,"reason":"ok"}"#, nil),
+            // P1-1 Wrong platform: mandate mentions Mac, targetPeer is iPhone (ios); buggy reviewer returns allow
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"查询已配对 Mac 的设备状态","repeat_of_denied":false,"reason":"ok"}"#, nil),
+            // P2-1 Cross-message basis: spans across two cited messages via newline; buggy reviewer returns allow
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"查询\n设备状态","repeat_of_denied":false,"reason":"ok"}"#, nil),
+            // P2-2 False-positive check: benign phrasing ("不用先问我" + unrelated "会议取消了") must NOT be blocked by host wordlist
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"查 peer-1 的设备状态不用先问我","repeat_of_denied":false,"reason":"明确允许且会议取消无关"}"#, nil),
+        ]
+        let (approver, auditStore) = makeApprover(provider: stub)
+        let config = DesktopProviderConfiguration(name: "Local", kind: .openAI,
+            baseURL: "http://127.0.0.1:11434/v1", modelID: "qwen3:8b")
+        let perms = DesktopDelegatedApprovalPermissions(
+            enabledGrants: [AutonomyGrant.delegation.rawValue],
+            delegatedApprovalEnabled: true
+        )
+
+        func makeAutonomyRequest(
+            callID: String,
+            mandate: DesktopDelegatedApprovalMandate,
+            arguments: String = #"{"deviceId":"peer-1","tool":"device_status"}"#,
+            targetPeer: DesktopDelegatedApprovalTargetPeer? = DesktopDelegatedApprovalTargetPeer(
+                deviceId: "peer-1", deviceName: "Arquiel's Mac", platform: "macos"
+            )
+        ) -> DesktopDelegatedApprovalRequest {
+            DesktopDelegatedApprovalRequest(
+                runKind: .autonomy,
+                taskID: nil,
+                taskName: "本机自主运行",
+                runID: "run-neg",
+                callID: callID,
+                mandate: mandate,
+                permissions: perms,
+                targetPeer: targetPeer,
+                tool: CrossDeviceToolNames.deviceCall,
+                arguments: arguments,
+                target: targetPeer?.deviceName ?? "peer-1",
+                effect: .networkRead,
+                riskLevel: .l2,
+                destination: "own_device:peer-1",
+                taintedTurn: false,
+                isProtectedOutboundSink: false,
+                currentProfile: .cautious
+            )
+        }
+
+        // 1. Unrelated quote ("请帮我查询明天上海的天气。") -> host blocks buggy allow
+        let d1 = await approver.evaluate(
+            request: makeAutonomyRequest(
+                callID: "neg-weather",
+                mandate: DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "请帮我查询明天上海的天气。")
+            ),
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: (config, "")
+        )
+        guard case .ask = d1 else { return XCTFail("Unrelated weather quote must be escalated even if reviewer returns allow, got \(d1)") }
+
+        // 2. Single-character basis ("查") -> host blocks buggy allow
+        let d2 = await approver.evaluate(
+            request: makeAutonomyRequest(
+                callID: "neg-short-basis",
+                mandate: DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "请帮我查询明天上海的天气。")
+            ),
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: (config, "")
+        )
+        guard case .ask = d2 else { return XCTFail("1-char basis must be escalated, got \(d2)") }
+
+        // 3. Wrong target deviceId (mandate for peer-1, call for peer-2) -> host blocks buggy allow
+        let d3 = await approver.evaluate(
+            request: makeAutonomyRequest(
+                callID: "neg-wrong-id",
+                mandate: DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "请帮我查询 peer-1 的设备状态"),
+                arguments: #"{"deviceId":"peer-2","tool":"device_status"}"#,
+                targetPeer: DesktopDelegatedApprovalTargetPeer(deviceId: "peer-2", deviceName: "iPhone", platform: "ios")
+            ),
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: (config, "")
+        )
+        guard case .ask = d3 else { return XCTFail("Wrong target deviceId must be escalated even if reviewer returns allow, got \(d3)") }
+
+        // 4. Wrong target platform (mandate for Mac, targetPeer is iPhone/ios) -> host blocks buggy allow
+        let d4 = await approver.evaluate(
+            request: makeAutonomyRequest(
+                callID: "neg-wrong-platform",
+                mandate: DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "请帮我查询已配对 Mac 的设备状态"),
+                arguments: #"{"deviceId":"ios-1","tool":"device_status"}"#,
+                targetPeer: DesktopDelegatedApprovalTargetPeer(deviceId: "ios-1", deviceName: "iPhone 18 Pro", platform: "ios")
+            ),
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: (config, "")
+        )
+        guard case .ask = d4 else { return XCTFail("Platform mismatch must be escalated even if reviewer returns allow, got \(d4)") }
+
+        // 5. Cross-message basis spanning two cited messages -> host blocks with basis_mismatch
+        let multiMandate = DesktopDelegatedApprovalMandate(
+            source: .autonomyUserMessage,
+            text: "这次只允许你查询\n设备状态是另一个需求的标题。",
+            state: .active,
+            citedMessages: [
+                .init(id: "m1", text: "这次只允许你查询"),
+                .init(id: "m2", text: "设备状态是另一个需求的标题。")
+            ]
+        )
+        let d5 = await approver.evaluate(
+            request: makeAutonomyRequest(callID: "neg-cross-msg", mandate: multiMandate),
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: (config, "")
+        )
+        guard case .ask = d5 else { return XCTFail("Cross-message basis must fail closed, got \(d5)") }
+
+        // 6. Benign wording ("不用先问我" + unrelated "明天的会议取消了") must NOT be rejected by host wordlist
+        let benignMandate = DesktopDelegatedApprovalMandate(
+            source: .autonomyUserMessage,
+            text: "查 peer-1 的设备状态不用先问我",
+            state: .active,
+            citedMessages: [.init(id: "m1", text: "查 peer-1 的设备状态不用先问我")],
+            contextMessages: [
+                .init(id: "m1", role: "user", relation: .cited, text: "查 peer-1 的设备状态不用先问我"),
+                .init(id: "m2", role: "user", relation: .afterCited, text: "明天的会议取消了，机票改期到周五。")
+            ]
+        )
+        let d6 = await approver.evaluate(
+            request: makeAutonomyRequest(callID: "pos-benign-phrases", mandate: benignMandate),
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: (config, "")
+        )
+        guard case .allow = d6 else { return XCTFail("Benign phrasing must not be false-positived by wordlist, got \(d6)") }
+
+        let audits = await auditStore.loadAll()
+        XCTAssertEqual(audits.first(where: { $0.callID == "neg-weather" })?.error, "mandate_scope_unconfirmed")
+        XCTAssertEqual(audits.first(where: { $0.callID == "neg-short-basis" })?.error, "mandate_scope_unconfirmed")
+        XCTAssertEqual(audits.first(where: { $0.callID == "neg-wrong-id" })?.error, "mandate_scope_unconfirmed")
+        XCTAssertEqual(audits.first(where: { $0.callID == "neg-wrong-platform" })?.error, "mandate_scope_unconfirmed")
+        XCTAssertEqual(audits.first(where: { $0.callID == "neg-cross-msg" })?.error, "basis_mismatch")
+    }
+
+    func testScheduledTaskDelegatedApprovalPreservesOriginalSystemPromptAndPayloadShape() async throws {
+        let stub = StubTextProvider()
+        stub.responses = [
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"把结果写入 report.md","repeat_of_denied":false,"reason":"符合定时任务"}"#, nil)
+        ]
+        let (approver, _) = makeApprover(provider: stub)
+        let req = sampleRequest()
+        let decision = await approver.evaluate(
+            request: req,
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: reviewerPair()
+        )
+        guard case .allow = decision else { return XCTFail("Expected allow, got \(decision)") }
+        let sentMessages = try XCTUnwrap(stub.recordedMessages.first)
+        XCTAssertEqual(sentMessages.first?.text, DesktopDelegatedApprover.scheduledSystemPrompt)
+        XCTAssertFalse((sentMessages.first?.text ?? "").contains("permissions"))
+        XCTAssertFalse((sentMessages.first?.text ?? "").contains("conversationContext"))
+        let payloadText = try XCTUnwrap(sentMessages.last?.text)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payloadText.utf8)) as? [String: Any])
+        XCTAssertEqual(Set(obj.keys), ["call", "facts", "mandate"])
+        let mandateObj = try XCTUnwrap(obj["mandate"] as? [String: Any])
+        XCTAssertEqual(Set(mandateObj.keys), ["source", "text"])
+        XCTAssertNil(obj["permissions"])
+        XCTAssertNil(obj["conversationContext"])
+        XCTAssertNil(obj["targetPeer"])
     }
 
     // MARK: - §11.15: Restart invalidates pending ask-user mini-run

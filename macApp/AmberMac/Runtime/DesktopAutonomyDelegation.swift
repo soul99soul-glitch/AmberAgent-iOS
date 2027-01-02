@@ -5,6 +5,17 @@ import Foundation
 @MainActor struct DesktopAutonomyAuthorization {
     let current: () -> Bool
     let approve: (DesktopToolApproval) async throws -> Bool
+    let reverifyBeforeClaim: (@MainActor () async -> Bool)?
+
+    init(
+        current: @escaping () -> Bool,
+        approve: @escaping (DesktopToolApproval) async throws -> Bool,
+        reverifyBeforeClaim: (@MainActor () async -> Bool)? = nil
+    ) {
+        self.current = current
+        self.approve = approve
+        self.reverifyBeforeClaim = reverifyBeforeClaim
+    }
 
     func check() throws {
         guard current(), !Task.isCancelled else { throw CancellationError() }
@@ -50,113 +61,171 @@ import Foundation
         reviewer: @escaping @MainActor () -> (DesktopProviderConfiguration, String)?,
         isLocalReviewer: @escaping @MainActor (DesktopProviderConfiguration, String) -> Bool,
         pairedDeviceIDs: @escaping @MainActor () -> Set<String> = { [] },
+        targetPeer: @escaping @MainActor (String) -> DesktopDelegatedApprovalTargetPeer? = { _ in nil },
         current: @escaping () -> Bool
     ) -> Self {
         let fallback = interactive(tasks: tasks, current: current)
         let runState = DesktopDelegatedApprovalRunState()
-        return Self(current: current) { approval in
-            guard current() else { throw CancellationError() }
-            let resolved = reviewer()
-            let ownPaired = pairedDeviceIDs()
-            let liveMandate = await mandate()
-            let livePermissions = permissions()
-            guard current() else { throw CancellationError() }
-            let request = DesktopDelegatedApprovalRequest(
-                runKind: .autonomy,
-                taskID: nil,
-                taskName: "本机自主运行",
-                runID: runID,
-                callID: approval.id,
-                mandate: liveMandate,
-                permissions: livePermissions,
-                tool: approval.name,
-                arguments: approval.arguments,
-                target: DesktopDelegatedApprover.normalizedTarget(tool: approval.name, arguments: approval.arguments),
-                effect: DesktopToolRegistry.effect(for: approval.name, arguments: approval.arguments),
-                riskLevel: DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments),
-                destination: DesktopDelegatedApprover.classifyDestination(
-                    tool: approval.name, arguments: approval.arguments, pairedDeviceIDs: ownPaired
-                ),
-                taintedTurn: false,
-                isProtectedOutboundSink: DesktopTaintGuard.isProtectedSink(toolName: approval.name, arguments: approval.arguments),
-                currentProfile: .cautious
-            )
-            if isLocalInferenceConfirmed {
-                guard let pair = resolved, isLocalReviewer(pair.0, pair.1) else {
-                    let escalation = await approver.recordHostEscalation(
-                        request: request,
-                        reason: "本机推理审阅开启时禁止使用云端审批模型，已转人工确认。",
-                        error: "local_inference_cloud_reviewer_blocked"
-                    )
-                    do {
-                        let granted = try await fallback.request(approval)
-                        await approver.auditStore.updateFollowUp(
-                            id: escalation.id, at: escalation.time,
-                            followUp: granted ? "user_approved" : "user_denied",
-                            executionOutcome: granted ? "approved" : "not_executed"
-                        )
-                        return granted
-                    } catch {
-                        await approver.auditStore.updateFollowUp(
-                            id: escalation.id, at: escalation.time,
-                            followUp: "cancelled", executionOutcome: "not_executed"
-                        )
-                        throw error
-                    }
-                }
-            }
-            let decision = await approver.evaluate(request: request, runState: runState, reviewer: resolved)
-            guard current() else { throw CancellationError() }
-            switch decision {
-            case .allow(_, let auditID, let auditTime):
-                let postMandate = await mandate()
-                let postPermissions = permissions()
-                guard current() else { throw CancellationError() }
-                guard postMandate == liveMandate,
-                      postMandate.isUserAuthored,
-                      postMandate.state == .active,
-                      postPermissions.delegatedApprovalEnabled,
-                      postPermissions.enabledGrants.contains(AutonomyGrant.delegation.rawValue) else {
-                    do {
-                        let granted = try await fallback.request(approval)
-                        await approver.auditStore.updateFollowUp(
-                            id: auditID, at: auditTime,
-                            followUp: granted ? "user_approved" : "user_denied",
-                            executionOutcome: granted ? "approved" : "not_executed"
-                        )
-                        return granted
-                    } catch {
-                        await approver.auditStore.updateFollowUp(
-                            id: auditID, at: auditTime,
-                            followUp: "cancelled", executionOutcome: "not_executed"
-                        )
-                        throw error
-                    }
-                }
-                await approver.auditStore.updateFollowUp(
-                    id: auditID, at: auditTime, followUp: "delegate_allowed", executionOutcome: "approved"
-                )
-                return true
-            case .deny:
-                return false
-            case .ask(_, let auditID, let auditTime):
-                do {
-                    let granted = try await fallback.request(approval)
-                    await approver.auditStore.updateFollowUp(
-                        id: auditID, at: auditTime,
-                        followUp: granted ? "user_approved" : "user_denied",
-                        executionOutcome: granted ? "approved" : "not_executed"
-                    )
-                    return granted
-                } catch {
-                    await approver.auditStore.updateFollowUp(
-                        id: auditID, at: auditTime,
-                        followUp: "cancelled", executionOutcome: "not_executed"
-                    )
-                    throw error
-                }
+        @MainActor final class ApprovedSnapshot {
+            var mandate: DesktopDelegatedApprovalMandate?
+            var permissions: DesktopDelegatedApprovalPermissions?
+            var auditID: UUID?
+            var auditTime: Date?
+            func clear() {
+                mandate = nil
+                permissions = nil
+                auditID = nil
+                auditTime = nil
             }
         }
+        let approvedSnapshot = ApprovedSnapshot()
+        return Self(
+            current: current,
+            approve: { approval in
+                approvedSnapshot.clear()
+                guard current() else { throw CancellationError() }
+                let resolved = reviewer()
+                let ownPaired = pairedDeviceIDs()
+                let liveMandate = await mandate()
+                let livePermissions = permissions()
+                guard current() else { throw CancellationError() }
+                let deviceID: String? = {
+                    guard let data = approval.arguments.data(using: .utf8),
+                          let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                    return args["deviceId"] as? String
+                }()
+                let peerInfo = deviceID.flatMap(targetPeer)
+                let request = DesktopDelegatedApprovalRequest(
+                    runKind: .autonomy,
+                    taskID: nil,
+                    taskName: "本机自主运行",
+                    runID: runID,
+                    callID: approval.id,
+                    mandate: liveMandate,
+                    permissions: livePermissions,
+                    targetPeer: peerInfo,
+                    tool: approval.name,
+                    arguments: approval.arguments,
+                    target: DesktopDelegatedApprover.normalizedTarget(
+                        tool: approval.name, arguments: approval.arguments, resolvedDeviceName: peerInfo?.deviceName
+                    ),
+                    effect: DesktopToolRegistry.effect(for: approval.name, arguments: approval.arguments),
+                    riskLevel: DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments),
+                    destination: DesktopDelegatedApprover.classifyDestination(
+                        tool: approval.name, arguments: approval.arguments,
+                        resolvedDeviceName: peerInfo?.deviceName, pairedDeviceIDs: ownPaired
+                    ),
+                    taintedTurn: false,
+                    isProtectedOutboundSink: DesktopTaintGuard.isProtectedSink(toolName: approval.name, arguments: approval.arguments),
+                    currentProfile: .cautious
+                )
+                if isLocalInferenceConfirmed {
+                    guard let pair = resolved, isLocalReviewer(pair.0, pair.1) else {
+                        let escalation = await approver.recordHostEscalation(
+                            request: request,
+                            reason: "本机推理审阅开启时禁止使用云端审批模型，已转人工确认。",
+                            error: "local_inference_cloud_reviewer_blocked"
+                        )
+                        do {
+                            let granted = try await fallback.request(approval)
+                            await approver.auditStore.updateFollowUp(
+                                id: escalation.id, at: escalation.time,
+                                followUp: granted ? "user_approved" : "user_denied",
+                                executionOutcome: granted ? "approved" : "not_executed"
+                            )
+                            return granted
+                        } catch {
+                            await approver.auditStore.updateFollowUp(
+                                id: escalation.id, at: escalation.time,
+                                followUp: "cancelled", executionOutcome: "not_executed"
+                            )
+                            throw error
+                        }
+                    }
+                }
+                let decision = await approver.evaluate(request: request, runState: runState, reviewer: resolved)
+                guard current() else { throw CancellationError() }
+                switch decision {
+                case .allow(_, let auditID, let auditTime):
+                    let postMandate = await mandate()
+                    let postPermissions = permissions()
+                    guard current() else { throw CancellationError() }
+                    guard postMandate == liveMandate,
+                          postMandate.isUserAuthored,
+                          postMandate.state == .active,
+                          postPermissions.delegatedApprovalEnabled,
+                          postPermissions.enabledGrants.contains(AutonomyGrant.delegation.rawValue) else {
+                        do {
+                            let granted = try await fallback.request(approval)
+                            await approver.auditStore.updateFollowUp(
+                                id: auditID, at: auditTime,
+                                followUp: granted ? "user_approved" : "user_denied",
+                                executionOutcome: granted ? "approved" : "not_executed"
+                            )
+                            return granted
+                        } catch {
+                            await approver.auditStore.updateFollowUp(
+                                id: auditID, at: auditTime,
+                                followUp: "cancelled", executionOutcome: "not_executed"
+                            )
+                            throw error
+                        }
+                    }
+                    approvedSnapshot.mandate = liveMandate
+                    approvedSnapshot.permissions = livePermissions
+                    approvedSnapshot.auditID = auditID
+                    approvedSnapshot.auditTime = auditTime
+                    await approver.auditStore.updateFollowUp(
+                        id: auditID, at: auditTime, followUp: "delegate_allowed", executionOutcome: "approved"
+                    )
+                    return true
+                case .deny:
+                    return false
+                case .ask(_, let auditID, let auditTime):
+                    do {
+                        let granted = try await fallback.request(approval)
+                        await approver.auditStore.updateFollowUp(
+                            id: auditID, at: auditTime,
+                            followUp: granted ? "user_approved" : "user_denied",
+                            executionOutcome: granted ? "approved" : "not_executed"
+                        )
+                        return granted
+                    } catch {
+                        await approver.auditStore.updateFollowUp(
+                            id: auditID, at: auditTime,
+                            followUp: "cancelled", executionOutcome: "not_executed"
+                        )
+                        throw error
+                    }
+                }
+            },
+            reverifyBeforeClaim: {
+                guard current(), !Task.isCancelled else { return false }
+                guard let approvedMandate = approvedSnapshot.mandate else {
+                    // Interactive human approval does not rely on delegated mandate snapshot.
+                    return true
+                }
+                let latestMandate = await mandate()
+                let latestPermissions = permissions()
+                guard current(), !Task.isCancelled,
+                      latestMandate == approvedMandate,
+                      latestMandate.isUserAuthored,
+                      latestMandate.state == .active,
+                      latestPermissions.delegatedApprovalEnabled,
+                      latestPermissions.enabledGrants.contains(AutonomyGrant.delegation.rawValue) else {
+                    if let id = approvedSnapshot.auditID, let time = approvedSnapshot.auditTime {
+                        await approver.auditStore.updateFollowUp(
+                            id: id, at: time,
+                            followUp: "revoked_before_claim",
+                            executionOutcome: "not_executed"
+                        )
+                    }
+                    approvedSnapshot.clear()
+                    return false
+                }
+                return true
+            }
+        )
     }
 }
 
@@ -278,13 +347,31 @@ extension DesktopCloudClient: DesktopAutonomyDelegationMailbox {
         let fresh = try await mailbox.peers()
         try authorization.check()
         guard candidates(fresh, operation: operation, ready: ready).contains(target) else { return .unavailable }
+        if let reverify = authorization.reverifyBeforeClaim, !(await reverify()) {
+            return .declined
+        }
+        try authorization.check()
         guard let record = try await tasks.journal.reserveAutonomy(call, owner: owner, target: target) else {
             return .alreadyClaimed
         }
         tasks.publish(record)
+        // Re-verify live delegated authorization as close to mailbox.claim as possible (P1-5).
+        // Because claim has not been sent yet, an invalidation here marks the local reservation
+        // cleanly cancelled (not executed) instead of outcomeUnknown.
+        if !authorization.current() || Task.isCancelled {
+            try await cancelUnclaimedReservation(record, outcome: "cancelled_before_claim")
+            throw CancellationError()
+        }
+        if let reverify = authorization.reverifyBeforeClaim, !(await reverify()) {
+            try await cancelUnclaimedReservation(record, outcome: "revoked_before_claim")
+            return .declined
+        }
+        if !authorization.current() || Task.isCancelled {
+            try await cancelUnclaimedReservation(record, outcome: "cancelled_before_claim")
+            throw CancellationError()
+        }
         let outcome: Outcome
         do {
-            try authorization.check()
             let reply = try await mailbox.claim(target: target, call: call)
             outcome = Self.outcome(reply, for: call.callId)
         } catch Refusal.alreadyClaimed { outcome = .alreadyClaimed }
@@ -359,6 +446,17 @@ extension DesktopCloudClient: DesktopAutonomyDelegationMailbox {
             return ["device_timeout", "outcome_unknown"].contains(code) ? .receiptLost : .failed
         default: return .unknown
         }
+    }
+
+    private func cancelUnclaimedReservation(_ record: DesktopAgentTask, outcome: String) async throws {
+        let updated = try await tasks.journal.change(record.id) { task in
+            guard let tx = task.transactions.first, tx.id == record.transactions.first?.id,
+                  ["started", "outcome_unknown"].contains(tx.state) else { return }
+            task.status = .cancelled
+            task.transactions[0].state = "finished"
+            task.transactions[0].outcome = outcome
+        }
+        tasks.publish(updated)
     }
 
     private func settle(_ record: DesktopAgentTask, _ outcome: Outcome) async throws -> Outcome {

@@ -300,6 +300,7 @@ extension DesktopWorkspace {
                 originLedgerId: "local:\(convString)",
                 eventId: message.id.uuidString.lowercased()
             )
+            message.markDirectUserInput()
             message.replyTo = pendingReply
             if message.effectiveCreatedAt == nil {
                 message.createdAt = Date()
@@ -625,6 +626,13 @@ extension DesktopWorkspace {
 
     private func queuedMessage(_ item: DesktopQueuedInstruction) throws -> DesktopMessage {
         var message = try provider.userMessage(id: item.id, text: item.text, attachments: item.attachments)
+        let convString = item.conversationID.uuidString.lowercased()
+        message.originRef = DesktopMessageOriginRef(
+            conversationId: convString,
+            originLedgerId: "local:\(convString)",
+            eventId: message.id.uuidString.lowercased()
+        )
+        message.markDirectUserInput()
         message.replyTo = item.replyTo
         return message
     }
@@ -1969,6 +1977,7 @@ extension DesktopWorkspace {
             originLedgerId: "local:\(convString)",
             eventId: message.id.uuidString.lowercased()
         )
+        message.markDirectUserInput()
         conversations[index].messages.append(message)
         if conversations[index].messages.count == 1 {
             conversations[index].title = String(displayText.prefix(60))
@@ -2019,8 +2028,11 @@ extension DesktopWorkspace {
                 )
                 if let delegationItemId {
                     try message.markVoiceDelegation(itemId: delegationItemId)
-                } else if let voiceCallID {
-                    message.markVoiceCallTranscript(callID: voiceCallID)
+                } else {
+                    message.markDirectUserInput()
+                    if let voiceCallID {
+                        message.markVoiceCallTranscript(callID: voiceCallID)
+                    }
                 }
                 conversations[index].messages.append(message)
                 if delegationItemId == nil && conversations[index].messages.count == 1 {
@@ -2075,6 +2087,9 @@ extension DesktopWorkspace {
             originLedgerId: "local:\(convString)",
             eventId: message.id.uuidString.lowercased()
         )
+        if role == .user && isFinal {
+            message.markDirectUserInput()
+        }
         if let callID {
             message.markVoiceCallTranscript(callID: callID)
         }

@@ -169,6 +169,21 @@ final class DesktopConversationInsights {
     @ObservationIgnored private var runs: [UUID: DesktopGeneration] = [:]
     @ObservationIgnored private var tokens: [UUID: UUID] = [:]
     @ObservationIgnored private var removals: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var archiveRevisions: [UUID: UInt64] = [:]
+
+    func archiveStateRevision(for id: UUID) -> UInt64 {
+        archiveRevisions[id] ?? 0
+    }
+
+    private func bumpArchiveStateRevision(for id: UUID) {
+        archiveRevisions[id, default: 0] &+= 1
+    }
+
+    struct VerifiedArchiveState: Sendable {
+        let currentTopicMessageIDs: Set<UUID>
+        let coveredMessageIDs: Set<UUID>
+        let hasTopicBoundary: Bool
+    }
 
     init(directory: URL? = nil) { store = DesktopInsightStore(directory: directory) }
 
@@ -193,6 +208,7 @@ final class DesktopConversationInsights {
         records[id] = record
         loaded.insert(id)
         readFailures.remove(id)
+        bumpArchiveStateRevision(for: id)
     }
 
     /// Awaits the record load; used by tests and by callers that must not read the chain from a cold store.
@@ -229,6 +245,65 @@ final class DesktopConversationInsights {
     nonisolated func savedCheckpoint(for conversation: DesktopConversation) async throws -> DesktopCompactCheckpoint? {
         guard let record = try await store.load(conversation.id) else { return nil }
         return DesktopCompactChain.active(record.compacts, legacy: record.compact, messageIDs: record.currentTopic(conversation.messages).map(\.id))
+    }
+
+    /// Authoritative, fail-closed archive and topic state query for security-sensitive callers
+    /// such as delegated approval. Never silently treats unloaded or unreadable insight records
+    /// as "not archived": awaits pending loads/writes, reads directly from disk when cold, and
+    /// throws if the insight record cannot be verified.
+    func verifiedArchiveState(for conversation: DesktopConversation) async throws -> VerifiedArchiveState {
+        let id = conversation.id
+        if let pendingLoad = loads[id] {
+            await pendingLoad.value
+        }
+        if let pendingTask = tasks[id] {
+            await pendingTask.value
+        }
+        if readFailures.contains(id) {
+            throw DesktopRuntimeError.message("会话辅助记录不可读，无法确认归档状态。")
+        }
+        let record: DesktopInsightRecord?
+        if let cached = records[id] {
+            record = cached
+        } else {
+            let diskRecord = try await store.load(id)
+            if !removed.contains(id) {
+                if let diskRecord, records[id] == nil {
+                    records[id] = diskRecord
+                }
+                loaded.insert(id)
+            }
+            record = records[id] ?? diskRecord
+        }
+        let pendingEnd = pendingTopics[id]
+        let effectiveTopic: [DesktopMessage]
+        let hasBoundary: Bool
+        if let pendingEnd {
+            effectiveTopic = pendingEnd.following(conversation.messages)
+            hasBoundary = true
+        } else if let record, !record.topicEnds.isEmpty {
+            effectiveTopic = record.currentTopic(conversation.messages)
+            hasBoundary = true
+        } else {
+            effectiveTopic = conversation.messages
+            hasBoundary = false
+        }
+        let covered: Set<UUID>
+        if pendingEnd == nil, let record {
+            let active = DesktopCompactChain.active(
+                record.compacts,
+                legacy: record.compact,
+                messageIDs: effectiveTopic.map(\.id)
+            )
+            covered = Set(active?.coveredMessageIDs ?? [])
+        } else {
+            covered = []
+        }
+        return VerifiedArchiveState(
+            currentTopicMessageIDs: Set(effectiveTopic.map(\.id)),
+            coveredMessageIDs: covered,
+            hasTopicBoundary: hasBoundary
+        )
     }
 
     // The user may send the next turn before the atomic sidecar write returns.
@@ -443,7 +518,10 @@ final class DesktopConversationInsights {
                 try await store.save(record, id: owner)
                 guard tokens[owner] == token else { return }
                 records[owner] = record
-                if kind == .compact, let saved = record.compacts.last { onArchived?(owner, saved) }
+                if kind == .compact {
+                    bumpArchiveStateRevision(for: owner)
+                    if let saved = record.compacts.last { onArchived?(owner, saved) }
+                }
             } catch is CancellationError {
                 // Cancellation publishes no partially generated summary.
             } catch {
@@ -468,6 +546,7 @@ final class DesktopConversationInsights {
         if let anchor {
             pendingTopics[conversationID] = .init(messageID: anchor.id,
                 date: max(Date(), anchor.effectiveCreatedAt ?? .distantPast), visibleID: visibleID)
+            bumpArchiveStateRevision(for: conversationID)
         }
         let token = UUID()
         tokens[conversationID] = token
@@ -494,7 +573,11 @@ final class DesktopConversationInsights {
                     record.recap = nil
                 }
                 try await store.save(record, id: conversationID)
-                if tokens[conversationID] == token { records[conversationID] = record; errors[conversationID] = nil }
+                if tokens[conversationID] == token {
+                    records[conversationID] = record
+                    errors[conversationID] = nil
+                    bumpArchiveStateRevision(for: conversationID)
+                }
             } catch {
                 if tokens[conversationID] == token { errors[conversationID] = anchor == nil ? "恢复完整上下文失败，请重试。" : "新话题保存失败，请重试。" }
             }
@@ -516,6 +599,7 @@ final class DesktopConversationInsights {
         removed.insert(id)
         records[id] = nil
         unloadedPrefixIDs[id] = nil
+        bumpArchiveStateRevision(for: id)
         removals[id] = Task {
             defer { removals[id] = nil }
             do { try await store.remove(id) }
