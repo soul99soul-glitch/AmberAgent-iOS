@@ -316,6 +316,7 @@ struct DesktopWorkBar: View {
     var initialCollapsed: Bool = true
 
     @State private var isCollapsed: Bool
+    @State private var showTasksUnderDecision = false
     @State private var supplementTargetID: String?
     @State private var supplementDrafts: [String: String] = [:]
     @State private var actionError: String?
@@ -370,7 +371,14 @@ struct DesktopWorkBar: View {
                 }
             }
             .animation(barAnimation, value: isCollapsed)
+            .animation(barAnimation, value: showTasksUnderDecision)
             .animation(barAnimation, value: currentItems.map(\.id))
+            .onChange(of: isCollapsed) { _, collapsed in
+                if collapsed { showTasksUnderDecision = false }
+            }
+            .onChange(of: pendingDecisionItem?.decision?.id) { _, _ in
+                showTasksUnderDecision = false
+            }
             .onChange(of: currentItems.map(\.id)) { _, ids in
                 let activeSet = Set(ids)
                 supplementDrafts = supplementDrafts.filter { activeSet.contains($0.key) }
@@ -464,6 +472,7 @@ struct DesktopWorkBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    showTasksUnderDecision = false
                     withAnimation(barAnimation) { isCollapsed = false }
                 }
 
@@ -486,6 +495,7 @@ struct DesktopWorkBar: View {
             }
 
             Button("其他…") {
+                showTasksUnderDecision = false
                 withAnimation(barAnimation) { isCollapsed = false }
             }
             .font(.system(size: 11.5, weight: .medium))
@@ -534,25 +544,49 @@ struct DesktopWorkBar: View {
                 }
             }
 
+            let hasDecision = pendingDecisionItem?.decision != nil
             let listItems = pendingDecisionItem == nil ? items : items.filter { $0.id != pendingDecisionItem?.id }
             if !listItems.isEmpty {
-                let rowHeight: CGFloat = 34
-                let needsScroll = listItems.count > 3
-                let listContent = VStack(spacing: 2) {
-                    ForEach(listItems) { item in
-                        expandedTaskRow(item)
+                if hasDecision {
+                    Button {
+                        withAnimation(barAnimation) { showTasksUnderDecision.toggle() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("+\(listItems.count) 个任务")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(DesktopTheme.inkSecondary)
+                            Spacer(minLength: 0)
+                            Image(systemName: showTasksUnderDecision ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                        }
+                        .padding(.horizontal, 4)
+                        .frame(height: 24)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("work-bar-decision-tasks-toggle")
                 }
 
-                if needsScroll {
-                    ScrollView(.vertical) {
-                        listContent
+                if !hasDecision || showTasksUnderDecision {
+                    let rowHeight: CGFloat = 34
+                    let needsScroll = listItems.count > 3
+                    let listContent = VStack(spacing: 2) {
+                        ForEach(listItems) { item in
+                            expandedTaskRow(item)
+                        }
                     }
-                    .scrollIndicators(.automatic)
-                    .frame(height: Self.expandedListMaxHeight)
-                } else {
-                    listContent
-                        .frame(maxHeight: max(rowHeight, CGFloat(listItems.count) * (rowHeight + 2)))
+
+                    if needsScroll {
+                        ScrollView(.vertical) {
+                            listContent
+                        }
+                        .scrollIndicators(.automatic)
+                        .frame(height: Self.expandedListMaxHeight)
+                    } else {
+                        listContent
+                            .frame(maxHeight: max(rowHeight, CGFloat(listItems.count) * (rowHeight + 2)))
+                    }
                 }
             }
 
