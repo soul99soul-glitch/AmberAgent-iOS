@@ -315,6 +315,7 @@ struct DesktopTranscript: View {
         let ownerID: UUID
         let text: String
         let followingCount: Int
+        let multiSegmentNotice: String?
     }
 
     private enum MessageConfirmation: Identifiable {
@@ -419,6 +420,7 @@ struct DesktopTranscript: View {
                         let activeTools = resolvedActiveTools(for: message, matchedTask: matchedTask)
                         let hasToolActivity = resolvedHasToolActivity(for: message, matchedTask: matchedTask, activeTools: activeTools)
                         let turnPrompt = resolvedTurnUserPrompt(for: message, at: index)
+                        let replyFallbackPreview = resolvedReplyFallbackPreview(for: message)
                         DesktopMessageRow(message: message, conversationID: conversation.id, settings: workspace.settings,
                             speech: workspace.speech, shelf: workspace.artifactShelf, reasoningExpansion: reasoningExpansion,
                             scrollBox: scrollBox,
@@ -429,6 +431,7 @@ struct DesktopTranscript: View {
                             activeTools: activeTools,
                             hasAnyToolActivity: hasToolActivity,
                             turnUserPrompt: turnPrompt,
+                            replyFallbackPreview: replyFallbackPreview,
                             isSupplementTarget: isSupplementSelected,
                             isTaskStopping: taskStopping,
                             assistantDisplayName: resolvedAssistantName,
@@ -487,8 +490,17 @@ struct DesktopTranscript: View {
                             onExport: { DesktopFileActions.exportMessage(workspace, messageID: message.id) },
                             onEdit: {
                                 guard let following = currentFollowingCount(message.id) else { return }
-                                editingMessage = MessageEditDraft(id: message.id, ownerID: conversation.id,
-                                    text: message.textForEditing, followingCount: following)
+                                let textPartCount = message.orderedContentParts.filter { $0.kind == .text }.count
+                                let notice = textPartCount > 1
+                                    ? "此消息包含多段图文，仅编辑首段文字，其余图片和文字将按原顺序保留。"
+                                    : nil
+                                editingMessage = MessageEditDraft(
+                                    id: message.id,
+                                    ownerID: conversation.id,
+                                    text: message.textForEditing,
+                                    followingCount: following,
+                                    multiSegmentNotice: notice
+                                )
                             },
                             onRegenerate: {
                                 guard let following = currentFollowingCount(message.id) else { return }
@@ -617,8 +629,12 @@ struct DesktopTranscript: View {
             )
         }
         .sheet(item: $editingMessage) { draft in
-            DesktopMessageEditor(initialText: draft.text, followingCount: draft.followingCount,
-                canSubmit: !mutationsDisabled && workspace.selectedID == draft.ownerID) { text in
+            DesktopMessageEditor(
+                initialText: draft.text,
+                followingCount: draft.followingCount,
+                canSubmit: !mutationsDisabled && workspace.selectedID == draft.ownerID,
+                multiSegmentNotice: draft.multiSegmentNotice
+            ) { text in
                     guard workspace.selectedID == draft.ownerID else { return "请回到原会话后重试。" }
                     return await withCheckedContinuation { continuation in
                         workspace.editAndResend(draft.id, text: text) { succeeded in
@@ -874,6 +890,14 @@ struct DesktopTranscript: View {
             .text
     }
 
+    private func resolvedReplyFallbackPreview(for message: DesktopMessage) -> String? {
+        guard let replyTo = message.replyTo, !replyTo.unavailable, replyTo.preview.isEmpty else { return nil }
+        guard let target = conversation.messages.first(where: {
+            $0.resolvedOrigin(in: conversation.id) == replyTo.originRef
+        }) else { return nil }
+        return DesktopReplyPreview.fallbackPreview(for: target)
+    }
+
     private func rowID(for messageID: UUID) -> UUID {
         conversation.messages.first { $0.id == messageID }?.rowIdentity ?? messageID
     }
@@ -1009,6 +1033,388 @@ private struct DesktopRowActions<Content: View>: View {
     }
 }
 
+/// Presentation-only grouping for a single user message (`role == .user`).
+/// Keeps images from the same send together on top in original order and merges all text parts
+/// below into one bubble by direct verbatim concatenation (no added or removed characters).
+/// Never merges distinct sends and never mutates storage, `parts`, or model input order.
+struct DesktopUserMessagePresentation: Equatable, Sendable {
+    let images: [DesktopMessageImage]
+    let videos: [DesktopVideoMedia]
+    let audios: [DesktopAudioMedia]
+    let text: String?
+
+    var isEmpty: Bool {
+        images.isEmpty && videos.isEmpty && audios.isEmpty && text == nil
+    }
+
+    static func from(_ message: DesktopMessage, streaming: Bool = false) -> DesktopUserMessagePresentation {
+        var images: [DesktopMessageImage] = []
+        var videos: [DesktopVideoMedia] = []
+        var audios: [DesktopAudioMedia] = []
+        var textSegments: [String] = []
+
+        for part in message.orderedContentParts {
+            switch part.kind {
+            case .reasoning, .tool:
+                break
+            case .image:
+                if let image = part.image {
+                    images.append(image)
+                }
+            case .video:
+                if let video = part.video {
+                    videos.append(video)
+                }
+            case .audio:
+                if let audio = part.audio {
+                    audios.append(audio)
+                }
+            case .text:
+                guard let raw = part.text, !raw.isEmpty else { continue }
+                if isDocumentAttachmentBlock(raw) {
+                    textSegments.append(raw)
+                } else {
+                    let extracted = extractInlineMediaPreservingText(raw)
+                    if !extracted.text.isEmpty {
+                        textSegments.append(extracted.text)
+                    }
+                    images.append(contentsOf: extracted.images)
+                    videos.append(contentsOf: extracted.videos)
+                    audios.append(contentsOf: extracted.audios)
+                }
+            }
+        }
+
+        let combined = textSegments.joined()
+        let visibleText: String? = combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : combined
+        return DesktopUserMessagePresentation(
+            images: images,
+            videos: videos,
+            audios: audios,
+            text: visibleText
+        )
+    }
+
+    /// Detects document/file attachment text blocks emitted by `DesktopMessageAttachment` / KMP `desktopUserMessage`
+    /// so Markdown syntax inside attached documents is never extracted into user media cards.
+    private static func isDocumentAttachmentBlock(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[原始文件：") && trimmed.contains("]") {
+            return true
+        }
+        if trimmed.hasPrefix("--- ") && trimmed.hasSuffix("\n---") {
+            if let firstNewline = trimmed.firstIndex(of: "\n") {
+                let header = trimmed[..<firstNewline]
+                return header.hasSuffix(" ---")
+            }
+        }
+        return false
+    }
+
+    private struct ExtractedInlineMedia {
+        var text: String
+        var images: [DesktopMessageImage]
+        var videos: [DesktopVideoMedia]
+        var audios: [DesktopAudioMedia]
+    }
+
+    /// Removes only recognized Markdown media tokens outside fenced/inline code spans while keeping
+    /// every surrounding character (leading/trailing spaces, spaces between images, punctuation, and newlines) verbatim.
+    private static func extractInlineMediaPreservingText(_ raw: String) -> ExtractedInlineMedia {
+        guard raw.utf8.contains(0x5B) else {
+            return ExtractedInlineMedia(text: raw, images: [], videos: [], audios: [])
+        }
+        let chars = Array(raw)
+        var out: [Character] = []
+        out.reserveCapacity(chars.count)
+        var images: [DesktopMessageImage] = []
+        var videos: [DesktopVideoMedia] = []
+        var audios: [DesktopAudioMedia] = []
+
+        var index = 0
+        var atLineStart = true
+        var activeFence: (char: Character, count: Int)?
+        var inlineCodeTicks = 0
+
+        while index < chars.count {
+            let ch = chars[index]
+
+            if atLineStart && inlineCodeTicks == 0 {
+                var probe = index
+                var leadingSpaces = 0
+                while probe < chars.count && chars[probe] == " " && leadingSpaces < 3 {
+                    probe += 1
+                    leadingSpaces += 1
+                }
+                if probe < chars.count, chars[probe] == "`" || chars[probe] == "~" {
+                    let marker = chars[probe]
+                    var endRun = probe
+                    while endRun < chars.count && chars[endRun] == marker { endRun += 1 }
+                    let runCount = endRun - probe
+                    if runCount >= 3 {
+                        if let fence = activeFence {
+                            if fence.char == marker && runCount >= fence.count {
+                                var lineEnd = endRun
+                                var onlySpaces = true
+                                while lineEnd < chars.count && chars[lineEnd] != "\n" {
+                                    if chars[lineEnd] != " " && chars[lineEnd] != "\t" && chars[lineEnd] != "\r" {
+                                        onlySpaces = false
+                                    }
+                                    lineEnd += 1
+                                }
+                                if onlySpaces {
+                                    activeFence = nil
+                                    let copyEnd = lineEnd < chars.count ? lineEnd + 1 : lineEnd
+                                    out.append(contentsOf: chars[index..<copyEnd])
+                                    index = copyEnd
+                                    atLineStart = true
+                                    continue
+                                }
+                            }
+                        } else {
+                            var lineEnd = endRun
+                            while lineEnd < chars.count && chars[lineEnd] != "\n" { lineEnd += 1 }
+                            let infoHasBacktick = marker == "`" && chars[endRun..<lineEnd].contains("`")
+                            if !infoHasBacktick {
+                                activeFence = (marker, runCount)
+                                let copyEnd = lineEnd < chars.count ? lineEnd + 1 : lineEnd
+                                out.append(contentsOf: chars[index..<copyEnd])
+                                index = copyEnd
+                                atLineStart = true
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            if activeFence != nil {
+                out.append(ch)
+                atLineStart = (ch == "\n")
+                index += 1
+                continue
+            }
+
+            if ch == "`" {
+                let start = index
+                while index < chars.count && chars[index] == "`" { index += 1 }
+                let count = index - start
+                if inlineCodeTicks == 0 {
+                    if hasClosingTicks(in: chars, from: index, count: count) {
+                        inlineCodeTicks = count
+                    }
+                } else if inlineCodeTicks == count {
+                    inlineCodeTicks = 0
+                }
+                out.append(contentsOf: chars[start..<index])
+                atLineStart = false
+                continue
+            }
+
+            if inlineCodeTicks == 0, let matched = matchInlineMediaToken(in: chars, at: index) {
+                switch matched.media {
+                case .image(let img): images.append(img)
+                case .video(let vid): videos.append(vid)
+                case .audio(let aud): audios.append(aud)
+                }
+                index = matched.nextIndex
+                atLineStart = false
+                continue
+            }
+
+            out.append(ch)
+            atLineStart = (ch == "\n")
+            index += 1
+        }
+
+        return ExtractedInlineMedia(text: String(out), images: images, videos: videos, audios: audios)
+    }
+
+    private enum InlineMedia {
+        case image(DesktopMessageImage)
+        case video(DesktopVideoMedia)
+        case audio(DesktopAudioMedia)
+    }
+
+    private static func hasClosingTicks(in chars: [Character], from start: Int, count: Int) -> Bool {
+        var idx = start
+        while idx < chars.count {
+            if chars[idx] == "`" {
+                let runStart = idx
+                while idx < chars.count && chars[idx] == "`" { idx += 1 }
+                if idx - runStart == count { return true }
+            } else {
+                idx += 1
+            }
+        }
+        return false
+    }
+
+    private static func matchInlineMediaToken(in chars: [Character], at start: Int) -> (media: InlineMedia, nextIndex: Int)? {
+        // 1. Linked media: [![alt](innerURL "title")](outerURL)
+        if start + 3 < chars.count, chars[start] == "[", chars[start + 1] == "!", chars[start + 2] == "[" {
+            if let inner = parseBracketedLink(in: chars, bracketStart: start + 2),
+               inner.nextIndex < chars.count, chars[inner.nextIndex] == "]",
+               inner.nextIndex + 1 < chars.count, chars[inner.nextIndex + 1] == "(",
+               let outer = parseParenDestination(in: chars, parenStart: inner.nextIndex + 1),
+               let media = classifyInlineMedia(url: inner.url, alt: inner.label, title: inner.title, sourceURL: outer.url.isEmpty ? nil : outer.url, explicitImageSyntax: true) {
+                return (media, outer.nextIndex)
+            }
+        }
+        // 2. Explicit Markdown media: ![alt](url "title")
+        if start + 1 < chars.count, chars[start] == "!", chars[start + 1] == "[" {
+            if let parsed = parseBracketedLink(in: chars, bracketStart: start + 1),
+               let media = classifyInlineMedia(url: parsed.url, alt: parsed.label, title: parsed.title, sourceURL: nil, explicitImageSyntax: true) {
+                return (media, parsed.nextIndex)
+            }
+        }
+        // 3. Direct audio/video link: [title](mediaURL)
+        if chars[start] == "[", (start == 0 || chars[start - 1] != "!") {
+            if let parsed = parseBracketedLink(in: chars, bracketStart: start),
+               let media = classifyInlineMedia(url: parsed.url, alt: parsed.label, title: parsed.title, sourceURL: parsed.url, explicitImageSyntax: false) {
+                switch media {
+                case .video, .audio:
+                    return (media, parsed.nextIndex)
+                case .image:
+                    return nil
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func classifyInlineMedia(
+        url rawURL: String,
+        alt: String,
+        title: String?,
+        sourceURL: String?,
+        explicitImageSyntax: Bool
+    ) -> InlineMedia? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let cleanAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (cleanTitle?.isEmpty == false) ? cleanTitle : (cleanAlt.isEmpty ? nil : cleanAlt)
+
+        if lower.hasPrefix("data:image/") {
+            return .image(DesktopMessageImage(url: trimmed, name: cleanAlt.isEmpty ? nil : cleanAlt, title: resolvedTitle, sourceURL: sourceURL))
+        }
+        if lower.hasPrefix("data:video/") {
+            return .video(DesktopVideoMedia(url: trimmed, title: resolvedTitle, sourceURL: sourceURL))
+        }
+        if lower.hasPrefix("data:audio/") {
+            return .audio(DesktopAudioMedia(url: trimmed, fileName: cleanAlt, title: resolvedTitle))
+        }
+        let isSupportedScheme = lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || lower.hasPrefix("file://") || lower.hasPrefix(DesktopConversationBlobResolver.schemePrefix)
+            || lower.hasPrefix(ChatGeneratedImageURL.scheme + "://")
+            || lower.hasPrefix("/")
+        guard isSupportedScheme else { return nil }
+
+        let ext = URL(string: trimmed)?.pathExtension.lowercased() ?? (trimmed as NSString).pathExtension.lowercased()
+        let videoExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
+        let audioExts: Set<String> = ["mp3", "m4a", "wav", "aac", "ogg", "oga", "opus", "flac"]
+        if videoExts.contains(ext) {
+            return .video(DesktopVideoMedia(url: trimmed, title: resolvedTitle, sourceURL: sourceURL ?? (lower.hasPrefix("http") ? trimmed : nil)))
+        }
+        if audioExts.contains(ext) {
+            let fileName = URL(string: trimmed)?.lastPathComponent ?? cleanAlt
+            return .audio(DesktopAudioMedia(url: trimmed, fileName: fileName, title: resolvedTitle))
+        }
+        if explicitImageSyntax {
+            return .image(DesktopMessageImage(url: trimmed, name: cleanAlt.isEmpty ? nil : cleanAlt, title: resolvedTitle, sourceURL: sourceURL))
+        }
+        return nil
+    }
+
+    private static func parseBracketedLink(in chars: [Character], bracketStart: Int) -> (label: String, url: String, title: String?, nextIndex: Int)? {
+        guard bracketStart < chars.count, chars[bracketStart] == "[" else { return nil }
+        var idx = bracketStart + 1
+        var depth = 1
+        var labelChars: [Character] = []
+        while idx < chars.count {
+            let ch = chars[idx]
+            if ch == "\\" && idx + 1 < chars.count {
+                labelChars.append(chars[idx + 1])
+                idx += 2
+                continue
+            }
+            if ch == "\n" { return nil }
+            if ch == "[" { depth += 1 }
+            else if ch == "]" {
+                depth -= 1
+                if depth == 0 {
+                    idx += 1
+                    break
+                }
+            }
+            labelChars.append(ch)
+            idx += 1
+        }
+        guard depth == 0, idx < chars.count, chars[idx] == "(" else { return nil }
+        guard let dest = parseParenDestination(in: chars, parenStart: idx) else { return nil }
+        return (String(labelChars), dest.url, dest.title, dest.nextIndex)
+    }
+
+    private static func parseParenDestination(in chars: [Character], parenStart: Int) -> (url: String, title: String?, nextIndex: Int)? {
+        guard parenStart < chars.count, chars[parenStart] == "(" else { return nil }
+        var idx = parenStart + 1
+        while idx < chars.count, chars[idx].isWhitespace, chars[idx] != "\n" { idx += 1 }
+        guard idx < chars.count else { return nil }
+
+        var urlChars: [Character] = []
+        if chars[idx] == "<" {
+            idx += 1
+            while idx < chars.count, chars[idx] != ">", chars[idx] != "\n" {
+                urlChars.append(chars[idx])
+                idx += 1
+            }
+            guard idx < chars.count, chars[idx] == ">" else { return nil }
+            idx += 1
+        } else {
+            var parenDepth = 0
+            while idx < chars.count {
+                let ch = chars[idx]
+                if ch == "\n" { return nil }
+                if ch.isWhitespace { break }
+                if ch == "(" { parenDepth += 1 }
+                else if ch == ")" {
+                    if parenDepth == 0 { break }
+                    parenDepth -= 1
+                }
+                urlChars.append(ch)
+                idx += 1
+            }
+        }
+        let url = String(urlChars).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return nil }
+
+        while idx < chars.count, chars[idx].isWhitespace, chars[idx] != "\n" { idx += 1 }
+        var title: String?
+        if idx < chars.count, chars[idx] == "\"" || chars[idx] == "'" {
+            let quote = chars[idx]
+            idx += 1
+            var titleChars: [Character] = []
+            while idx < chars.count, chars[idx] != quote, chars[idx] != "\n" {
+                if chars[idx] == "\\" && idx + 1 < chars.count {
+                    titleChars.append(chars[idx + 1])
+                    idx += 2
+                    continue
+                }
+                titleChars.append(chars[idx])
+                idx += 1
+            }
+            guard idx < chars.count, chars[idx] == quote else { return nil }
+            idx += 1
+            title = String(titleChars)
+            while idx < chars.count, chars[idx].isWhitespace, chars[idx] != "\n" { idx += 1 }
+        }
+        guard idx < chars.count, chars[idx] == ")" else { return nil }
+        return (url, title, idx + 1)
+    }
+}
+
 /// Reserve the controls even while hidden, so hovering never reflows the last block.
 struct DesktopUserBubbleRow<Actions: View, Bubble: View>: View {
     @ViewBuilder let actions: () -> Actions
@@ -1042,6 +1448,7 @@ private struct DesktopMessageRow: View, Equatable {
     let activeTools: [DesktopToolCall]
     let hasAnyToolActivity: Bool
     let turnUserPrompt: String?
+    let replyFallbackPreview: String?
     let isSupplementTarget: Bool
     let isTaskStopping: Bool
     let assistantDisplayName: String
@@ -1075,6 +1482,7 @@ private struct DesktopMessageRow: View, Equatable {
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil,
          activeTools: [DesktopToolCall] = [], hasAnyToolActivity: Bool = false,
          turnUserPrompt: String? = nil,
+         replyFallbackPreview: String? = nil,
          isSupplementTarget: Bool = false, isTaskStopping: Bool = false,
          assistantDisplayName: String? = nil, specialistEmoji: String? = nil, specialistAvatar: DesktopAvatarAsset? = nil,
          collaborations: DesktopCollaborations? = nil, animatedReactionSequences: [String: Int64] = [:],
@@ -1095,6 +1503,7 @@ private struct DesktopMessageRow: View, Equatable {
         self.activeTools = activeTools
         self.hasAnyToolActivity = hasAnyToolActivity
         self.turnUserPrompt = turnUserPrompt
+        self.replyFallbackPreview = replyFallbackPreview
         self.activeTaskToken = activeTaskToken
         self.isSupplementTarget = isSupplementTarget
         self.isTaskStopping = isTaskStopping
@@ -1123,6 +1532,7 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.activeTools == rhs.activeTools
                 && lhs.hasAnyToolActivity == rhs.hasAnyToolActivity
                 && lhs.turnUserPrompt == rhs.turnUserPrompt
+                && lhs.replyFallbackPreview == rhs.replyFallbackPreview
                 && lhs.activeTaskToken == rhs.activeTaskToken
                 && lhs.isSupplementTarget == rhs.isSupplementTarget
                 && lhs.isTaskStopping == rhs.isTaskStopping
@@ -1209,7 +1619,11 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     var body: some View {
-        let blocks = orderedBlocks
+        let userGroup: DesktopUserMessagePresentation? = message.role == .user
+            ? DesktopUserMessagePresentation.from(message, streaming: message.state == .streaming)
+            : nil
+        let assistantBlocks: [DesktopMessageDisplayBlock] = message.role == .user ? [] : orderedBlocks
+        let hasVisibleBubble = message.role == .user ? !(userGroup?.isEmpty ?? true) : !assistantBlocks.isEmpty
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 10) {
             if message.role != .user {
                 HStack(alignment: .center, spacing: 8) {
@@ -1236,7 +1650,8 @@ private struct DesktopMessageRow: View, Equatable {
                 .frame(height: 24)
             }
             if let replyTo = message.replyTo {
-                let isUnavailable = replyTo.unavailable || replyTo.preview.isEmpty
+                let effectivePreview = replyTo.preview.isEmpty ? (replyFallbackPreview ?? "") : replyTo.preview
+                let isUnavailable = replyTo.unavailable || effectivePreview.isEmpty
                 Button {
                     guard !isUnavailable else { return }
                     if !onTapQuote(replyTo) {
@@ -1245,7 +1660,7 @@ private struct DesktopMessageRow: View, Equatable {
                         }
                     }
                 } label: {
-                    DesktopReplyPreview(replyTo: replyTo, expanded: quotePreviewExpanded)
+                    DesktopReplyPreview(replyTo: replyTo, expanded: quotePreviewExpanded, fallbackPreview: replyFallbackPreview)
                 }
                 .buttonStyle(.plain)
                 .help(isUnavailable ? "原消息已不可用" : "点击定位原消息，未载入时展开预览")
@@ -1259,7 +1674,8 @@ private struct DesktopMessageRow: View, Equatable {
                     font: settings.messageFontFamily.swiftUIFont(size: max(12, settings.messageFontSize - 2)),
                     expanded: Binding(get: { reasoningExpansion[message.id] }, set: { reasoningExpansion[message.id] = $0 }))
             }
-            if message.role == .user {
+            if message.role == .user, let userGroup {
+                let userContentMaxWidth = min(500, max(160, min(layoutWidth - 58, layoutWidth * 0.74)))
                 if let source = message.remoteSourceLabel, !source.isEmpty {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.down.left.circle")
@@ -1271,21 +1687,64 @@ private struct DesktopMessageRow: View, Equatable {
                     .padding(.trailing, 4)
                     .accessibilityIdentifier("incoming-remote-source-\(message.id.uuidString)")
                 }
-                if !blocks.isEmpty {
+                if !userGroup.isEmpty {
+                    let hasText = userGroup.text != nil
+                    let hasAudios = !userGroup.audios.isEmpty
+                    let hasVideos = !userGroup.videos.isEmpty
                     VStack(alignment: .trailing, spacing: 10) {
-                        ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                            if index == blocks.count - 1 {
+                        if !userGroup.images.isEmpty {
+                            let imagesAreBottom = !hasText && !hasAudios && !hasVideos
+                            if imagesAreBottom {
                                 DesktopUserBubbleRow {
                                     DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
                                 } bubble: {
-                                    userBlockView(block)
+                                    DesktopUserImageGroupView(
+                                        images: userGroup.images,
+                                        maxWidth: userContentMaxWidth,
+                                        alignment: .trailing
+                                    )
                                 }
                             } else {
-                                userBlockView(block)
+                                DesktopUserImageGroupView(
+                                    images: userGroup.images,
+                                    maxWidth: userContentMaxWidth,
+                                    alignment: .trailing
+                                )
+                            }
+                        }
+                        ForEach(Array(userGroup.videos.enumerated()), id: \.offset) { index, video in
+                            let isBottom = !hasText && !hasAudios && index == userGroup.videos.count - 1
+                            if isBottom {
+                                DesktopUserBubbleRow {
+                                    DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
+                                } bubble: {
+                                    DesktopVideoCard(video: video, maxWidth: min(420, userContentMaxWidth))
+                                }
+                            } else {
+                                DesktopVideoCard(video: video, maxWidth: min(420, userContentMaxWidth))
+                            }
+                        }
+                        ForEach(Array(userGroup.audios.enumerated()), id: \.offset) { index, audio in
+                            let isBottom = !hasText && index == userGroup.audios.count - 1
+                            if isBottom {
+                                DesktopUserBubbleRow {
+                                    DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
+                                } bubble: {
+                                    DesktopAudioCard(audio: audio, maxWidth: min(380, userContentMaxWidth))
+                                }
+                            } else {
+                                DesktopAudioCard(audio: audio, maxWidth: min(380, userContentMaxWidth))
+                            }
+                        }
+                        if let text = userGroup.text {
+                            DesktopUserBubbleRow {
+                                DesktopRowActions(hover: hover, keepVisible: menuOpen) { actionButtons }
+                            } bubble: {
+                                userTextBubble(text)
                             }
                         }
                     }
-                    .frame(maxWidth: min(500, max(300, layoutWidth * 0.74)) + 58, alignment: .trailing)
+                    .frame(maxWidth: userContentMaxWidth + 58, alignment: .trailing)
                     .modifier(DesktopBubbleEntrance(arrival))
                 }
             } else {
@@ -1316,11 +1775,11 @@ private struct DesktopMessageRow: View, Equatable {
                     )
                     .equatable()
                 }
-                ForEach(Array(blocks.enumerated()), id: \.offset) { blockIndex, block in
+                ForEach(Array(assistantBlocks.enumerated()), id: \.offset) { blockIndex, block in
                     if case .text = block {
-                        assistantBlockView(block, blockIndex: blockIndex, blocks: blocks)
+                        assistantBlockView(block, blockIndex: blockIndex, blocks: assistantBlocks)
                     } else {
-                        assistantBlockView(block, blockIndex: blockIndex, blocks: blocks)
+                        assistantBlockView(block, blockIndex: blockIndex, blocks: assistantBlocks)
                             .modifier(DesktopBubbleEntrance(arrival, part: .media(blockIndex)))
                     }
                 }
@@ -1345,13 +1804,13 @@ private struct DesktopMessageRow: View, Equatable {
                 DesktopReactionPillRow(
                     reactions: message.reactions,
                     isUserBubble: message.role == .user,
-                    overlappingBubble: message.role == .user && !blocks.isEmpty,
+                    overlappingBubble: message.role == .user && hasVisibleBubble,
                     agentDisplayName: assistantDisplayName,
                     agentAvatarEmoji: specialistEmoji, agentAvatar: specialistAvatar,
                     animatedReactionSequences: animatedReactionSequences,
                     onToggleUserReaction: onToggleReaction
                 )
-                .padding(.top, message.role == .user && !blocks.isEmpty ? -20 : -4)
+                .padding(.top, message.role == .user && hasVisibleBubble ? -20 : -4)
                 .zIndex(2)
             }
             if message.unsupportedPartCount > 0 {
@@ -1405,47 +1864,23 @@ private struct DesktopMessageRow: View, Equatable {
         } message: { Text(speechError ?? "") }
     }
 
-    @ViewBuilder
-    private func userBlockView(_ block: DesktopMessageDisplayBlock) -> some View {
-        switch block {
-        case .text(let segment):
-            let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-            Text(segment)
-                .font(settings.messageFontFamily.swiftUIFont(size: settings.messageFontSize + 0.5))
-                .foregroundStyle(DesktopTheme.ink)
-                .lineSpacing(4.5)
-                .textSelection(.enabled)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-                .background {
-                    shape.fill(DesktopTheme.paperDeep)
-                        .overlay(shape.fill(DesktopTheme.honeySoft.opacity(scheme == .dark ? 0.52 : 0.42)))
-                }
-                .overlay(shape.strokeBorder(highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong.opacity(0.72), lineWidth: 0.75))
-                .shadow(color: .black.opacity(scheme == .dark ? 0.2 : 0.028), radius: 8, y: 2)
-                .fixedSize(horizontal: false, vertical: true)
-        case .images(let images):
-            if images.count == 1, let first = images.first {
-                DesktopMessageImageView(
-                    source: first,
-                    maxWidth: min(360, max(220, layoutWidth * 0.56)),
-                    maxHeight: 260,
-                    alignment: .trailing
-                )
-            } else if !images.isEmpty {
-                DesktopMessageImageGallery(
-                    images: images,
-                    maxWidth: min(440, max(240, layoutWidth * 0.68)),
-                    alignment: .trailing
-                )
+    private func userTextBubble(_ segment: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return Text(segment)
+            .font(settings.messageFontFamily.swiftUIFont(size: settings.messageFontSize + 0.5))
+            .foregroundStyle(DesktopTheme.ink)
+            .lineSpacing(4.5)
+            .textSelection(.enabled)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background {
+                shape.fill(DesktopTheme.paperDeep)
+                    .overlay(shape.fill(DesktopTheme.honeySoft.opacity(scheme == .dark ? 0.52 : 0.42)))
             }
-        case .video(let video):
-            DesktopVideoCard(video: video, maxWidth: min(420, max(240, layoutWidth * 0.62)))
-        case .audio(let audio):
-            DesktopAudioCard(audio: audio, maxWidth: min(380, max(240, layoutWidth * 0.58)))
-        case .tool, .genUiSurface:
-            EmptyView()
-        }
+            .overlay(shape.strokeBorder(highlighted ? DesktopTheme.honeyEdge : DesktopTheme.hairlineStrong.opacity(0.72), lineWidth: 0.75))
+            .shadow(color: .black.opacity(scheme == .dark ? 0.2 : 0.028), radius: 8, y: 2)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("amber.chat.userTextBubble")
     }
 
     @ViewBuilder
@@ -1571,23 +2006,16 @@ private struct DesktopMessageRow: View, Equatable {
                 .help(isReadingThis ? "停止朗读" : "朗读回复")
                 .accessibilityLabel(isReadingThis ? "停止朗读" : "朗读回复")
             }
-            if !copyText.isEmpty || !message.images.isEmpty {
-                Button {
-                    if !copyText.isEmpty {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(copyText, forType: .string)
-                        copied = true
-                    } else if let firstImage = message.images.first {
-                        Task { copied = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: firstImage.url) }
-                    }
-                } label: {
+            let hasCopyText = !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasCopyText || !message.images.isEmpty {
+                Button(action: copyMessageContent) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 12)).frame(width: 24, height: 24)
                         .contentTransition(.symbolEffect(.replace.downUp))
                         .foregroundStyle(copied ? DesktopTheme.accent : DesktopTheme.inkTertiary)
                 }
                 .buttonStyle(DesktopQuietButtonStyle())
-                .help(copied ? "已复制" : (copyText.isEmpty ? "复制图片" : "复制消息"))
-                .accessibilityLabel(copyText.isEmpty ? "复制图片" : "复制消息")
+                .help(copied ? "已复制" : (hasCopyText ? "复制消息" : "复制图片"))
+                .accessibilityLabel(hasCopyText ? "复制消息" : "复制图片")
             }
             Menu {
                 messageActions
@@ -1625,13 +2053,44 @@ private struct DesktopMessageRow: View, Equatable {
             })
     }
 
+    private func copyMessageContent() {
+        if message.role == .user {
+            let group = DesktopUserMessagePresentation.from(message, streaming: message.state == .streaming)
+            let imageURLs = group.images.map(\.url)
+            let textToCopy = group.text
+            if imageURLs.isEmpty {
+                if let textToCopy, !textToCopy.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    copied = NSPasteboard.general.setString(textToCopy, forType: .string)
+                }
+            } else {
+                Task {
+                    copied = await DesktopRemoteImageCache.shared.copyMessageGroupToPasteboard(
+                        imageSources: imageURLs,
+                        text: textToCopy
+                    )
+                }
+            }
+            return
+        }
+        let copyText = message.plainDisplayText
+        if !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            NSPasteboard.general.clearContents()
+            copied = NSPasteboard.general.setString(copyText, forType: .string)
+        } else if let firstImage = message.images.first {
+            Task { copied = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: firstImage.url) }
+        }
+    }
+
     @ViewBuilder private var messageActions: some View {
+        let copyAction: (() -> Void)? = message.role == .user ? { copyMessageContent() } : nil
         DesktopMessageActionItems(message: message, speech: speech, mutationsDisabled: mutationsDisabled,
             isPinned: pinnedMessage != nil,
             onTogglePin: {
                 if let pin = pinnedMessage { shelf.unpin(pin.id, in: conversationID) }
                 else { shelf.pin(messageID: message.id, kind: .message, text: message.plainDisplayText, in: conversationID) }
             },
+            onCopy: copyAction,
             onReply: onReply,
             onToggleReaction: onToggleReaction,
             onExport: onExport,
@@ -1962,9 +2421,30 @@ struct DesktopAgentReactionMiniAvatar: View {
 struct DesktopReplyPreview: View {
     let replyTo: DesktopReplyTo
     let expanded: Bool
+    var fallbackPreview: String? = nil
+
+    static func fallbackPreview(for message: DesktopMessage) -> String? {
+        if !message.images.isEmpty {
+            return message.images.count > 1 ? "图片 × \(message.images.count)" : "图片"
+        }
+        if !message.videos.isEmpty {
+            return message.videos.count > 1 ? "视频 × \(message.videos.count)" : "视频"
+        }
+        if !message.audios.isEmpty {
+            return message.audios.count > 1 ? "音频 × \(message.audios.count)" : "音频"
+        }
+        return nil
+    }
+
+    static func resolvedDisplay(replyTo: DesktopReplyTo, fallbackPreview: String?) -> (text: String, isUnavailable: Bool) {
+        let effectivePreview = replyTo.preview.isEmpty ? (fallbackPreview ?? "") : replyTo.preview
+        let isUnavailable = replyTo.unavailable || effectivePreview.isEmpty
+        return (isUnavailable ? "原消息不可用" : effectivePreview, isUnavailable)
+    }
 
     var body: some View {
-        let isUnavailable = replyTo.unavailable || replyTo.preview.isEmpty
+        let display = Self.resolvedDisplay(replyTo: replyTo, fallbackPreview: fallbackPreview)
+        let isUnavailable = display.isUnavailable
         HStack(alignment: .top, spacing: 8) {
             RoundedRectangle(cornerRadius: 1.5)
                 .fill(isUnavailable ? DesktopTheme.inkTertiary.opacity(0.4) : DesktopTheme.accent.opacity(0.75))
@@ -1973,7 +2453,7 @@ struct DesktopReplyPreview: View {
                 Text(replyTo.role == "user" ? "引用你的原消息" : "引用原回复")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(DesktopTheme.inkTertiary)
-                Text(isUnavailable ? "原消息不可用" : replyTo.preview)
+                Text(display.text)
                     .font(.system(size: 12))
                     .foregroundStyle(isUnavailable ? DesktopTheme.inkTertiary : DesktopTheme.inkSecondary)
                     .lineLimit(expanded ? nil : 2)

@@ -32,11 +32,122 @@ final class DesktopRemoteImageCache {
         return cache
     }()
 
-    func knownSize(_ source: String) -> CGSize? { sizes.object(forKey: source as NSString)?.sizeValue }
+    private var failedSizeProbes: Set<String> = []
+
+    func knownSize(_ source: String) -> CGSize? {
+        guard source.utf8.count <= 256 else { return nil }
+        return sizes.object(forKey: source as NSString)?.sizeValue
+    }
 
     func rememberSize(_ size: CGSize, for source: String) {
-        guard size.width > 0, size.height > 0, source.utf8.count < 4 * 1024 * 1024 else { return }
-        sizes.setObject(NSValue(size: size), forKey: source as NSString, cost: source.utf8.count)
+        guard size.width > 0, size.height > 0 else { return }
+        if source.utf8.count <= 256 {
+            failedSizeProbes.remove(source)
+            sizes.setObject(NSValue(size: size), forKey: source as NSString, cost: 64)
+            return
+        }
+        Task { [weak self] in
+            let key = await Self.sizeCacheKey(for: source)
+            await MainActor.run {
+                self?.failedSizeProbes.remove(key)
+                self?.sizes.setObject(NSValue(size: size), forKey: key as NSString, cost: 64)
+            }
+        }
+    }
+
+    /// Probes logical image dimensions (EXIF-rotated and DPI-normalized) off the main thread
+    /// for local files, blobs, or inline data URLs. Never touches the network and negative-caches failures.
+    func probeSizeAsync(for raw: String) async -> CGSize? {
+        let key = await Self.sizeCacheKey(for: raw)
+        guard !Task.isCancelled else { return nil }
+        if let cached = sizes.object(forKey: key as NSString)?.sizeValue {
+            return cached
+        }
+        if failedSizeProbes.contains(key) {
+            return nil
+        }
+        let probed = await Self.probeLocalSizeOffMain(for: raw)
+        guard !Task.isCancelled else { return nil }
+        if let probed {
+            sizes.setObject(NSValue(size: probed), forKey: key as NSString, cost: 64)
+            return probed
+        }
+        // Only negative-cache local/data sources that actually failed; remote HTTP(S) waits for decode.
+        if Self.isLocalOrInlineSource(raw) {
+            if failedSizeProbes.count >= 512 {
+                failedSizeProbes.removeAll(keepingCapacity: true)
+            }
+            failedSizeProbes.insert(key)
+        }
+        return nil
+    }
+
+    @concurrent nonisolated private static func sizeCacheKey(for source: String) async -> String {
+        if source.utf8.count <= 256 {
+            return source
+        }
+        let digest = SHA256.hash(data: Data(source.utf8))
+        return Data(digest).base64EncodedString()
+    }
+
+    nonisolated private static func isLocalOrInlineSource(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        if let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func logicalSize(from properties: [CFString: Any]) -> CGSize? {
+        guard let pixelW = properties[kCGImagePropertyPixelWidth] as? Int,
+              let pixelH = properties[kCGImagePropertyPixelHeight] as? Int,
+              pixelW > 0, pixelH > 0 else {
+            return nil
+        }
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let rotated = (5...8).contains(orientation)
+        let orientedW = CGFloat(rotated ? pixelH : pixelW)
+        let orientedH = CGFloat(rotated ? pixelW : pixelH)
+        let rawDpiW = (properties[kCGImagePropertyDPIWidth] as? Double) ?? 72.0
+        let rawDpiH = (properties[kCGImagePropertyDPIHeight] as? Double) ?? 72.0
+        let dpiW = rotated ? rawDpiH : rawDpiW
+        let dpiH = rotated ? rawDpiW : rawDpiH
+        let scaleW: CGFloat = (dpiW.isFinite && dpiW > 1) ? CGFloat(72.0 / dpiW) : 1.0
+        let scaleH: CGFloat = (dpiH.isFinite && dpiH > 1) ? CGFloat(72.0 / dpiH) : 1.0
+        let logicalW = max(1, (orientedW * scaleW).rounded())
+        let logicalH = max(1, (orientedH * scaleH).rounded())
+        return CGSize(width: logicalW, height: logicalH)
+    }
+
+    @concurrent nonisolated private static func probeLocalSizeOffMain(for raw: String) async -> CGSize? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, isLocalOrInlineSource(text) else { return nil }
+        let imageSource: CGImageSource?
+        if text.prefix(11).lowercased() == "data:image/", let comma = text.firstIndex(of: ",") {
+            guard let inline = Data(base64Encoded: String(text[text.index(after: comma)...]), options: .ignoreUnknownCharacters) else {
+                return nil
+            }
+            imageSource = CGImageSourceCreateWithData(inline as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else if text.hasPrefix(DesktopConversationBlobResolver.schemePrefix) {
+            guard let blobURL = DesktopConversationBlobResolver.resolvedFileURL(from: text) else { return nil }
+            imageSource = CGImageSourceCreateWithURL(blobURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else if text.hasPrefix(ChatGeneratedImageURL.scheme + "://image-generation/") {
+            guard let localURL = ChatGeneratedImageURL.resolvedImageURL(from: text) else { return nil }
+            imageSource = CGImageSourceCreateWithURL(localURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else if let parsed = URL(string: text), parsed.isFileURL {
+            imageSource = CGImageSourceCreateWithURL(parsed as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else if text.hasPrefix("/") || text.hasPrefix("./") || text.hasPrefix("../") {
+            imageSource = CGImageSourceCreateWithURL(URL(fileURLWithPath: text) as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        } else {
+            return nil
+        }
+        guard !Task.isCancelled,
+              let imageSource,
+              let props = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        return logicalSize(from: props)
     }
 
     private var inFlight: [String: (UUID, Task<Decoded?, Never>)] = [:]
@@ -88,6 +199,7 @@ final class DesktopRemoteImageCache {
     func clear() {
         memoryCache.removeAllObjects()
         sizes.removeAllObjects()
+        failedSizeProbes.removeAll()
         rejectedSearchKeys.removeAll()
         for (_, task) in inFlight.values { task.cancel() }
         inFlight.removeAll()
@@ -141,13 +253,17 @@ final class DesktopRemoteImageCache {
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         let frames = source.map(CGImageSourceGetCount) ?? 1
         var originalPixelSize: (width: Int, height: Int)?
+        var exifOrientation = 1
+        var normalizedLogicalSize: CGSize?
         if let source,
            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
            let width = props[kCGImagePropertyPixelWidth] as? Int,
            let height = props[kCGImagePropertyPixelHeight] as? Int,
            width > 0, height > 0 {
-            let rotated = (5...8).contains(props[kCGImagePropertyOrientation] as? Int ?? 1)
+            exifOrientation = props[kCGImagePropertyOrientation] as? Int ?? 1
+            let rotated = (5...8).contains(exifOrientation)
             originalPixelSize = rotated ? (height, width) : (width, height)
+            normalizedLogicalSize = logicalSize(from: props)
             if validateSearchQuality,
                !DesktopSearchImageQualityEvaluator.isAcceptableDimensions(
                    width: originalPixelSize!.width,
@@ -156,11 +272,12 @@ final class DesktopRemoteImageCache {
                 return nil
             }
         }
+        let effectiveLogicalSize = normalizedLogicalSize ?? original.size
 
         if let request, let source, frames == 1, let originalPixelSize {
             let pixels = CGSize(width: originalPixelSize.width, height: originalPixelSize.height)
             let rendered = request.tile ? CGSize(width: request.width, height: request.height)
-                : DesktopMessageImageView.fittedSize(for: original.size, maxWidth: request.width, maxHeight: request.height)
+                : DesktopMessageImageView.fittedSize(for: effectiveLogicalSize, maxWidth: request.width, maxHeight: request.height)
             let factor = min(1, request.scale * max(rendered.width / pixels.width, rendered.height / pixels.height))
             let maxPixel = Int(ceil(max(pixels.width, pixels.height) * factor))
             if factor < 1, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -177,8 +294,30 @@ final class DesktopRemoteImageCache {
                    ) {
                     return nil
                 }
-                return Decoded(image: NSImage(cgImage: thumbnail, size: original.size),
+                return Decoded(image: NSImage(cgImage: thumbnail, size: effectiveLogicalSize),
                     cost: decodedCost(width: thumbnail.width, height: thumbnail.height, frames: 1))
+            }
+        }
+        if frames == 1, exifOrientation != 1, let source, let originalPixelSize {
+            let maxPixel = max(originalPixelSize.width, originalPixelSize.height)
+            if let transformed = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceShouldCacheImmediately: true,
+            ] as CFDictionary) {
+                if validateSearchQuality,
+                   !DesktopSearchImageQualityEvaluator.isAcceptableSearchImage(
+                       transformed,
+                       pixelWidth: originalPixelSize.width,
+                       pixelHeight: originalPixelSize.height
+                   ) {
+                    return nil
+                }
+                return Decoded(
+                    image: NSImage(cgImage: transformed, size: effectiveLogicalSize),
+                    cost: decodedCost(width: transformed.width, height: transformed.height, frames: 1)
+                )
             }
         }
         let rep = original.representations.max { Double($0.pixelsWide) * Double($0.pixelsHigh) < Double($1.pixelsWide) * Double($1.pixelsHigh) }
@@ -203,15 +342,42 @@ final class DesktopRemoteImageCache {
         Int(min(Double(Int32.max), max(0, Double(width) * Double(height) * 4 * Double(max(1, frames)))))
     }
 
-    func copyImageToPasteboard(from raw: String) async -> Bool {
+    func copyImageToPasteboard(from raw: String, pasteboard: NSPasteboard = .general) async -> Bool {
+        await copyMessageGroupToPasteboard(imageSources: [raw], text: nil, pasteboard: pasteboard)
+    }
+
+    /// Copies a user message group (all images in display order followed by verbatim text) into the pasteboard
+    /// in a single write, preserving the changeCount race guard and refusing to report success if any image fails.
+    func copyMessageGroupToPasteboard(
+        imageSources: [String],
+        text: String?,
+        pasteboard: NSPasteboard = .general
+    ) async -> Bool {
+        let nonEmptyText: String? = (text?.isEmpty == false) ? text : nil
+        guard !imageSources.isEmpty || nonEmptyText != nil else { return false }
+        if imageSources.isEmpty, let nonEmptyText {
+            pasteboard.clearContents()
+            return pasteboard.setString(nonEmptyText, forType: .string)
+        }
         let token = UUID()
         pendingCopy = token
-        let pasteboard = NSPasteboard.general
         let previousChangeCount = pasteboard.changeCount
-        guard let image = await loadImage(from: raw), pendingCopy == token, !Task.isCancelled,
-              pasteboard.changeCount == previousChangeCount else { return false }
+        var loadedImages: [NSImage] = []
+        loadedImages.reserveCapacity(imageSources.count)
+        for source in imageSources {
+            guard let image = await loadImage(from: source),
+                  pendingCopy == token, !Task.isCancelled,
+                  pasteboard.changeCount == previousChangeCount else {
+                return false
+            }
+            loadedImages.append(image)
+        }
+        var objects: [any NSPasteboardWriting] = loadedImages
+        if let nonEmptyText {
+            objects.append(nonEmptyText as NSString)
+        }
         pasteboard.clearContents()
-        return pasteboard.writeObjects([image])
+        return pasteboard.writeObjects(objects)
     }
 }
 
@@ -708,19 +874,35 @@ private struct DesktopMessageImageContent: View {
         Group {
             if let nsImage = loadedImage {
                 let pixelSize = Self.logicalImageSize(nsImage)
-                let fitted = DesktopMessageImageView.fittedSize(
-                    for: pixelSize,
-                    maxWidth: maxWidth,
-                    maxHeight: maxHeight
-                )
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFill()
-                    .frame(width: fitted.width, height: fitted.height)
-                    .clipped()
-                    .clipShape(shape)
-                    .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
+                if loadsOriginal {
+                    let fitted = DesktopUserImageLayout.aspectFitSize(
+                        for: pixelSize,
+                        maxWidth: maxWidth,
+                        maxHeight: maxHeight,
+                        allowUpscale: false
+                    )
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: fitted.width, height: fitted.height)
+                        .clipShape(shape)
+                        .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
+                } else {
+                    let fitted = DesktopMessageImageView.fittedSize(
+                        for: pixelSize,
+                        maxWidth: maxWidth,
+                        maxHeight: maxHeight
+                    )
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                        .frame(width: fitted.width, height: fitted.height)
+                        .clipped()
+                        .clipShape(shape)
+                        .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
+                }
             } else if loadFailed {
                 HStack(spacing: 8) {
                     Image(systemName: "photo")
@@ -827,26 +1009,526 @@ private struct DesktopMessageImageTile: View {
     }
 }
 
-private struct DesktopMessageImagePreview: View {
+enum DesktopMessageImageDisplayPolicy {
+    private static let ordinaryImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp", "avif", "ico"
+    ]
+
+    private static let documentExtensions: Set<String> = [
+        "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "pages", "numbers", "key", "epub",
+        "txt", "md", "markdown", "rtf", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "htm",
+        "toml", "ini", "cfg", "log", "sql",
+        "swift", "kt", "kts", "java", "py", "js", "jsx", "ts", "tsx", "c", "h", "cpp", "hpp", "m", "mm", "rs", "go", "sh",
+        "zip", "tar", "gz", "7z", "rar"
+    ]
+
+    nonisolated static func isDocumentFilename(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = trimmed.replacingOccurrences(
+            of: #"\s*[（(][^()（）]*页[^()（）]*[）)]$"#,
+            with: "",
+            options: .regularExpression
+        )
+        let ext = (normalized as NSString).pathExtension.lowercased()
+        guard !ext.isEmpty, !ordinaryImageExtensions.contains(ext) else { return false }
+        return documentExtensions.contains(ext)
+    }
+
+    nonisolated static func visibleCaption(
+        for image: DesktopMessageImage,
+        hidesOrdinaryImageFilename: Bool
+    ) -> String? {
+        let raw = (image.title ?? image.name)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !raw.isEmpty else { return nil }
+        guard hidesOrdinaryImageFilename else { return raw }
+        return isDocumentFilename(raw) ? raw : nil
+    }
+}
+
+/// Pure, aspect-ratio-preserving layout for a single user send's image group.
+/// - Single image: full aspect ratio visible, border hugs image, zero cropping.
+/// - Compatible multi-image row: true equal height computed from actual unclamped aspect ratios
+///   (`slotSize == contentSize`, zero letterbox padding, total row width never exceeds `maxWidth`).
+/// - Extreme ratios (e.g. ultra-wide banner > 3.2:1 or ultra-tall strip < 0.35:1) or narrow windows
+///   where side-by-side placement would shrink height or any image width below readability (`72pt`)
+///   wrap onto their own row in original order.
+struct DesktopUserImageLayout: Equatable, Sendable {
+    struct Item: Equatable, Sendable {
+        let index: Int
+        let slotSize: CGSize
+        let contentSize: CGSize
+        let isPlaceholder: Bool
+
+        init(index: Int, slotSize: CGSize, contentSize: CGSize, isPlaceholder: Bool = false) {
+            self.index = index
+            self.slotSize = slotSize
+            self.contentSize = contentSize
+            self.isPlaceholder = isPlaceholder
+        }
+    }
+
+    struct Row: Equatable, Sendable {
+        let items: [Item]
+        let height: CGFloat
+    }
+
+    let rows: [Row]
+    let spacing: CGFloat
+
+    static let defaultSpacing: CGFloat = 8
+    static let fallbackPlaceholderSize = CGSize(width: 240, height: 180)
+    static let compatibleRatioRange: ClosedRange<CGFloat> = 0.35...3.2
+    static let minReadableSide: CGFloat = 72
+
+    nonisolated static func aspectFitSize(
+        for naturalSize: CGSize,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat,
+        allowUpscale: Bool = true
+    ) -> CGSize {
+        let safeMaxW = max(1, maxWidth)
+        let safeMaxH = max(1, maxHeight)
+        let size = (naturalSize.width > 0 && naturalSize.height > 0) ? naturalSize : fallbackPlaceholderSize
+        let widthRatio = safeMaxW / size.width
+        let heightRatio = safeMaxH / size.height
+        var scale = min(widthRatio, heightRatio)
+        if !allowUpscale {
+            scale = min(1.0, scale)
+        }
+        return CGSize(
+            width: max(1, min(safeMaxW, floor(size.width * scale))),
+            height: max(1, min(safeMaxH, floor(size.height * scale)))
+        )
+    }
+
+    nonisolated static func compute(
+        sizes: [CGSize],
+        maxWidth: CGFloat,
+        maxSingleHeight: CGFloat = 280,
+        spacing: CGFloat = defaultSpacing
+    ) -> DesktopUserImageLayout {
+        compute(
+            sizes: sizes.map { ($0.width > 0 && $0.height > 0) ? $0 : nil },
+            maxWidth: maxWidth,
+            maxSingleHeight: maxSingleHeight,
+            spacing: spacing
+        )
+    }
+
+    nonisolated static func compute(
+        sizes: [CGSize?],
+        maxWidth: CGFloat,
+        maxSingleHeight: CGFloat = 280,
+        spacing: CGFloat = defaultSpacing
+    ) -> DesktopUserImageLayout {
+        guard !sizes.isEmpty else {
+            return DesktopUserImageLayout(rows: [], spacing: spacing)
+        }
+        let availableWidth = max(120, floor(maxWidth))
+        let entries: [(size: CGSize, isPlaceholder: Bool)] = sizes.map { maybe in
+            if let size = maybe, size.width > 0, size.height > 0 {
+                return (size, false)
+            }
+            return (fallbackPlaceholderSize, true)
+        }
+
+        if entries.count == 1 {
+            let item = singleRowItem(
+                index: 0,
+                naturalSize: entries[0].size,
+                isPlaceholder: entries[0].isPlaceholder,
+                maxWidth: availableWidth,
+                maxHeight: maxSingleHeight
+            )
+            return DesktopUserImageLayout(
+                rows: [Row(items: [item], height: item.slotSize.height)],
+                spacing: spacing
+            )
+        }
+
+        var rows: [Row] = []
+        var cursor = 0
+        while cursor < entries.count {
+            let remaining = entries.count - cursor
+            if !isSideBySideCompatible(entries[cursor].size) {
+                let item = singleRowItem(
+                    index: cursor,
+                    naturalSize: entries[cursor].size,
+                    isPlaceholder: entries[cursor].isPlaceholder,
+                    maxWidth: availableWidth,
+                    maxHeight: min(240, maxSingleHeight)
+                )
+                rows.append(Row(items: [item], height: item.slotSize.height))
+                cursor += 1
+                continue
+            }
+
+            // Collect maximal run of consecutive side-by-side compatible images up to 3 (or 2+2 when exactly 4 remain).
+            let maxRun = (remaining == 4 && canFormBalancedTwoByTwo(entries: entries, start: cursor, availableWidth: availableWidth, maxSingleHeight: maxSingleHeight, spacing: spacing))
+                ? 2 : min(3, remaining)
+
+            var chosenRow: Row?
+            if maxRun >= 2 {
+                for count in stride(from: maxRun, through: 2, by: -1) {
+                    let indices = Array(cursor..<(cursor + count))
+                    guard indices.allSatisfy({ isSideBySideCompatible(entries[$0].size) }) else { continue }
+                    if let row = tryLayoutEqualHeightRow(
+                        indices: indices,
+                        entries: entries,
+                        availableWidth: availableWidth,
+                        maxSingleHeight: maxSingleHeight,
+                        spacing: spacing
+                    ) {
+                        chosenRow = row
+                        break
+                    }
+                }
+            }
+
+            if let row = chosenRow {
+                rows.append(row)
+                cursor += row.items.count
+            } else {
+                let item = singleRowItem(
+                    index: cursor,
+                    naturalSize: entries[cursor].size,
+                    isPlaceholder: entries[cursor].isPlaceholder,
+                    maxWidth: availableWidth,
+                    maxHeight: min(240, maxSingleHeight)
+                )
+                rows.append(Row(items: [item], height: item.slotSize.height))
+                cursor += 1
+            }
+        }
+        return DesktopUserImageLayout(rows: rows, spacing: spacing)
+    }
+
+    nonisolated private static func isSideBySideCompatible(_ size: CGSize) -> Bool {
+        guard size.width > 0, size.height > 0 else { return false }
+        let ratio = size.width / size.height
+        return compatibleRatioRange.contains(ratio)
+    }
+
+    nonisolated private static func canFormBalancedTwoByTwo(
+        entries: [(size: CGSize, isPlaceholder: Bool)],
+        start: Int,
+        availableWidth: CGFloat,
+        maxSingleHeight: CGFloat,
+        spacing: CGFloat
+    ) -> Bool {
+        guard start + 4 <= entries.count else { return false }
+        let firstPair = [start, start + 1]
+        let secondPair = [start + 2, start + 3]
+        guard (firstPair + secondPair).allSatisfy({ isSideBySideCompatible(entries[$0].size) }) else { return false }
+        return tryLayoutEqualHeightRow(indices: firstPair, entries: entries, availableWidth: availableWidth, maxSingleHeight: maxSingleHeight, spacing: spacing) != nil
+            && tryLayoutEqualHeightRow(indices: secondPair, entries: entries, availableWidth: availableWidth, maxSingleHeight: maxSingleHeight, spacing: spacing) != nil
+    }
+
+    nonisolated private static func singleRowItem(
+        index: Int,
+        naturalSize: CGSize,
+        isPlaceholder: Bool,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat
+    ) -> Item {
+        let fitted = aspectFitSize(for: naturalSize, maxWidth: maxWidth, maxHeight: maxHeight, allowUpscale: false)
+        return Item(index: index, slotSize: fitted, contentSize: fitted, isPlaceholder: isPlaceholder)
+    }
+
+    nonisolated private static func tryLayoutEqualHeightRow(
+        indices: [Int],
+        entries: [(size: CGSize, isPlaceholder: Bool)],
+        availableWidth: CGFloat,
+        maxSingleHeight: CGFloat,
+        spacing: CGFloat
+    ) -> Row? {
+        let count = indices.count
+        guard count >= 2 else { return nil }
+        let usableWidth = availableWidth - CGFloat(count - 1) * spacing
+        guard usableWidth >= CGFloat(count) * minReadableSide else { return nil }
+
+        let ratios = indices.map { entries[$0].size.width / entries[$0].size.height }
+        let ratioSum = ratios.reduce(0, +)
+        guard ratioSum > 0 else { return nil }
+
+        let maxRowHeight = min(maxSingleHeight, count == 2 ? 210 : 172)
+        let exactHeight = min(maxRowHeight, usableWidth / ratioSum)
+        let rowHeight = floor(exactHeight)
+        guard rowHeight >= minReadableSide else { return nil }
+
+        var widths: [CGFloat] = []
+        widths.reserveCapacity(count)
+        for ratio in ratios {
+            let w = floor(rowHeight * ratio)
+            guard w >= minReadableSide else { return nil }
+            widths.append(w)
+        }
+        guard widths.reduce(0, +) <= usableWidth + 0.01 else { return nil }
+
+        let items: [Item] = indices.enumerated().map { offset, originalIndex in
+            let size = CGSize(width: widths[offset], height: rowHeight)
+            return Item(
+                index: originalIndex,
+                slotSize: size,
+                contentSize: size,
+                isPlaceholder: entries[originalIndex].isPlaceholder
+            )
+        }
+        return Row(items: items, height: rowHeight)
+    }
+}
+
+struct DesktopUserImageGroupView: View {
     let images: [DesktopMessageImage]
+    var maxWidth: CGFloat = 500
+    var alignment: Alignment = .trailing
+    var hidesOrdinaryImageFilename: Bool = true
+
+    @State private var measuredSizes: [Int: CGSize] = [:]
+    @State private var selectedPreviewIndex: Int?
+
+    private var resolvedSizes: [CGSize?] {
+        images.indices.map { index in
+            measuredSizes[index] ?? DesktopRemoteImageCache.shared.knownSize(images[index].url)
+        }
+    }
+
+    var body: some View {
+        let layout = DesktopUserImageLayout.compute(
+            sizes: resolvedSizes,
+            maxWidth: maxWidth
+        )
+        VStack(alignment: alignment == .trailing ? .trailing : .leading, spacing: layout.spacing) {
+            ForEach(Array(layout.rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .center, spacing: layout.spacing) {
+                    ForEach(row.items, id: \.index) { item in
+                        let image = images[item.index]
+                        let caption = DesktopMessageImageDisplayPolicy.visibleCaption(
+                            for: image,
+                            hidesOrdinaryImageFilename: hidesOrdinaryImageFilename
+                        )
+                        VStack(alignment: alignment == .trailing ? .trailing : .leading, spacing: 4) {
+                            Button {
+                                selectedPreviewIndex = item.index
+                            } label: {
+                                DesktopUserImageSlotView(
+                                    source: image.url,
+                                    slotSize: item.slotSize,
+                                    maxWidth: maxWidth,
+                                    onMeasuredSize: { size in
+                                        if measuredSizes[item.index] != size {
+                                            measuredSizes[item.index] = size
+                                        }
+                                    }
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help(caption ?? "查看大图")
+                            .accessibilityLabel(caption ?? "图片 \(item.index + 1)")
+                            .accessibilityIdentifier("amber.chat.userImage.\(item.index)")
+
+                            if let caption {
+                                Text(caption)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(DesktopTheme.inkSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(width: item.slotSize.width, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("amber.chat.userImageGroup")
+        .task(id: images) {
+            let currentURLs = images.map(\.url)
+            measuredSizes = measuredSizes.filter { $0.key < currentURLs.count }
+            await withTaskGroup(of: (Int, CGSize?).self) { group in
+                for (index, url) in currentURLs.enumerated() where measuredSizes[index] == nil {
+                    group.addTask {
+                        let size = await DesktopRemoteImageCache.shared.probeSizeAsync(for: url)
+                        return (index, size)
+                    }
+                }
+                for await (index, size) in group {
+                    guard !Task.isCancelled else { return }
+                    if let size, index < images.count, images[index].url == currentURLs[index],
+                       measuredSizes[index] != size {
+                        measuredSizes[index] = size
+                    }
+                }
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { selectedPreviewIndex != nil },
+                set: { if !$0 { selectedPreviewIndex = nil } }
+            )
+        ) {
+            DesktopMessageImagePreview(
+                images: images,
+                initialIndex: selectedPreviewIndex ?? 0,
+                hidesOrdinaryImageFilename: hidesOrdinaryImageFilename,
+                showsThumbnailStrip: true
+            )
+        }
+    }
+}
+
+private struct UserImageDecodeKey: Equatable {
+    let source: String
+    let scale: CGFloat
+}
+
+private struct DesktopUserImageSlotView: View {
+    let source: String
+    let slotSize: CGSize
+    let maxWidth: CGFloat
+    let onMeasuredSize: (CGSize) -> Void
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var loadedImage: NSImage?
+    @State private var loadedSource: String?
+    @State private var loadFailed = false
+
+    private var decodeRequest: DesktopRemoteImageCache.Request {
+        // Stable bucket independent of transient slotSize changes prevents resize flicker and remote double downloads.
+        .init(width: 560, height: 560, scale: displayScale, tile: true)
+    }
+
+    private func cornerRadius(for size: CGSize) -> CGFloat {
+        min(DesktopMessageImageView.cornerRadius, max(4, min(size.width, size.height) * 0.28))
+    }
+
+    var body: some View {
+        Group {
+            if let nsImage = loadedImage, loadedSource == source {
+                let shape = RoundedRectangle(cornerRadius: cornerRadius(for: slotSize), style: .continuous)
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: slotSize.width, height: slotSize.height)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
+                    .contentShape(Rectangle())
+            } else if loadFailed {
+                let failedSize = CGSize(
+                    width: min(maxWidth, max(slotSize.width, 126)),
+                    height: max(slotSize.height, 40)
+                )
+                let shape = RoundedRectangle(cornerRadius: cornerRadius(for: failedSize), style: .continuous)
+                HStack(spacing: 6) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 13))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                    Text("图片无法显示")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .frame(width: failedSize.width, height: failedSize.height)
+                .background(DesktopTheme.card, in: shape)
+                .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
+            } else {
+                let loadingSize = CGSize(
+                    width: min(maxWidth, max(slotSize.width, 120)),
+                    height: max(slotSize.height, 44)
+                )
+                let shape = RoundedRectangle(cornerRadius: cornerRadius(for: loadingSize), style: .continuous)
+                ZStack {
+                    DesktopTheme.card
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                .frame(width: loadingSize.width, height: loadingSize.height)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 1))
+            }
+        }
+        .task(id: UserImageDecodeKey(source: source, scale: displayScale)) {
+            if loadedSource != source {
+                loadedImage = nil
+                loadedSource = nil
+                loadFailed = false
+            }
+            let next = await DesktopRemoteImageCache.shared.loadImage(from: source, request: decodeRequest)
+            guard !Task.isCancelled else { return }
+            if let next {
+                let measured = Self.logicalImageSize(next)
+                DesktopRemoteImageCache.shared.rememberSize(measured, for: source)
+                onMeasuredSize(measured)
+                loadedImage = next
+                loadedSource = source
+                loadFailed = false
+            } else {
+                loadedImage = nil
+                loadedSource = nil
+                loadFailed = true
+            }
+        }
+    }
+
+    private static func logicalImageSize(_ image: NSImage) -> CGSize {
+        if image.size.width > 0, image.size.height > 0 {
+            return image.size
+        }
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return CGSize(width: CGFloat(rep.pixelsWide), height: CGFloat(rep.pixelsHigh))
+        }
+        return DesktopUserImageLayout.fallbackPlaceholderSize
+    }
+}
+
+struct DesktopMessageImagePreview: View {
+    let images: [DesktopMessageImage]
+    let hidesOrdinaryImageFilename: Bool
+    let showsThumbnailStrip: Bool
+    let onSelectionChange: ((Int) -> Void)?
     @State private var currentIndex: Int
     @State private var copied = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
-    init(images: [DesktopMessageImage], initialIndex: Int) {
+    init(
+        images: [DesktopMessageImage],
+        initialIndex: Int,
+        hidesOrdinaryImageFilename: Bool = false,
+        showsThumbnailStrip: Bool = false,
+        onSelectionChange: ((Int) -> Void)? = nil
+    ) {
         self.images = images
-        _currentIndex = State(initialValue: max(0, min(images.count - 1, initialIndex)))
+        self.hidesOrdinaryImageFilename = hidesOrdinaryImageFilename
+        self.showsThumbnailStrip = showsThumbnailStrip
+        self.onSelectionChange = onSelectionChange
+        let clamped = images.isEmpty ? 0 : max(0, min(images.count - 1, initialIndex))
+        _currentIndex = State(initialValue: clamped)
     }
 
-    private var currentImage: DesktopMessageImage {
-        images[max(0, min(images.count - 1, currentIndex))]
+    private var currentImage: DesktopMessageImage? {
+        guard !images.isEmpty else { return nil }
+        return images[max(0, min(images.count - 1, currentIndex))]
+    }
+
+    private var headerTitle: String {
+        guard let currentImage else { return "原图" }
+        if let visible = DesktopMessageImageDisplayPolicy.visibleCaption(
+            for: currentImage,
+            hidesOrdinaryImageFilename: hidesOrdinaryImageFilename
+        ) {
+            return visible
+        }
+        return hidesOrdinaryImageFilename ? "原图" : currentImage.displayTitle
     }
 
     var body: some View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
-                Text(currentImage.displayTitle)
+                Text(headerTitle)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(DesktopTheme.ink)
                     .lineLimit(1)
@@ -858,56 +1540,151 @@ private struct DesktopMessageImagePreview: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(DesktopTheme.paperDeep, in: Capsule())
+                        .accessibilityIdentifier("amber.imagePreview.counter")
                 }
 
                 Spacer()
 
-                if let rawSource = currentImage.sourceURL, let url = URL(string: rawSource) {
+                if let currentImage, let rawSource = currentImage.sourceURL, let url = URL(string: rawSource) {
                     Button("打开来源") {
                         openURL(url)
                     }
                 }
 
-                Button(copied ? "已复制" : "复制图片") {
-                    let source = currentImage.url
-                    Task {
-                        let succeeded = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: source)
-                        if currentImage.url == source { copied = succeeded }
+                if let currentImage {
+                    Button(copied ? "已复制" : "复制图片") {
+                        let source = currentImage.url
+                        Task {
+                            let succeeded = await DesktopRemoteImageCache.shared.copyImageToPasteboard(from: source)
+                            if self.currentImage?.url == source { copied = succeeded }
+                        }
                     }
                 }
 
                 if images.count > 1 {
                     Button {
-                        currentIndex = max(0, currentIndex - 1)
-                        copied = false
+                        selectIndex(currentIndex - 1)
                     } label: {
                         Image(systemName: "chevron.left")
                     }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
                     .disabled(currentIndex == 0)
+                    .help("上一张")
+                    .accessibilityLabel("上一张")
+                    .accessibilityIdentifier("amber.imagePreview.previous")
 
                     Button {
-                        currentIndex = min(images.count - 1, currentIndex + 1)
-                        copied = false
+                        selectIndex(currentIndex + 1)
                     } label: {
                         Image(systemName: "chevron.right")
                     }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
                     .disabled(currentIndex >= images.count - 1)
+                    .help("下一张")
+                    .accessibilityLabel("下一张")
+                    .accessibilityIdentifier("amber.imagePreview.next")
                 }
 
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
 
-            DesktopMessageImageContent(
-                source: currentImage.url,
-                maxWidth: 780,
-                maxHeight: 540,
-                loadsOriginal: true
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let currentImage {
+                DesktopMessageImageContent(
+                    source: currentImage.url,
+                    maxWidth: 780,
+                    maxHeight: (showsThumbnailStrip && images.count > 1) ? 470 : 540,
+                    loadsOriginal: true
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Text("暂无图片")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if showsThumbnailStrip && images.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(images.enumerated()), id: \.offset) { index, item in
+                            Button {
+                                selectIndex(index)
+                            } label: {
+                                DesktopMessageImagePreviewThumb(
+                                    source: item.url,
+                                    selected: index == currentIndex
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("切换到第 \(index + 1) 张图片")
+                            .accessibilityIdentifier("amber.imagePreview.thumb.\(index)")
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 2)
+                }
+            }
         }
         .padding(18)
         .frame(minWidth: 560, minHeight: 420)
         .background(DesktopTheme.paper)
+    }
+
+    private func selectIndex(_ next: Int) {
+        guard !images.isEmpty else { return }
+        let clamped = max(0, min(images.count - 1, next))
+        guard clamped != currentIndex else { return }
+        currentIndex = clamped
+        copied = false
+        onSelectionChange?(clamped)
+    }
+}
+
+private struct DesktopMessageImagePreviewThumb: View {
+    let source: String
+    let selected: Bool
+    @Environment(\.displayScale) private var displayScale
+    @State private var loadedImage: NSImage?
+    @State private var loadFailed = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        ZStack {
+            DesktopTheme.card
+            if let loadedImage {
+                Image(nsImage: loadedImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 64, height: 44)
+            } else if loadFailed {
+                Image(systemName: "photo")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+            } else {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+        }
+        .frame(width: 64, height: 44)
+        .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(
+                selected ? DesktopTheme.accent : DesktopTheme.hairlineStrong,
+                lineWidth: selected ? 2 : 1
+            )
+        )
+        .task(id: source) {
+            loadedImage = nil
+            loadFailed = false
+            let next = await DesktopRemoteImageCache.shared.loadImage(
+                from: source,
+                request: .init(width: 64, height: 44, scale: displayScale, tile: true)
+            )
+            guard !Task.isCancelled else { return }
+            loadedImage = next
+            loadFailed = next == nil
+        }
     }
 }
