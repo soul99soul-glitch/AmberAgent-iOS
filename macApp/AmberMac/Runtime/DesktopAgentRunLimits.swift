@@ -9,6 +9,8 @@ enum DesktopAgentRunLimits {
     static let defaultMinutes = 300
     static let defaultModelNoResponseRetrySeconds: Double = 90
     static let defaultModelNoResponseRetryCount: Int = 2
+    /// 需要动工具的任务自动转后台的步数门槛（默认第 2 步起自动转后台；0 表示关闭自动转后台）。
+    static let defaultAutoDetachToolStep: Int = 2
 
     static func clampedRounds(_ value: Int) -> Int {
         min(roundOptions.last ?? defaultRounds, max(roundOptions.first ?? defaultRounds, value))
@@ -34,6 +36,11 @@ enum DesktopAgentRunLimits {
 
     static func validModelNoResponseRetryCount(_ value: Int?) -> Int {
         guard let value, value >= 0 else { return defaultModelNoResponseRetryCount }
+        return value
+    }
+
+    static func validAutoDetachToolStep(_ value: Int?) -> Int {
+        guard let value, value >= 0 else { return defaultAutoDetachToolStep }
         return value
     }
 }

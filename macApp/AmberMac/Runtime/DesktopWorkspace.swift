@@ -2047,11 +2047,16 @@ final class DesktopWorkspace {
             && specialistBots.loadFailure == nil && specialistBots.find(conversationID: conversationID) == nil
         let localTurn = interactive && transientUserPrompt.isEmpty && roundtripSystemPrompt.isEmpty && generativeUiRetryPrompt.isEmpty
         let destinations = localTurn ? cloudSelf?.chatDestinations : nil
+        let activeBackgroundNote = localTurn && conversationID == resolvedMainConversationID
+            ? activeBackgroundTasksContext(for: conversationID)
+            : ""
         let mainToolGuidance = interactive ? [
             cloudSelf?.connection == nil ? "" : "本机 " + ChatTurnGuidance.desktop + ChatTurnGuidance.routing,
             ChatTurnGuidance.maintenance
         ].filter { !$0.isEmpty }.joined(separator: "\n") : ""
-        let continuityContext = [continuityContext, delivered, destinations ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let continuityContext = [continuityContext, delivered, destinations ?? "", activeBackgroundNote]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
         let effectiveVersion = rendererVersion ?? promptRendererVersion
         let eventPrompt = transientUserPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         switch effectiveVersion {
@@ -2297,6 +2302,33 @@ final class DesktopWorkspace {
             ? "本轮已省略最早的 \(fit.droppedCount) 条消息以满足模型窗口；原消息仍完整保留在会话中。"
             : nil
         return messages
+    }
+
+    /// Compact Layer-5 hint listing live background tasks for the main conversation.
+    /// Keeps default routing to normal chat and only delegates to background when the user explicitly targets one.
+    private func activeBackgroundTasksContext(for conversationID: UUID) -> String {
+        let live = agentTasks.records.filter {
+            $0.background?.origin == conversationID && [.running, .waiting, .interrupted].contains($0.status)
+        }
+        guard !live.isEmpty else { return "" }
+        let rows = live.prefix(8).map { task -> String in
+            let stateLabel: String
+            if task.background?.paused == true {
+                stateLabel = "已暂停"
+            } else if task.approval != nil {
+                stateLabel = "等待确认"
+            } else if task.status == .interrupted {
+                stateLabel = "已中断"
+            } else {
+                stateLabel = "进行中"
+            }
+            return "- \(task.id.uuidString) · \(task.title)（\(stateLabel)）"
+        }.joined(separator: "\n")
+        return """
+        [进行中的后台任务]
+        \(rows)
+        主会话新消息默认直接按普通聊天回答，不要主动送进后台；只有用户明确指向上述后台任务（如要求补充、查进度、暂停、恢复或停止）时，才调用 task_watch 对应操作并指定 taskID。
+        """
     }
 
     private func requestMessagesV1(_ history: [DesktopMessage], conversationID: UUID,

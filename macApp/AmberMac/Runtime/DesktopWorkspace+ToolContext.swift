@@ -164,4 +164,150 @@ extension DesktopWorkspace {
         if context.canManageWatches { context.mediaSource = storylineAnchor?.workMediaSource }
         return context
     }
+
+    /// Builds a background task's `DesktopRunContext` with the same work tools wired as foreground
+    /// (subagents, todos, notes, bots, cross-device relay, cloud health, storyline) while keeping
+    /// background isolation, approval policy inheritance, and foreground-only restrictions intact.
+    func backgroundToolRunContext(
+        sessionID: UUID,
+        originConversationID: UUID,
+        backgroundRunID: UUID,
+        toolsEnabled: Bool,
+        subagentsEnabled: Bool? = nil,
+        toolRounds: Int? = nil,
+        runMinutes: Int? = nil,
+        taskTitle: String? = nil,
+        mediaSource: (id: String, positions: [Int])? = nil,
+        persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
+        drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil
+    ) -> DesktopRunContext {
+        let effectiveSubagents = subagentsEnabled ?? (toolsEnabled && agentTasks.subagentsEnabled)
+        let executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)?
+        let executeHealthTool: (@MainActor @Sendable (String, String) async -> String)?
+        let resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))?
+        if toolsEnabled && cloudSelf != nil {
+            let sessionHex = sessionID.uuidString.lowercased()
+            executeHealthTool = { [weak self] toolName, argsJSON in
+                guard let store = self?.cloudSelf else {
+                    return DesktopCloudHealthTools.encodeJSON([
+                        "ok": false,
+                        "tool": toolName,
+                        "error": "cloud_not_paired",
+                        "message": "当前 Mac 尚未连接 Amber 云端，无法读取 iPhone 同步的健康数据。",
+                    ])
+                }
+                return await store.executeHealthTool(name: toolName, argumentsJSON: argsJSON)
+            }
+            executeRelayTool = { [weak self] toolName, argsJSON, egressAuthorization in
+                guard let store = self?.cloudSelf else {
+                    return #"{"ok":false,"error":"cloud_not_paired"}"#
+                }
+                return await store.executeRelayAgentTool(
+                    name: toolName,
+                    argumentsJSON: argsJSON,
+                    conversationId: sessionHex,
+                    egressAuthorization: egressAuthorization
+                )
+            }
+            resolveEgressTarget = { [weak self] toolName, argsJSON in
+                guard let store = self?.cloudSelf else { return (nil, nil, nil, nil) }
+                let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any] ?? [:]
+                if toolName == DesktopCrossDevicePhase2ToolNames.sendToDevice {
+                    let others = store.pairedDevicesCapabilities.filter { $0.deviceId != store.connection?.deviceId }
+                    let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let matched: DesktopCloudClient.PairedDeviceCapabilitiesSnapshot?
+                    if let explicit, !explicit.isEmpty {
+                        matched = others.first(where: { $0.deviceId == explicit })
+                    } else if others.count == 1 {
+                        matched = others.first
+                    } else {
+                        matched = nil
+                    }
+                    return (matched?.deviceId, matched?.deviceName, nil, store.connection?.deviceId)
+                }
+                if toolName == CrossDeviceToolNames.delegateTo {
+                    return (store.connection?.gatewayId, store.connection?.name, nil, store.connection?.deviceId)
+                }
+                if toolName == CrossDeviceToolNames.deviceCall {
+                    let id = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (id, store.pairedDevicesCapabilities.first { $0.deviceId == id }?.deviceName ?? id, nil, store.connection?.deviceId)
+                }
+                let explicit = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var resolvedId = (explicit?.isEmpty == false) ? explicit : nil
+                if resolvedId == nil {
+                    let otherOnline = store.pairedDevicesCapabilities.filter { $0.live && $0.deviceId != store.connection?.deviceId }
+                    if otherOnline.count == 1 { resolvedId = otherOnline[0].deviceId }
+                }
+                let displayName = resolvedId.flatMap { id in
+                    store.pairedDevicesCapabilities.first(where: { $0.deviceId == id })?.deviceName
+                }
+                return (resolvedId, displayName ?? resolvedId, nil, store.connection?.deviceId)
+            }
+        } else {
+            executeRelayTool = nil
+            executeHealthTool = nil
+            resolveEgressTarget = nil
+        }
+        let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
+        let executeTodoTool: (@MainActor @Sendable (String, String, UUID) async -> String)?
+        let executeNoteTool: (@MainActor @Sendable (String, UUID) async -> String)?
+        if toolsEnabled {
+            executeBotTool = { [weak self] toolName, argsJSON, _, hop in
+                guard let self else {
+                    return #"{"ok":false,"error":"workspace_released"}"#
+                }
+                let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any] ?? [:]
+                return await self.botCollaboration.executeTool(
+                    name: toolName,
+                    arguments: args,
+                    senderConversationID: originConversationID,
+                    currentHop: hop,
+                    isSubagent: false
+                )
+            }
+            executeTodoTool = { [weak self] toolName, argsJSON, _ in
+                guard let self else {
+                    return #"{"ok":false,"error":"workspace_released"}"#
+                }
+                return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: originConversationID, userText: nil)
+            }
+            executeNoteTool = { [weak self] argsJSON, _ in
+                guard let self else {
+                    return #"{"ok":false,"error":"workspace_released"}"#
+                }
+                return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: originConversationID)
+            }
+        } else {
+            executeBotTool = nil
+            executeTodoTool = nil
+            executeNoteTool = nil
+        }
+        var context = DesktopRunContext(
+            conversationID: sessionID,
+            toolsEnabled: toolsEnabled,
+            subagentsEnabled: effectiveSubagents,
+            approvalPolicy: .inheritingSession(originConversationID),
+            toolRounds: toolRounds,
+            runMinutes: runMinutes,
+            taskTitle: taskTitle,
+            persistTurns: persistTurns,
+            drainSteer: drainSteer,
+            liveInterjections: true,
+            executeBotTool: executeBotTool,
+            executeTodoTool: executeTodoTool,
+            executeNoteTool: executeNoteTool,
+            executeRelayTool: executeRelayTool,
+            executeHealthTool: executeHealthTool,
+            storylineTool: toolsEnabled ? DesktopStorylineTool(store: cloudSelf, owner: originConversationID, anchor: nil) : nil,
+            resolveEgressTarget: resolveEgressTarget,
+            currentPairedDeviceIDs: { [weak self] in
+                guard let store = self?.cloudSelf, let selfID = store.connection?.deviceId else { return [] }
+                return Set(store.pairedDevicesCapabilities.map(\.deviceId)).subtracting([selfID])
+            },
+            onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? []
+        )
+        context.restoringBackgroundID = backgroundRunID
+        context.mediaSource = mediaSource
+        return context
+    }
 }

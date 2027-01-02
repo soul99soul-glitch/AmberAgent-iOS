@@ -204,7 +204,8 @@ import XCTest
 
     private func waitUntilIdle(_ workspace: DesktopWorkspace, timeoutSeconds: Double = 4.0) async {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while workspace.isGenerating && Date() < deadline {
+        while (workspace.isGenerating || !workspace.queuedRequestTasks.isEmpty || !workspace.instructionQueue.isEmpty)
+            && Date() < deadline {
             try? await Task.sleep(for: .milliseconds(15))
         }
     }

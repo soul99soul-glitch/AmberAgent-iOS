@@ -192,7 +192,7 @@ private extension DesktopRunContext {
                 residentTools.append(DesktopCloudHealthTools.detailToolName)
             }
             if context.canAskUser { residentTools.append("ask_user") }
-            if context.canManageWatches { residentTools.append(DesktopTaskWatchTool.name) }
+            if context.canManageWatches || context.isBackgroundTask { residentTools.append(DesktopTaskWatchTool.name) }
             residentTools += declarations.map(\.name).filter { ["memory_tool", "app_config", "data_manage", "runtime_status", "autonomy_status", "generate_image"].contains($0) }
             if !context.isSpecialistBot {
                 residentTools.append("agent_soul_update")
@@ -331,11 +331,36 @@ private extension DesktopRunContext {
                 executor.automationChat = configuration
                 executor.generation = generation
                 if context.approvalPolicy == nil {
-                    generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled, origin = context.conversationID] session in
+                    generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled, origin = context.conversationID, subagentsEnabled = context.subagentsEnabled] session in
                         guard let self, let executor else { throw CancellationError() }
-                        var scoped = DesktopRunContext(conversationID: session, toolsEnabled: toolsEnabled,
-                            approvalPolicy: .inheritingSession(origin))
-                        scoped.restoringBackgroundID = id
+                        let scoped: DesktopRunContext
+                        if let workspace = self.controlWorkspace {
+                            scoped = workspace.backgroundToolRunContext(
+                                sessionID: session,
+                                originConversationID: origin,
+                                backgroundRunID: id,
+                                toolsEnabled: toolsEnabled,
+                                subagentsEnabled: subagentsEnabled
+                            )
+                        } else {
+                            var fallback = DesktopRunContext(
+                                conversationID: session,
+                                toolsEnabled: toolsEnabled,
+                                subagentsEnabled: subagentsEnabled,
+                                approvalPolicy: .inheritingSession(origin),
+                                executeBotTool: context.executeBotTool,
+                                executeTodoTool: context.executeTodoTool,
+                                executeNoteTool: context.executeNoteTool,
+                                executeRelayTool: context.executeRelayTool,
+                                executeHealthTool: context.executeHealthTool,
+                                storylineTool: context.storylineTool,
+                                resolveEgressTarget: context.resolveEgressTarget,
+                                currentPairedDeviceIDs: context.currentPairedDeviceIDs,
+                                onlineDevicesForToolSpecs: context.onlineDevicesForToolSpecs
+                            )
+                            fallback.restoringBackgroundID = id
+                            scoped = fallback
+                        }
                         let available = self.toolDeclarations(scoped).filter { tool in
                             declarations.contains { $0.name == tool.name }
                         }
@@ -729,7 +754,15 @@ private extension DesktopRunContext {
                 if latest != nil { try await service?.checkModelDelivery() }
                 let live = try await service?.liveOutput()
                 let request = values.map { DesktopEngineTranscript.history($0, keepingSnapshot: latest, forModel: true, live: live) }
-                var projection = DesktopVoiceTurn.request(request, index: await executor.backgroundExecutor == nil ? executor.replyTools?.indexText : nil)
+                let runningInBackground = await MainActor.run { executor.backgroundExecutor != nil || executor.isBackgroundTask }
+                var projection = DesktopVoiceTurn.request(request, index: runningInBackground ? nil : executor.replyTools?.indexText)
+                if runningInBackground {
+                    let stageNote = DesktopMessage(
+                        role: .system,
+                        text: "当前任务已在后台独立运行，不占主会话。每完成一个有实质结果的阶段时，可调用 task_watch(action=\"progress\", text=\"...\") 向主会话发一条完整消息；什么算一个阶段由你自己判断，零碎步骤不要刷，也不要按时间汇报。全部完成后直接给出最终结论，受阻或需确认照常处理。"
+                    )
+                    projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([stageNote])), at: 0)
+                }
                 // This projection never becomes the engine history, the durable
                 // task, or input to a later automation model.
                 if values.last(where: { $0.role != .system })?.role == .user,
@@ -746,6 +779,7 @@ private extension DesktopRunContext {
             }, onAssistantTurnStarted: {
                 let epoch = generation?.beginModelRequest(trackMessageID: true) ?? 0
                 wiring.sink.setActiveRequestEpoch(epoch)
+                executor.noteModelRequestEpoch(epoch)
             }, onAssistantTurnSuperseded: {
                 generation?.endModelRequest(epoch: wiring.sink.currentRequestEpoch)
             }, onAssistantTurnCompleted: {
@@ -814,7 +848,13 @@ private extension DesktopRunContext {
         allowedSkillTools: [String]? = nil
     ) async throws -> (succeeded: Bool, message: String) {
         let isBackground = isBackgroundTask || approvalPolicy?.followsOriginSession != nil
-        var declarations = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? []) + (blocks?.declarations ?? [])
+        var declarations = DesktopToolRegistry.agentDeclarations(
+            toolsEnabled: true,
+            subagentsEnabled: tasks.subagentsEnabled,
+            scheduling: !isBackground,
+            pluginDeclarations: (plugins?.activeToolDeclarations ?? []) + (blocks?.declarations ?? []),
+            disabledCorePlugins: plugins?.disabledCorePlugins ?? []
+        )
         if isBackground {
             declarations.append(DesktopTaskWatchTool.backgroundDecisionDeclaration)
         }
@@ -837,9 +877,19 @@ private extension DesktopRunContext {
         if let allowedSkillTools {
             executor.applySkillScopeForTesting(allowedSkillTools)
         }
-        let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: argumentsJSON)
-        guard let tool = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
-            throw DesktopRuntimeError.message("无法构造测试工具调用。")
+        let tool: UIMessagePart.Tool
+        if argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: "{}")
+            guard let parsed = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
+                throw DesktopRuntimeError.message("无法构造测试工具调用。")
+            }
+            tool = PromptTranscript.shared.doCopyTool(tool: parsed, input: argumentsJSON, output: [])
+        } else {
+            let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: argumentsJSON)
+            guard let parsed = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
+                throw DesktopRuntimeError.message("无法构造测试工具调用。")
+            }
+            tool = parsed
         }
         switch await executor.execute(tool: tool, isUserInitiated: true) {
         case .filled(let output): return (true, output)
@@ -1602,12 +1652,40 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
     @MainActor func transfer(to next: DesktopAgentExecutor) throws {
         next.skillScope = scopeLock.withLock { skillScope }
         next.videoAttachments = videoAttachments
-        let visible = Set(exposure.visibleTools().map(\.name))
+        var visible = Set(exposure.visibleTools().map(\.name))
+        visible.insert(DesktopTaskWatchTool.name)
         try next.refreshToolCatalog()
         exposure.exposeToolNames(names: next.currentDeclarations.map(\.name).filter(visible.contains))
         backgroundExecutor = next
         macUI?.cancel()
         macUI = nil
+    }
+
+    nonisolated static func parseToolArguments(_ raw: String) throws -> [String: Any] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [:] }
+        return try JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any] ?? [:]
+    }
+
+    private static let nonAutoDetachWorkTools: Set<String> = [
+        "tool_search", "tools_list",
+        DesktopTaskWatchTool.name, "ask_user",
+        "quote_reply", VoiceMessageTool.name, "media_playback", DesktopMessageReactionTool.toolName, VoiceCallTool.name,
+        GenUINativeSurface.renderNativeToolName, GenUINativeSurface.renderLiveToolName,
+        "app_config", "data_manage", "runtime_status", "generate_image",
+        "schedule_list", "schedule_create", "schedule_update",
+        "history_search", "history_fetch",
+        "autonomy_status", "autonomy_budget"
+    ]
+
+    nonisolated static func isBackgroundEligibleWorkTool(_ name: String) -> Bool {
+        !nonAutoDetachWorkTools.contains(name) && !DesktopMacUITools.contains(name)
+    }
+
+    @MainActor private var currentModelRequestEpoch: Int = 0
+    @MainActor private var workToolEpochsSeen: Set<Int> = []
+    @MainActor func noteModelRequestEpoch(_ epoch: Int) {
+        currentModelRequestEpoch = epoch
     }
 
     enum WatchHandoff: Equatable {
@@ -1637,24 +1715,37 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
               let record = tasks.records.first(where: { $0.id == runID && $0.status == .running }),
               let active = workspace.activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }),
               active.acceptsComposerFollowups, active.voiceCallID == nil, active.roundtripId == nil,
-              let args = try JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any],
+              let args = try? Self.parseToolArguments(tool.input),
               let name = args["name"] as? String, name.hasPrefix("synara_"),
               let raw = args["server_id"] as? String, let server = UUID(uuidString: raw),
               name.hasPrefix("synara_wait_for_") || previousSynaraServer == server else { return false }
+        let isWaitCall = name.hasPrefix("synara_wait_for_")
+        guard let source = workspace.handoffSource(active) else { throw CancellationError() }
+        let original = workspace.instruction(active, source)
+        if workspace.existingBackground(source.id) != nil {
+            // Do not block a read-only foreground query on the same turn when a background task already exists.
+            if !isWaitCall, mcp.effect(forCall: tool.input) == .networkRead {
+                return false
+            }
+            answeringChatOnly = true
+            return true
+        }
         guard workspace.canDetach(active) else {
             throw DesktopRuntimeError.message("当前轮次不能转后台，未派发等待。")
         }
         guard mcp.hasDiscoveredTool(name, serverID: server) else {
             throw DesktopRuntimeError.message("未发现可用的 Synara 工具，请先用 mcp_list 刷新并核对授权。未派发。")
         }
-        guard let source = workspace.handoffSource(active) else { throw CancellationError() }
-        let original = workspace.instruction(active, source)
-        if workspace.existingBackground(source.id) != nil {
-            answeringChatOnly = true
-            return true
+        let work = (args["work_text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isWaitCall, (work == nil || work?.isEmpty == true) {
+            let threshold = workspace.settings.backgroundAutoDetachToolStep
+            let nextStep = workToolEpochsSeen.union([currentModelRequestEpoch]).count
+            if threshold > 0 && nextStep >= threshold {
+                // Let the general step-threshold auto-detach move the whole turn cleanly without requiring work_text.
+                return false
+            }
         }
-        guard let work = (args["work_text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !work.isEmpty, original.contains(work) else {
+        guard let work, !work.isEmpty, original.contains(work) else {
             active.run.handoffCallIDs.insert(tool.toolCallId)
             throw DesktopRuntimeError.message("未派发。请先用 work_text 逐字标明本轮工作部分，排除闲聊和附件正文。")
         }
@@ -1671,6 +1762,44 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             throw DesktopRuntimeError.message("后台没有这项工具权限，未派发。")
         }
         return true
+    }
+
+    /// Automatically detaches a foreground multi-step work turn into background starting at the
+    /// configured tool step threshold (default step 2). Casual chat and 1-step tool answers stay in foreground.
+    @MainActor private func autoDetachIfNeeded(_ tool: UIMessagePart.Tool) async -> Bool {
+        guard !isBackgroundTask, approvalPolicy == nil, !isSpecialistBot, !answeringChatOnly,
+              Self.isBackgroundEligibleWorkTool(tool.toolName),
+              let workspace = controlWorkspace else { return false }
+        let threshold = workspace.settings.backgroundAutoDetachToolStep
+        let epoch = currentModelRequestEpoch
+        let nextStep = workToolEpochsSeen.union([epoch]).count
+        guard threshold > 0, nextStep >= threshold else {
+            workToolEpochsSeen.insert(epoch)
+            return false
+        }
+        guard workspace.plugins.isCoreEnabled(.taskBoard),
+              workspace.scheduler?.taskWatches == nil || workspace.scheduler?.taskWatches?.permitted(owner) == true,
+              let record = tasks.records.first(where: { $0.id == runID && $0.status == .running }),
+              let active = workspace.activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }),
+              workspace.canDetach(active),
+              let source = workspace.handoffSource(active),
+              workspace.existingBackground(source.id) == nil else {
+            workToolEpochsSeen.insert(epoch)
+            return false
+        }
+        do {
+            try await workspace.detachToBackground(active.token, startingCall: tool.toolCallId)
+            guard let backgroundExecutor, tasks.toolsEnabled,
+                  backgroundExecutor.currentDeclarations.contains(where: { $0.name == tool.toolName }) else {
+                return false
+            }
+            return true
+        } catch {
+            // If a concurrent supplement or cancellation prevented detach, roll back happened inside detachToBackground;
+            // continue executing in foreground instead of failing the tool.
+            workToolEpochsSeen.insert(epoch)
+            return false
+        }
     }
 
     @MainActor private var transferDelay: Task<Void, Never>?
@@ -2034,12 +2163,40 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         if let disabledCore = await MainActor.run(body: { plugins?.disabledCorePlugin(governing: tool.toolName) }) {
             return .denied("核心插件「\(disabledCore.title)」已停用，未执行工具 \(tool.toolName)。")
         }
+        var resolvedMCPEffect = resolvedMCPEffect
+        var effect = effect
         if tool.toolName == "mcp_call_tool" {
             do {
                 if isBackgroundTask, await tasks.backgroundSession(runID) != nil {
-                    guard let args = try JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any],
-                          let raw = args["server_id"] as? String, let server = UUID(uuidString: raw),
-                          let name = args["name"] as? String, await mcp.hasDiscoveredTool(name, serverID: server) else {
+                    let args = (try? Self.parseToolArguments(tool.input)) ?? [:]
+                    guard let raw = args["server_id"] as? String, let server = UUID(uuidString: raw),
+                          let name = args["name"] as? String, !name.isEmpty else {
+                        return .failed("后台未发现可用的 MCP 工具，请先刷新目录并核对授权。未派发。")
+                    }
+                    var discovered = await mcp.hasDiscoveredTool(name, serverID: server)
+                    if !discovered {
+                        let canAutoConnect = await MainActor.run {
+                            guard let item = mcp.store.servers.first(where: { $0.id == server && $0.enabled }),
+                                  mcp.store.credentialsAvailable(id: item.id),
+                                  mcp.statusByServer[server] != .connected else { return false }
+                            return true
+                        }
+                        if canAutoConnect {
+                            try? await mcp.connect(id: server)
+                            discovered = await mcp.hasDiscoveredTool(name, serverID: server)
+                            if discovered {
+                                let freshMCP = await MainActor.run { mcp.effect(forCall: tool.input) }
+                                resolvedMCPEffect = freshMCP
+                                effect = DesktopToolRegistry.effect(
+                                    for: tool.toolName,
+                                    arguments: tool.input,
+                                    pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+                                    mcpEffect: freshMCP
+                                )
+                            }
+                        }
+                    }
+                    guard discovered else {
                         return .failed("后台未发现可用的 MCP 工具，请先刷新目录并核对授权。未派发。")
                     }
                 } else if !isBackgroundTask, approvalPolicy == nil, try await moveLongCall(tool) {
@@ -2062,6 +2219,24 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     )
                 }
             } catch { return .failed(error.localizedDescription) }
+        }
+        if !isBackgroundTask, approvalPolicy == nil, await autoDetachIfNeeded(tool), let scoped = await backgroundExecutor {
+            let freshMCPEffect: DesktopToolEffect? = tool.toolName == "mcp_call_tool"
+                ? await MainActor.run { mcp.effect(forCall: tool.input) }
+                : resolvedMCPEffect
+            let freshEffect = DesktopToolRegistry.effect(
+                for: tool.toolName,
+                arguments: tool.input,
+                pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+                mcpEffect: freshMCPEffect
+            )
+            return await scoped.executeCore(
+                tool: tool,
+                isUserInitiated: isUserInitiated,
+                resolvedPluginEffect: resolvedPluginEffect,
+                resolvedMCPEffect: freshMCPEffect,
+                effect: freshEffect
+            )
         }
         if tool.toolName == DesktopMacUITools.snapshot || tool.toolName == DesktopMacUITools.run ||
             (tool.toolName == DesktopMacUITools.act && effect == .pure) {
@@ -2831,7 +3006,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 return await Self.executeMac(service, name: tool.toolName, raw: tool.input, plan: macPlan,
                                              approved: localApproval, automatic: autoApproved)
             }
-            let args = try JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any] ?? [:]
+            let args = try Self.parseToolArguments(tool.input)
             let output: String
             switch tool.toolName {
             case let name where DesktopToolRegistry.isBlockTool(name):
@@ -3147,12 +3322,21 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 let targetWorkspace: DesktopWorkspace
                 let resolvedOwner: UUID
                 if let bg = currentRecord?.background {
-                    // Background tasks may ONLY emit non-blocking decision reminders targeting themselves,
-                    // without relaxing any approval boundaries.
+                    // Background tasks may ONLY emit stage progress updates or non-blocking decision reminders
+                    // targeting themselves, without relaxing any approval boundaries.
                     guard let bgWorkspace = backgroundDecisionWorkspace,
-                          isBackgroundTask, input.action == "decision",
+                          isBackgroundTask, ["decision", "progress"].contains(input.action),
                           input.taskID == nil || input.taskID == runID else {
-                        return .denied("后台任务仅允许调用 task_watch(decision) 为本任务发出非阻塞拍板提醒。")
+                        return .denied("后台任务仅允许调用 task_watch(decision/progress) 为本任务发送阶段汇报或非阻塞拍板提醒。")
+                    }
+                    if input.action == "progress" {
+                        let stageText = input.text ?? ""
+                        let posted = try await bgWorkspace.postBackgroundStageUpdate(runID, text: stageText)
+                        output = try Self.json([
+                            "status": posted.delivered ? "delivered" : "queued",
+                            "messageID": posted.id.uuidString
+                        ])
+                        break
                     }
                     input = DesktopTaskWatchTool.Input(
                         action: "decision",
@@ -3207,11 +3391,13 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 guard let scheduler else { return .failed("定时任务在此会话不可用。") }
                 output = try await DesktopScheduleTools.perform(tool.toolName, arguments: args, scheduler: scheduler)
             case "list_agents":
-                let records = await MainActor.run { collaborations.runs.filter { $0.parentConversationID == owner } }
+                let allowedParents = Set([owner, approvalPolicy?.followsOriginSession].compactMap { $0 })
+                let records = await MainActor.run { collaborations.runs.filter { allowedParents.contains($0.parentConversationID) } }
                 output = try DesktopJSON.encode(records)
             case "interrupt_agent":
+                let allowedParents = Set([owner, approvalPolicy?.followsOriginSession].compactMap { $0 })
                 guard let id = UUID(uuidString: try Self.string("run_id", args)),
-                      await MainActor.run(body: { collaborations.runs.contains { $0.id == id && $0.parentConversationID == owner } }) else {
+                      await MainActor.run(body: { collaborations.runs.contains { $0.id == id && allowedParents.contains($0.parentConversationID) } }) else {
                     throw DesktopRuntimeError.message("找不到当前会话中的协作任务。")
                 }
                 await collaborations.cancel(id)

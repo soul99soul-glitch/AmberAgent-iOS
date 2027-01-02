@@ -3,6 +3,11 @@ import Foundation
 /// Attached to the original journal record. No conversation history, credentials or
 /// provider configuration are copied to the temporary session.
 struct DesktopBackgroundWork: Codable, Equatable, Sendable {
+    struct StageNotice: Codable, Equatable, Sendable {
+        let id: UUID
+        let text: String
+    }
+
     let origin: UUID
     let request: String
     let deadline: Date
@@ -16,6 +21,7 @@ struct DesktopBackgroundWork: Codable, Equatable, Sendable {
     var paused = false
     var checkpoint = ""
     var notes: [DesktopMessage] = []
+    var pendingStageNotices: [StageNotice]?
     var noticeID: UUID?
     var notice: String?
     var approvalID: String?
@@ -331,7 +337,78 @@ extension DesktopWorkspace {
         }
     }
 
+    func postBackgroundStageUpdate(_ id: UUID, text rawText: String) async throws -> (id: UUID, delivered: Bool) {
+        guard let record = agentTasks.records.first(where: { $0.id == id }), let work = record.background,
+              !isTerminating, !agentTasks.isCancelled(id),
+              [.running, .waiting].contains(record.status) else {
+            throw DesktopRuntimeError.message("当前后台任务未在运行，无法发送阶段汇报。")
+        }
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw DesktopRuntimeError.message("阶段汇报内容不能为空。")
+        }
+        let sanitized = DesktopBackgroundWork.excerpt(trimmed, limit: 4000)
+        guard !sanitized.isEmpty else {
+            throw DesktopRuntimeError.message("阶段汇报内容不能为空。")
+        }
+        if let stream = backgroundGenerations[id],
+           !stream.permitsOutput([.snapshot(text: sanitized, reasoning: "")]) {
+            throw DesktopRuntimeError.message("当前后台任务输出权限已失效，未发送阶段汇报。")
+        }
+        let notice = DesktopBackgroundWork.StageNotice(id: UUID(), text: sanitized)
+        guard await agentTasks.updateBackground(id, { state in
+            var queue = state.pendingStageNotices ?? []
+            queue.append(notice)
+            state.pendingStageNotices = queue
+        }) else {
+            throw DesktopRuntimeError.message("未能保存阶段汇报记录。")
+        }
+        if work.paused {
+            return (notice.id, false)
+        }
+        await deliverBackgroundStageNotices(id)
+        let stillPending = agentTasks.records.first(where: { $0.id == id })?
+            .background?.pendingStageNotices?.contains(where: { $0.id == notice.id }) == true
+        return (notice.id, !stillPending)
+    }
+
+    func deliverBackgroundStageNotices(_ id: UUID) async {
+        guard let item = agentTasks.records.first(where: { $0.id == id }),
+              let work = item.background,
+              !work.paused,
+              let pending = work.pendingStageNotices, !pending.isEmpty,
+              backgroundDeliveries.insert(id).inserted else { return }
+        defer { backgroundDeliveries.remove(id) }
+        var deliveredIDs = Set<UUID>()
+        var hadBlockedDelivery = false
+        for notice in pending {
+            let ok = await postTaskBrief(id: notice.id, owner: work.origin, text: notice.text, valid: { [weak self] in
+                guard let current = self?.agentTasks.records.first(where: { $0.id == id }),
+                      current.background?.paused != true else { return false }
+                return current.background?.pendingStageNotices?.contains(where: { $0.id == notice.id }) == true
+            })
+            if ok {
+                deliveredIDs.insert(notice.id)
+            } else {
+                hadBlockedDelivery = true
+                break
+            }
+        }
+        if !deliveredIDs.isEmpty {
+            let sentIDs = deliveredIDs
+            await agentTasks.updateBackground(id) { state in
+                guard var queue = state.pendingStageNotices else { return }
+                queue.removeAll { sentIDs.contains($0.id) }
+                state.pendingStageNotices = queue.isEmpty ? nil : queue
+            }
+        }
+        if hadBlockedDelivery {
+            scheduler?.taskWatches?.scheduleBrief()
+        }
+    }
+
     func deliverBackgroundResult(_ id: UUID) async {
+        await deliverBackgroundStageNotices(id)
         guard let item = agentTasks.records.first(where: { $0.id == id }), let work = item.background,
               work.approvalID == nil, let notice = work.noticeID, let text = work.notice, !work.paused,
               backgroundDeliveries.insert(id).inserted else { return }
@@ -492,20 +569,28 @@ extension DesktopWorkspace {
             [DesktopMessage(role: .assistant, text: work.checkpoint)])
         let input = try requestMessages(history, conversationID: record.conversationID, historyIsCurrentTopic: true,
             configuration: configuration, continuityContext: initial != nil
-                ? "仅执行本次委托。先发现工具，核对服务与授权，缺回执时不要重发。"
-                : "续接原后台任务。已完成的步骤不可重复，缺回执时先核对。",
-            toolsEnabled: work.tools, subagentsEnabled: false, schedulingAllowed: false, interactiveToolsAllowed: false)
+                ? "仅执行本次委托。先发现工具，核对服务与授权，缺回执时不要重发。每完成一个有实质结果的阶段，可调用 task_watch(action=\"progress\", text=\"...\") 向主会话发一条完整消息；什么算阶段由你自己判断，零碎步骤不要刷，也不要按时间汇报。"
+                : "续接原后台任务。已完成的步骤不可重复，缺回执时先核对。每完成一个有实质结果的阶段，可调用 task_watch(action=\"progress\", text=\"...\") 向主会话发一条完整消息；什么算阶段由你自己判断，零碎步骤不要刷。",
+            toolsEnabled: work.tools, subagentsEnabled: work.tools && agentTasks.subagentsEnabled,
+            schedulingAllowed: false, interactiveToolsAllowed: false)
         if initial == nil, !(await agentTasks.updateBackground(id, { $0.resumes += 1 })) { return }
         guard backgroundGenerations[id] == nil, !isTerminating, !agentTasks.isCancelled(id),
               agentTasks.records.contains(where: { $0.id == id && $0.status == .interrupted && $0.background?.paused == false })
         else { return }
-        var context = DesktopRunContext(conversationID: record.conversationID, toolsEnabled: work.tools,
-            approvalPolicy: .inheritingSession(work.origin), toolRounds: work.maxRounds, runMinutes: work.remainingMinutes,
-            taskTitle: record.title, persistTurns: { [weak self] turns in
+        let context = backgroundToolRunContext(
+            sessionID: record.conversationID,
+            originConversationID: work.origin,
+            backgroundRunID: id,
+            toolsEnabled: work.tools,
+            toolRounds: work.maxRounds,
+            runMinutes: work.remainingMinutes,
+            taskTitle: record.title,
+            mediaSource: request.workMediaSource,
+            persistTurns: { [weak self] turns in
                 await self?.agentTasks.checkpointBackground(id, turns: turns) ?? false
-            }, drainSteer: { [weak self] in self?.agentTasks.backgroundNotes(id) ?? [] }, liveInterjections: true)
-        context.restoringBackgroundID = id
-        context.mediaSource = request.workMediaSource
+            },
+            drainSteer: { [weak self] in self?.agentTasks.backgroundNotes(id) ?? [] }
+        )
         // Attachment loading can suspend. Only a fresh split still belongs to a foreground turn.
         if let initial {
             #if DEBUG

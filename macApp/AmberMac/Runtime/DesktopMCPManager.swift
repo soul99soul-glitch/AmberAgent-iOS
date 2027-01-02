@@ -150,8 +150,15 @@ final class DesktopMCPManager {
     }
 
     func perform(name: String, argumentsJSON: String, requireReadOnly: Bool = false, expectedFingerprint: String? = nil) async throws -> String {
-        guard let arguments = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else {
-            throw DesktopRuntimeError.message("MCP 工具参数必须是 JSON 对象。")
+        let trimmedJSON = argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let arguments: [String: Any]
+        if trimmedJSON.isEmpty {
+            arguments = [:]
+        } else {
+            guard let parsed = try JSONSerialization.jsonObject(with: Data(trimmedJSON.utf8)) as? [String: Any] else {
+                throw DesktopRuntimeError.message("MCP 工具参数必须是 JSON 对象。")
+            }
+            arguments = parsed
         }
         if name == "mcp_list" {
             var errors: [UUID: String] = [:]

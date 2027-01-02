@@ -7,7 +7,7 @@ enum DesktopTaskWatchTool {
         仅在用户明确委托耗时工作时使用。闲聊、咨询、讨论后台功能或快速问答不得交接。多轮 Synara MCP 或长等待在执行前单独调用 background，text 逐字摘录工作部分，不含聊天。混合输入只在主聊回答其余内容，禁止重复执行委托；纯工作在后台继续。不要为交接另发消息。
         跟进已有 Synara 工作项用 start 单独调用，binding.requirement 只填委托原话，混合输入照常回答聊天部分，不轮询。回执未核实不得声称接管或重派。
         binding 填本轮委托原话、已确认的 Hub 和子线程网关会话键（如 codex:…）、原工作项、目标版本、回归项及观察秒数。已配对 Synara 外部 MCP 时传 mcpServerID 和 projectID，hubID/threadIDs 填真实线程 ID。
-        禁止虚构、重派或用消息正文充当验收。status 查进度，明确点名才 supplement，暂停/恢复/停止只管盯守。
+        禁止虚构、重派或用消息正文充当验收。主会话新消息默认直接当普通聊天回答；仅当用户明确指向某个后台任务时才调用 status / supplement / pause / resume / stop。
         多项时按 taskID 定向，歧义才询问。普通任务补充只进后台。Synara 外部 MCP 的补充须逐次批准，原任务审批和取消在来源处理。
         重大取舍且可局部继续推进时，可用 decision 发出非阻塞决策提醒（写清问题、推荐和理由，注明 affectedPart 与 continuingPart），不替代正式审批卡；同一问题已答时直接返回已有答案。
         """, parametersJSON: #"""
@@ -23,17 +23,20 @@ enum DesktopTaskWatchTool {
         "required":["action"],"additionalProperties":false}
         """#, needsApproval: false)
 
-    /// Restricted schema exposed only to independent background runs so they can emit non-blocking decision reminders
-    /// without relaxing any approval boundaries or touching other tasks/watches.
+    /// Restricted schema exposed only to independent background runs so they can emit stage progress
+    /// updates and non-blocking decision reminders without relaxing any approval boundaries or touching other tasks/watches.
     static let backgroundDecisionDeclaration = DesktopToolDeclaration(name: name, description: """
-        后台长任务遇到重大取舍且可自行继续不依赖该决定的步骤时，调用 action="decision" 发出非阻塞拍板提醒（必须填写 question、recommendation、rationale，可选 options、decisionKey、affectedPart、continuingPart）。不替代正式审批卡；同一问题已答时直接返回已有答案。
+        后台任务可用两项汇报：
+        1) 每完成一个有实质结果的阶段时，调用 action="progress" 并填写完整可读的 text，向主会话发一条独立消息；什么算一个阶段由你判断，零碎步骤不要刷，也不要按时间汇报。最终结论在任务结束时正常回复即可。
+        2) 遇到重大取舍且可自行继续不依赖该决定的步骤时，调用 action="decision" 发出非阻塞拍板提醒（必须填写 question、recommendation、rationale，可选 options、decisionKey、affectedPart、continuingPart）。不替代正式审批卡；同一问题已答时直接返回已有答案。
         """, parametersJSON: #"""
-        {"type":"object","properties":{"action":{"type":"string","enum":["decision"]},
+        {"type":"object","properties":{"action":{"type":"string","enum":["decision","progress"]},
         "taskID":{"type":"string"},
+        "text":{"type":"string"},
         "question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},
         "recommendation":{"type":"string"},"rationale":{"type":"string"},"decisionKey":{"type":"string"},
         "affectedPart":{"type":"string"},"continuingPart":{"type":"string"}},
-        "required":["action","question","recommendation","rationale"],"additionalProperties":false}
+        "required":["action"],"additionalProperties":false}
         """#, needsApproval: false)
 
     struct Input: Decodable {
@@ -70,7 +73,12 @@ extension DesktopWorkspace {
         }
         watches.flushBackground = { [weak self] in
             guard let self else { return false }
-            let pending = agentTasks.records.filter { $0.background?.noticeID != nil && $0.background?.paused != true }
+            let pending = agentTasks.records.filter {
+                $0.background?.paused != true && (
+                    $0.background?.noticeID != nil
+                        || $0.background?.pendingStageNotices?.isEmpty == false
+                )
+            }
             for item in pending { Task { await self.deliverBackgroundResult(item.id) } }
             return !pending.isEmpty
         }

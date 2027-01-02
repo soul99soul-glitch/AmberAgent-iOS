@@ -1668,6 +1668,22 @@ extension DesktopWorkspace {
                 scheduleAutomaticCompaction(owner: conversationID)
             }
             if !hasQueuedWork {
+                let pendingBackgroundIDs = agentTasks.records
+                    .filter {
+                        $0.background?.origin == conversationID
+                            && $0.background?.paused != true
+                            && ($0.background?.noticeID != nil || $0.background?.pendingStageNotices?.isEmpty == false)
+                    }
+                    .map(\.id)
+                if !pendingBackgroundIDs.isEmpty {
+                    Task { @MainActor [weak self] in
+                        await writer?.value
+                        guard let self, !self.isTerminating else { return }
+                        for bgID in pendingBackgroundIDs {
+                            await self.deliverBackgroundResult(bgID)
+                        }
+                    }
+                }
                 if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
                     dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
                 }

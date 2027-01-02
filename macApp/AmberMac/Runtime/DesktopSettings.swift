@@ -234,6 +234,17 @@ final class DesktopSettings {
             maxRetries: modelNoResponseRetryCount
         )
     }
+    /// 需要动工具的任务从第几步起自动转后台（默认 2；0 表示关闭自动转后台，无硬上限）。
+    private var storedBackgroundAutoDetachToolStep: Int
+    var backgroundAutoDetachToolStep: Int {
+        get { storedBackgroundAutoDetachToolStep }
+        set {
+            let value = DesktopAgentRunLimits.validAutoDetachToolStep(newValue)
+            guard storedBackgroundAutoDetachToolStep != value else { return }
+            storedBackgroundAutoDetachToolStep = value
+            persist()
+        }
+    }
     /// 无人值守「代我审批」审批模型调用超时（秒，默认 60 秒，可调，无硬上限）。
     private var storedDelegatedApprovalTimeoutSeconds: Double
     var delegatedApprovalTimeoutSeconds: Double {
@@ -333,6 +344,7 @@ final class DesktopSettings {
         var agentRunMinutes: Int?
         var modelNoResponseRetrySeconds: Double?
         var modelNoResponseRetryCount: Int?
+        var backgroundAutoDetachToolStep: Int?
         var delegatedApprovalTimeoutSeconds: Double?
         var delegatedApprovalRetentionDays: Int?
     }
@@ -390,6 +402,7 @@ final class DesktopSettings {
         storedAgentRunMinutes = DesktopAgentRunLimits.clampedMinutes(record?.agentRunMinutes ?? DesktopAgentRunLimits.defaultMinutes)
         storedModelNoResponseRetrySeconds = DesktopAgentRunLimits.validModelNoResponseRetrySeconds(record?.modelNoResponseRetrySeconds)
         storedModelNoResponseRetryCount = DesktopAgentRunLimits.validModelNoResponseRetryCount(record?.modelNoResponseRetryCount)
+        storedBackgroundAutoDetachToolStep = DesktopAgentRunLimits.validAutoDetachToolStep(record?.backgroundAutoDetachToolStep)
         let savedTimeout = record?.delegatedApprovalTimeoutSeconds
         storedDelegatedApprovalTimeoutSeconds = (savedTimeout?.isFinite == true && (savedTimeout ?? 0) > 0)
             ? savedTimeout! : DesktopDelegatedApprover.defaultReviewTimeoutSeconds
@@ -741,6 +754,7 @@ final class DesktopSettings {
             agentToolRoundLimit: agentToolRoundLimit, agentRunMinutes: agentRunMinutes,
             modelNoResponseRetrySeconds: modelNoResponseRetrySeconds,
             modelNoResponseRetryCount: modelNoResponseRetryCount,
+            backgroundAutoDetachToolStep: backgroundAutoDetachToolStep,
             delegatedApprovalTimeoutSeconds: delegatedApprovalTimeoutSeconds,
             delegatedApprovalRetentionDays: delegatedApprovalRetentionDays)
         if let data = try? JSONEncoder().encode(record) {
@@ -993,6 +1007,7 @@ final class DesktopSettings {
             f.bind("agentRunMinutes", s, \.agentRunMinutes, valid: { (30...720).contains($0) })
             f.bind("modelNoResponseRetrySeconds", s, \.modelNoResponseRetrySeconds, valid: { $0.isFinite && $0 > 0 })
             f.bind("modelNoResponseRetryCount", s, \.modelNoResponseRetryCount, valid: { $0 >= 0 })
+            f.bind("backgroundAutoDetachToolStep", s, \.backgroundAutoDetachToolStep, valid: { $0 >= 0 })
             f.bind("delegatedApprovalTimeoutSeconds", s, \.delegatedApprovalTimeoutSeconds, valid: { $0.isFinite && $0 > 0 })
             f.bind("delegatedApprovalRetentionDays", s, \.delegatedApprovalRetentionDays, valid: { $0 >= 1 })
         case "notifications":
