@@ -206,6 +206,34 @@ final class DesktopSettings {
             persist()
         }
     }
+    /// 单次模型请求无任何响应（含思考）触发自动重试的等待秒数（默认 90 秒，可调，无硬上限）。
+    private var storedModelNoResponseRetrySeconds: Double
+    var modelNoResponseRetrySeconds: Double {
+        get { storedModelNoResponseRetrySeconds }
+        set {
+            let value = DesktopAgentRunLimits.validModelNoResponseRetrySeconds(newValue)
+            guard storedModelNoResponseRetrySeconds != value else { return }
+            storedModelNoResponseRetrySeconds = value
+            persist()
+        }
+    }
+    /// 单次模型请求无响应时的自动重试次数（默认 2 次，可调，0 表示关闭自动重试；用完后继续等待）。
+    private var storedModelNoResponseRetryCount: Int
+    var modelNoResponseRetryCount: Int {
+        get { storedModelNoResponseRetryCount }
+        set {
+            let value = DesktopAgentRunLimits.validModelNoResponseRetryCount(newValue)
+            guard storedModelNoResponseRetryCount != value else { return }
+            storedModelNoResponseRetryCount = value
+            persist()
+        }
+    }
+    var modelNoResponseRetryPolicy: DesktopModelNoResponseRetryPolicy {
+        DesktopModelNoResponseRetryPolicy(
+            timeoutSeconds: modelNoResponseRetrySeconds,
+            maxRetries: modelNoResponseRetryCount
+        )
+    }
     /// 无人值守「代我审批」审批模型调用超时（秒，默认 60 秒，可调，无硬上限）。
     private var storedDelegatedApprovalTimeoutSeconds: Double
     var delegatedApprovalTimeoutSeconds: Double {
@@ -303,6 +331,8 @@ final class DesktopSettings {
         var speechRate: Double?
         var agentToolRoundLimit: Int?
         var agentRunMinutes: Int?
+        var modelNoResponseRetrySeconds: Double?
+        var modelNoResponseRetryCount: Int?
         var delegatedApprovalTimeoutSeconds: Double?
         var delegatedApprovalRetentionDays: Int?
     }
@@ -358,6 +388,8 @@ final class DesktopSettings {
         sendShortcut = record?.sendShortcut ?? .returnKey
         storedAgentToolRoundLimit = DesktopAgentRunLimits.clampedRounds(record?.agentToolRoundLimit ?? DesktopAgentRunLimits.defaultRounds)
         storedAgentRunMinutes = DesktopAgentRunLimits.clampedMinutes(record?.agentRunMinutes ?? DesktopAgentRunLimits.defaultMinutes)
+        storedModelNoResponseRetrySeconds = DesktopAgentRunLimits.validModelNoResponseRetrySeconds(record?.modelNoResponseRetrySeconds)
+        storedModelNoResponseRetryCount = DesktopAgentRunLimits.validModelNoResponseRetryCount(record?.modelNoResponseRetryCount)
         let savedTimeout = record?.delegatedApprovalTimeoutSeconds
         storedDelegatedApprovalTimeoutSeconds = (savedTimeout?.isFinite == true && (savedTimeout ?? 0) > 0)
             ? savedTimeout! : DesktopDelegatedApprover.defaultReviewTimeoutSeconds
@@ -707,6 +739,8 @@ final class DesktopSettings {
             sendShortcut: sendShortcut, notificationsEnabled: notificationsEnabled,
             speechVoiceIdentifier: speechVoiceIdentifier, speechRate: speechRate,
             agentToolRoundLimit: agentToolRoundLimit, agentRunMinutes: agentRunMinutes,
+            modelNoResponseRetrySeconds: modelNoResponseRetrySeconds,
+            modelNoResponseRetryCount: modelNoResponseRetryCount,
             delegatedApprovalTimeoutSeconds: delegatedApprovalTimeoutSeconds,
             delegatedApprovalRetentionDays: delegatedApprovalRetentionDays)
         if let data = try? JSONEncoder().encode(record) {
@@ -957,6 +991,8 @@ final class DesktopSettings {
         case "execution":
             f.bind("agentToolRoundLimit", s, \.agentToolRoundLimit, valid: { (64...8192).contains($0) })
             f.bind("agentRunMinutes", s, \.agentRunMinutes, valid: { (30...720).contains($0) })
+            f.bind("modelNoResponseRetrySeconds", s, \.modelNoResponseRetrySeconds, valid: { $0.isFinite && $0 > 0 })
+            f.bind("modelNoResponseRetryCount", s, \.modelNoResponseRetryCount, valid: { $0 >= 0 })
             f.bind("delegatedApprovalTimeoutSeconds", s, \.delegatedApprovalTimeoutSeconds, valid: { $0.isFinite && $0 > 0 })
             f.bind("delegatedApprovalRetentionDays", s, \.delegatedApprovalRetentionDays, valid: { $0 >= 1 })
         case "notifications":

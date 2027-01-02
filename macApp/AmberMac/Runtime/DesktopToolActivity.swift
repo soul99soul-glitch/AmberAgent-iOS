@@ -505,6 +505,20 @@ enum DesktopHumanStatusPhrase {
         }
     }
 
+    /// Colloquial Chinese status line shown while waiting for a model response (zero engineering jargon).
+    static func modelWaitingPhrase(for state: DesktopModelWaitState) -> String? {
+        switch state {
+        case .waiting:
+            return "在等对面回话呢…"
+        case .retrying(_, exhausted: false):
+            return "等久了没回音，我重新问一下…"
+        case .retrying(_, exhausted: true):
+            return "对面回得有点慢，还在等回话呢…"
+        case .idle, .responded:
+            return nil
+        }
+    }
+
     /// Single source of truth for where a streaming assistant row renders its live single-line status.
     /// Guarantees at most ONE live status line per assistant message row.
     static func resolvePlacement(
@@ -520,16 +534,27 @@ enum DesktopHumanStatusPhrase {
         isBufferingFirstSegment: Bool,
         isSegmented: Bool,
         fallbackPhrase: String? = nil,
-        hasTrailingHiddenTool: Bool = false
+        hasTrailingHiddenTool: Bool = false,
+        modelWaitingPhrase: String? = nil,
+        isModelWaitingRetry: Bool = false
     ) -> Placement {
         guard isStreaming else { return .none }
         if isTaskStopping {
             return .header("正在停止…")
         }
+        let runningOrPendingTool = activeTools.last(where: { $0.status == .running || $0.status == .pending })
+        if runningOrPendingTool == nil, let waitPhrase = sanitizedPersonaPhrase(modelWaitingPhrase) {
+            if isModelWaitingRetry {
+                return .header(waitPhrase)
+            }
+            if hasAnyToolActivity || hasVisibleReplyText || sanitizedPersonaPhrase(personaPhrase) == nil {
+                return .header(waitPhrase)
+            }
+        }
         // A committed bubble can push the tool bar off screen. Keep the live line
         // at the tail and leave the bar available for inspecting tool history.
         if isSegmented && hasVisibleReplyText {
-            if let tool = activeTools.last(where: { $0.status == .running || $0.status == .pending }) {
+            if let tool = runningOrPendingTool {
                 return .header(livePhrase(for: tool, hidesDetails: true))
             }
             if let phrase = sanitizedPersonaPhrase(personaPhrase) { return .header(phrase) }
@@ -547,7 +572,7 @@ enum DesktopHumanStatusPhrase {
             }
             return .toolBar
         }
-        if let activeTool = activeTools.last(where: { $0.status == .running || $0.status == .pending }) {
+        if let activeTool = runningOrPendingTool {
             return .header(livePhrase(for: activeTool, hidesDetails: hidesToolCalls))
         }
         if hasVisibleReplyText {

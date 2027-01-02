@@ -265,6 +265,18 @@ private final class StreamStepState: @unchecked Sendable {
 }
 
 
+#if os(macOS)
+protocol MacOSAsyncStreamingProvider: Sendable {
+    func supportsAsyncStreaming(providerSetting: ProviderSetting) -> Bool
+    func streamTextAsync(
+        providerSetting: ProviderSetting,
+        messages: UncheckedUIMessageBox,
+        params: TextGenerationParams,
+        onChunk: @escaping @Sendable (MessageChunk) -> Void
+    ) async throws
+}
+#endif
+
 struct IOSAgentProviderStep: Sendable {
     private let provider: any IOSAgentTextProvider
 
@@ -277,6 +289,9 @@ struct IOSAgentProviderStep: Sendable {
     enum PreparedStepMode {
         #if os(iOS)
         case grokWeb
+        #endif
+        #if os(macOS)
+        case macOSAsyncStreaming
         #endif
         case gemini
         case blocking
@@ -300,6 +315,24 @@ struct IOSAgentProviderStep: Sendable {
         if let openAI = providerSetting as? ProviderSetting.OpenAI,
            IOSGrokWebProviderResolver.isGrokWebConfiguration(openAI) {
             return PreparedStepRequest(providerSetting: providerSetting, params: params, mode: .grokWeb)
+        }
+        #endif
+        #if os(macOS)
+        if let asyncProvider = provider as? MacOSAsyncStreamingProvider {
+            let (requestProvider, requestParams): (ProviderSetting, TextGenerationParams)
+            if providerSetting is ProviderSetting.Google {
+                (requestProvider, requestParams) = (providerSetting, params)
+            } else if let streaming = provider as? IOSAgentStreamingProvider {
+                (requestProvider, requestParams) = try await streaming.prepareRequest(
+                    providerSetting: providerSetting,
+                    params: params
+                )
+            } else {
+                (requestProvider, requestParams) = (providerSetting, params)
+            }
+            if asyncProvider.supportsAsyncStreaming(providerSetting: requestProvider) {
+                return PreparedStepRequest(providerSetting: requestProvider, params: requestParams, mode: .macOSAsyncStreaming)
+            }
         }
         #endif
         if let google = providerSetting as? ProviderSetting.Google,
@@ -372,6 +405,28 @@ struct IOSAgentProviderStep: Sendable {
             ) { boxedMessages, params, onChunk in
                 try await IOSGrokWebClient(providerId: providerKey).streamText(
                     messages: boxedMessages,
+                    params: params,
+                    onChunk: onChunk
+                )
+            }
+        #endif
+        #if os(macOS)
+        case .macOSAsyncStreaming:
+            guard let asyncProvider = provider as? MacOSAsyncStreamingProvider else {
+                throw NSError(domain: "IOSAgentToolEngine.PreparedRequest", code: 2)
+            }
+            return try await streamNativeStep(
+                params: request.params,
+                messages: messages,
+                citationTracker: citationTracker,
+                onAssistantStage: onAssistantStage,
+                onAssistantText: onAssistantText,
+                onAssistantReasoning: onAssistantReasoning,
+                onAssistantMessageSnapshot: onAssistantMessageSnapshot
+            ) { boxedMessages, params, onChunk in
+                try await asyncProvider.streamTextAsync(
+                    providerSetting: request.providerSetting,
+                    messages: UncheckedUIMessageBox(boxedMessages),
                     params: params,
                     onChunk: onChunk
                 )

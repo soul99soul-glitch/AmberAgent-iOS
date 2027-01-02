@@ -7,6 +7,8 @@ enum DesktopAgentRunLimits {
     static let defaultRounds = 2048
     static let minuteOptions = [30, 60, 120, 180, 300, 480, 720]
     static let defaultMinutes = 300
+    static let defaultModelNoResponseRetrySeconds: Double = 90
+    static let defaultModelNoResponseRetryCount: Int = 2
 
     static func clampedRounds(_ value: Int) -> Int {
         min(roundOptions.last ?? defaultRounds, max(roundOptions.first ?? defaultRounds, value))
@@ -23,6 +25,32 @@ enum DesktopAgentRunLimits {
     /// 单轮步数上限；审批暂停后按剩余轮数续跑，因此这里传的是整轮预算。
     static func rounds(_ override: Int?) -> Int {
         clampedRounds(override ?? defaultRounds)
+    }
+
+    static func validModelNoResponseRetrySeconds(_ value: Double?) -> Double {
+        guard let value, value.isFinite, value > 0 else { return defaultModelNoResponseRetrySeconds }
+        return value
+    }
+
+    static func validModelNoResponseRetryCount(_ value: Int?) -> Int {
+        guard let value, value >= 0 else { return defaultModelNoResponseRetryCount }
+        return value
+    }
+}
+
+/// 单次模型请求在完全无响应（不含思考与正文任何输出）时的自动重试策略。
+/// 重试用完后继续等待最后一次请求，不主动让任务失败。
+struct DesktopModelNoResponseRetryPolicy: Equatable, Sendable {
+    static let `default` = DesktopModelNoResponseRetryPolicy(
+        timeoutSeconds: DesktopAgentRunLimits.defaultModelNoResponseRetrySeconds,
+        maxRetries: DesktopAgentRunLimits.defaultModelNoResponseRetryCount
+    )
+
+    let timeoutSeconds: Double
+    let maxRetries: Int
+
+    var isEnabled: Bool {
+        timeoutSeconds.isFinite && timeoutSeconds > 0 && maxRetries > 0
     }
 }
 

@@ -31,6 +31,13 @@ enum DesktopProviderEvent: Sendable {
     case cancelled
 }
 
+enum DesktopModelWaitState: Equatable, Sendable {
+    case idle
+    case waiting
+    case retrying(attempt: Int, exhausted: Bool)
+    case responded
+}
+
 // The queue owns accepted events until the main actor claims them, including at Stop.
 struct DesktopPreflightCredentialError: LocalizedError, Sendable {
     let message: String
@@ -65,6 +72,7 @@ final class DesktopGeneration: @unchecked Sendable {
     @MainActor var shownBeforeHandoff: [UUID: DesktopMessage] = [:]
     @MainActor var moveToBackground: ((UUID) throws -> Void)?
     @MainActor var onSupplement: (() -> Void)?
+    @MainActor var onModelWaitStateChanged: ((DesktopModelWaitState) -> Void)?
     let signals: AsyncStream<Void>
     private let signal: AsyncStream<Void>.Continuation
     private let lock = NSLock()
@@ -74,6 +82,65 @@ final class DesktopGeneration: @unchecked Sendable {
     private var deferredSignal: Task<Void, Never>?
     private var retryableFailure: DesktopProviderFailure?
     var retryableProviderFailure: DesktopProviderFailure? { lock.withLock { retryableFailure } }
+    private var tracksRequests = false
+    private var modelRequestEpoch = 0
+    private var activeModelRequestMessageID: UUID?
+    var tracksModelRequests: Bool { lock.withLock { tracksRequests } }
+    var currentModelRequestMessageID: UUID? { lock.withLock { activeModelRequestMessageID } }
+
+    @discardableResult
+    func beginModelRequest(trackMessageID: Bool = true) -> Int {
+        let epoch = lock.withLock { () -> Int in
+            if trackMessageID { tracksRequests = true }
+            modelRequestEpoch &+= 1
+            activeModelRequestMessageID = nil
+            return modelRequestEpoch
+        }
+        publishModelWaitState(.waiting, epoch: epoch)
+        return epoch
+    }
+
+    func noteModelRequestMessageID(_ id: UUID, epoch: Int) {
+        lock.withLock {
+            guard modelRequestEpoch == epoch else { return }
+            activeModelRequestMessageID = id
+        }
+    }
+
+    func noteModelRequestResponseReceived(epoch: Int) {
+        let matches = lock.withLock { modelRequestEpoch == epoch }
+        guard matches else { return }
+        publishModelWaitState(.responded, epoch: epoch)
+    }
+
+    func noteModelRequestRetrying(attempt: Int, maxRetries: Int, epoch: Int) {
+        let matches = lock.withLock { () -> Bool in
+            guard modelRequestEpoch == epoch else { return false }
+            activeModelRequestMessageID = nil
+            return true
+        }
+        guard matches else { return }
+        publishModelWaitState(.retrying(attempt: attempt, exhausted: attempt >= maxRetries), epoch: epoch)
+    }
+
+    func endModelRequest(epoch: Int) {
+        let matches = lock.withLock { () -> Bool in
+            guard modelRequestEpoch == epoch else { return false }
+            activeModelRequestMessageID = nil
+            return true
+        }
+        guard matches else { return }
+        publishModelWaitState(.idle, epoch: epoch)
+    }
+
+    private func publishModelWaitState(_ state: DesktopModelWaitState, epoch: Int) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stillCurrent = self.lock.withLock { self.modelRequestEpoch == epoch && !self.terminal }
+            guard stillCurrent || state == .idle else { return }
+            self.onModelWaitStateChanged?(state)
+        }
+    }
 
     func failWithProviderFailure(_ failure: DesktopProviderFailure, allowRetry: Bool = true) {
         publish(.failed(failure.message), retryableFailure: allowRetry && failure != .invalidImageURL ? failure : nil)

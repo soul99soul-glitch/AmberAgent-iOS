@@ -157,9 +157,20 @@ import Foundation
                     let preparedInput = try await Self.prepareInput(prepared.input, model: prepared.params.model, provider: provider,
                         localOnly: self.settings?.voiceSettings.mediaAsrMode == .localOnly)
                     try Task.checkCancellation()
-                    try await IOSGeminiClient(provider: google).streamText(messages: preparedInput, params: prepared.params) {
-                        acc.append($0)
-                    }
+                    let retryPolicy = self.settings?.modelNoResponseRetryPolicy ?? .default
+                    let requestEpoch = run.beginModelRequest(trackMessageID: false)
+                    defer { run.endModelRequest(epoch: requestEpoch) }
+                    try await Self.streamGeminiWithNoResponseRetry(
+                        google: google,
+                        messages: preparedInput,
+                        params: prepared.params,
+                        policy: retryPolicy,
+                        onFirstResponse: { run.noteModelRequestResponseReceived(epoch: requestEpoch) },
+                        onRetry: { attempt, maxRetries in
+                            run.noteModelRequestRetrying(attempt: attempt, maxRetries: maxRetries, epoch: requestEpoch)
+                        },
+                        onChunk: { acc.append($0) }
+                    )
                     if accumulatorSlot.flushAndStop() { run.yield(.complete) }
                 } else {
                     let target = try await routes?.provider(name: configuration.name) ?? provider
@@ -196,31 +207,63 @@ import Foundation
         try Task.checkCancellation()
         // Kotlin invokes these callbacks on its own threads; they must not inherit MainActor isolation.
         let accumulator = DesktopKMPAccumulator(messages: input, model: params.model, responseID: responseID, run: run)
-        let job: Kotlinx_coroutines_coreJob
-        if let value = provider as? ProviderSetting.OpenAI {
-            let siwc = value.authMode == .chatgptSiwc
-            let stream = magpie.map { $0.transport().streamTextCancellable } ?? openAI.streamTextCancellable
-            job = stream(value, input, params,
-                { @Sendable in accumulator.append($0) },
-                { @Sendable in if accumulator.flushAndStop() { run.yield(.complete) } },
-                { @Sendable in
-                    _ = accumulator.flushAndStop()
-                    let message = $0.message ?? ""
-                    let planError = siwc ? DesktopSIWCError.planError(in: message) : nil
-                    if let planError { run.yield(.failed(planError.localizedDescription)) }
-                    else { Self.publishFailure(message, run: run) }
-                })
-        } else if let value = provider as? ProviderSetting.Claude {
-            job = claude.streamTextCancellable(providerSetting: value, messages: input, params: params,
-                onChunk: { @Sendable in accumulator.append($0) },
-                onComplete: { @Sendable in if accumulator.flushAndStop() { run.yield(.complete) } },
-                onError: { @Sendable in
-                    _ = accumulator.flushAndStop()
-                    Self.publishFailure($0.message ?? "", run: run)
-                })
-        } else { throw DesktopRuntimeError.message("此服务商协议尚未接入桌面版。") }
-        let box = DesktopKMPJob(job)
-        run.installCancellation({ box.cancel() }, flushBeforeCancellation: { _ = accumulator.flushAndStop() })
+        let retryPolicy = settings?.modelNoResponseRetryPolicy ?? .default
+        let requestEpoch = run.beginModelRequest(trackMessageID: false)
+        let activeJob = DesktopKMPJobBox()
+        run.installCancellation({ activeJob.cancel() }, flushBeforeCancellation: { _ = accumulator.flushAndStop() })
+        let retryTransport = DesktopModelRequestRetryTransport(
+            underlying: DesktopKMPSingleStreamAdapter(openAI: openAI, claude: claude, magpie: magpie, activeJob: activeJob),
+            policy: retryPolicy,
+            onFirstResponse: { run.noteModelRequestResponseReceived(epoch: requestEpoch) },
+            onRetry: { attempt, maxRetries in
+                run.noteModelRequestRetrying(attempt: attempt, maxRetries: maxRetries, epoch: requestEpoch)
+            }
+        )
+        let siwc = (provider as? ProviderSetting.OpenAI)?.authMode == .chatgptSiwc
+        do {
+            try await retryTransport.streamTextAsync(
+                providerSetting: provider,
+                messages: UncheckedUIMessageBox(input),
+                params: params,
+                onChunk: { chunk in accumulator.append(chunk) }
+            )
+            run.endModelRequest(epoch: requestEpoch)
+            if accumulator.flushAndStop() { run.yield(.complete) }
+        } catch is CancellationError {
+            run.endModelRequest(epoch: requestEpoch)
+            _ = accumulator.flushAndStop()
+            run.yield(.cancelled)
+        } catch {
+            run.endModelRequest(epoch: requestEpoch)
+            _ = accumulator.flushAndStop()
+            let message = error.localizedDescription
+            let planError = siwc ? DesktopSIWCError.planError(in: message) : nil
+            if let planError { run.yield(.failed(planError.localizedDescription)) }
+            else { Self.publishFailure(message, run: run) }
+        }
+    }
+
+    private static func streamGeminiWithNoResponseRetry(
+        google: ProviderSetting.Google,
+        messages: [UIMessage],
+        params: TextGenerationParams,
+        policy: DesktopModelNoResponseRetryPolicy,
+        onFirstResponse: @escaping @Sendable () -> Void,
+        onRetry: @escaping @Sendable (Int, Int) -> Void,
+        onChunk: @escaping @Sendable (MessageChunk) -> Void
+    ) async throws {
+        let retryTransport = DesktopModelRequestRetryTransport(
+            underlying: DesktopEngineTransport(),
+            policy: policy,
+            onFirstResponse: onFirstResponse,
+            onRetry: onRetry
+        )
+        try await retryTransport.streamTextAsync(
+            providerSetting: google,
+            messages: UncheckedUIMessageBox(messages),
+            params: params,
+            onChunk: onChunk
+        )
     }
 
     nonisolated private static func publishFailure(_ raw: String, status: Int? = nil, run: DesktopGeneration) {
@@ -245,10 +288,66 @@ import Foundation
     }
 }
 
-private final class DesktopKMPJob: @unchecked Sendable {
-    let value: Kotlinx_coroutines_coreJob
-    init(_ value: Kotlinx_coroutines_coreJob) { self.value = value }
-    func cancel() { value.cancel(cause: nil) }
+private final class DesktopKMPJobBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var current: Kotlinx_coroutines_coreJob?
+
+    func install(_ job: Kotlinx_coroutines_coreJob?) {
+        guard let job else { return }
+        let shouldCancel = lock.withLock { () -> Bool in
+            if cancelled { return true }
+            current = job
+            return false
+        }
+        if shouldCancel { job.cancel(cause: nil) }
+    }
+
+    func cancel() {
+        let job = lock.withLock { () -> Kotlinx_coroutines_coreJob? in
+            cancelled = true
+            let j = current
+            current = nil
+            return j
+        }
+        job?.cancel(cause: nil)
+    }
+}
+
+private struct DesktopKMPSingleStreamAdapter: IOSAgentTextProvider, IOSAgentStreamingProvider {
+    let openAI: OpenAIKmpProvider
+    let claude: ClaudeKmpProvider
+    let magpie: DesktopMagpieRoutes?
+    let activeJob: DesktopKMPJobBox
+
+    func generateText(providerSetting: ProviderSetting, messages: [UIMessage], params: TextGenerationParams) async throws -> MessageChunk {
+        throw DesktopRuntimeError.message("仅支持流式路径。")
+    }
+
+    func streamText(
+        providerSetting: ProviderSetting,
+        messages: [UIMessage],
+        params: TextGenerationParams,
+        onChunk: @escaping @Sendable (MessageChunk) -> Void,
+        onComplete: @escaping @Sendable () -> Void,
+        onError: @escaping @Sendable (KotlinThrowable) -> Void
+    ) -> Kotlinx_coroutines_coreJob? {
+        let job: Kotlinx_coroutines_coreJob?
+        if let value = providerSetting as? ProviderSetting.OpenAI {
+            let stream = magpie.map { $0.transport().streamTextCancellable } ?? openAI.streamTextCancellable
+            job = stream(value, messages, params, onChunk, onComplete, onError)
+        } else if let value = providerSetting as? ProviderSetting.Claude {
+            job = claude.streamTextCancellable(
+                providerSetting: value, messages: messages, params: params,
+                onChunk: onChunk, onComplete: onComplete, onError: onError
+            )
+        } else {
+            onError(KotlinThrowable(message: "此服务商协议尚未接入桌面版。"))
+            return nil
+        }
+        activeJob.install(job)
+        return job
+    }
 }
 
 final class DesktopKMPAccumulatorSlot: @unchecked Sendable {

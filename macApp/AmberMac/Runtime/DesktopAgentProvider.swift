@@ -673,10 +673,26 @@ private extension DesktopRunContext {
         transport.promptCaching = wiring.promptCaching
         transport.macUI = executor.macUI
         #if DEBUG
-        let provider: any IOSAgentTextProvider = testTransport ?? transport
+        let baseProvider: any IOSAgentTextProvider = testTransport ?? transport
         #else
-        let provider = transport
+        let baseProvider: any IOSAgentTextProvider = transport
         #endif
+        let retryPolicy = controlWorkspace?.settings.modelNoResponseRetryPolicy ?? .default
+        let generation = executor.generation
+        let provider = DesktopModelRequestRetryTransport(
+            underlying: baseProvider,
+            policy: retryPolicy,
+            onFirstResponse: {
+                generation?.noteModelRequestResponseReceived(epoch: wiring.sink.currentRequestEpoch)
+            },
+            onRetry: { attempt, maxRetries in
+                generation?.noteModelRequestRetrying(
+                    attempt: attempt,
+                    maxRetries: maxRetries,
+                    epoch: wiring.sink.currentRequestEpoch
+                )
+            }
+        )
         var configuration = IOSAgentToolEngine.Configuration(maxSteps: max(0, budget), honorApprovalPause: true)
         configuration.resumingApproval = resumingApproval
         let engine = IOSAgentToolEngine(provider: provider, executors: registry,
@@ -727,7 +743,13 @@ private extension DesktopRunContext {
                     projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([note])), at: 0)
                 }
                 return projection
+            }, onAssistantTurnStarted: {
+                let epoch = generation?.beginModelRequest(trackMessageID: true) ?? 0
+                wiring.sink.setActiveRequestEpoch(epoch)
+            }, onAssistantTurnSuperseded: {
+                generation?.endModelRequest(epoch: wiring.sink.currentRequestEpoch)
             }, onAssistantTurnCompleted: {
+                generation?.endModelRequest(epoch: wiring.sink.currentRequestEpoch)
                 await wiring.ledger.macUI?.finishMainRequest()
                 return await wiring.sink.checkpoint($0, persist: wiring.persistTurns)
             },
@@ -736,6 +758,7 @@ private extension DesktopRunContext {
                 // Publish the final transcript once the result is known.
                 if macInput?.yielded != true { wiring.sink.update($0) }
             })
+        generation?.endModelRequest(epoch: wiring.sink.currentRequestEpoch)
         executor.macUI?.finishMainRequest()
         if executor.watchHandoff != nil, !Task.isCancelled, result.pendingApproval == nil,
            result.durabilityFailureMessage == nil, result.toolOutcomeUnknown == nil,
@@ -922,6 +945,386 @@ struct DesktopEngineTransport: IOSAgentTextProvider, IOSAgentStreamingProvider {
     }
 }
 
+struct DesktopModelRequestRetryTransport: IOSAgentTextProvider, IOSAgentStreamingProvider, MacOSAsyncStreamingProvider {
+    private struct AttemptTimedOut: Error {}
+
+    private final class AttemptState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var responded = false
+        private var timedOut = false
+        private var finished = false
+        private var job: Kotlinx_coroutines_coreJob?
+        private var timer: Task<Void, Never>?
+        private var continuation: CheckedContinuation<Void, Error>?
+
+        var hasResponse: Bool { lock.withLock { responded } }
+        var didTimeOutForRetry: Bool { lock.withLock { timedOut } }
+
+        func install(continuation: CheckedContinuation<Void, Error>) {
+            let earlyCancel = lock.withLock { () -> Bool in
+                if finished { return true }
+                self.continuation = continuation
+                return false
+            }
+            if earlyCancel {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+
+        func install(job: Kotlinx_coroutines_coreJob?) {
+            guard let job else { return }
+            let shouldCancel = lock.withLock { () -> Bool in
+                if finished { return true }
+                self.job = job
+                return false
+            }
+            if shouldCancel { job.cancel(cause: nil) }
+        }
+
+        func install(timer: Task<Void, Never>) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if finished || responded { return true }
+                self.timer = timer
+                return false
+            }
+            if shouldCancel { timer.cancel() }
+        }
+
+        /// Returns `(accepted, isFirstResponse)`. Late chunks from a cancelled/timed-out attempt are ignored.
+        func acceptChunk(meaningful: Bool) -> (accepted: Bool, firstResponse: Bool) {
+            let (accepted, firstResponse, timerToCancel) = lock.withLock { () -> (Bool, Bool, Task<Void, Never>?) in
+                guard !finished, !timedOut else { return (false, false, nil) }
+                if meaningful && !responded {
+                    responded = true
+                    let t = timer
+                    timer = nil
+                    return (true, true, t)
+                }
+                return (true, false, nil)
+            }
+            timerToCancel?.cancel()
+            return (accepted, firstResponse)
+        }
+
+        func markTimedOutForRetry() {
+            let (jobToCancel, cont) = lock.withLock { () -> (Kotlinx_coroutines_coreJob?, CheckedContinuation<Void, Error>?) in
+                guard !finished, !responded else { return (nil, nil) }
+                timedOut = true
+                finished = true
+                let j = job
+                job = nil
+                timer = nil
+                let c = continuation
+                continuation = nil
+                return (j, c)
+            }
+            jobToCancel?.cancel(cause: nil)
+            cont?.resume(throwing: AttemptTimedOut())
+        }
+
+        func complete() {
+            let (timerToCancel, cont) = lock.withLock { () -> (Task<Void, Never>?, CheckedContinuation<Void, Error>?) in
+                guard !finished else { return (nil, nil) }
+                finished = true
+                job = nil
+                let t = timer
+                timer = nil
+                let c = continuation
+                continuation = nil
+                return (t, c)
+            }
+            timerToCancel?.cancel()
+            cont?.resume()
+        }
+
+        func fail(_ error: Error) {
+            let (timerToCancel, cont) = lock.withLock { () -> (Task<Void, Never>?, CheckedContinuation<Void, Error>?) in
+                guard !finished else { return (nil, nil) }
+                finished = true
+                job = nil
+                let t = timer
+                timer = nil
+                let c = continuation
+                continuation = nil
+                return (t, c)
+            }
+            timerToCancel?.cancel()
+            cont?.resume(throwing: error)
+        }
+
+        func cancel() {
+            let (jobToCancel, timerToCancel, cont) = lock.withLock {
+                () -> (Kotlinx_coroutines_coreJob?, Task<Void, Never>?, CheckedContinuation<Void, Error>?) in
+                if finished { return (nil, nil, nil) }
+                finished = true
+                let j = job
+                job = nil
+                let t = timer
+                timer = nil
+                let c = continuation
+                continuation = nil
+                return (j, t, c)
+            }
+            timerToCancel?.cancel()
+            jobToCancel?.cancel(cause: nil)
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private struct UncheckedChunkBox: @unchecked Sendable {
+        let value: MessageChunk
+    }
+
+    let underlying: any IOSAgentTextProvider
+    let policy: DesktopModelNoResponseRetryPolicy
+    let onFirstResponse: @Sendable () -> Void
+    let onRetry: @Sendable (Int, Int) -> Void
+
+    static func chunkHasMeaningfulResponse(_ chunk: MessageChunk) -> Bool {
+        for choice in chunk.choices {
+            if choice.finishReason != nil { return true }
+            for message in [choice.delta, choice.message].compactMap({ $0 }) {
+                for part in message.parts {
+                    if let text = part as? UIMessagePart.Text {
+                        if !text.text.isEmpty { return true }
+                    } else if let reasoning = part as? UIMessagePart.Reasoning {
+                        if !reasoning.reasoning.isEmpty { return true }
+                    } else {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    func prepareRequest(
+        providerSetting: ProviderSetting,
+        params: TextGenerationParams
+    ) async throws -> (ProviderSetting, TextGenerationParams) {
+        if let streaming = underlying as? IOSAgentStreamingProvider {
+            return try await streaming.prepareRequest(providerSetting: providerSetting, params: params)
+        }
+        return (providerSetting, params)
+    }
+
+    func supportsStreaming(providerSetting: ProviderSetting) -> Bool {
+        if let streaming = underlying as? IOSAgentStreamingProvider {
+            return streaming.supportsStreaming(providerSetting: providerSetting)
+        }
+        return false
+    }
+
+    func supportsAsyncStreaming(providerSetting: ProviderSetting) -> Bool {
+        if let google = providerSetting as? ProviderSetting.Google, IOSGeminiProviderResolver.supportsChat(google) {
+            return true
+        }
+        return supportsStreaming(providerSetting: providerSetting)
+    }
+
+    func streamText(
+        providerSetting: ProviderSetting,
+        messages: [UIMessage],
+        params: TextGenerationParams,
+        onChunk: @escaping @Sendable (MessageChunk) -> Void,
+        onComplete: @escaping @Sendable () -> Void,
+        onError: @escaping @Sendable (KotlinThrowable) -> Void
+    ) -> Kotlinx_coroutines_coreJob? {
+        guard let streaming = underlying as? IOSAgentStreamingProvider else {
+            onError(KotlinThrowable(message: "当前协议没有可用的流式路径。"))
+            return nil
+        }
+        return streaming.streamText(
+            providerSetting: providerSetting,
+            messages: messages,
+            params: params,
+            onChunk: onChunk,
+            onComplete: onComplete,
+            onError: onError
+        )
+    }
+
+    func streamTextAsync(
+        providerSetting: ProviderSetting,
+        messages: UncheckedUIMessageBox,
+        params: TextGenerationParams,
+        onChunk: @escaping @Sendable (MessageChunk) -> Void
+    ) async throws {
+        var retriesUsed = 0
+        while true {
+            try Task.checkCancellation()
+            let canRetry = policy.timeoutSeconds.isFinite && policy.timeoutSeconds > 0 && retriesUsed < policy.maxRetries
+            let state = AttemptState()
+            if canRetry {
+                let timeoutSeconds = policy.timeoutSeconds
+                let timer = Task {
+                    do { try await Task.sleep(for: .seconds(timeoutSeconds)) }
+                    catch { return }
+                    guard !Task.isCancelled else { return }
+                    state.markTimedOutForRetry()
+                }
+                state.install(timer: timer)
+            }
+            do {
+                if let google = providerSetting as? ProviderSetting.Google,
+                   IOSGeminiProviderResolver.supportsChat(google) {
+                    try await streamGeminiAttempt(
+                        google: google,
+                        messages: messages,
+                        params: params,
+                        state: state,
+                        onChunk: onChunk
+                    )
+                } else {
+                    guard let streaming = underlying as? IOSAgentStreamingProvider else {
+                        throw DesktopRuntimeError.message("当前协议没有可用的流式路径。")
+                    }
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                            state.install(continuation: continuation)
+                            guard !Task.isCancelled else {
+                                state.cancel()
+                                return
+                            }
+                            let job = streaming.streamText(
+                                providerSetting: providerSetting,
+                                messages: messages.value,
+                                params: params,
+                                onChunk: { chunk in
+                                    let meaningful = Self.chunkHasMeaningfulResponse(chunk)
+                                    let (accepted, first) = state.acceptChunk(meaningful: meaningful)
+                                    guard accepted else { return }
+                                    if first { onFirstResponse() }
+                                    onChunk(chunk)
+                                },
+                                onComplete: { state.complete() },
+                                onError: { error in
+                                    state.fail(NSError(
+                                        domain: "AmberAgent.SubAgentStream",
+                                        code: 1,
+                                        userInfo: [NSLocalizedDescriptionKey: error.message ?? "stream failed"]
+                                    ))
+                                }
+                            )
+                            state.install(job: job)
+                        }
+                    } onCancel: {
+                        state.cancel()
+                    }
+                }
+                return
+            } catch is AttemptTimedOut {
+                guard !Task.isCancelled, !state.hasResponse else { throw CancellationError() }
+                retriesUsed += 1
+                onRetry(retriesUsed, policy.maxRetries)
+                continue
+            } catch {
+                if !Task.isCancelled, state.didTimeOutForRetry, !state.hasResponse {
+                    retriesUsed += 1
+                    onRetry(retriesUsed, policy.maxRetries)
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    private func streamGeminiAttempt(
+        google: ProviderSetting.Google,
+        messages: UncheckedUIMessageBox,
+        params: TextGenerationParams,
+        state: AttemptState,
+        onChunk: @escaping @Sendable (MessageChunk) -> Void
+    ) async throws {
+        let streamTask = Task { @MainActor in
+            do {
+                try await IOSGeminiClient(provider: google).streamText(messages: messages.value, params: params) { chunk in
+                    let meaningful = Self.chunkHasMeaningfulResponse(chunk)
+                    let (accepted, first) = state.acceptChunk(meaningful: meaningful)
+                    guard accepted else { return }
+                    if first { onFirstResponse() }
+                    onChunk(chunk)
+                }
+                state.complete()
+            } catch {
+                state.fail(error)
+            }
+        }
+        try await withTaskCancellationHandler {
+            do {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    state.install(continuation: continuation)
+                }
+            } catch {
+                streamTask.cancel()
+                throw error
+            }
+        } onCancel: {
+            streamTask.cancel()
+            state.cancel()
+        }
+    }
+
+    func generateText(
+        providerSetting: ProviderSetting,
+        messages: [UIMessage],
+        params: TextGenerationParams
+    ) async throws -> MessageChunk {
+        var retriesUsed = 0
+        while true {
+            try Task.checkCancellation()
+            let canRetry = policy.timeoutSeconds.isFinite && policy.timeoutSeconds > 0 && retriesUsed < policy.maxRetries
+            let boxedMessages = UncheckedUIMessageBox(messages)
+            let boxedProvider = underlying
+            if !canRetry {
+                let chunk = try await boxedProvider.generateText(
+                    providerSetting: providerSetting,
+                    messages: boxedMessages.value,
+                    params: params
+                )
+                onFirstResponse()
+                return chunk
+            }
+            let timeoutSeconds = policy.timeoutSeconds
+            let attemptTask = Task<UncheckedChunkBox, Error> {
+                UncheckedChunkBox(value: try await boxedProvider.generateText(
+                    providerSetting: providerSetting,
+                    messages: boxedMessages.value,
+                    params: params
+                ))
+            }
+            let timedOut = DesktopRunSignal()
+            let timerTask = Task {
+                do { try await Task.sleep(for: .seconds(timeoutSeconds)) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                timedOut.fire()
+                attemptTask.cancel()
+            }
+            defer { timerTask.cancel() }
+            do {
+                let result = try await withTaskCancellationHandler {
+                    try await attemptTask.value
+                } onCancel: {
+                    timerTask.cancel()
+                    attemptTask.cancel()
+                }
+                timerTask.cancel()
+                onFirstResponse()
+                return result.value
+            } catch {
+                timerTask.cancel()
+                if !Task.isCancelled, timedOut.fired {
+                    retriesUsed += 1
+                    onRetry(retriesUsed, policy.maxRetries)
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+}
+
 extension DesktopProviderFailure {
     /// The native Gemini route has a structured status before the shared engine formats the error.
     static func classify(engineError error: Error) -> Self? {
@@ -987,6 +1390,10 @@ final class DesktopEngineTranscript: @unchecked Sendable {
     private var messages: [UIMessage]
     private var projectedTurns: [DesktopMessage] = []
     private var firstAssistantIndex: Int?
+    private var requestEpoch: Int = 0
+
+    var currentRequestEpoch: Int { lock.withLock { requestEpoch } }
+    func setActiveRequestEpoch(_ epoch: Int) { lock.withLock { requestEpoch = epoch } }
 
     init(input: [UIMessage], responseID: UUID, generation: DesktopGeneration) {
         inputCount = input.count; messages = input; self.responseID = responseID; self.generation = generation
@@ -1022,6 +1429,7 @@ final class DesktopEngineTranscript: @unchecked Sendable {
             let json = try DesktopProviderBridge.shared.snapshot(messages: [Self.history(message)],
                 assistantId: firstAssistant ? responseID.uuidString : nil)
             guard var reply = try DesktopJSON.decode([DesktopMessage].self, from: json).first else { return }
+            generation.noteModelRequestMessageID(reply.id, epoch: requestEpoch)
             reply.state = .agentProjection(role: reply.role, isLast: true)
             var frame = projectedTurns
             if replacesTail {

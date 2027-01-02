@@ -441,6 +441,8 @@ struct DesktopTranscript: View {
                             && rows.trailingStatus != nil
                             && taskToken != nil
                             && rows.trailingStatusTaskToken == taskToken
+                        let modelWaitingPhrase = taskToken.flatMap { workspace.activeModelWaitPhrases[$0] }
+                        let isModelWaitingRetry = taskToken.map { workspace.activeModelWaitRetrying.contains($0) } ?? false
                         DesktopMessageRow(message: message, conversationID: conversation.id, settings: workspace.settings,
                             speech: workspace.speech, shelf: workspace.artifactShelf, reasoningExpansion: reasoningExpansion,
                             scrollBox: scrollBox,
@@ -449,6 +451,8 @@ struct DesktopTranscript: View {
                             activeTaskToken: taskToken,
                             personaPhrase: headerStatus,
                             fallbackStatusPhrase: isTrailingStatusRow ? rows.trailingStatusFallbackPhrase : nil,
+                            modelWaitingPhrase: modelWaitingPhrase,
+                            isModelWaitingRetry: isModelWaitingRetry,
                             suppressInlineStatus: suppressDuplicateInlineStatus,
                             activeTools: activeTools,
                             hasAnyToolActivity: hasToolActivity,
@@ -1617,6 +1621,8 @@ private struct DesktopMessageRow: View, Equatable {
     let activeTaskToken: UUID?
     let personaPhrase: String?
     let fallbackStatusPhrase: String?
+    let modelWaitingPhrase: String?
+    let isModelWaitingRetry: Bool
     let suppressInlineStatus: Bool
     let activeTools: [DesktopToolCall]
     let hasAnyToolActivity: Bool
@@ -1653,7 +1659,8 @@ private struct DesktopMessageRow: View, Equatable {
          layoutWidth: CGFloat = 680,
          mutationsDisabled: Bool, highlighted: Bool, arrival: DesktopBubbleArrivals.Ticket?,
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil,
-         fallbackStatusPhrase: String? = nil, suppressInlineStatus: Bool = false,
+         fallbackStatusPhrase: String? = nil, modelWaitingPhrase: String? = nil,
+         isModelWaitingRetry: Bool = false, suppressInlineStatus: Bool = false,
          activeTools: [DesktopToolCall] = [], hasAnyToolActivity: Bool = false,
          turnUserPrompt: String? = nil,
          replyFallbackPreview: String? = nil,
@@ -1675,6 +1682,8 @@ private struct DesktopMessageRow: View, Equatable {
         self.arrival = arrival
         self.personaPhrase = personaPhrase
         self.fallbackStatusPhrase = fallbackStatusPhrase
+        self.modelWaitingPhrase = modelWaitingPhrase
+        self.isModelWaitingRetry = isModelWaitingRetry
         self.suppressInlineStatus = suppressInlineStatus
         self.activeTools = activeTools
         self.hasAnyToolActivity = hasAnyToolActivity
@@ -1706,6 +1715,8 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.arrival === rhs.arrival
                 && lhs.personaPhrase == rhs.personaPhrase
                 && lhs.fallbackStatusPhrase == rhs.fallbackStatusPhrase
+                && lhs.modelWaitingPhrase == rhs.modelWaitingPhrase
+                && lhs.isModelWaitingRetry == rhs.isModelWaitingRetry
                 && lhs.suppressInlineStatus == rhs.suppressInlineStatus
                 && lhs.activeTools == rhs.activeTools
                 && lhs.hasAnyToolActivity == rhs.hasAnyToolActivity
@@ -1794,7 +1805,9 @@ private struct DesktopMessageRow: View, Equatable {
             isBufferingFirstSegment: bufferingFirstSegment,
             isSegmented: isSegmentedMode,
             fallbackPhrase: fallbackStatusPhrase,
-            hasTrailingHiddenTool: message.hasTrailingHiddenTool
+            hasTrailingHiddenTool: message.hasTrailingHiddenTool,
+            modelWaitingPhrase: modelWaitingPhrase,
+            isModelWaitingRetry: isModelWaitingRetry
         )
     }
 

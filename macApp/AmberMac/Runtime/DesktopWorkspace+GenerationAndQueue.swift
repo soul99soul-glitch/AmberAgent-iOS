@@ -454,9 +454,17 @@ extension DesktopWorkspace {
         }()
         if let active = targetActive {
             let stopping = stoppingTaskIDs.contains(active.token)
+            let hasRunningTool = conversations.first(where: { $0.id == owner })?.messages.contains(where: { msg in
+                active.ownedMessageIDs.contains(msg.id)
+                    && msg.tools.contains(where: { $0.status == .running || $0.status == .pending })
+            }) ?? false
             let fallback: String
             if stopping {
                 fallback = "正在停止…"
+            } else if hasRunningTool, let toolHeadline = activeToolHeadlines[active.token], !toolHeadline.isEmpty {
+                fallback = toolHeadline
+            } else if let modelWait = activeModelWaitPhrases[active.token], !modelWait.isEmpty {
+                fallback = modelWait
             } else if let toolHeadline = activeToolHeadlines[active.token], !toolHeadline.isEmpty {
                 fallback = toolHeadline
             } else if hasActiveFollowup || active.ownedMessageIDs.contains(where: { id in
@@ -464,7 +472,7 @@ extension DesktopWorkspace {
             }) {
                 fallback = "已收到补充，接着处理…"
             } else {
-                fallback = "想一下怎么说…"
+                fallback = "在等对面回话呢…"
             }
             // Always use `detachedStatusRowID` for synthetic trailing rows so they NEVER collide with
             // an existing assistant row's `rowIdentity` still mounted above pending follow-ups.
@@ -501,7 +509,13 @@ extension DesktopWorkspace {
     }
 
     private func hasVisibleStreamingReply(for active: ActiveGeneration, in conversation: DesktopConversation) -> Bool {
-        guard let assistantID = active.assistantID,
+        // When the run tracks per-step model requests, only visible output produced by the
+        // CURRENT in-flight model request blocks supplement interruption. Prior steps' narrations
+        // or completed tool turns must never prevent interrupting a silent/stalled next request.
+        let targetAssistantID: UUID? = active.run.tracksModelRequests
+            ? active.run.currentModelRequestMessageID
+            : active.assistantID
+        guard let assistantID = targetAssistantID,
               let message = conversation.messages.first(where: { $0.id == assistantID }),
               message.role == .assistant, message.state == .streaming else {
             return false
@@ -1050,6 +1064,18 @@ extension DesktopWorkspace {
                 roundtripRepairOriginalAssistantIDs: roundtripRepairOriginalAssistantIDs
             )
             run.submittedText = statusInput?.trimmingCharacters(in: .whitespacesAndNewlines)
+            run.onModelWaitStateChanged = { [weak self] waitState in
+                guard let self, self.activeTasks[token] != nil else { return }
+                let phrase = DesktopHumanStatusPhrase.modelWaitingPhrase(for: waitState)
+                if self.activeModelWaitPhrases[token] != phrase {
+                    self.activeModelWaitPhrases[token] = phrase
+                }
+                if case .retrying = waitState {
+                    self.activeModelWaitRetrying.insert(token)
+                } else {
+                    self.activeModelWaitRetrying.remove(token)
+                }
+            }
             state.replyTools = replyTools
             #if !AMBER_MAC_PREVIEW && canImport(Shared)
             if directComposerInput, run.requiresAgentJournal,
@@ -1913,6 +1939,8 @@ extension DesktopWorkspace {
         activeTasks[token] = nil
         if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
         if activeToolHeadlines[token] != nil { activeToolHeadlines[token] = nil }
+        if activeModelWaitPhrases[token] != nil { activeModelWaitPhrases[token] = nil }
+        activeModelWaitRetrying.remove(token)
         generatingTaskIDs.remove(token)
         stoppingTaskIDs.remove(token)
         activeTaskOrder.removeAll { $0 == token }
@@ -1932,6 +1960,8 @@ extension DesktopWorkspace {
             activeTasks[token] = nil
             if avatarToolActivities[token] != nil { avatarToolActivities[token] = nil }
             if activeToolHeadlines[token] != nil { activeToolHeadlines[token] = nil }
+            if activeModelWaitPhrases[token] != nil { activeModelWaitPhrases[token] = nil }
+            activeModelWaitRetrying.remove(token)
             generatingTaskIDs.remove(token)
             stoppingTaskIDs.remove(token)
             activeTaskOrder.removeAll { $0 == token }

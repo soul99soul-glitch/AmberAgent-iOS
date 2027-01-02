@@ -706,6 +706,8 @@ final class DesktopWorkspace {
     #endif
     @ObservationIgnored var backgroundDeliveries = Set<UUID>()
     var activeToolHeadlines: [UUID: String] = [:]
+    var activeModelWaitPhrases: [UUID: String] = [:]
+    var activeModelWaitRetrying: Set<UUID> = []
     var avatarToolActivities: [UUID: DesktopAvatarSlot] = [:]
     var activeGenerations: [UUID: ActiveGeneration] {
         var result: [UUID: ActiveGeneration] = [:]
