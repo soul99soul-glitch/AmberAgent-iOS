@@ -308,11 +308,12 @@ final class DesktopConversationLayoutTests: XCTestCase {
         _ = DesktopSendShortcut.returnKey.handleReturn(in: NSTextView(), modifiers: []) { workspace.send() }
         XCTAssertEqual(workspace.selectedID, empty.id)
         XCTAssertTrue(workspace.selectedConversationHasMessages)
+        // Immediate frame-0 visibility check (no blind sleep): transcript scroll and ink render right away.
         host.layoutSubtreeIfNeeded()
         let scroll = try XCTUnwrap(findScroll(host))
         let groups = try visibleGroups(in: host, scroll: scroll, firstFrame: true)
-        XCTAssertEqual(groups.right, 1)
-        XCTAssertEqual(groups.left, 2)
+        XCTAssertEqual(groups.right, 1, "首次发送首帧应立即呈现用户气泡")
+        XCTAssertEqual(groups.left, 2, "首次发送首帧应立即呈现助手名与状态行")
     }
 
     @MainActor func testSendAndFinalBubbleAppearOnceInHostedTranscript() async throws {
@@ -343,11 +344,15 @@ final class DesktopConversationLayoutTests: XCTestCase {
         let sent = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, user.id)])
         let answer = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, reply.id)])
         XCTAssertTrue(sent.localSend)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 0), reduceMotion: false), 6)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 1), reduceMotion: true), 0)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .status, reduceMotion: false), 0)
+        // Independent numeric assertions: gentle positive upward offset (>0 and <=12pt), zero under Reduce Motion.
+        for part in [DesktopBubbleArrivals.Part.text(0, 0), .status, .header] {
+            let offset = DesktopBubbleEntrance.initialOffset(for: part, reduceMotion: false)
+            XCTAssertGreaterThan(offset, 0, "入场位移必须大于 0（\(part)）")
+            XCTAssertLessThanOrEqual(offset, 12, "入场位移应保持克制轻微（\(part)）")
+            XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: part, reduceMotion: true), 0)
+        }
         XCTAssertNil(workspace.bubbleArrivals[.local(owner, original.rowIdentity)])
-        // Withhold the first provider event until every sample has been taken.
+        // Immediate frame-0 visibility check + continuous observation across full 400ms window without blank flashes.
         let start = ContinuousClock.now
         var samples = 0
         repeat {
@@ -841,12 +846,12 @@ extension DesktopConversationLayoutTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let credentials = DesktopMemoryCredentials()
         let settings = DesktopSettings(defaults: defaults, credentials: credentials)
-        let models = (0..<9).map { DesktopModelConfiguration(modelID: "model-\($0)",
+        let models = (0..<10).map { DesktopModelConfiguration(modelID: "model-\($0)",
             supportedReasoningLevels: [.low, .high], supportsToolCall: true) }
         try settings.saveProvider(DesktopProviderConfiguration(name: "Models", kind: .openAI,
             baseURL: "https://example.invalid/v1", models: models, selectedModelID: models.last?.id), apiKey: "")
         let rows = DesktopDefaultModelRows(settings: settings, isExpanded: .constant(true))
-        XCTAssertEqual(DesktopDefaultModelRows.auxiliaryTasks, [.recap, .suggestions, .compaction, .vision, .automation, .title, .imageGeneration])
+        XCTAssertEqual(DesktopDefaultModelRows.auxiliaryTasks, [.recap, .suggestions, .compaction, .vision, .automation, .approvalReview, .title, .imageGeneration])
         rows.selection(for: nil).wrappedValue = models[0].id
         for (task, model) in zip(DesktopAuxiliaryModelTask.allCases, models.dropFirst()) {
             rows.selection(for: task).wrappedValue = model.id

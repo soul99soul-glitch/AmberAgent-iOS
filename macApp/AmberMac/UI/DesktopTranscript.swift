@@ -175,16 +175,21 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
     }
 }
 
-private struct DesktopTranscriptRows: RandomAccessCollection {
+struct DesktopTranscriptRows: RandomAccessCollection {
     typealias Element = (offset: Int, element: DesktopMessage, timestampLabel: String?, turnChanged: Bool)
     var prefix: [Element] = []
     var tail: Element?
     var followups: [Element] = []
+    var trailingStatus: Element?
+    var trailingStatusFallbackPhrase: String?
+    var trailingStatusTaskToken: UUID?
 
     var startIndex: Int { 0 }
     private var historyCount: Int { prefix.count + (tail == nil ? 0 : 1) }
-    var endIndex: Int { historyCount + followups.count }
+    private var preTrailingCount: Int { historyCount + followups.count }
+    var endIndex: Int { preTrailingCount + (trailingStatus == nil ? 0 : 1) }
     subscript(index: Int) -> Element {
+        if index >= preTrailingCount { return trailingStatus! }
         if index >= historyCount { return followups[index - historyCount] }
         return index == prefix.count ? tail! : prefix[index]
     }
@@ -195,6 +200,7 @@ private final class DesktopVisibleRowsCache {
     private var owner: UUID?
     private var revision: UInt64?
     private var hidesToolCalls: Bool?
+    private var hidesThinking: Bool?
     private var activeOwnedGroups: [[UUID]]?
     private var activeVoiceCallID: String?
     private var cached = DesktopTranscriptRows()
@@ -206,10 +212,11 @@ private final class DesktopVisibleRowsCache {
         revision: UInt64,
         tailChange: DesktopWorkspace.TranscriptTailChange?,
         hidesToolCalls: Bool,
+        hidesThinking: Bool,
         activeOwnedGroups: [[UUID]],
         activeVoiceCallID: String?
     ) -> DesktopTranscriptRows {
-        if self.owner == owner, self.hidesToolCalls == hidesToolCalls,
+        if self.owner == owner, self.hidesToolCalls == hidesToolCalls, self.hidesThinking == hidesThinking,
            self.activeOwnedGroups == activeOwnedGroups, self.activeVoiceCallID == activeVoiceCallID {
             if self.revision == revision { return cached }
             if let previous = self.revision, let change = tailChange, change.sinceRevision <= previous,
@@ -221,8 +228,13 @@ private final class DesktopVisibleRowsCache {
                 return cached
             }
         }
-        let projected = DesktopTranscriptTurnGrouping.projectRows(messages: messages, hidesToolCalls: hidesToolCalls,
-            activeOwnedGroups: activeOwnedGroups, activeVoiceCallID: activeVoiceCallID)
+        let projected = DesktopTranscriptTurnGrouping.projectRows(
+            messages: messages,
+            hidesToolCalls: hidesToolCalls,
+            hidesThinking: hidesThinking,
+            activeOwnedGroups: activeOwnedGroups,
+            activeVoiceCallID: activeVoiceCallID
+        )
         let now = Date()
         let calendar = Calendar.current
         var previousDate: Date?
@@ -240,6 +252,7 @@ private final class DesktopVisibleRowsCache {
         self.owner = owner
         self.revision = revision
         self.hidesToolCalls = hidesToolCalls
+        self.hidesThinking = hidesThinking
         self.activeOwnedGroups = activeOwnedGroups
         self.activeVoiceCallID = activeVoiceCallID
         cached = DesktopTranscriptRows(prefix: Array(decorated.dropLast()), tail: decorated.last)
@@ -374,6 +387,7 @@ struct DesktopTranscript: View {
                                 .padding(.bottom, 2)
                                 .frame(maxWidth: .infinity)
                                 .accessibilityLabel("时间 \(label)")
+                                .modifier(DesktopBubbleEntrance(arrival, part: .timestamp))
                         }
                         if let crossDeviceCard = message.crossDeviceCard, crossDeviceCard.kind != .orchestration {
                             DesktopCrossDeviceCardView(
@@ -411,7 +425,9 @@ struct DesktopTranscript: View {
                                 retry: { workspace.retryVoiceMinutes(voiceCallSummary.callID, in: conversation.id) }
                             )
                             .equatable()
+                            .modifier(DesktopBubbleEntrance(arrival))
                         } else {
+                        let isTrailingStatusRow = rows.trailingStatus?.element.rowIdentity == message.rowIdentity
                         let matchedTask = workspace.activeTask(forMessageID: message.id)
                         let taskToken = matchedTask?.token
                         let isSupplementSelected = taskToken != nil && workspace.selectedSupplementRunID == taskToken
@@ -421,6 +437,10 @@ struct DesktopTranscript: View {
                         let hasToolActivity = resolvedHasToolActivity(for: message, matchedTask: matchedTask, activeTools: activeTools)
                         let turnPrompt = resolvedTurnUserPrompt(for: message, at: index)
                         let replyFallbackPreview = resolvedReplyFallbackPreview(for: message)
+                        let suppressDuplicateInlineStatus = !isTrailingStatusRow
+                            && rows.trailingStatus != nil
+                            && taskToken != nil
+                            && rows.trailingStatusTaskToken == taskToken
                         DesktopMessageRow(message: message, conversationID: conversation.id, settings: workspace.settings,
                             speech: workspace.speech, shelf: workspace.artifactShelf, reasoningExpansion: reasoningExpansion,
                             scrollBox: scrollBox,
@@ -428,6 +448,8 @@ struct DesktopTranscript: View {
                             mutationsDisabled: isMutationsDisabled, highlighted: highlighted, arrival: arrival,
                             activeTaskToken: taskToken,
                             personaPhrase: headerStatus,
+                            fallbackStatusPhrase: isTrailingStatusRow ? rows.trailingStatusFallbackPhrase : nil,
+                            suppressInlineStatus: suppressDuplicateInlineStatus,
                             activeTools: activeTools,
                             hasAnyToolActivity: hasToolActivity,
                             turnUserPrompt: turnPrompt,
@@ -523,6 +545,10 @@ struct DesktopTranscript: View {
                             }
                             .foregroundStyle(DesktopTheme.inkTertiary)
                             .padding(.vertical, 10)
+                            .modifier(DesktopBubbleEntrance(
+                                workspace.bubbleArrivals[.topicDivider(conversation.id, message.rowIdentity)] ?? arrival,
+                                part: .topicDivider
+                            ))
                         }
                         }
                         .padding(.top, row.timestampLabel == nil && row.turnChanged ? 6 : 0)
@@ -532,6 +558,10 @@ struct DesktopTranscript: View {
                         Button("重新生成", systemImage: "arrow.clockwise") { workspace.retry() }
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("retry-generation")
+                            .modifier(DesktopBubbleEntrance(
+                                workspace.bubbleArrivals[.local(conversation.id, last.rowIdentity)],
+                                part: .retryAction
+                            ))
                     }
                     Color.clear.frame(height: 1).padding(.bottom, 32).id("conversation-bottom")
                 }
@@ -712,6 +742,110 @@ struct DesktopTranscript: View {
             thinkingDisplayMode: settings.thinkingDisplayMode)
     }
 
+    private func isEmptyStreamingAssistantPlaceholder(_ message: DesktopMessage) -> Bool {
+        Self.isEmptyStreamingAssistantPlaceholder(message, settings: workspace.settings)
+    }
+
+    static func isEmptyStreamingAssistantPlaceholder(
+        _ message: DesktopMessage,
+        settings: DesktopSettings
+    ) -> Bool {
+        guard message.role == .assistant, message.state == .streaming else { return false }
+        if message.scheduledSurface != nil { return false }
+        if !message.images.isEmpty || !message.videos.isEmpty || !message.audios.isEmpty { return false }
+        if message.replyTo != nil || !message.reactions.isEmpty || message.unsupportedPartCount > 0 { return false }
+        if settings.thinkingDisplayMode != .hidden,
+           !message.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        if !settings.hidesToolCalls, !message.tools.isEmpty { return false }
+        let isSegmented = settings.replyDeliveryMode == .segmentedBlocks
+        if message.parts.contains(where: { part in
+            switch part.kind {
+            case .image, .video, .audio: return true
+            case .tool: return part.genUiSurfaceJSON != nil || part.tool?.genUiSurfaceJSON != nil
+            case .text: return !isSegmented && (part.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            case .reasoning: return false
+            }
+        }) {
+            return false
+        }
+        if !isSegmented, message.parts.isEmpty, let canonicalJSON = message.canonicalJSON,
+           let parsed = DesktopMessage.parseCanonicalParts(from: canonicalJSON, fallbackTools: message.tools),
+           parsed.contains(where: { part in
+               switch part.kind {
+               case .image, .video, .audio: return true
+               case .text: return part.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+               case .tool: return part.genUiSurfaceJSON != nil || part.tool?.genUiSurfaceJSON != nil
+               case .reasoning: return false
+               }
+           }) {
+            return false
+        }
+        if isSegmented {
+            let blocks = message.orderedDisplayBlocks(streaming: true)
+            let hasVisibleSegment = blocks.enumerated().contains { index, block in
+                guard case .text(let segment) = block else { return false }
+                let open = DesktopSegmentedMarkdownCommitPolicy.isOpenTextBlock(
+                    in: message, blockIndex: index, totalBlockCount: blocks.count
+                )
+                let text = settings.intelligentUIEnabled ? segment
+                    : GenUISegmentedFenceFilter.displayText(segment, streaming: open)
+                return !DesktopFinalBubbles.visible(text, streaming: open).isEmpty
+            }
+            return !hasVisibleSegment
+        }
+        return message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Splices unconsumed stalled supplements (left behind by a failed/stopped run) directly after
+    /// their chronological anchor message (or nearest preceding visible message if the anchor was
+    /// coalesced/filtered) so they neither disappear nor float beneath later turns.
+    static func spliceAnchoredStalledSupplements(
+        _ stalled: [(anchorMessageID: UUID?, message: DesktopMessage)],
+        into rows: inout DesktopTranscriptRows,
+        allMessages: [DesktopMessage] = [],
+        baseOffset: Int
+    ) {
+        guard !stalled.isEmpty else { return }
+        var extraInsertedCountByAnchor: [UUID: Int] = [:]
+        for (idx, item) in stalled.enumerated() {
+            let entry: DesktopTranscriptRows.Element = (baseOffset + idx, item.message, nil, true)
+            if let anchorID = item.anchorMessageID {
+                var candidateIDs: [UUID] = [anchorID]
+                if let rawIdx = allMessages.firstIndex(where: { $0.id == anchorID }), rawIdx > 0 {
+                    for back in stride(from: rawIdx - 1, through: 0, by: -1) {
+                        candidateIDs.append(allMessages[back].id)
+                    }
+                }
+                var inserted = false
+                for candidateID in candidateIDs {
+                    if let prefixIdx = rows.prefix.firstIndex(where: { $0.element.id == candidateID }) {
+                        let shift = extraInsertedCountByAnchor[candidateID, default: 0]
+                        rows.prefix.insert(entry, at: prefixIdx + 1 + shift)
+                        extraInsertedCountByAnchor[candidateID] = shift + 1
+                        inserted = true
+                        break
+                    }
+                    if let tail = rows.tail, tail.element.id == candidateID {
+                        rows.prefix.append(tail)
+                        rows.tail = nil
+                        rows.prefix.append(entry)
+                        extraInsertedCountByAnchor[candidateID] = 1
+                        inserted = true
+                        break
+                    }
+                }
+                if inserted { continue }
+            }
+            if let tail = rows.tail {
+                rows.prefix.append(tail)
+                rows.tail = nil
+            }
+            rows.prefix.append(entry)
+        }
+    }
+
     /// Rows keep their index in `conversation.messages`; multi-step assistant tool rounds coalesce into one row
     /// so progress updates in-place instead of emitting a separate row or card per tool round.
     private var visibleRows: DesktopTranscriptRows {
@@ -721,11 +855,48 @@ struct DesktopTranscript: View {
             revision: workspace.transcriptRevision,
             tailChange: workspace.transcriptTailChange,
             hidesToolCalls: workspace.settings.hidesToolCalls,
+            hidesThinking: workspace.settings.thinkingDisplayMode == .hidden,
             activeOwnedGroups: workspace.activeOwnedMessageGroups(in: conversation.id),
             activeVoiceCallID: workspace.voiceCall.isActive ? workspace.voiceCall.activeCallID : nil
         )
-        rows.followups = workspace.pendingFollowupBubbles(in: conversation.id).enumerated().map { index, message in
-            (conversation.messages.count + index, message, nil, index == 0)
+        let stalledSupplements = workspace.anchoredStalledSupplements(in: conversation.id)
+        Self.spliceAnchoredStalledSupplements(
+            stalledSupplements,
+            into: &rows,
+            allMessages: conversation.messages,
+            baseOffset: conversation.messages.count
+        )
+        let pendingFollowups = workspace.pendingFollowupBubbles(in: conversation.id)
+        let followupBaseOffset = conversation.messages.count + stalledSupplements.count
+        rows.followups = pendingFollowups.enumerated().map { index, message in
+            (followupBaseOffset + index, message, nil, index == 0)
+        }
+        // If an empty streaming assistant placeholder sits right above newly appended follow-up bubbles
+        // for the SAME task, relocate it below the follow-ups so there is never an orphan header above
+        // or a dead gap below. Strictly require a matching `followupRunID` (never relocate when nil).
+        let followupRunID = rows.followups.isEmpty ? nil : workspace.pendingFollowupTargetRunID(in: conversation.id)
+        if !rows.followups.isEmpty, let followupRunID,
+           let tail = rows.tail, isEmptyStreamingAssistantPlaceholder(tail.element),
+           let matchedTask = workspace.activeTask(forMessageID: tail.element.id),
+           matchedTask.token == followupRunID {
+            rows.tail = nil
+            rows.trailingStatus = (followupBaseOffset + rows.followups.count, tail.element, nil, true)
+            rows.trailingStatusTaskToken = matchedTask.token
+            rows.trailingStatusFallbackPhrase = workspace.isTaskStopping(matchedTask.token) ? "正在停止…" : "已收到补充，接着处理…"
+        } else if let liveTrailing = workspace.liveTrailingStatusInfo(
+            in: conversation.id,
+            hasPendingFollowups: followupRunID != nil
+        ) {
+            let alreadyAtBottom = rows.followups.isEmpty
+                && rows.tail?.element.role == .assistant
+                && rows.tail?.element.state == .streaming
+            let collidesWithExisting = rows.prefix.contains { $0.element.rowIdentity == liveTrailing.message.rowIdentity }
+                || rows.tail?.element.rowIdentity == liveTrailing.message.rowIdentity
+            if !alreadyAtBottom, !collidesWithExisting {
+                rows.trailingStatus = (followupBaseOffset + rows.followups.count, liveTrailing.message, nil, true)
+                rows.trailingStatusFallbackPhrase = liveTrailing.fallbackPhrase
+                rows.trailingStatusTaskToken = liveTrailing.task?.token
+            }
         }
         return rows
     }
@@ -1445,6 +1616,8 @@ private struct DesktopMessageRow: View, Equatable {
     let arrival: DesktopBubbleArrivals.Ticket?
     let activeTaskToken: UUID?
     let personaPhrase: String?
+    let fallbackStatusPhrase: String?
+    let suppressInlineStatus: Bool
     let activeTools: [DesktopToolCall]
     let hasAnyToolActivity: Bool
     let turnUserPrompt: String?
@@ -1480,6 +1653,7 @@ private struct DesktopMessageRow: View, Equatable {
          layoutWidth: CGFloat = 680,
          mutationsDisabled: Bool, highlighted: Bool, arrival: DesktopBubbleArrivals.Ticket?,
          activeTaskToken: UUID? = nil, personaPhrase: String? = nil,
+         fallbackStatusPhrase: String? = nil, suppressInlineStatus: Bool = false,
          activeTools: [DesktopToolCall] = [], hasAnyToolActivity: Bool = false,
          turnUserPrompt: String? = nil,
          replyFallbackPreview: String? = nil,
@@ -1500,6 +1674,8 @@ private struct DesktopMessageRow: View, Equatable {
         self.mutationsDisabled = mutationsDisabled; self.highlighted = highlighted
         self.arrival = arrival
         self.personaPhrase = personaPhrase
+        self.fallbackStatusPhrase = fallbackStatusPhrase
+        self.suppressInlineStatus = suppressInlineStatus
         self.activeTools = activeTools
         self.hasAnyToolActivity = hasAnyToolActivity
         self.turnUserPrompt = turnUserPrompt
@@ -1529,6 +1705,8 @@ private struct DesktopMessageRow: View, Equatable {
                 && lhs.mutationsDisabled == rhs.mutationsDisabled && lhs.highlighted == rhs.highlighted
                 && lhs.arrival === rhs.arrival
                 && lhs.personaPhrase == rhs.personaPhrase
+                && lhs.fallbackStatusPhrase == rhs.fallbackStatusPhrase
+                && lhs.suppressInlineStatus == rhs.suppressInlineStatus
                 && lhs.activeTools == rhs.activeTools
                 && lhs.hasAnyToolActivity == rhs.hasAnyToolActivity
                 && lhs.turnUserPrompt == rhs.turnUserPrompt
@@ -1595,7 +1773,7 @@ private struct DesktopMessageRow: View, Equatable {
     }
 
     private var inlineStatusPlacement: DesktopHumanStatusPhrase.Placement {
-        guard message.state == .streaming else { return .none }
+        guard message.state == .streaming, !suppressInlineStatus else { return .none }
         if !isTaskStopping, let tool = activeTools.last(where: { $0.status == .running }),
            tool.name == "watch_video", let phrase = DesktopVideoWatchProgress.shared.phrases[tool.id] {
             return .header(phrase)
@@ -1614,7 +1792,9 @@ private struct DesktopMessageRow: View, Equatable {
             hasReasoning: !message.reasoning.isEmpty,
             hasVisibleReplyText: hasVisibleAssistantText,
             isBufferingFirstSegment: bufferingFirstSegment,
-            isSegmented: isSegmentedMode
+            isSegmented: isSegmentedMode,
+            fallbackPhrase: fallbackStatusPhrase,
+            hasTrailingHiddenTool: message.hasTrailingHiddenTool
         )
     }
 
@@ -1648,6 +1828,7 @@ private struct DesktopMessageRow: View, Equatable {
                     }
                 }
                 .frame(height: 24)
+                .modifier(DesktopBubbleEntrance(arrival, part: .header))
             }
             if let replyTo = message.replyTo {
                 let effectivePreview = replyTo.preview.isEmpty ? (replyFallbackPreview ?? "") : replyTo.preview
@@ -1664,6 +1845,7 @@ private struct DesktopMessageRow: View, Equatable {
                 }
                 .buttonStyle(.plain)
                 .help(isUnavailable ? "原消息已不可用" : "点击定位原消息，未载入时展开预览")
+                .modifier(DesktopBubbleEntrance(arrival, part: .replyQuote))
             }
             if settings.thinkingDisplayMode != .hidden, !message.reasoning.isEmpty {
                 DesktopReasoningCard(reasoning: message.reasoning,
@@ -1673,6 +1855,7 @@ private struct DesktopMessageRow: View, Equatable {
                     defaultExpanded: settings.thinkingDisplayMode == .expanded,
                     font: settings.messageFontFamily.swiftUIFont(size: max(12, settings.messageFontSize - 2)),
                     expanded: Binding(get: { reasoningExpansion[message.id] }, set: { reasoningExpansion[message.id] = $0 }))
+                .modifier(DesktopBubbleEntrance(arrival, part: .reasoning))
             }
             if message.role == .user, let userGroup {
                 let userContentMaxWidth = min(500, max(160, min(layoutWidth - 58, layoutWidth * 0.74)))
@@ -1774,6 +1957,7 @@ private struct DesktopMessageRow: View, Equatable {
                         )
                     )
                     .equatable()
+                    .modifier(DesktopBubbleEntrance(arrival, part: .toolBar))
                 }
                 ForEach(Array(assistantBlocks.enumerated()), id: \.offset) { blockIndex, block in
                     if case .text = block {
@@ -1818,6 +2002,7 @@ private struct DesktopMessageRow: View, Equatable {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .modifier(DesktopBubbleEntrance(arrival, part: .terminalNotice))
             }
             if message.variantCount > 1 {
                 HStack(spacing: 6) {
@@ -1848,6 +2033,7 @@ private struct DesktopMessageRow: View, Equatable {
                 Label(message.state == .cancelled ? (hasContent ? "已停止，已保留生成内容" : "已停止，可重新生成") : "生成未完成，可重试", systemImage: message.state == .cancelled ? "stop.circle" : "exclamationmark.circle")
                     .font(.system(size: 12))
                     .foregroundStyle(DesktopTheme.inkTertiary)
+                    .modifier(DesktopBubbleEntrance(arrival, part: .terminalNotice))
             }
         }
         .frame(maxWidth: .infinity, alignment: message.role == .user ? .trailing : .leading)

@@ -204,18 +204,31 @@ import Observation
 extension DesktopWorkspace {
     func makePersonaStatus(configuration: DesktopProviderConfiguration, apiKey: String) -> DesktopPersonaStatus? {
         guard let statusProvider else { return nil }
-        let resolvedRequest: @MainActor () -> (DesktopProviderConfiguration, String)? = { [weak self] in
+        let resolveTarget: @MainActor () async -> (DesktopProviderConfiguration, String)? = { [weak self] in
             guard let self, !Task.isCancelled else { return nil }
-            var request = (configuration, apiKey)
+            let targetConfig: DesktopProviderConfiguration
             if let title = settings.configuredAuxiliaryModel(for: .title) {
-                guard let resolved = try? validatedRequest(title) else { return nil }
-                request = resolved
+                guard let validated = try? validatedConfigurationWithoutCredential(title) else { return nil }
+                targetConfig = validated
+            } else {
+                targetConfig = configuration
             }
-            return request
+            let key: String
+            if targetConfig.id == configuration.id, !apiKey.isEmpty {
+                key = apiKey
+            } else {
+                guard let loaded = try? await settings.loadAPIKeyOffMain(for: targetConfig.id),
+                      (try? DesktopKMPProvider.validateLoadedAPIKey(loaded, for: targetConfig)) != nil else {
+                    return nil
+                }
+                key = loaded
+            }
+            return (targetConfig, key)
         }
         return DesktopPersonaStatus(
             generate: { prompt in
-                guard var request = resolvedRequest(),
+                await Task.yield()
+                guard var request = await resolveTarget(),
                       let index = request.0.models.firstIndex(where: { $0.id == request.0.selectedModel?.id }) else { return nil }
                 request.0.models[index].maxOutputTokens = 24
                 request.0.models[index].temperature = 0.6
@@ -227,7 +240,8 @@ extension DesktopWorkspace {
                 return await run.firstStatusLine()
             },
             generateImmediateAck: { prompt in
-                guard var request = resolvedRequest(),
+                await Task.yield()
+                guard var request = await resolveTarget(),
                       let index = request.0.models.firstIndex(where: { $0.id == request.0.selectedModel?.id }) else { return nil }
                 request.0.models[index].maxOutputTokens = 64
                 request.0.models[index].temperature = 0.5

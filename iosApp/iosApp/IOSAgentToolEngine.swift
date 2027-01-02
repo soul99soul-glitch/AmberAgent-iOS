@@ -795,6 +795,59 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 onMessagesUpdated?(working)
             }
 
+            // Only fresh pending tools remain in the retained assistant turn.
+            // Completed echoes are removed without discarding concurrent text
+            // or a different tool call emitted by the same provider response.
+            let pendingTools = batchExecutor.pendingToolCalls(in: assistantMessage)
+
+            // Before committing the checkpoint or dispatching newly emitted tools, check whether
+            // the user sent a live steering supplement (e.g. after a visible text segment was
+            // already streamed). Preserve all already-committed visible content on the redacted
+            // assistant turn, strip only the un-dispatched pending tools so old-target tools
+            // never run or land in durable checkpoints, append deduplicated steers, checkpoint
+            // durably, and re-plan with the new user input.
+            if !pendingTools.isEmpty, interjections != nil, let drainSteer, steps + 1 < configuration.maxSteps {
+                let rawSteers = await drainSteer()
+                let preToolSteers = Self.uniqueMailboxMessages(rawSteers, excluding: working)
+                if !preToolSteers.isEmpty {
+                    let pendingCallIDs = Set(pendingTools.map(\.toolCallId))
+                    if let current = assistantMessageWithAck,
+                       let lastWorking = working.last,
+                       lastWorking.id == current.id {
+                        let retainedParts = lastWorking.parts.filter { part in
+                            guard let tool = part as? UIMessagePart.Tool else { return true }
+                            return !pendingCallIDs.contains(tool.toolCallId)
+                        }
+                        if retainedParts.isEmpty {
+                            working.removeLast()
+                        } else {
+                            let preserved = UIMessage(
+                                id: lastWorking.id,
+                                role: lastWorking.role,
+                                parts: retainedParts,
+                                annotations: lastWorking.annotations,
+                                createdAt: lastWorking.createdAt,
+                                finishedAt: lastWorking.finishedAt,
+                                modelId: lastWorking.modelId,
+                                usage: lastWorking.usage,
+                                translation: lastWorking.translation
+                            )
+                            working[working.count - 1] = preserved
+                        }
+                    }
+                    working.append(contentsOf: preToolSteers)
+                    onMessagesUpdated?(working)
+                    if let onAssistantTurnCompleted, !(await onAssistantTurnCompleted(working)) {
+                        return IOSAgentToolEngineResult(
+                            messages: working, stepsExecuted: steps + 1, pendingApproval: nil,
+                            hitStepLimit: false, durabilityFailureMessage: "response continuation checkpoint write failed"
+                        )
+                    }
+                    steps += 1
+                    continue
+                }
+            }
+
             // The response owner must durably retire its server cursor before any
             // tool or later model round can advance this same run.
             if let onAssistantTurnCompleted, !(await onAssistantTurnCompleted(working)) {
@@ -804,10 +857,6 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 )
             }
 
-            // Only fresh pending tools remain in the retained assistant turn.
-            // Completed echoes are removed without discarding concurrent text
-            // or a different tool call emitted by the same provider response.
-            let pendingTools = batchExecutor.pendingToolCalls(in: assistantMessage)
             if pendingTools.isEmpty {
                 let hasAssistantContent = assistantMessage?.parts.contains { part in
                     if let text = part as? UIMessagePart.Text {

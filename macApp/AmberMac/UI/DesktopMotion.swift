@@ -78,8 +78,23 @@ struct DesktopAmberMark: View {
     }
 }
 
-/// Only the bubble owns the fade. Layout sees the full final size from the first frame.
+/// Unified entrance transition for every newly appearing element in the chat transcript.
+/// Paint-only (opacity + subtle upward offset): layout sees the final frame from the first frame,
+/// so scrolling and surrounding rows never jump. History, reuse, and in-place updates never replay.
 struct DesktopBubbleEntrance: ViewModifier {
+    enum Style {
+        static let duration: Double = 0.28
+        static let reducedDuration: Double = 0.16
+        static let offsetY: CGFloat = 8
+        static let initialOpacity: Double = 0.38
+
+        static func animation(reduceMotion: Bool) -> Animation {
+            reduceMotion
+                ? .easeOut(duration: reducedDuration)
+                : .timingCurve(0.16, 1.0, 0.3, 1.0, duration: duration)
+        }
+    }
+
     let ticket: DesktopBubbleArrivals.Ticket?
     let part: DesktopBubbleArrivals.Part
     init(_ ticket: DesktopBubbleArrivals.Ticket?, part: DesktopBubbleArrivals.Part = .row) {
@@ -88,7 +103,7 @@ struct DesktopBubbleEntrance: ViewModifier {
     }
 
     static func initialOffset(for part: DesktopBubbleArrivals.Part, reduceMotion: Bool) -> CGFloat {
-        reduceMotion || part == .status ? 0 : 6
+        reduceMotion ? 0 : Style.offsetY
     }
 
     func body(content: Content) -> some View {
@@ -114,15 +129,17 @@ private struct DesktopActiveBubbleEntrance: ViewModifier {
 
     func body(content: Content) -> some View {
         let startY = DesktopBubbleEntrance.initialOffset(for: part, reduceMotion: reduceMotion)
-        let entering = !visible && startY > 0
+        let entering = !visible
         content
-            // Move only the rendered bubble. The scroll follower sees its final frame throughout.
-            .opacity(entering ? 0.38 : 1)
+            // Move only the rendered element. The scroll follower sees its final frame throughout.
+            .opacity(entering ? DesktopBubbleEntrance.Style.initialOpacity : 1)
             .offset(y: entering ? startY : 0)
             .onAppear {
                 guard !visible else { return }
                 guard ticket.claim(part) else { visible = true; return }
-                withAnimation(entering ? .easeOut(duration: 0.38) : nil) {
+                var transaction = Transaction(animation: DesktopBubbleEntrance.Style.animation(reduceMotion: reduceMotion))
+                transaction.disablesAnimations = false
+                withTransaction(transaction) {
                     visible = true
                 }
             }

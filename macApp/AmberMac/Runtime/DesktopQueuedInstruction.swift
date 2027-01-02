@@ -24,6 +24,9 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
     var attachments: [DesktopMessageAttachment] = []
     var replyTo: DesktopReplyTo?
     var status: Status = .pending
+    /// Set when a supplement's target run ends without consuming it (e.g. failed or stopped),
+    /// anchoring the unconsumed bubble at its original chronological position in the transcript.
+    var stalledAfterMessageID: UUID? = nil
 
     // Quotes and media need the full request builder. Preserve FIFO through the normal continuation.
     var waitsForPreviousReply = false

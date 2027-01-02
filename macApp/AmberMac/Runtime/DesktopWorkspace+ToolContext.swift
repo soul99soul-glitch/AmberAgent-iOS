@@ -11,7 +11,8 @@ extension DesktopWorkspace {
         persistTurns: (@MainActor @Sendable ([DesktopMessage]) async -> Bool)? = nil,
         hasPendingSteer: @escaping @MainActor @Sendable () -> Bool = { false },
         drainSteer: (@MainActor @Sendable () async -> [DesktopMessage])? = nil,
-        consumeEmittedImmediateAck: (@MainActor @Sendable () -> String?)? = nil
+        consumeEmittedImmediateAck: (@MainActor @Sendable () -> String?)? = nil,
+        loadAPIKey: (@Sendable () throws -> String)? = nil
     ) -> DesktopRunContext {
         let isSpecialistBotSession = specialistBots.find(conversationID: conversationID) != nil
         let executeVoiceCall = disableTools ? nil : voiceCallExecutor(for: conversationID)
@@ -153,7 +154,8 @@ extension DesktopWorkspace {
                 return Set(store.pairedDevicesCapabilities.map(\.deviceId)).subtracting([selfID])
             },
             onlineDevicesForToolSpecs: cloudSelf?.pairedDevicesCapabilities ?? [],
-            roundtripId: roundtripId
+            roundtripId: roundtripId,
+            loadAPIKey: loadAPIKey
         )
         context.canManageWatches = toolsEnabled && !disableTools && persistTurns != nil
             && !isSpecialistBotSession && relayHop == 0 && roundtripId == nil

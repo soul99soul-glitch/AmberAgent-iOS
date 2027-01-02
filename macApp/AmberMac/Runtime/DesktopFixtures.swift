@@ -1,15 +1,20 @@
 import Foundation
 
-final class DesktopMemoryCredentials: DesktopCredentialStore {
-    var values: [UUID: String] = [:]
-    func load(id: UUID) throws -> String { values[id] ?? "" }
+final class DesktopMemoryCredentials: DesktopCredentialStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [UUID: String] = [:]
+    var values: [UUID: String] {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+    func load(id: UUID) throws -> String { lock.withLock { storage[id] ?? "" } }
     func save(_ value: String, id: UUID) throws {
         if DesktopHistoryRedaction.isPlaceholderCredential(value) {
             throw DesktopRuntimeError.message("不能将脱敏占位符保存为凭据。")
         }
-        values[id] = value
+        lock.withLock { storage[id] = value }
     }
-    func delete(id: UUID) throws { values[id] = nil }
+    func delete(id: UUID) throws { lock.withLock { storage[id] = nil } }
 }
 
 #if DEBUG || AMBER_MAC_PREVIEW
