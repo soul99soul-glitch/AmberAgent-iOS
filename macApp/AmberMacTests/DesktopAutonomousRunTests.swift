@@ -480,3 +480,65 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
     }
 }
 #endif
+
+#if !AMBER_MAC_PREVIEW && canImport(Shared)
+extension DesktopAutonomousRunTests {
+    func testSyntheticClueComparison() async throws {
+        func record(_ name: String, _ request: AutonomyModel.Request) throws -> String {
+            func prompt(_ any: Any) -> String? {
+                if let s = any as? String, s.contains("自主机会，当前") { return s }
+                if let a = any as? [Any] { return a.compactMap(prompt).first }
+                if let a = any as? [String:Any] { return a.values.compactMap(prompt).first }
+                return nil
+            }
+            let json = try JSONSerialization.jsonObject(with: Data(request.text.utf8))
+            let system = try XCTUnwrap(prompt(json))
+            let segment = system.components(separatedBy: "用单个 JSON 对象").first ?? ""
+            let body = segment.range(of: "近期主聊节选").map { String(segment[$0.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            print("CLUE_BENCH \(name) \(DesktopContextBudget.estimate([DesktopMessage](), extraText: body)) \(body.count) \(body.replacingOccurrences(of: "\n", with: " "))")
+            return body
+        }
+        let long = String(repeating: "这份展览资料是暂定安排。", count: 24) + "更正：展览改在星期六开幕。"
+        let question = DesktopMessage(role: .user, text: "展览究竟哪天开幕？")
+        let history = [question, DesktopMessage(role: .user, text: long)] +
+            ["嗯", "啊", "哦", "行", "好", "收到"].map { DesktopMessage(role: .user, text: $0) }
+        for (name, rows) in [("correction", history), ("quiet", Array(history.suffix(6))),
+                             ("private", [DesktopMessage(role: .user, text: "密码是一棵树")])] {
+            let f = try await AutonomyFixture(rows)
+            defer { f.cleanup() }
+            f.model.enqueue(.idle)
+            await f.enable()
+            let body = try record(name, XCTUnwrap(f.model.requests.first))
+            if name == "correction" { XCTAssertTrue(body.contains("星期六开幕")) }
+            else { XCTAssertTrue(body.isEmpty) }
+        }
+        let review = try await AutonomyFixture([question])
+        defer { review.cleanup() }
+        review.model.enqueue(review.create(after: 259200, summary: "展览日期"), .idle)
+        await review.enable()
+        review.workspace.conversations[0].messages.append(.init(role: .user, text: "展览正式推迟到下个月。"))
+        review.workspace.persist(review.workspace.conversations[0])
+        await review.workspace.persistence?.value
+        await review.host.flush()
+        await review.tick()
+        let update = try record("review", XCTUnwrap(review.model.requests.last))
+        XCTAssertTrue(update.contains("推迟到下个月"))
+        XCTAssertFalse(update.contains(question.text))
+        let f = try await AutonomyFixture([question])
+        defer { f.cleanup() }
+        let dto = DesktopChatSyncMessage(clientMessageId: "remote-answer", conversationKey: "primary",
+            role: "assistant", text: "已核实，星期六。", attachmentPlaceholders: [],
+            createdAtMs: f.now.autonomyMillis, originDeviceId: "air")
+        var reply = try XCTUnwrap(dto.incoming(local: "mac"))
+        let ref = question.resolvedOrigin(in: f.owner)
+        reply.replyTo = .init(conversationId: ref.conversationId, originLedgerId: ref.originLedgerId,
+                              eventId: ref.eventId, role: "user", preview: "")
+        f.verified[reply.id] = dto
+        _ = try await f.workspace.mergeChat([reply], key: "primary", check: {})
+        f.model.enqueue(.idle)
+        await f.enable()
+        let answered = try record("answered", XCTUnwrap(f.model.requests.first))
+        XCTAssertTrue(answered.isEmpty)
+    }
+}
+#endif
