@@ -28,8 +28,8 @@ import Foundation
             guard !keys.isEmpty, keys.isSubset(of: planKeys.union(["enabled"]).union(ScheduledCardEdit.keys))
             else { throw DesktopRuntimeError.message("请提供有效的计划修改字段。") }
             // A task that runs tools unattended is only changed on its Mac page, where its approval rules are visible.
-            if task.approval.autoApproveOrdinary || task.approval.autoApproveHighRisk {
-                throw DesktopRuntimeError.message("「\(task.name)」开启了无人值守自动批准，只能在定时任务页修改。")
+            if task.approval.autoApproveOrdinary || task.approval.autoApproveHighRisk || task.approval.delegated != nil {
+                throw DesktopRuntimeError.message("「\(task.name)」开启了无人值守审批，只能在定时任务页修改。")
             }
             if arguments["rule"] == nil, !["hour", "minute", "weekdays", "interval_minutes", "at"].allSatisfy({ arguments[$0] == nil }) {
                 throw DesktopRuntimeError.message("修改时间须同时给出 rule。")
@@ -89,6 +89,7 @@ import Foundation
         if let last = task.lastRun { value["last_status"] = last.status.rawValue }
         value.merge(try task.styleInfo()) { _, new in new }
         value["auto_approves"] = task.approval.autoApproveOrdinary || task.approval.autoApproveHighRisk
+        value["delegated_approval"] = task.approval.delegated != nil
         return value
     }
 

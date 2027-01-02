@@ -361,6 +361,10 @@ enum DesktopToolRegistry {
         "api_key", "apiKey", "base_url", "baseUrl", "baseURL", "chat_completions_path", "authMode",
         "customHeaders", "customBodies", "credentials", "token", "secret", "password", "private_key", "passphrase"
     ]
+    private static let delegatedApprovalConfigKeys: Set<String> = [
+        "delegatedApproval", "delegated_approval", "autonomyDelegatedApproval", "scheduledDelegatedApproval",
+        "approvalReview", "approvalReviewThinking", "delegatedApprovalTimeoutSeconds", "delegatedApprovalRetentionDays"
+    ]
 
     static func requiresControlConfirmation(_ name: String, arguments: String,
                                             currentProfile: DesktopTrustProfile = .cautious) -> Bool {
@@ -384,6 +388,7 @@ enum DesktopToolRegistry {
         if let key = args["key"] as? String, let value = args["value"] { values[key] = value }
         if domain == "extensions", DesktopMCPConfig.modifiesCredentials(values, editing: args["id"] != nil) { return true }
         if !connectionKeys.isDisjoint(with: values.keys) || values["execJavaScriptEnabled"] as? Bool == true { return true }
+        if !delegatedApprovalConfigKeys.isDisjoint(with: values.keys) { return true }
         if domain == "cloud", ["provider", "url", "endpoint"].contains(where: { values[$0] != nil }) { return true }
         guard domain == "permissions" || domain == "execution" else { return false }
         return values.contains { key, value in

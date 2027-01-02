@@ -102,6 +102,12 @@ enum DesktopMissedRunPolicy: String, Codable, Sendable {
     case skip
 }
 
+/// User-confirmed mandate digest recorded exclusively by the Mac scheduled-task editor.
+struct DesktopDelegatedMandate: Codable, Equatable, Sendable {
+    var promptDigest: String
+    var confirmedAt: Date
+}
+
 /// A scheduled task's own approval rules; unattended runs never read the conversation-level switches.
 struct DesktopUnattendedApproval: Codable, Equatable, Sendable {
     var autoApproveOrdinary = false
@@ -110,6 +116,8 @@ struct DesktopUnattendedApproval: Codable, Equatable, Sendable {
     var allowedTools: [String]?
     /// An approval left unanswered this long fails the run.
     var approvalTimeoutHours = 12
+    /// Non-nil when the user turned on「代我审批」on the Mac editor and confirmed the prompt.
+    var delegated: DesktopDelegatedMandate?
 
     var policy: DesktopApprovalPolicy {
         DesktopApprovalPolicy(autoApproveOrdinary: autoApproveOrdinary, autoApproveHighRisk: autoApproveHighRisk,
@@ -133,12 +141,44 @@ struct DesktopScheduleRunRecord: Identifiable, Codable, Equatable, Sendable {
     var error: String?
     /// Tool calls that ran without a human approving them, for after-the-fact review.
     var autoApprovedTools: [String] = []
+    /// Tool calls approved by the delegated reviewer model in this run.
+    var delegatedAllowedTools: [String] = []
     /// One line written by the title model after the run (see DesktopBoardWriter); nil when none is configured.
     var summary: String?
     /// Whether the run turned up something new (DesktopBoardWriter). nil = not judged; completed runs then notify.
     var noteworthy: Bool?
     /// What set off an event-triggered run (new file names, the agent session); nil for timed and manual runs.
     var triggerContext: String?
+
+    init(id: UUID = UUID(), scheduledFor: Date? = nil, startedAt: Date, finishedAt: Date? = nil,
+         status: DesktopScheduleRunStatus, conversationID: UUID? = nil, agentRunID: UUID? = nil,
+         resultMessageID: UUID? = nil, error: String? = nil, autoApprovedTools: [String] = [],
+         delegatedAllowedTools: [String] = [], summary: String? = nil, noteworthy: Bool? = nil,
+         triggerContext: String? = nil) {
+        self.id = id; self.scheduledFor = scheduledFor; self.startedAt = startedAt; self.finishedAt = finishedAt
+        self.status = status; self.conversationID = conversationID; self.agentRunID = agentRunID
+        self.resultMessageID = resultMessageID; self.error = error; self.autoApprovedTools = autoApprovedTools
+        self.delegatedAllowedTools = delegatedAllowedTools; self.summary = summary; self.noteworthy = noteworthy
+        self.triggerContext = triggerContext
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        scheduledFor = try c.decodeIfPresent(Date.self, forKey: .scheduledFor)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
+        status = try c.decode(DesktopScheduleRunStatus.self, forKey: .status)
+        conversationID = try c.decodeIfPresent(UUID.self, forKey: .conversationID)
+        agentRunID = try c.decodeIfPresent(UUID.self, forKey: .agentRunID)
+        resultMessageID = try c.decodeIfPresent(UUID.self, forKey: .resultMessageID)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        autoApprovedTools = try c.decodeIfPresent([String].self, forKey: .autoApprovedTools) ?? []
+        delegatedAllowedTools = try c.decodeIfPresent([String].self, forKey: .delegatedAllowedTools) ?? []
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        noteworthy = try c.decodeIfPresent(Bool.self, forKey: .noteworthy)
+        triggerContext = try c.decodeIfPresent(String.self, forKey: .triggerContext)
+    }
 }
 
 struct DesktopScheduledTask: ScheduledCardOwner, Identifiable, Codable, Equatable, Sendable {
@@ -194,6 +234,20 @@ struct DesktopScheduledTask: ScheduledCardOwner, Identifiable, Codable, Equatabl
     }
 
     static let historyLimit = 20
+
+    static func promptDigest(_ prompt: String) -> String {
+        DesktopDelegatedApprover.sha256Hex(prompt)
+    }
+
+    var hasDelegatedApprovalEnabled: Bool { approval.delegated != nil }
+    var isDelegatedApprovalValid: Bool {
+        guard let mandate = approval.delegated else { return false }
+        return mandate.promptDigest == Self.promptDigest(prompt)
+    }
+    var isDelegatedApprovalPausedByPromptChange: Bool {
+        guard let mandate = approval.delegated else { return false }
+        return mandate.promptDigest != Self.promptDigest(prompt)
+    }
 
     var pixelHelperKey: String { "schedule:\(id.uuidString.lowercased())" }
 

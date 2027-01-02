@@ -126,6 +126,18 @@ import Foundation
         boardWriter = DesktopBoardWriter(provider: text, available: { [weak self] in self?.settings.configuration(for: .title) != nil }) { [weak self] in
             self?.boardWriterRequest()
         }
+        let delegatedAuditStore = DesktopDelegatedApprovalAuditStore(
+            directory: directory.appendingPathComponent("delegated-approvals", isDirectory: true)
+        )
+        delegatedApprover = DesktopDelegatedApprover(
+            provider: text,
+            auditStore: delegatedAuditStore,
+            reviewTimeout: { [weak self] in
+                .seconds(self?.settings.delegatedApprovalTimeoutSeconds ?? DesktopDelegatedApprover.defaultReviewTimeoutSeconds)
+            }
+        )
+        let retentionDays = settings.delegatedApprovalRetentionDays
+        Task { await delegatedAuditStore.prune(olderThanDays: retentionDays) }
         // Outbound cloud pairing (Mac → cloud amberd). Independent of the local gateway above.
         let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         cloudSelf = DesktopCloudSelfStore(

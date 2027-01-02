@@ -288,6 +288,7 @@ final class DesktopWorkspace {
         externalLetters = macDialogue?.externalLetters ?? []
     }
     var boardWriter: DesktopBoardWriter?
+    var delegatedApprover: DesktopDelegatedApprover?
     /// Outbound pairing to a cloud amberd; a different slot from the local `gateway` server above.
     var cloudSelf: DesktopCloudSelfStore?
     @ObservationIgnored nonisolated(unsafe) var appDidBecomeActiveObserver: NSObjectProtocol?
@@ -317,6 +318,26 @@ final class DesktopWorkspace {
 
     /// The 「生成会话标题」 model and key for DesktopBoardWriter; nil when none resolves.
     func boardWriterRequest() -> (DesktopProviderConfiguration, String)? { try? requestConfiguration(.title) }
+
+    /// The 「审批模型」 configuration and key for unattended delegated approval; defaults to following `runConfiguration`.
+    func delegatedReviewerRequest(for runConfiguration: DesktopProviderConfiguration) -> (DesktopProviderConfiguration, String)? {
+        guard let config = settings.configuration(for: .approvalReview, chat: runConfiguration) else { return nil }
+        return try? validatedRequest(config)
+    }
+
+    /// Appends a concise result message after a user-approved delegated mini-run finishes, only when the conversation is idle.
+    func appendDelegatedMiniRunResult(to conversationID: UUID, taskName: String, toolName: String, result: String) {
+        guard !generatingConversationIDs.contains(conversationID),
+              !scheduledRunConversationIDs.contains(conversationID),
+              !mutatingBranchConversationIDs.contains(conversationID),
+              !hasBackgroundWriter(conversationID),
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let excerpt = DesktopDelegatedApprover.redactedPreview(result)
+        let body = "「\(taskName)」待确认操作（\(toolName)）已按你的批准执行完毕。\n\n\(excerpt)"
+        conversations[index].messages.append(DesktopMessage(role: .assistant, text: body, state: .complete))
+        conversations[index].updatedAt = Date()
+        persist(conversations[index])
+    }
 
     /// Amber scheduled tasks, their runs and delegated work.
     func boardItems(now: Date = Date(), includePrivateDetails: Bool = false) -> [AmberControl.BoardItem] {

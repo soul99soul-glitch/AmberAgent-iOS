@@ -706,7 +706,7 @@ extension DesktopWorkspace {
                 guard let saved = scheduler.tasks.first(where: { $0.id == target }) else { return missing }
                 return try saved.styleInfo().merging(["ok": true, "id": id, "name": text(saved.name), "enabled": saved.enabled, "rule": DesktopScheduleText.rule(saved)]) { _, new in new }
             case "run_now":
-                guard !task.approval.autoApproveHighRisk, !task.approval.autoApproveOrdinary else {
+                guard !task.approval.autoApproveHighRisk, !task.approval.autoApproveOrdinary, task.approval.delegated == nil else {
                     return ["ok": false, "status": "requires_user_action"]
                 }
                 if let error = scheduler.runNow(target) { throw DesktopRuntimeError.message(error) }

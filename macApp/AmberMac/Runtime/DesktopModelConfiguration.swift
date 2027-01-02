@@ -677,7 +677,7 @@ struct DesktopModelSelection: Identifiable, Equatable, Sendable {
 }
 
 enum DesktopAuxiliaryModelTask: String, CaseIterable, Identifiable, Sendable {
-    case voice, recap, suggestions, compaction, vision, automation, title, imageGeneration
+    case voice, recap, suggestions, compaction, vision, automation, approvalReview, title, imageGeneration
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -687,6 +687,7 @@ enum DesktopAuxiliaryModelTask: String, CaseIterable, Identifiable, Sendable {
         case .compaction: "上下文压缩"
         case .vision: "图片理解回退"
         case .automation: "自动化模型"
+        case .approvalReview: "审批模型"
         case .title: "生成会话标题"
         case .imageGeneration: "图片生成"
         }

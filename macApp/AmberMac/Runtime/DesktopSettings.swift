@@ -202,6 +202,28 @@ final class DesktopSettings {
             persist()
         }
     }
+    /// 无人值守「代我审批」审批模型调用超时（秒，默认 60 秒，可调，无硬上限）。
+    private var storedDelegatedApprovalTimeoutSeconds: Double
+    var delegatedApprovalTimeoutSeconds: Double {
+        get { storedDelegatedApprovalTimeoutSeconds }
+        set {
+            let value = newValue.isFinite && newValue > 0 ? newValue : DesktopDelegatedApprover.defaultReviewTimeoutSeconds
+            guard storedDelegatedApprovalTimeoutSeconds != value else { return }
+            storedDelegatedApprovalTimeoutSeconds = value
+            persist()
+        }
+    }
+    /// 无人值守「代我审批」本地审计记录保留天数（默认 90 天，可调，无硬上限）。
+    private var storedDelegatedApprovalRetentionDays: Int
+    var delegatedApprovalRetentionDays: Int {
+        get { storedDelegatedApprovalRetentionDays }
+        set {
+            let value = max(1, newValue)
+            guard storedDelegatedApprovalRetentionDays != value else { return }
+            storedDelegatedApprovalRetentionDays = value
+            persist()
+        }
+    }
     var notificationsEnabled: Bool { didSet { persist() } }
     var speechVoiceIdentifier: String { didSet { persist() } }
     private var storedSpeechRate: Double
@@ -277,6 +299,8 @@ final class DesktopSettings {
         var speechRate: Double?
         var agentToolRoundLimit: Int?
         var agentRunMinutes: Int?
+        var delegatedApprovalTimeoutSeconds: Double?
+        var delegatedApprovalRetentionDays: Int?
     }
 
     init(
@@ -330,6 +354,10 @@ final class DesktopSettings {
         sendShortcut = record?.sendShortcut ?? .returnKey
         storedAgentToolRoundLimit = DesktopAgentRunLimits.clampedRounds(record?.agentToolRoundLimit ?? DesktopAgentRunLimits.defaultRounds)
         storedAgentRunMinutes = DesktopAgentRunLimits.clampedMinutes(record?.agentRunMinutes ?? DesktopAgentRunLimits.defaultMinutes)
+        let savedTimeout = record?.delegatedApprovalTimeoutSeconds
+        storedDelegatedApprovalTimeoutSeconds = (savedTimeout?.isFinite == true && (savedTimeout ?? 0) > 0)
+            ? savedTimeout! : DesktopDelegatedApprover.defaultReviewTimeoutSeconds
+        storedDelegatedApprovalRetentionDays = max(1, record?.delegatedApprovalRetentionDays ?? DesktopDelegatedApprover.defaultAuditRetentionDays)
         notificationsEnabled = record?.notificationsEnabled ?? false
         speechVoiceIdentifier = record?.speechVoiceIdentifier ?? ""
         storedSpeechRate = min(0.6, max(0.2, record?.speechRate ?? 0.5))
@@ -433,7 +461,7 @@ final class DesktopSettings {
         let fallback = chat ?? selectedProvider
         guard var provider = auxiliary ?? fallback else { return nil }
         let level = requestedAuxiliaryLevel(for: task)
-        if task == .automation, auxiliary == nil, level == nil { return provider }
+        if (task == .automation || task == .approvalReview), auxiliary == nil, level == nil { return provider }
         let levels = thinkingLevels(for: task, auxiliary: auxiliary, fallback: fallback)
         if !levels.isEmpty, let id = provider.selectedModel?.id,
            let index = provider.models.firstIndex(where: { $0.id == id }) {
@@ -449,7 +477,7 @@ final class DesktopSettings {
 
     func thinkingLevels(for task: DesktopAuxiliaryModelTask, auxiliary: DesktopProviderConfiguration?,
                         fallback: DesktopProviderConfiguration?) -> [DesktopReasoningLevel] {
-        guard task == .voice || task == .compaction || task == .vision || task == .automation else { return [] }
+        guard task == .voice || task == .compaction || task == .vision || task == .automation || task == .approvalReview else { return [] }
         let provider = auxiliary ?? (task == .vision ? nil : fallback)
         let levels = DesktopThinkingPolicy.supportedLevels(for: provider?.selectedModel, provider: provider)
         return levels.contains(where: \.isEnabled) ? levels : []
@@ -457,7 +485,7 @@ final class DesktopSettings {
 
     // nil follows the chat model. Keep that choice distinct from the model's own automatic effort.
     func requestedAuxiliaryLevel(for task: DesktopAuxiliaryModelTask) -> DesktopReasoningLevel? {
-        let raw = auxiliaryThinking[task.rawValue] ?? (task == .voice || task == .automation ? "chat" : "off")
+        let raw = auxiliaryThinking[task.rawValue] ?? (task == .voice || task == .automation || task == .approvalReview ? "chat" : "off")
         return DesktopReasoningLevel(rawValue: raw)
     }
 
@@ -480,7 +508,7 @@ final class DesktopSettings {
         guard id == nil || id.flatMap(configuration(forModelID:)) != nil else { return }
         // Clearing a dedicated automation model also clears its old effort. A combined patch
         // applies the new automationThinking after selecting the model.
-        if task == .automation, id == nil, auxiliaryModelIDs[task.rawValue] != nil {
+        if (task == .automation || task == .approvalReview), id == nil, auxiliaryModelIDs[task.rawValue] != nil {
             auxiliaryThinking[task.rawValue] = nil
         }
         auxiliaryModelIDs[task.rawValue] = id
@@ -658,7 +686,9 @@ final class DesktopSettings {
             injectCurrentTimePerTurn: injectCurrentTimePerTurn,
             sendShortcut: sendShortcut, notificationsEnabled: notificationsEnabled,
             speechVoiceIdentifier: speechVoiceIdentifier, speechRate: speechRate,
-            agentToolRoundLimit: agentToolRoundLimit, agentRunMinutes: agentRunMinutes)
+            agentToolRoundLimit: agentToolRoundLimit, agentRunMinutes: agentRunMinutes,
+            delegatedApprovalTimeoutSeconds: delegatedApprovalTimeoutSeconds,
+            delegatedApprovalRetentionDays: delegatedApprovalRetentionDays)
         if let data = try? JSONEncoder().encode(record) {
             defaults.set(data, forKey: Self.persistedSettingsKey)
             settingsRecoveryMessage = nil
@@ -684,9 +714,10 @@ final class DesktopSettings {
         let available = Set(providers.flatMap(\.models).filter {
             $0.enabled && !$0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.map(\.id))
-        let automation = DesktopAuxiliaryModelTask.automation.rawValue
-        if let id = auxiliaryModelIDs[automation], !available.contains(id) {
-            auxiliaryThinking[automation] = nil
+        for taskKey in [DesktopAuxiliaryModelTask.automation.rawValue, DesktopAuxiliaryModelTask.approvalReview.rawValue] {
+            if let id = auxiliaryModelIDs[taskKey], !available.contains(id) {
+                auxiliaryThinking[taskKey] = nil
+            }
         }
         auxiliaryModelIDs = auxiliaryModelIDs.filter { available.contains($0.value) }
     }

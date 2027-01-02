@@ -1490,11 +1490,20 @@ struct DesktopDefaultModelRows: View {
         let id = binding.wrappedValue
         let choices = settings.modelSelections(including: id, type: task == .imageGeneration ? .image : .chat,
                                                requiringTools: task == .automation)
-        let placeholder = task == nil || task == .imageGeneration ? "未配置" : task == .vision ? "不自动回退" : "跟随聊天模型"
+        let placeholder = task == nil || task == .imageGeneration ? "未配置"
+            : task == .vision ? "不自动回退"
+            : task == .approvalReview ? "跟随运行模型"
+            : "跟随聊天模型"
         let levels = task.map { settings.thinkingLevels(for: $0) } ?? []
         let current = choices.first { $0.id == id }
         let empty = task == .imageGeneration && choices.isEmpty ? "请先在服务商中启用生图模型" : placeholder
         let value = current.map { "\($0.providerName) · \($0.modelName)" } ?? empty
+        let helpText: String
+        if task == .approvalReview, let current, current.providerID != settings.selectedProviderID {
+            helpText = "\(value)（工具参数会发给 \(current.providerName)）"
+        } else {
+            helpText = value
+        }
         return HStack(spacing: 14) {
             Text(title)
                 .padding(.leading, task == nil || task == .voice ? 0 : 17)
@@ -1527,7 +1536,7 @@ struct DesktopDefaultModelRows: View {
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
             .accessibilityLabel(title).accessibilityValue(value)
-            .help(value)
+            .help(helpText)
             if let task, !levels.isEmpty {
                 thinkingMenu(task, levels: levels).frame(width: 124)
             } else {
@@ -1735,6 +1744,13 @@ private struct DesktopAutonomyControls: View {
                 ForEach(AutonomyGrant.allCases, id: \.self) { grant in
                     Toggle(grant.title, isOn: Binding(get: { autonomy.permits(grant) },
                         set: { autonomy.setGrant(grant, allowed: $0) }))
+                    if grant == .delegation {
+                        Toggle("跨端协作代我审批", isOn: Binding(
+                            get: { autonomy.delegatedApprovalEnabled },
+                            set: { autonomy.setDelegatedApproval($0) }
+                        ))
+                        .disabled(!autonomy.permits(.delegation))
+                    }
                     if grant == .continuation {
                         Text("共享工作笔记可由当前主聊模型接续；仅本机工作笔记和旧笔记仍只给已确认的本机模型。")
                             .font(.caption).foregroundStyle(.secondary)

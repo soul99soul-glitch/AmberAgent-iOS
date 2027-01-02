@@ -362,6 +362,8 @@ struct DesktopRunContext: Sendable {
     var engineEnabled: Bool { toolsEnabled || subagentsEnabled || executeVoiceCall != nil }
     /// nil = the global auto-approve switches; scheduled/unattended runs pass their own.
     let approvalPolicy: DesktopApprovalPolicy?
+    /// Non-nil for unattended scheduled runs with valid user-confirmed「代我审批」.
+    var delegatedApproval: DesktopDelegatedApprovalRunContext? = nil
     let deviceCallId: String?
     let macUIAccess: MacUIAccess?
     let isDeviceToolTask: Bool

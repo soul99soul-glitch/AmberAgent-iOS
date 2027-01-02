@@ -1850,6 +1850,26 @@ import Observation
         return true
     }
 
+    var delegatedApprovalEnabled: Bool {
+        guard enabled, let w = workspace, let bound = store.state.binding, binding(w) == bound else { return false }
+        return store.state.delegatedApproval == true
+    }
+
+    func setDelegatedApproval(_ allowed: Bool) {
+        guard enabled, let w = workspace, binding(w) == store.state.binding else { return }
+        interrupt()
+        try? store.update { s in
+            s.retire("cancelled", now: now)
+            s.delegatedApproval = allowed
+            s.policyVersion += 1
+        }
+        w.scheduler?.autonomyChanged()
+    }
+
+    var delegatedApprovalMandateText: String {
+        AutonomyGrant.allCases.filter { permits($0) }.map(\.title).joined(separator: "\n")
+    }
+
     func setGrant(_ grant: AutonomyGrant, allowed: Bool) {
         guard enabled, let w = workspace, binding(w) == store.state.binding else { return }
         interrupt()
@@ -2271,9 +2291,26 @@ import Observation
                 throw CancellationError()
             }
             let local = connection.deviceId
-            let approval = DesktopAutonomyAuthorization.interactive(tasks: w.agentTasks) {
+            let currentCheck: () -> Bool = {
                 session.current && self.permits(.delegation) && self.chatCaughtUp(w) &&
                     self.mailbox()?.connection == connection && self.stillVerified(refs)
+            }
+            let approval: DesktopAutonomyAuthorization
+            if delegatedApprovalEnabled, let approver = w.delegatedApprover, let selected = w.settings.selectedProvider {
+                let mandateText = delegatedApprovalMandateText
+                let localConfirmed = isLocalInferenceConfirmed
+                approval = DesktopAutonomyAuthorization.delegated(
+                    tasks: w.agentTasks,
+                    approver: approver,
+                    mandateText: mandateText,
+                    runID: run.runId,
+                    isLocalInferenceConfirmed: localConfirmed,
+                    reviewer: { [weak w] in w?.delegatedReviewerRequest(for: selected) },
+                    isLocalReviewer: { config, key in key.isEmpty && Self.localCandidate(config) },
+                    current: currentCheck
+                )
+            } else {
+                approval = DesktopAutonomyAuthorization.interactive(tasks: w.agentTasks, current: currentCheck)
             }
             let service = DesktopAutonomyDelegation(tasks: w.agentTasks, mailbox: client,
                 localDeviceID: local, authorization: approval)

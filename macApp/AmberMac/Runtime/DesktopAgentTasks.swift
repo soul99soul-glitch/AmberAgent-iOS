@@ -81,6 +81,8 @@ struct DesktopToolTransaction: Codable, Equatable, Sendable {
     var canonicalInvocation: String?
     /// Set when a run's own policy let this call through without a human; unattended runs list these afterwards.
     var autoApproved: Bool?
+    /// Set to `"delegate"` when approved by the unattended delegated reviewer model.
+    var approvedBy: String?
 }
 
 struct DesktopAgentTask: Identifiable, Codable, Equatable, Sendable {

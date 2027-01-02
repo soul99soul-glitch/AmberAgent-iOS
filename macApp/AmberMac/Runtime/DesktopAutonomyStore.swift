@@ -218,6 +218,8 @@ struct AutonomyState: Codable {
         (budget.values[key] != nil || Self.contactLockLabels[key] != nil) && (0...Int(Int32.max)).contains(value)
     }
     var grants: Set<AutonomyGrant>?
+    /// Opt-in unattended「代我审批」for autonomous cross-device delegation (default off).
+    var delegatedApproval: Bool?
     // Separate local-inference confirmation for local-only work notes.
     var confirmedLocalChat: AutonomyBinding?
     var sharedIdentity: String?

@@ -607,26 +607,49 @@ extension DesktopWorkspace {
         var policy = DesktopGenUIRunPolicy(semanticGeneration: cardRun.enabled, toolDirectBinding: false, liveWidgets: false)
         policy.scheduledCard = cardRun
         let run: DesktopGeneration
+        let delegatedRunState = DesktopDelegatedApprovalRunState()
+        let delegatedContext: DesktopDelegatedApprovalRunContext?
+        if task.isDelegatedApprovalValid, let approver = delegatedApprover {
+            let runConfig = request.0
+            let taskName = task.name
+            delegatedContext = DesktopDelegatedApprovalRunContext(
+                mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: task.prompt),
+                runKind: .scheduled,
+                taskID: task.id.uuidString,
+                taskName: taskName,
+                approvalWaitTimeout: .seconds(Double(task.approval.approvalTimeoutHours) * 3600),
+                approver: approver,
+                runState: delegatedRunState,
+                reviewer: { [weak self] in self?.delegatedReviewerRequest(for: runConfig) },
+                onMiniRunCompleted: { [weak self] toolName, summary in
+                    self?.appendDelegatedMiniRunResult(to: conversationID, taskName: taskName, toolName: toolName, result: summary)
+                }
+            )
+        } else {
+            delegatedContext = nil
+        }
         do {
             let input = cardRun.template == nil ? history : [user]
             let messages = try requestMessages(input, conversationID: conversationID, historyIsCurrentTopic: cardRun.template != nil,
                 configuration: request.0, toolsEnabled: task.toolsEnabled, subagentsEnabled: task.subagentsEnabled,
                 schedulingAllowed: false, interactiveToolsAllowed: false, genUIPolicy: policy)
+            var runContext = DesktopRunContext(conversationID: conversationID, toolsEnabled: task.toolsEnabled,
+                subagentsEnabled: task.subagentsEnabled, approvalPolicy: task.approval.policy, genUIPolicy: policy,
+                isSpecialistBot: specialistBots.find(conversationID: conversationID) != nil,
+                taskTitle: task.name,
+                persistTurns: { [weak self] turns in
+                    await self?.persistScheduledTurns(turns, owner: conversationID, prefixIDs: prefixIDs) ?? false
+                }, historySnapshot: historySnapshotProvider(for: conversationID),
+                executeTodoTool: { [weak self] toolName, argsJSON, ownerConvID in
+                    guard let self else { return #"{"ok":false,"error":"workspace_released"}"# }
+                    return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: ownerConvID)
+                }, executeNoteTool: { [weak self] argsJSON, ownerConvID in
+                    guard let self else { return #"{"ok":false,"error":"workspace_released"}"# }
+                    return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: ownerConvID)
+                })
+            runContext.delegatedApproval = delegatedContext
             run = try provider.start(configuration: request.0, apiKey: request.1, messages: messages, responseID: reply.id,
-                context: DesktopRunContext(conversationID: conversationID, toolsEnabled: task.toolsEnabled,
-                    subagentsEnabled: task.subagentsEnabled, approvalPolicy: task.approval.policy, genUIPolicy: policy,
-                    isSpecialistBot: specialistBots.find(conversationID: conversationID) != nil,
-                    taskTitle: task.name,
-                    persistTurns: { [weak self] turns in
-                        await self?.persistScheduledTurns(turns, owner: conversationID, prefixIDs: prefixIDs) ?? false
-                    }, historySnapshot: historySnapshotProvider(for: conversationID),
-                    executeTodoTool: { [weak self] toolName, argsJSON, ownerConvID in
-                        guard let self else { return #"{"ok":false,"error":"workspace_released"}"# }
-                        return self.executeTodoTool(name: toolName, argumentsJSON: argsJSON, conversationID: ownerConvID)
-                    }, executeNoteTool: { [weak self] argsJSON, ownerConvID in
-                        guard let self else { return #"{"ok":false,"error":"workspace_released"}"# }
-                        return self.executeNoteTool(argumentsJSON: argsJSON, conversationID: ownerConvID)
-                    }))
+                context: runContext)
         } catch {
             finishScheduledReply(owner: conversationID, replyID: reply.id, state: .failed)
             await persistence?.value
@@ -661,9 +684,13 @@ extension DesktopWorkspace {
         let agentRun = agentTasks.records.first { $0.conversationID == conversationID
             && $0.createdAt.timeIntervalSince(startedAt.addingTimeInterval(-1)) >= 0 }
         record.agentRunID = agentRun?.id
-        record.autoApprovedTools = agentRun?.transactions.filter { $0.autoApproved == true }.map(\.name) ?? []
+        record.delegatedAllowedTools = agentRun?.transactions.filter { $0.approvedBy == "delegate" }.map(\.name) ?? []
+        record.autoApprovedTools = agentRun?.transactions.filter { $0.autoApproved == true && $0.approvedBy != "delegate" }.map(\.name) ?? []
         record.finishedAt = clock()
-        if timedOut {
+        if let abortedReason = delegatedRunState.abortedReason {
+            record.status = .failed
+            record.error = abortedReason
+        } else if timedOut {
             record.status = .failed
             record.error = "审批等待超过 \(task.approval.approvalTimeoutHours) 小时未处理，本次运行记为失败。"
         } else if Task.isCancelled {

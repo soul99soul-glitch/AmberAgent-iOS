@@ -35,6 +35,59 @@ import Foundation
             }
         }
     }
+
+    /// Delegated approval for autonomous cross-device delegation (§15.5):
+    /// falls back to `interactive` on `.ask`, unavailable reviewer, or cloud reviewer under confirmed local inference.
+    static func delegated(
+        tasks: DesktopAgentTasks,
+        approver: DesktopDelegatedApprover,
+        mandateText: String,
+        runID: String,
+        isLocalInferenceConfirmed: Bool,
+        reviewer: @escaping @MainActor () -> (DesktopProviderConfiguration, String)?,
+        isLocalReviewer: @escaping @MainActor (DesktopProviderConfiguration, String) -> Bool,
+        current: @escaping () -> Bool
+    ) -> Self {
+        let fallback = interactive(tasks: tasks, current: current)
+        let runState = DesktopDelegatedApprovalRunState()
+        let mandate = DesktopDelegatedApprovalMandate(source: .autonomyGrants, text: mandateText)
+        return Self(current: current) { approval in
+            guard current() else { throw CancellationError() }
+            let resolved = reviewer()
+            if isLocalInferenceConfirmed {
+                guard let pair = resolved, isLocalReviewer(pair.0, pair.1) else {
+                    return try await fallback.request(approval)
+                }
+            }
+            let request = DesktopDelegatedApprovalRequest(
+                runKind: .autonomy,
+                taskID: nil,
+                taskName: "本机自主运行",
+                runID: runID,
+                callID: approval.id,
+                mandate: mandate,
+                tool: approval.name,
+                arguments: approval.arguments,
+                target: DesktopDelegatedApprover.normalizedTarget(tool: approval.name, arguments: approval.arguments),
+                effect: DesktopToolRegistry.effect(for: approval.name, arguments: approval.arguments),
+                riskLevel: DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments),
+                destination: DesktopDelegatedApprover.classifyDestination(tool: approval.name, arguments: approval.arguments),
+                taintedTurn: false,
+                isProtectedOutboundSink: DesktopTaintGuard.isProtectedSink(toolName: approval.name, arguments: approval.arguments),
+                currentProfile: .cautious
+            )
+            let decision = await approver.evaluate(request: request, runState: runState, reviewer: resolved)
+            guard current() else { throw CancellationError() }
+            switch decision {
+            case .allow:
+                return true
+            case .deny:
+                return false
+            case .ask:
+                return try await fallback.request(approval)
+            }
+        }
+    }
 }
 
 protocol DesktopAutonomyDelegationMailbox: Sendable {

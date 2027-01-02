@@ -30,6 +30,17 @@ struct DesktopScheduledTasksView: View {
                 Spacer()
                 Toggle("暂停全部", isOn: Binding(get: { scheduler.isPaused }, set: { scheduler.isPaused = $0 }))
                     .toggleStyle(.switch).fixedSize()
+                Menu {
+                    if let store = workspace.delegatedApprover?.auditStore {
+                        Button("清除代我审批记录", role: .destructive) {
+                            Task { await store.clearAll() }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .accessibilityLabel("更多定时任务操作")
                 Button("新建任务") { newTask() }
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -190,6 +201,15 @@ struct DesktopScheduledTasksView: View {
             section("无人值守审批") {
                 Text("定时任务只用这里的设置，不受对话里「自动批准」开关影响。没有自动批准的工具会暂停并发通知等你批准。")
                     .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).fixedSize(horizontal: false, vertical: true)
+                Toggle("代我审批", isOn: Binding(get: { draft?.approval.delegated != nil }, set: { enabled in
+                    draft?.approval.delegated = enabled
+                        ? DesktopDelegatedMandate(promptDigest: DesktopScheduledTask.promptDigest(draft?.prompt ?? ""), confirmedAt: Date())
+                        : nil
+                }))
+                if draft?.isDelegatedApprovalPausedByPromptChange == true {
+                    Label("提示词已变，代我审批已暂停", systemImage: "exclamationmark.circle")
+                        .font(.system(size: 12)).foregroundStyle(DesktopTheme.accent)
+                }
                 Toggle("自动批准普通工具", isOn: binding.approval.autoApproveOrdinary)
                 Toggle("自动批准高风险工具（终端、删除、外部 MCP）", isOn: Binding(get: { draft?.approval.autoApproveHighRisk ?? false }, set: { value in
                     if value { confirmingHighRisk = true } else { draft?.approval.autoApproveHighRisk = false }
@@ -221,7 +241,7 @@ struct DesktopScheduledTasksView: View {
                 if saved != nil { Button("还原") { reloadDraft() }.disabled(draft.map(stripped) == saved.map(stripped)) }
                 Button(saved == nil ? "创建任务" : "保存") { save() }
                     .buttonStyle(.desktopProminent)
-                    .disabled(draft.map(stripped) == saved.map(stripped))
+                    .disabled(draft.map(stripped) == saved.map(stripped) && draft?.isDelegatedApprovalPausedByPromptChange != true)
             }
             if let saved, !saved.recentRuns.isEmpty {
                 history(saved).sheet(item: $selectedResult) { run in
@@ -249,6 +269,10 @@ struct DesktopScheduledTasksView: View {
                         }
                         if let error = run.error {
                             Text(error).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary).lineLimit(2)
+                        }
+                        if !run.delegatedAllowedTools.isEmpty {
+                            Text("代我审批：" + run.delegatedAllowedTools.joined(separator: "、"))
+                                .font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
                         }
                         if !run.autoApprovedTools.isEmpty {
                             Text("自动批准：" + run.autoApprovedTools.joined(separator: "、"))
@@ -318,7 +342,14 @@ struct DesktopScheduledTasksView: View {
     }
 
     private func save() {
-        guard let draft else { return }
+        guard var draft else { return }
+        if draft.approval.delegated != nil {
+            draft.approval.delegated = DesktopDelegatedMandate(
+                promptDigest: DesktopScheduledTask.promptDigest(draft.prompt),
+                confirmedAt: Date()
+            )
+            self.draft = draft
+        }
         Task {
             if let message = await scheduler.save(task: draft) { error = message; return }
             error = nil

@@ -520,6 +520,7 @@ private extension DesktopRunContext {
             blocks: context.toolsEnabled && context.autonomous == nil ? blocks : nil,
             autonomous: context.autonomous, session: session,
             approvalPolicy: context.approvalPolicy, isBackgroundTask: context.isBackgroundTask,
+            delegatedApproval: context.delegatedApproval,
             historySnapshot: context.historySnapshot,
             isSpecialistBot: context.isSpecialistBot, relayHop: context.relayHop,
             replyTools: context.canUseReplyTools ? context.replyTools : nil,
@@ -716,7 +717,8 @@ private extension DesktopRunContext {
         isBackgroundTask: Bool = false,
         executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
-        taintState: DesktopTurnTaintState? = nil
+        taintState: DesktopTurnTaintState? = nil,
+        delegatedApproval: DesktopDelegatedApprovalRunContext? = nil
     ) async throws -> (succeeded: Bool, message: String) {
         let isBackground = isBackgroundTask || approvalPolicy?.followsOriginSession != nil
         var declarations = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? [])
@@ -730,6 +732,7 @@ private extension DesktopRunContext {
             knowledge: knowledge, mcp: mcp, declarations: declarations, exposure: exposure, sourceMessageIDs: [],
             collaborations: collaborations, searchSettings: searchSettings, plugins: plugins,
             approvalPolicy: approvalPolicy, isBackgroundTask: isBackground,
+            delegatedApproval: delegatedApproval,
             executeRelayTool: executeRelayTool,
             executeHealthTool: executeHealthTool,
             taintState: taintState)
@@ -1079,6 +1082,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
     let historySnapshot: DesktopHistorySnapshotProvider?
     let approvalPolicy: DesktopApprovalPolicy?
     let isBackgroundTask: Bool
+    let delegatedApproval: DesktopDelegatedApprovalRunContext?
     let isSpecialistBot: Bool
     let relayHop: Int
     let executeBotTool: (@MainActor @Sendable (String, String, UUID, Int) async -> String)?
@@ -1234,6 +1238,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         searchSettings: DesktopSearchSettings, plugins: DesktopPluginStore? = nil, blocks: DesktopBlockCatalog? = nil,
         autonomous: AutonomousRun? = nil, session: DesktopAutonomySession? = nil, approvalPolicy: DesktopApprovalPolicy? = nil,
         isBackgroundTask: Bool = false,
+        delegatedApproval: DesktopDelegatedApprovalRunContext? = nil,
         historySnapshot: DesktopHistorySnapshotProvider? = nil,
         isSpecialistBot: Bool = false, relayHop: Int = 0,
         replyTools: DesktopReplyTools? = nil,
@@ -1257,6 +1262,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         self.session = session
         self.approvalPolicy = approvalPolicy
         self.isBackgroundTask = isBackgroundTask
+        self.delegatedApproval = delegatedApproval
         self.isSpecialistBot = isSpecialistBot
         self.relayHop = relayHop
         self.executeBotTool = executeBotTool
@@ -1708,6 +1714,26 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                     }
                     guard approvedEgressAuthorization != nil else { return .denied("这次发送授权已失效。") }
                 }
+            } else if let delegated = delegatedApproval, !DesktopMacUITools.contains(tool.toolName) {
+                let delegatedResult = await evaluateDelegatedApproval(
+                    delegated: delegated,
+                    tool: tool,
+                    isUserInitiated: isUserInitiated,
+                    resolvedPluginEffect: resolvedPluginEffect,
+                    resolvedMCPEffect: resolvedMCPEffect,
+                    effectiveMCPEffect: effectiveMCPEffect,
+                    effectiveEffect: effectiveEffect,
+                    isTurnTainted: isTurnTainted,
+                    currentProfile: currentProfile,
+                    egressApproval: egressApproval,
+                    macPlan: macPlan
+                )
+                switch delegatedResult {
+                case .proceed(let grant):
+                    approvedEgressAuthorization = grant
+                case .terminal(let outcome):
+                    return outcome
+                }
             } else {
                 var approvalReason = taintForcedApproval
                     ? taintState.approvalReason(for: tool.toolName)
@@ -1771,10 +1797,366 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 } catch { return .durabilityFailure("无法保存工具审批，工具未执行。") }
             }
         }
+        return await dispatchToolExecution(
+            tool: tool,
+            isUserInitiated: isUserInitiated,
+            resolvedPluginEffect: resolvedPluginEffect,
+            resolvedMCPEffect: resolvedMCPEffect,
+            effect: effectiveEffect,
+            approval: approval,
+            autoApproved: autoApproved,
+            macPlan: macPlan,
+            approvedEgressAuthorization: approvedEgressAuthorization
+        )
+    }
+
+    private enum DelegatedApprovalStepResult {
+        case proceed(CrossDeviceEgressAuthorization?)
+        case terminal(IOSAgentToolOutcome)
+    }
+
+    private func evaluateDelegatedApproval(
+        delegated: DesktopDelegatedApprovalRunContext,
+        tool: UIMessagePart.Tool,
+        isUserInitiated: Bool,
+        resolvedPluginEffect: DesktopToolEffect?,
+        resolvedMCPEffect: DesktopToolEffect?,
+        effectiveMCPEffect: DesktopToolEffect?,
+        effectiveEffect: DesktopToolEffect,
+        isTurnTainted: Bool,
+        currentProfile: DesktopTrustProfile,
+        egressApproval: Bool,
+        macPlan: DesktopMacUITools.Prepared?
+    ) async -> DelegatedApprovalStepResult {
+        let resolvedEgress = egressApproval ? await MainActor.run { resolveEgressTarget?(tool.toolName, tool.input) } : nil
+        let pairedIDs = await MainActor.run { currentPairedDeviceIDs?() ?? [] }
+        let mcpServerName: String? = await MainActor.run {
+            guard tool.toolName == "mcp_call_tool",
+                  let args = try? JSONSerialization.jsonObject(with: Data(tool.input.utf8)) as? [String: Any],
+                  let rawID = args["server_id"] as? String,
+                  let serverID = UUID(uuidString: rawID) else { return nil }
+            return mcp.store.servers.first(where: { $0.id == serverID })?.name
+        }
+        let target = DesktopDelegatedApprover.normalizedTarget(
+            tool: tool.toolName, arguments: tool.input, resolvedDeviceName: resolvedEgress?.displayName
+        )
+        let destination = DesktopDelegatedApprover.classifyDestination(
+            tool: tool.toolName, arguments: tool.input, resolvedDeviceName: resolvedEgress?.displayName,
+            mcpServerName: mcpServerName, pairedDeviceIDs: pairedIDs
+        )
+        let riskLevel = DesktopToolRegistry.riskLevel(
+            for: tool.toolName, arguments: tool.input,
+            pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+            mcpEffect: effectiveMCPEffect
+        )
+        let isProtectedOutbound = DesktopTaintGuard.isProtectedSink(
+            toolName: tool.toolName, arguments: tool.input,
+            pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+            mcpEffect: effectiveMCPEffect
+        )
+        let request = DesktopDelegatedApprovalRequest(
+            runKind: delegated.runKind,
+            taskID: delegated.taskID,
+            taskName: delegated.taskName,
+            runID: runID.uuidString.lowercased(),
+            callID: tool.toolCallId,
+            mandate: delegated.mandate,
+            tool: tool.toolName,
+            arguments: tool.input,
+            target: target,
+            effect: effectiveEffect,
+            riskLevel: riskLevel,
+            destination: destination,
+            taintedTurn: isTurnTainted,
+            isProtectedOutboundSink: isProtectedOutbound,
+            currentProfile: currentProfile
+        )
+        let reviewer = await MainActor.run { delegated.reviewer() }
+        let auditTime = Date()
+        let decision = await delegated.approver.evaluate(request: request, runState: delegated.runState, reviewer: reviewer)
+        let argsDigest = DesktopDelegatedApprover.canonicalArgsDigest(tool.input)
+
+        switch decision {
+        case .allow:
+            var grant: CrossDeviceEgressAuthorization? = nil
+            if egressApproval {
+                guard let constructed = CrossDeviceEgressAuthorization(
+                    name: tool.toolName, arguments: tool.input,
+                    conversationId: owner.uuidString.lowercased(),
+                    target: resolvedEgress?.deviceId,
+                    targetConversationId: resolvedEgress?.targetConversationId,
+                    pairingDeviceId: resolvedEgress?.pairingDeviceId
+                ) else {
+                    if tool.toolName == DesktopCrossDevicePhase2ToolNames.sendToDevice, let executeRelayTool {
+                        return .terminal(.filled(await executeRelayTool(tool.toolName, tool.input, nil)))
+                    }
+                    return .terminal(.failed("请先选择可用的目标设备，再发起发送。"))
+                }
+                grant = constructed
+            }
+            let callID = tool.toolCallId
+            let toolName = tool.toolName
+            let effectRaw = effectiveEffect.rawValue
+            if let record = try? await tasks.journal.change(runID, {
+                if let index = $0.transactions.firstIndex(where: { $0.id == callID }) {
+                    $0.transactions[index].autoApproved = true
+                    $0.transactions[index].approvedBy = "delegate"
+                } else {
+                    $0.transactions.append(DesktopToolTransaction(
+                        id: callID, name: toolName, argsDigest: argsDigest,
+                        effect: effectRaw, state: "prepared", autoApproved: true, approvedBy: "delegate"
+                    ))
+                }
+            }) { await tasks.publish(record) }
+            return .proceed(grant)
+
+        case .deny(let reason, let abortRun, _):
+            if abortRun {
+                await MainActor.run {
+                    delegated.onRunAborted?(DesktopDelegatedApprover.repeatAbortReason)
+                }
+                await generation?.cancel()
+            }
+            return .terminal(.denied(DesktopDelegatedApprover.deniedExecutionMessage(reason)))
+
+        case .ask(let askReason, let auditID):
+            await launchDelegatedAskMiniRun(
+                delegated: delegated,
+                tool: tool,
+                argsDigest: argsDigest,
+                askReason: askReason,
+                auditID: auditID,
+                auditTime: auditTime,
+                isUserInitiated: isUserInitiated,
+                resolvedPluginEffect: resolvedPluginEffect,
+                resolvedMCPEffect: resolvedMCPEffect,
+                effectiveEffect: effectiveEffect,
+                egressApproval: egressApproval,
+                resolvedEgress: resolvedEgress,
+                macPlan: macPlan
+            )
+            return .terminal(.denied(DesktopDelegatedApprover.askUserExecutionMessage))
+        }
+    }
+
+    private func launchDelegatedAskMiniRun(
+        delegated: DesktopDelegatedApprovalRunContext,
+        tool: UIMessagePart.Tool,
+        argsDigest: String,
+        askReason: String,
+        auditID: UUID,
+        auditTime: Date,
+        isUserInitiated: Bool,
+        resolvedPluginEffect: DesktopToolEffect?,
+        resolvedMCPEffect: DesktopToolEffect?,
+        effectiveEffect: DesktopToolEffect,
+        egressApproval: Bool,
+        resolvedEgress: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)?,
+        macPlan: DesktopMacUITools.Prepared?
+    ) async {
+        let callKey = DesktopDelegatedApprovalRunState.ExactCallKey(tool: tool.toolName, argsDigest: argsDigest)
+        let alreadyPending = await MainActor.run { delegated.runState.pendingAskRunIDs[callKey] != nil }
+        if alreadyPending { return }
+
+        var preparedEgressGrant: CrossDeviceEgressAuthorization? = nil
+        var approvalReason = "\(delegated.taskName)：\(askReason)"
+        if egressApproval {
+            preparedEgressGrant = CrossDeviceEgressAuthorization(
+                name: tool.toolName, arguments: tool.input, conversationId: owner.uuidString.lowercased(),
+                target: resolvedEgress?.deviceId, targetConversationId: resolvedEgress?.targetConversationId,
+                pairingDeviceId: resolvedEgress?.pairingDeviceId
+            )
+            guard preparedEgressGrant != nil else { return }
+        } else if ["plugin_install", "plugin_import"].contains(tool.toolName), let plugins {
+            if let workspaceDir = try? await files.commandDirectory(conversationID: owner) {
+                if let preparedReason = try? await MainActor.run(body: {
+                    let item = try tool.toolName == "plugin_install"
+                        ? plugins.prepareInstallSnapshot(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+                        : plugins.preparePluginImport(argumentsJSON: tool.input, workspaceDirectory: workspaceDir)
+                    pendingImports[tool.toolCallId] = item
+                    return item.prepared.approvalReason
+                }) {
+                    approvalReason = "\(delegated.taskName)：\(askReason)（\(preparedReason)）"
+                }
+            }
+        }
+
+        var preview = macPlan == nil ? tool.input : "{}"
+        if tool.toolName == "app_config" { preview = DesktopMCPConfig.publicArguments(tool.input) }
+        var endpointTarget: DesktopMacUIDecision.EndpointTarget? = nil
+        if tool.toolName == "app_config", let controlWorkspace,
+           let proposal = await controlWorkspace.settings.macDecision.approvalPreview(tool.input) {
+            preview = proposal.arguments
+            endpointTarget = proposal.target
+        }
+
+        let miniConversationID = UUID()
+        await MainActor.run { tasks.unattendedConversations[miniConversationID] = delegated.taskName }
+        let miniRunID: UUID
         do {
-            try Task.checkCancellation()
-            try await checkBlockAccess(name: tool.toolName)
-            guard await generation?.permitsOutput([]) != false else { return .denied("接续已失效，工具未执行。") }
+            miniRunID = try await tasks.begin(
+                conversationID: miniConversationID,
+                title: "\(delegated.taskName) · \(tool.toolName)",
+                source: .scheduled,
+                independentPolicy: true,
+                cancel: {}
+            )
+            let callID = tool.toolCallId
+            let toolName = tool.toolName
+            let effectRaw = effectiveEffect.rawValue
+            if let initialized = try? await tasks.journal.change(miniRunID, {
+                $0.transactions.append(DesktopToolTransaction(
+                    id: callID, name: toolName, argsDigest: argsDigest,
+                    effect: effectRaw, state: "waiting_user"
+                ))
+            }) { await tasks.publish(initialized) }
+            try await tasks.requestApproval(
+                runID: miniRunID,
+                approval: DesktopToolApproval(
+                    id: tool.toolCallId,
+                    name: tool.toolName,
+                    arguments: preview,
+                    reason: approvalReason,
+                    hostRisk: macPlan?.level,
+                    hostSummary: macPlan?.summary
+                ),
+                endpointTarget: endpointTarget
+            )
+        } catch {
+            await MainActor.run { tasks.unattendedConversations[miniConversationID] = nil }
+            return
+        }
+
+        await MainActor.run { delegated.runState.pendingAskRunIDs[callKey] = miniRunID }
+        let waitTimeout = delegated.approvalWaitTimeout
+        let capturedArgs = tool.input
+        let capturedName = tool.toolName
+        let capturedCallID = tool.toolCallId
+
+        Task { [self] in
+            defer {
+                Task { @MainActor in
+                    tasks.unattendedConversations[miniConversationID] = nil
+                    delegated.runState.pendingAskRunIDs[callKey] = nil
+                }
+            }
+            let decisionTask = Task { await tasks.awaitDecision(runID: miniRunID, toolID: capturedCallID) }
+            let timerTask = Task {
+                try? await Task.sleep(for: waitTimeout)
+                guard !Task.isCancelled else { return true }
+                await MainActor.run { tasks.cancel(miniRunID) }
+                decisionTask.cancel()
+                return true
+            }
+            let allowed = await decisionTask.value
+            let expired = timerTask.isCancelled ? false : (await MainActor.run { tasks.isCancelled(miniRunID) })
+            timerTask.cancel()
+
+            if expired && !allowed {
+                if let updated = try? await tasks.journal.change(miniRunID, {
+                    if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
+                        $0.transactions[idx].state = "finished"
+                        $0.transactions[idx].outcome = "expired"
+                    }
+                }) { await tasks.publish(updated) }
+                await tasks.finish(miniRunID, status: .cancelled, error: "待确认项已超时，操作未执行。", notify: false)
+                await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "expired", executionOutcome: "not_executed")
+                return
+            }
+            guard allowed else {
+                if let updated = try? await tasks.journal.change(miniRunID, {
+                    if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
+                        $0.transactions[idx].state = "finished"
+                        $0.transactions[idx].outcome = "user_denied"
+                    }
+                }) { await tasks.publish(updated) }
+                await tasks.finish(miniRunID, status: .cancelled, notify: false)
+                await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "user_denied", executionOutcome: "not_executed")
+                return
+            }
+
+            // Re-verify hard boundaries and exact argument digest before executing once (§6 + §11.10).
+            let digestMatches = DesktopDelegatedApprover.canonicalArgsDigest(capturedArgs) == argsDigest
+            let allowedByPolicy = approvalPolicy?.denies(capturedName) != true
+            let coreEnabled = await MainActor.run { plugins?.disabledCorePlugin(governing: capturedName) == nil }
+            let scopePermits = scopeLock.withLock { skillScope.permits(capturedName) }
+            let exposed = await MainActor.run { exposure.visibleTools().contains { $0.name == capturedName } }
+            guard digestMatches, allowedByPolicy, coreEnabled, scopePermits, exposed else {
+                if let updated = try? await tasks.journal.change(miniRunID, {
+                    if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
+                        $0.transactions[idx].state = "finished"
+                        $0.transactions[idx].outcome = "blocked"
+                    }
+                }) { await tasks.publish(updated) }
+                await tasks.finish(miniRunID, status: .failed, error: "审批前安全边界或参数校验未通过，未执行。", notify: false)
+                await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "user_approved", executionOutcome: "aborted_boundary_mismatch")
+                return
+            }
+
+            let execOutcome = await self.dispatchToolExecution(
+                tool: tool,
+                isUserInitiated: isUserInitiated,
+                resolvedPluginEffect: resolvedPluginEffect,
+                resolvedMCPEffect: resolvedMCPEffect,
+                effect: effectiveEffect,
+                approval: true,
+                autoApproved: false,
+                macPlan: nil,
+                approvedEgressAuthorization: preparedEgressGrant,
+                skipRunCancellationCheck: true
+            )
+            let succeeded: Bool
+            let summaryText: String
+            switch execOutcome {
+            case .filled(let text):
+                succeeded = true; summaryText = text
+            case .filledParts(let parts):
+                succeeded = true
+                summaryText = parts.compactMap { ($0 as? UIMessagePart.Text)?.text }.joined(separator: "\n")
+            case .denied(let msg), .failed(let msg), .durabilityFailure(let msg):
+                succeeded = false; summaryText = msg
+            default:
+                succeeded = false; summaryText = "执行结果未知。"
+            }
+            let outcomeTag = succeeded ? "succeeded" : "failed"
+            if let updated = try? await tasks.journal.change(miniRunID, {
+                if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
+                    $0.transactions[idx].state = "finished"
+                    $0.transactions[idx].outcome = outcomeTag
+                }
+            }) { await tasks.publish(updated) }
+            if let updatedMain = try? await tasks.journal.change(runID, {
+                if let idx = $0.transactions.firstIndex(where: { $0.id == capturedCallID }) {
+                    $0.transactions[idx].state = "finished"
+                    $0.transactions[idx].outcome = outcomeTag
+                }
+            }) { await tasks.publish(updatedMain) }
+            await tasks.finish(miniRunID, status: succeeded ? .completed : .failed,
+                               error: succeeded ? nil : summaryText, result: summaryText, notify: false)
+            await delegated.approver.auditStore.updateFollowUp(id: auditID, at: auditTime, followUp: "user_approved", executionOutcome: outcomeTag)
+            await delegated.onMiniRunCompleted?(capturedName, summaryText)
+        }
+    }
+
+    private func dispatchToolExecution(
+        tool: UIMessagePart.Tool,
+        isUserInitiated: Bool,
+        resolvedPluginEffect: DesktopToolEffect?,
+        resolvedMCPEffect: DesktopToolEffect?,
+        effect: DesktopToolEffect,
+        approval: Bool,
+        autoApproved: Bool,
+        macPlan: DesktopMacUITools.Prepared?,
+        approvedEgressAuthorization: CrossDeviceEgressAuthorization?,
+        skipRunCancellationCheck: Bool = false
+    ) async -> IOSAgentToolOutcome {
+        let policy = approvalPolicy
+        do {
+            if !skipRunCancellationCheck {
+                try Task.checkCancellation()
+                try await checkBlockAccess(name: tool.toolName)
+                guard await generation?.permitsOutput([]) != false else { return .denied("接续已失效，工具未执行。") }
+            }
             if Self.transferableTools.contains(tool.toolName) { await beginTransferableCall(tool) }
             if let macPlan, let service = await macUI {
                 let localApproval = await tasks.approvedMacUIHere(runID, call: tool.toolCallId)
