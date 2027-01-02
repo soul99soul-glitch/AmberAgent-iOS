@@ -906,6 +906,10 @@ actor DesktopDelegatedApprovalAuditStore {
             return ("missing_user_mandate", "缺少真实的用户委托原文，已转为向用户确认。")
         }
         if request.runKind == .autonomy {
+            if let perms = request.permissions,
+               (!perms.delegatedApprovalEnabled || !perms.enabledGrants.contains(AutonomyGrant.delegation.rawValue)) {
+                return ("permissions_revoked", "自主运行跨端协作或代我审批权限未开启，已转为向用户确认。")
+            }
             if Self.looksLikeHostAutonomyGrantText(trimmed) {
                 return ("host_text_not_user_mandate", "宿主权限开关文案不得冒充用户委托原文，已转为向用户确认。")
             }

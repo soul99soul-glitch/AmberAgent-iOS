@@ -654,10 +654,37 @@ import XCTest
             arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
         XCTAssertEqual(stub.callCount, 1)
 
-        // Case 2 (撤销): revoked mandate must NOT carry over prior allow (0 model calls)
+        // Case 2 (撤销): revoked mandate or revoked permissions metadata must NOT carry over prior allow (0 model calls)
         liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
         try await expectInteractiveFallbackDenied(callID: "reg-revoked",
             arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1)
+
+        let revokedPermDecision = await approver.evaluate(
+            request: DesktopDelegatedApprovalRequest(
+                runKind: .autonomy,
+                taskID: nil,
+                taskName: "本机自主运行",
+                runID: "auto-reg-run",
+                callID: "reg-perm-revoked",
+                mandate: DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "请帮我查询 peer-1 的设备状态"),
+                permissions: DesktopDelegatedApprovalPermissions(enabledGrants: [], delegatedApprovalEnabled: false),
+                tool: CrossDeviceToolNames.deviceCall,
+                arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#,
+                target: "peer-1",
+                effect: .networkRead,
+                riskLevel: .l2,
+                destination: "own_device:peer-1",
+                taintedTurn: false,
+                isProtectedOutboundSink: false,
+                currentProfile: .cautious
+            ),
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: (config, "")
+        )
+        guard case .ask = revokedPermDecision else {
+            return XCTFail("Revoked permissions metadata must escalate to ask with 0 model calls, got \(revokedPermDecision)")
+        }
         XCTAssertEqual(stub.callCount, 1)
 
         // Case 3 (冲突): conflicting / per-request-confirmation wording must NOT carry over prior allow (0 model calls)

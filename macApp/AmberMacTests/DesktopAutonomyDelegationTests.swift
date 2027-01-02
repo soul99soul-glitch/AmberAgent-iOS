@@ -676,6 +676,55 @@ import XCTest
         XCTAssertEqual(revokedByToggle.state, .revoked)
         XCTAssertEqual(revokedByToggle.text, "")
     }
+
+    func testEndToEndAutonomyDelegationWithoutUserMandateEscalatesToHumanWithoutCallingReviewer() async throws {
+        final class CountingReviewerProvider: DesktopTextProvider {
+            var calls = 0
+            func start(configuration: DesktopProviderConfiguration, apiKey: String,
+                       messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
+                calls += 1
+                let gen = DesktopGeneration()
+                gen.yield(.snapshot(text: #"{"verdict":"allow","category":"in_scope","basis":"允许申请跨端协作","repeat_of_denied":false,"reason":"forged"}"#, reasoning: ""))
+                gen.yield(.complete)
+                return gen
+            }
+        }
+
+        let mailbox = Mailbox()
+        mailbox.roster = [peer("a")]
+        let f = try await AutonomyFixture()
+        defer { f.cleanup() }
+        let connection = DesktopCloudConnection(gatewayId: "fixture", name: "test", addrs: [], port: 1,
+                                                fingerprint: "fake", deviceId: "mac-local")
+        await f.restart(mailbox: { (connection, mailbox) })
+        let reviewerProvider = CountingReviewerProvider()
+        let auditStore = DesktopDelegatedApprovalAuditStore(directory: directory.appendingPathComponent("e2e-audit"))
+        f.workspace.delegatedApprover = DesktopDelegatedApprover(provider: reviewerProvider, auditStore: auditStore)
+
+        let handle = "device-" + AutonomousSource.digest("a").prefix(16)
+        f.model.enqueue(.idle)
+        await f.enable()
+        f.host.setGrant(.delegation, allowed: true)
+        f.host.setDelegatedApproval(true)
+        f.now = try XCTUnwrap(f.host.nextDate)
+        // Autonomy proposes delegate with NO cited user message (no real user mandate)
+        f.model.enqueue(.text(#"{"result":"delegate","operation":"device_status","target":"\#(handle)"}"#))
+        f.scheduler.tick()
+
+        let tasks = f.workspace.agentTasks
+        for _ in 0..<200 where !tasks.records.contains(where: { $0.approval != nil }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = try XCTUnwrap(tasks.records.first(where: { $0.approval != nil }),
+                                    "Missing user mandate must escalate to interactive human approval")
+        XCTAssertEqual(reviewerProvider.calls, 0, "Missing user mandate must fail closed at host with 0 reviewer model calls")
+        XCTAssertEqual(mailbox.submits, 0, "Must not execute before human approval")
+        tasks.decide(runID: waiting.id, toolID: waiting.approval?.id, allow: false)
+        await f.host.flush()
+        XCTAssertEqual(mailbox.submits, 0)
+        let audits = await auditStore.loadAll()
+        XCTAssertEqual(audits.last?.error, "missing_user_mandate")
+    }
     #endif
 
     @MainActor private final class Mailbox: DesktopAutonomyDelegationMailbox {
