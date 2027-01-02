@@ -428,9 +428,20 @@ final class DesktopAgentTasks {
         return DesktopApprovalPolicy(autoApproveOrdinary: flags.autoApprove, autoApproveHighRisk: flags.autoApproveHighRisk)
     }
 
+    func revokeSessionTrust(for owner: UUID) {
+        trustedConversations.remove(owner)
+    }
+
+    @ObservationIgnored var isOriginSessionValid: (@MainActor (UUID) -> Bool)?
+
     func effectivePolicy(for owner: UUID, policy: DesktopApprovalPolicy?) -> DesktopApprovalPolicy {
         if let policy {
-            if let origin = policy.followsOriginSession { return sessionPolicy(for: origin) }
+            if let origin = policy.followsOriginSession {
+                if let check = isOriginSessionValid, !check(origin) {
+                    return .background
+                }
+                return sessionPolicy(for: origin)
+            }
             return policy.followsMacProfile == true ? delegatedPolicy(for: owner) : policy
         }
         return sessionPolicy(for: owner)

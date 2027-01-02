@@ -79,6 +79,10 @@ enum IOSTaintEgressGate {
 protocol DesktopToolGuardSource: Sendable {
     @MainActor var stopAfterReplan: Bool { get }
 }
+
+protocol DesktopToolEffectClassifying: Sendable {
+    @MainActor func classifyEffectClass(for name: String, arguments: String) -> IOSToolEffectClass
+}
 #endif
 
 struct IOSAgentToolBatchExecutor {
@@ -334,7 +338,12 @@ struct IOSAgentToolBatchExecutor {
                     tool.toolName, input: tool.input
                 )
                 #else
-                let effectClass = DesktopToolRegistry.effectClass(for: tool.toolName, arguments: tool.input)
+                let effectClass: IOSToolEffectClass
+                if let classifier = executors[tool.toolName] as? any DesktopToolEffectClassifying {
+                    effectClass = await classifier.classifyEffectClass(for: tool.toolName, arguments: tool.input)
+                } else {
+                    effectClass = DesktopToolRegistry.effectClass(for: tool.toolName, arguments: tool.input)
+                }
                 #endif
                 let argsDigest = chatInputDigest(for: tool.input)
                 switch await ledger.recordToolCallPrepared(

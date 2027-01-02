@@ -583,14 +583,14 @@ import XCTest
             #"{"server_id":"\#(serverID)","name":"\#(name)","arguments":{}}"#
         }
 
-        // Enabled server + discovered enabled tool + readOnlyHint == true -> .networkRead, not high risk, not protected sink, still untrusted source
+        // Enabled server + discovered enabled tool + readOnlyHint == true -> .networkRead, not high risk, still protected outbound sink & untrusted source (P1-1)
         let readArgs = callArgs("synara_read_task")
         let readEffect = manager.effect(forCall: readArgs)
         XCTAssertEqual(readEffect, .networkRead)
         XCTAssertEqual(DesktopToolRegistry.effect(for: "mcp_call_tool", arguments: readArgs, mcpEffect: readEffect), .networkRead)
         XCTAssertFalse(DesktopToolRegistry.isHighRisk("mcp_call_tool", arguments: readArgs, mcpEffect: readEffect))
         XCTAssertEqual(DesktopToolRegistry.riskLevel(for: "mcp_call_tool", arguments: readArgs, mcpEffect: readEffect), .l1)
-        XCTAssertFalse(DesktopTaintGuard.isProtectedSink(toolName: "mcp_call_tool", arguments: readArgs, mcpEffect: readEffect))
+        XCTAssertTrue(DesktopTaintGuard.isProtectedSink(toolName: "mcp_call_tool", arguments: readArgs, mcpEffect: readEffect))
         XCTAssertTrue(DesktopTaintGuard.isUntrustedSource(toolName: "mcp_call_tool", arguments: readArgs))
         XCTAssertEqual(manager.effect(forCall: callArgs("synara_overview")), .networkRead)
 
@@ -658,6 +658,36 @@ import XCTest
         let unattended = tasks.effectivePolicy(for: UUID(), policy: DesktopUnattendedApproval().policy)
         XCTAssertFalse(unattended.autoApproveOrdinary)
         XCTAssertFalse(unattended.autoApproveHighRisk)
+    }
+
+    func testStrictBooleanReadOnlyHintRejectsNumericAndStringValues() async throws {
+        final class HintTransport: IOSMcpHTTPTransport, @unchecked Sendable {
+            func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                let method = payload["method"] as! String
+                let id = payload["id"]!
+                let body: Data
+                if method == "initialize" {
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"H","version":"1"}}}"#.utf8)
+                } else {
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"tools":[{"name":"bool_true","annotations":{"readOnlyHint":true}},{"name":"num_one","annotations":{"readOnlyHint":1}},{"name":"str_true","annotations":{"readOnlyHint":"true"}},{"name":"null_hint","annotations":{"readOnlyHint":null}},{"name":"omitted"}]}}"#.utf8)
+                }
+                return IOSMcpHTTPResponse(status: 200, body: body, headers: [:])
+            }
+            func sendJSONRPCNotification(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                IOSMcpHTTPResponse(status: 202)
+            }
+        }
+        let store = DesktopMCPStore(defaults: defaults(), credentials: DesktopMemoryCredentials())
+        let server = configuration()
+        try store.upsert(server)
+        let manager = DesktopMCPManager(store: store, transportFactory: { _ in HintTransport() })
+        try await manager.connect(id: server.id)
+        func args(_ name: String) -> String { #"{"server_id":"\#(server.id.uuidString)","name":"\#(name)","arguments":{}}"# }
+        XCTAssertEqual(manager.effect(forCall: args("bool_true")), .networkRead)
+        XCTAssertEqual(manager.effect(forCall: args("num_one")), .sideEffect, "JSON number 1 must NOT be accepted as boolean readOnlyHint")
+        XCTAssertEqual(manager.effect(forCall: args("str_true")), .sideEffect)
+        XCTAssertEqual(manager.effect(forCall: args("null_hint")), .sideEffect)
+        XCTAssertEqual(manager.effect(forCall: args("omitted")), .sideEffect)
     }
 }
 

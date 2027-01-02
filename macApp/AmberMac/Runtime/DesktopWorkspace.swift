@@ -791,6 +791,10 @@ final class DesktopWorkspace {
             )
             self.cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
         }
+        self.agentTasks.isOriginSessionValid = { [weak self] originID in
+            guard let self else { return false }
+            return !self.archivedConversationIDs.contains(originID) && self.summaries.contains(where: { $0.id == originID })
+        }
         self.agentTasks.onTaskFinished = { [weak self] runID, status in
             guard let self, status != .interrupted else { return }
             self.workDecisions.clearReminders(for: runID)

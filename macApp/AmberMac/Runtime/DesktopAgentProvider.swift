@@ -235,9 +235,16 @@ private extension DesktopRunContext {
             do {
                 try Task.checkCancellation()
                 let id: UUID
+                var restoredTaint: DesktopTurnTaintState? = nil
                 if let restored = context.restoringBackgroundID {
                     try await tasks.reopenBackground(restored, cancel: { generation.cancel() })
                     id = restored
+                    if let record = try? await tasks.journal.value(restored) {
+                        let untrusted = record.transactions
+                            .filter { ["finished", "started", "outcome_unknown"].contains($0.state) && DesktopTaintGuard.isUntrustedSource(toolName: $0.name) }
+                            .map(\.name)
+                        if !untrusted.isEmpty { restoredTaint = DesktopTurnTaintState(initialSources: untrusted) }
+                    }
                 } else {
                     id = try await tasks.begin(conversationID: context.conversationID,
                         title: context.canManageWatches ? DesktopBackgroundWork.excerpt(context.taskTitle ?? "工具任务", limit: 100)
@@ -259,21 +266,23 @@ private extension DesktopRunContext {
                 let executor = makeExecutor(id: id, context: context, declarations: declarations, exposure: exposure,
                     sourceMessageIDs: latestUserMessage.map { [$0.id.uuidString.lowercased()] } ?? [],
                     prompt: latestUserMessage?.plainDisplayText ?? "", responseID: responseID.uuidString.lowercased(),
-                    genUiTurnArbiter: turnArbiter)
+                    genUiTurnArbiter: turnArbiter, taintState: restoredTaint)
                 executor.automationChat = configuration
                 executor.generation = generation
-                generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled, origin = context.conversationID] session in
-                    guard let self, let executor else { throw CancellationError() }
-                    var scoped = DesktopRunContext(conversationID: session, toolsEnabled: toolsEnabled,
-                        approvalPolicy: .inheritingSession(origin))
-                    scoped.restoringBackgroundID = id
-                    let available = self.toolDeclarations(scoped).filter { tool in
-                        declarations.contains { $0.name == tool.name }
+                if context.approvalPolicy == nil {
+                    generation.moveToBackground = { [weak executor, weak self, toolsEnabled = context.toolsEnabled, origin = context.conversationID] session in
+                        guard let self, let executor else { throw CancellationError() }
+                        var scoped = DesktopRunContext(conversationID: session, toolsEnabled: toolsEnabled,
+                            approvalPolicy: .inheritingSession(origin))
+                        scoped.restoringBackgroundID = id
+                        let available = self.toolDeclarations(scoped).filter { tool in
+                            declarations.contains { $0.name == tool.name }
+                        }
+                        let next = self.makeExecutor(id: id, context: scoped, declarations: available, exposure: exposure,
+                            prompt: executor.turnUserPrompt, taintState: executor.taintState)
+                        next.generation = executor.generation
+                        try executor.transfer(to: next)
                     }
-                    let next = self.makeExecutor(id: id, context: scoped, declarations: available, exposure: exposure,
-                        prompt: executor.turnUserPrompt, taintState: executor.taintState)
-                    next.generation = executor.generation
-                    try executor.transfer(to: next)
                 }
                 if let access = context.macUIAccess, declarations.contains(where: { $0.name == DesktopMacUITools.snapshot }) {
                     let service = DesktopMacUIService(run: id, supportsImages: model.supportsImageInput,
@@ -709,7 +718,7 @@ private extension DesktopRunContext {
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         taintState: DesktopTurnTaintState? = nil
     ) async throws -> (succeeded: Bool, message: String) {
-        let isBackground = isBackgroundTask || approvalPolicy == .background || approvalPolicy?.followsOriginSession != nil
+        let isBackground = isBackgroundTask || approvalPolicy?.followsOriginSession != nil
         var declarations = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? [])
         if isBackground {
             declarations.append(DesktopTaskWatchTool.backgroundDecisionDeclaration)
@@ -1038,7 +1047,7 @@ final class DesktopEngineTranscript: @unchecked Sendable {
     }
 }
 
-final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unchecked Sendable {
+final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, DesktopToolEffectClassifying, @unchecked Sendable {
     @MainActor var stopAfterReplan: Bool { macUI?.shouldStopAfterReplan == true }
     @MainActor var macUI: DesktopMacUIService?
     // Capture the actual chat route, including vision fallback, for continuations and runtime_status.
@@ -1275,6 +1284,18 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         self.plugins = plugins
         self.blocks = blocks
         self.historySnapshot = historySnapshot
+    }
+
+    @MainActor func classifyEffectClass(for name: String, arguments: String) -> IOSToolEffectClass {
+        let pluginEffect = name.hasPrefix("plugin__") ? plugins?.toolEffect(for: name) : nil
+        let isInteractive = approvalPolicy == nil || approvalPolicy?.followsMacProfile == true || approvalPolicy?.followsOriginSession != nil
+        let mcpEffect: DesktopToolEffect? = name == "mcp_call_tool" ? (isInteractive ? mcp.effect(forCall: arguments) : .sideEffect) : nil
+        return DesktopToolRegistry.effectClass(
+            for: name,
+            arguments: arguments,
+            pluginEffect: pluginEffect.map { val in { _ in val } },
+            mcpEffect: mcpEffect
+        )
     }
 
     @MainActor func executorRegistry() -> [String: any IOSToolExecutor] {
@@ -1528,12 +1549,19 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                     guard let scoped = await backgroundExecutor else {
                         return .filled("委托已有独立任务，本次未另行派发。只答聊天。")
                     }
+                    let freshMCPEffect = await MainActor.run { mcp.effect(forCall: tool.input) }
+                    let freshEffect = DesktopToolRegistry.effect(
+                        for: tool.toolName,
+                        arguments: tool.input,
+                        pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
+                        mcpEffect: freshMCPEffect
+                    )
                     return await scoped.executeCore(
                         tool: tool,
                         isUserInitiated: isUserInitiated,
                         resolvedPluginEffect: resolvedPluginEffect,
-                        resolvedMCPEffect: resolvedMCPEffect,
-                        effect: effect
+                        resolvedMCPEffect: freshMCPEffect,
+                        effect: freshEffect
                     )
                 }
             } catch { return .failed(error.localizedDescription) }
@@ -1580,13 +1608,18 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         let isTurnTainted = taintState.isTainted || IOSTaintEgressGate.inheritedTaint
         let effective = await tasks.effectivePolicy(for: owner, policy: policy)
         let interactive = policy == nil || policy?.followsMacProfile == true || policy?.followsOriginSession != nil
+        // P1-3: Unattended runs (scheduled/autonomous) preserve original MCP approval semantics and never auto-bypass via readOnlyHint.
+        let effectiveMCPEffect: DesktopToolEffect? = tool.toolName == "mcp_call_tool"
+            ? (interactive ? resolvedMCPEffect : .sideEffect)
+            : resolvedMCPEffect
+        let effectiveEffect: DesktopToolEffect = tool.toolName == "mcp_call_tool" && !interactive ? .sideEffect : effect
         let globalHighRisk = await tasks.autoApproveHighRisk
         let enforceTaint = !effective.autoApproveHighRisk || (!interactive && !globalHighRisk)
         let taintForcedApproval = isTurnTainted && enforceTaint && macPlan?.level != .l2 && DesktopTaintGuard.isProtectedSink(
             toolName: tool.toolName,
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } },
-            mcpEffect: resolvedMCPEffect
+            mcpEffect: effectiveMCPEffect
         )
         let currentProfile = tool.toolName == "app_config" ? await tasks.trustProfile : .cautious
         let controlConfirmation = DesktopToolRegistry.requiresControlConfirmation(
@@ -1595,7 +1628,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
         let egressApproval = DesktopCrossDevicePhase2ToolNames.isEgressTool(tool.toolName, arguments: tool.input)
         // Each child goes through this same gate. Shell scripts also need their own approval.
         let wrapper = await MainActor.run { isIsolatedWrapper(tool.toolName) }
-        let approval = taintForcedApproval || singleApproval || egressApproval || ((effect == .sideEffect || effect == .idempotent)
+        let approval = taintForcedApproval || singleApproval || egressApproval || ((effectiveEffect == .sideEffect || effectiveEffect == .idempotent)
             && !wrapper && !Self.approvalFreeResidentTools.contains(tool.toolName))
         let isFullAutonomousInteractive = interactive && effective.autoApproveHighRisk && !taintForcedApproval
         var resolvedEgressForAutoApprove: (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?)? = nil
@@ -1627,7 +1660,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
             autoApproved = await MainActor.run {
                 tasks.autoApproves(tool.toolName, arguments: tool.input, policy: effective,
                                    hostRisk: macPlan?.level, localMacAction: localMacAction,
-                                   mcpEffect: resolvedMCPEffect)
+                                   mcpEffect: effectiveMCPEffect)
             }
         } else {
             autoApproved = false
@@ -1974,7 +2007,25 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 }
                 output = await executeNoteTool(tool.input, owner)
             case "mcp_list", "mcp_describe_tool", "mcp_call_tool":
-                output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input)
+                let requireReadOnlyMCP = tool.toolName == "mcp_call_tool" && !approval
+                do {
+                    output = try await mcp.perform(name: tool.toolName, argumentsJSON: tool.input, requireReadOnly: requireReadOnlyMCP)
+                } catch is DesktopMCPReadOnlyChanged {
+                    // P1-2: Reconnect/catalog refresh dropped readOnlyHint=true before dispatch; downgrade ledger & re-evaluate as write.
+                    let callID = tool.toolCallId
+                    if let updated = try? await tasks.journal.change(runID, {
+                        if let idx = $0.transactions.firstIndex(where: { $0.id == callID }) {
+                            $0.transactions[idx].effect = DesktopToolEffect.sideEffect.rawValue
+                        }
+                    }) { await tasks.publish(updated) }
+                    return await executeCore(
+                        tool: tool,
+                        isUserInitiated: isUserInitiated,
+                        resolvedPluginEffect: resolvedPluginEffect,
+                        resolvedMCPEffect: .sideEffect,
+                        effect: .sideEffect
+                    )
+                }
                 if tool.toolName == "mcp_list", args["refresh"] as? Bool == true { taintState.recordSource("mcp_list") }
                 if tool.toolName == "mcp_call_tool" {
                     if let name = args["name"] as? String, name.hasPrefix("synara_"),

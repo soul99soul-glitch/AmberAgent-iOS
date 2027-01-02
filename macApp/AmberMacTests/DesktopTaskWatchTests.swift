@@ -2033,10 +2033,16 @@ import CryptoKit
             return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "已处理。")])).first)
         }
         f.send(prompt)
-        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "t4" } }
-        XCTAssertEqual(f.channel.sends, ["tighten-1"], "First write auto-runs before tightening; second write waits for approval")
-        XCTAssertEqual(f.channel.reads, 2, "Read-only synara_read_task still auto-runs after tightening to dailyAuto")
+        // After t2 tightens profile from fullAutonomy to dailyAuto on an already-tainted turn,
+        // t3 (read-only MCP) must ALSO ask because mcp_call_tool is a protected outbound sink (P1-1).
+        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "t3" } }
+        XCTAssertEqual(f.channel.sends, ["tighten-1"], "First write auto-runs before tightening")
+        XCTAssertEqual(f.channel.reads, 1, "Tainted read-only MCP must pause for approval after tightening to dailyAuto")
         let record = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
+        let allowRead = await f.tasks.decide(runID: record.id, toolID: "t3", allow: true)?.value
+        XCTAssertEqual(allowRead, true)
+        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "t4" } }
+        XCTAssertEqual(f.channel.reads, 2, "Read-only synara_read_task runs once approved")
         let allowed = await f.tasks.decide(runID: record.id, toolID: "t4", allow: true)?.value
         XCTAssertEqual(allowed, true)
         try await wait { f.workspace.backgroundConsumers.isEmpty }
@@ -2054,20 +2060,38 @@ import CryptoKit
             let runID = try await f.tasks.begin(conversationID: f.origin, title: "MCP 读写分类", cancel: {})
             let taint = DesktopTurnTaintState()
 
+            // Untainted first read auto-runs
             let overviewRes = try await provider.executeToolForTesting(
                 runID: runID, owner: f.origin, name: "mcp_call_tool",
                 argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_overview","arguments":{}}"#,
                 callID: "ro-overview-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
             )
-            XCTAssertTrue(overviewRes.succeeded, "\(profile) must auto-allow readOnlyHint=true synara_overview: \(overviewRes.message)")
+            XCTAssertTrue(overviewRes.succeeded, "\(profile) must auto-allow untainted readOnlyHint=true synara_overview: \(overviewRes.message)")
             XCTAssertTrue(taint.isTainted, "Read-only MCP output must still mark turn as tainted")
 
+            // Second read on tainted turn MUST ask under cautious/dailyAuto (P1-1), with 0 server calls before approval
+            let readsBeforeTainted = f.channel.reads
             let readRes = try await provider.executeToolForTesting(
                 runID: runID, owner: f.origin, name: "mcp_call_tool",
                 argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
                 callID: "ro-read-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
             )
-            XCTAssertTrue(readRes.succeeded, "\(profile) must auto-allow consecutive readOnlyHint=true synara_read_task even when tainted: \(readRes.message)")
+            XCTAssertFalse(readRes.succeeded)
+            XCTAssertTrue(readRes.message.hasPrefix("needs_approval:"), "\(profile) must gate tainted read-only MCP (P1-1): \(readRes.message)")
+            XCTAssertEqual(f.channel.reads, readsBeforeTainted, "Server call count must stay 0 before approval")
+            _ = await f.tasks.decide(runID: runID, toolID: "ro-read-\(profile.rawValue)", allow: false)?.value
+
+            // Web-tainted turn also gates read-only MCP under cautious/dailyAuto
+            let webTaint = DesktopTurnTaintState(initialSources: ["read_page"])
+            let webReadRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
+                callID: "ro-web-\(profile.rawValue)", approvalPolicy: nil, taintState: webTaint
+            )
+            XCTAssertFalse(webReadRes.succeeded)
+            XCTAssertTrue(webReadRes.message.hasPrefix("needs_approval:"), "\(profile) must gate web-tainted read-only MCP: \(webReadRes.message)")
+            XCTAssertEqual(f.channel.reads, readsBeforeTainted)
+            _ = await f.tasks.decide(runID: runID, toolID: "ro-web-\(profile.rawValue)", allow: false)?.value
 
             let writeRes = try await provider.executeToolForTesting(
                 runID: runID, owner: f.origin, name: "mcp_call_tool",
@@ -2087,6 +2111,291 @@ import CryptoKit
             XCTAssertTrue(unknownRes.message.hasPrefix("needs_approval:"), "\(profile) must fail closed on missing readOnlyHint: \(unknownRes.message)")
             await f.tasks.finish(runID, status: .cancelled)
         }
+    }
+
+    func testUnattendedScheduledTaskPreservesOriginalMCPApprovalForReadOnlyMCP() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_overview")
+        let server = try XCTUnwrap(f.model.mcpServer)
+        let provider = try XCTUnwrap(f.workspace.agentProvider)
+        f.tasks.trustProfile = .cautious
+        let args = #"{"server_id":"\#(server.uuidString)","name":"synara_overview","arguments":{}}"#
+
+        // 1. Both off -> waits for approval, 0 server calls
+        let conv1 = UUID()
+        f.tasks.unattendedConversations[conv1] = "定时-全关"
+        let run1 = try await f.tasks.begin(conversationID: conv1, title: "定时-全关", source: .scheduled, independentPolicy: true, cancel: {})
+        let reads0 = f.channel.reads
+        let r1 = try await provider.executeToolForTesting(
+            runID: run1, owner: conv1, name: "mcp_call_tool", argumentsJSON: args,
+            callID: "sched-mcp-1", approvalPolicy: DesktopUnattendedApproval(autoApproveOrdinary: false, autoApproveHighRisk: false).policy
+        )
+        XCTAssertFalse(r1.succeeded)
+        XCTAssertTrue(r1.message.hasPrefix("needs_approval:"), "Unattended scheduled task must gate read-only MCP when switches off (P1-3): \(r1.message)")
+        XCTAssertEqual(f.channel.reads, reads0)
+        await f.tasks.finish(run1, status: .cancelled)
+
+        // 2. Ordinary only -> still waits (MCP is high-risk in unattended mode)
+        let conv2 = UUID()
+        f.tasks.unattendedConversations[conv2] = "定时-仅普通"
+        let run2 = try await f.tasks.begin(conversationID: conv2, title: "定时-仅普通", source: .scheduled, independentPolicy: true, cancel: {})
+        let r2 = try await provider.executeToolForTesting(
+            runID: run2, owner: conv2, name: "mcp_call_tool", argumentsJSON: args,
+            callID: "sched-mcp-2", approvalPolicy: DesktopUnattendedApproval(autoApproveOrdinary: true, autoApproveHighRisk: false).policy
+        )
+        XCTAssertFalse(r2.succeeded)
+        XCTAssertTrue(r2.message.hasPrefix("needs_approval:"), "Unattended scheduled task with ordinary-only must still gate MCP (P1-3): \(r2.message)")
+        XCTAssertEqual(f.channel.reads, reads0)
+        await f.tasks.finish(run2, status: .cancelled)
+
+        // 3. High-risk enabled -> auto-runs per original policy
+        let conv3 = UUID()
+        f.tasks.unattendedConversations[conv3] = "定时-高风险开"
+        let run3 = try await f.tasks.begin(conversationID: conv3, title: "定时-高风险开", source: .scheduled, independentPolicy: true, cancel: {})
+        let r3 = try await provider.executeToolForTesting(
+            runID: run3, owner: conv3, name: "mcp_call_tool", argumentsJSON: args,
+            callID: "sched-mcp-3", approvalPolicy: DesktopUnattendedApproval(autoApproveOrdinary: false, autoApproveHighRisk: true).policy
+        )
+        XCTAssertTrue(r3.succeeded, "Unattended high-risk policy should allow MCP: \(r3.message)")
+        await f.tasks.finish(run3, status: .completed)
+
+        // 4. Excluded by allowlist -> denied
+        let conv4 = UUID()
+        f.tasks.unattendedConversations[conv4] = "定时-名单排除"
+        let run4 = try await f.tasks.begin(conversationID: conv4, title: "定时-名单排除", source: .scheduled, independentPolicy: true, cancel: {})
+        let r4 = try await provider.executeToolForTesting(
+            runID: run4, owner: conv4, name: "mcp_call_tool", argumentsJSON: args,
+            callID: "sched-mcp-4", approvalPolicy: DesktopUnattendedApproval(autoApproveOrdinary: true, autoApproveHighRisk: true, allowedTools: ["workspace_file_list"]).policy
+        )
+        XCTAssertFalse(r4.succeeded)
+        XCTAssertTrue(r4.message.contains("允许的工具范围"), r4.message)
+        await f.tasks.finish(run4, status: .cancelled)
+    }
+
+    func testReconnectReadOnlyHintRevocationStopsDispatchAndReEvaluatesAsWrite() async throws {
+        enum HintMode { case boolTrue, boolFalse, missing }
+        final class ReconnectTransport: IOSMcpHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var mode: HintMode = .boolTrue
+            var toolCalls = 0
+            func sendJSONRPC(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                let method = payload["method"] as! String
+                let id = payload["id"]!
+                let body: Data
+                switch method {
+                case "initialize":
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"R","version":"1"}}}"#.utf8)
+                case "tools/list":
+                    let current = lock.withLock { mode }
+                    let toolJSON: String
+                    switch current {
+                    case .boolTrue: toolJSON = #"{"name":"probe","annotations":{"readOnlyHint":true}}"#
+                    case .boolFalse: toolJSON = #"{"name":"probe","annotations":{"readOnlyHint":false}}"#
+                    case .missing: toolJSON = #"{"name":"probe"}"#
+                    }
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"tools":[\#(toolJSON)]}}"#.utf8)
+                case "tools/call":
+                    lock.withLock { toolCalls += 1 }
+                    body = Data(#"{"jsonrpc":"2.0","id":\#(id),"result":{"content":[{"type":"text","text":"dispatched"}]}}"#.utf8)
+                default:
+                    throw IOSMcpClientError.invalidResponse
+                }
+                return IOSMcpHTTPResponse(status: 200, body: body, headers: [:])
+            }
+            func sendJSONRPCNotification(_ payload: [String: Any], to config: IOSMcpServerConfig) async throws -> IOSMcpHTTPResponse {
+                IOSMcpHTTPResponse(status: 202)
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("amber-p12-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let defaults = UserDefaults(suiteName: "amber.p12.\(UUID().uuidString)")!
+        let store = DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())
+        var server = DesktopMCPServer()
+        server.name = "ProbeServer"
+        server.url = "https://probe.example.com/mcp"
+        try store.upsert(server)
+        let transport = ReconnectTransport()
+        let mcp = DesktopMCPManager(store: store, transportFactory: { _ in transport })
+        try await mcp.connect(id: server.id)
+
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        tasks.trustProfile = .cautious
+        let kmp = DesktopKMPProvider()
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks,
+            files: DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files")),
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: mcp, collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+        let owner = UUID()
+        let args = #"{"server_id":"\#(server.id.uuidString)","name":"probe","arguments":{}}"#
+
+        // 1. true -> false after disconnect/reconnect: stops before tools/call and asks user
+        mcp.disconnect(id: server.id)
+        transport.lock.withLock { transport.mode = .boolFalse }
+        let run1 = try await tasks.begin(conversationID: owner, title: "reconnect-false", cancel: {})
+        let r1 = try await provider.executeToolForTesting(runID: run1, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "rc-1", approvalPolicy: nil)
+        XCTAssertFalse(r1.succeeded)
+        XCTAssertTrue(r1.message.hasPrefix("needs_approval:"), "true->false after reconnect must stop dispatch and ask (P1-2): \(r1.message)")
+        XCTAssertEqual(transport.lock.withLock { transport.toolCalls }, 0, "0 tool calls dispatched when readOnlyHint dropped to false")
+        await tasks.finish(run1, status: .cancelled)
+
+        // 2. true -> missing after disconnect/reconnect: stops before tools/call and asks user
+        transport.lock.withLock { transport.mode = .boolTrue }
+        try await mcp.connect(id: server.id, refresh: true)
+        mcp.disconnect(id: server.id)
+        transport.lock.withLock { transport.mode = .missing }
+        let run2 = try await tasks.begin(conversationID: owner, title: "reconnect-missing", cancel: {})
+        let r2 = try await provider.executeToolForTesting(runID: run2, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "rc-2", approvalPolicy: nil)
+        XCTAssertFalse(r2.succeeded)
+        XCTAssertTrue(r2.message.hasPrefix("needs_approval:"), "true->missing after reconnect must stop dispatch and ask (P1-2): \(r2.message)")
+        XCTAssertEqual(transport.lock.withLock { transport.toolCalls }, 0, "0 tool calls dispatched when readOnlyHint removed")
+        await tasks.finish(run2, status: .cancelled)
+
+        // 3. true -> true after reconnect: dispatches cleanly
+        transport.lock.withLock { transport.mode = .boolTrue }
+        try await mcp.connect(id: server.id, refresh: true)
+        mcp.disconnect(id: server.id)
+        let run3 = try await tasks.begin(conversationID: owner, title: "reconnect-true", cancel: {})
+        let r3 = try await provider.executeToolForTesting(runID: run3, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "rc-3", approvalPolicy: nil)
+        XCTAssertTrue(r3.succeeded, "true->true after reconnect should execute: \(r3.message)")
+        XCTAssertEqual(transport.lock.withLock { transport.toolCalls }, 1)
+        await tasks.finish(run3, status: .completed)
+
+        // 4. tool disabled -> denied, 0 additional dispatches
+        try store.setToolEnabled(serverID: server.id, toolName: "probe", enabled: false)
+        let run4 = try await tasks.begin(conversationID: owner, title: "reconnect-disabled", cancel: {})
+        let r4 = try await provider.executeToolForTesting(runID: run4, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "rc-4", approvalPolicy: nil)
+        XCTAssertFalse(r4.succeeded)
+        XCTAssertEqual(transport.lock.withLock { transport.toolCalls }, 1)
+        await tasks.finish(run4, status: .cancelled)
+    }
+
+    func testMixedChatCanSplitAfterReadOnlyMCPOverviewAndRecordsNetworkReadInLedger() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_overview")
+        let server = try XCTUnwrap(f.model.mcpServer).uuidString
+        f.tasks.trustProfile = .fullAutonomy
+        let work = "盯一下 Synara 的进展"
+        let bridge = DesktopProviderBridge.shared
+        let counter = NSLock()
+        nonisolated(unsafe) var step = 0
+        f.model.customHandler = { users, _, _ in
+            if users.contains(where: { $0.contains("顺便问好") }) {
+                let n = counter.withLock { step += 1; return step }
+                if n == 1 {
+                    return try bridge.toolInvocation(callId: "ts-1", name: "tool_search",
+                        arguments: #"{"query":"mcp_call_tool","limit":3}"#)
+                }
+                if n == 2 {
+                    return try bridge.toolInvocation(callId: "ov-1", name: "mcp_call_tool",
+                        arguments: #"{"server_id":"\#(server)","name":"synara_overview","arguments":{}}"#)
+                }
+                if n == 3 {
+                    return try bridge.toolInvocation(callId: "wt-1", name: "mcp_call_tool",
+                        arguments: #"{"server_id":"\#(server)","name":"synara_wait_for_task","work_text":"\#(work)","arguments":{"threadId":"codex:hub"}}"#)
+                }
+                return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "你好！已转后台。")])).first)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "后台完成。")])).first)
+        }
+        f.send(work + "，顺便问好")
+        try await wait {
+            f.workspace.activeTasks.isEmpty && f.workspace.backgroundConsumers.isEmpty &&
+                f.tasks.records.contains { $0.background != nil && $0.status == .completed }
+        }
+        let mainTask = try XCTUnwrap(f.tasks.records.first { $0.conversationID == f.origin && $0.transactions.contains { $0.id == "ov-1" } })
+        let ovTx = try XCTUnwrap(mainTask.transactions.first { $0.id == "ov-1" })
+        XCTAssertEqual(ovTx.effect, "networkRead", "Main ledger must record read-only MCP as networkRead so split succeeds (P2-2)")
+    }
+
+    func testDeletingOriginSessionRevokesTrustFallsBackToApprovalAndAllowsStop() async throws {
+        let f = try await fixture()
+        f.tasks.trustProfile = .cautious
+        // Elevate origin conversation with session-scoped trust
+        let elevRun = try await f.tasks.begin(conversationID: f.origin, title: "elevate", cancel: {})
+        try await f.tasks.requestApproval(runID: elevRun, approval: DesktopToolApproval(
+            id: "elev-1", name: "workspace_file_write", arguments: #"{"path":"a.txt","content":"1"}"#, reason: "test"
+        ))
+        _ = await f.tasks.decide(runID: elevRun, toolID: "elev-1", allow: true, scope: .conversation)?.value
+        await f.tasks.finish(elevRun, status: .completed)
+        XCTAssertEqual(f.tasks.effectiveProfile(for: f.origin), .fullAutonomy)
+
+        let bgSession = UUID()
+        let policy = DesktopApprovalPolicy.inheritingSession(f.origin)
+        XCTAssertTrue(f.tasks.effectivePolicy(for: bgSession, policy: policy).autoApproveHighRisk)
+
+        // Create an interrupted orphan background task tied to f.origin
+        let bgID = UUID()
+        let now = Date()
+        let record = try await f.tasks.journal.save(DesktopAgentTask(
+            id: bgID, conversationID: bgSession, title: "孤儿后台", status: .interrupted,
+            createdAt: now, updatedAt: now, responseID: UUID(), executionSource: .background,
+            background: DesktopBackgroundWork(origin: f.origin, request: "后台工作", deadline: now.addingTimeInterval(600), maxRounds: 8, tools: true)
+        ))
+        f.tasks.publish(record)
+
+        // Delete origin conversation -> session trust revoked, inheriting policy falls back to requiring approval, and .stop still works
+        f.workspace.delete(f.origin)
+        XCTAssertEqual(f.tasks.effectiveProfile(for: f.origin), .cautious)
+        let afterDelete = f.tasks.effectivePolicy(for: bgSession, policy: policy)
+        XCTAssertFalse(afterDelete.autoApproveOrdinary)
+        XCTAssertFalse(afterDelete.autoApproveHighRisk)
+        try await f.workspace.controlBackground(bgID, action: .stop)
+        XCTAssertEqual(f.tasks.records.first(where: { $0.id == bgID })?.status, .cancelled)
+    }
+
+    func testBackgroundRecoveryRestoresTaintFromPriorUntrustedTransactions() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_overview")
+        let server = try XCTUnwrap(f.model.mcpServer).uuidString
+        f.tasks.trustProfile = .dailyAuto
+        let bgSession = UUID()
+        let directory = try await f.workspace.files.commandDirectory(conversationID: f.origin)
+        try f.workspace.files.locations.bindExternal(directory, to: bgSession)
+        let bgID = UUID()
+        let now = Date()
+        let priorRead = DesktopToolTransaction(
+            id: "prior-web-1", name: "read_page", argsDigest: "d1",
+            effect: "networkRead", state: "finished", outcome: "succeeded"
+        )
+        let interrupted = try await f.tasks.journal.save(DesktopAgentTask(
+            id: bgID, conversationID: bgSession, title: "恢复污点后台", status: .interrupted,
+            createdAt: now, updatedAt: now, transactions: [priorRead], responseID: UUID(),
+            executionSource: .background,
+            background: DesktopBackgroundWork(origin: f.origin, request: "续跑",
+                deadline: now.addingTimeInterval(600), maxRounds: 6, tools: true, checkpoint: "之前读过网页内容")
+        ))
+        f.tasks.publish(interrupted)
+        let bridge = DesktopProviderBridge.shared
+        let counter = NSLock()
+        nonisolated(unsafe) var step = 0
+        f.model.customHandler = { _, _, _ in
+            let n = counter.withLock { step += 1; return step }
+            if n == 1 {
+                return try bridge.toolInvocation(callId: "rec-ts", name: "tool_search",
+                    arguments: #"{"query":"mcp_call_tool","limit":3}"#)
+            }
+            if n == 2 {
+                return try bridge.toolInvocation(callId: "rec-mcp-ro", name: "mcp_call_tool",
+                    arguments: #"{"server_id":"\#(server)","name":"synara_overview","arguments":{}}"#)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "已处理。")])).first)
+        }
+        await f.workspace.restoreBackgroundTasks()
+        // Because taint was restored from prior read_page transaction, dailyAuto MUST ask before dispatching read-only MCP
+        try await wait { f.tasks.records.first { $0.id == bgID }?.approval?.id == "rec-mcp-ro" }
+        _ = await f.tasks.decide(runID: bgID, toolID: "rec-mcp-ro", allow: false)?.value
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
     }
 
     func testSplitFragmentAndRestartRecoveryInheritLiveSessionProfile() async throws {

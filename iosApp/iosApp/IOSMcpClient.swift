@@ -726,12 +726,19 @@ final class IOSMcpClient {
                     name: name,
                     description: item["description"] as? String,
                     inputSchema: Self.persistedSchemaText(item["inputSchema"]),
-                    readOnlyHint: (item["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool
+                    readOnlyHint: Self.strictBoolean((item["annotations"] as? [String: Any])?["readOnlyHint"])
                 )
             })
             cursor = result["nextCursor"] as? String
         } while cursor != nil
         return discovered
+    }
+
+    private static func strictBoolean(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
     }
 
     /// Serializes the raw `inputSchema` object into complete compact JSON text.

@@ -351,7 +351,8 @@ extension DesktopWorkspace {
 
     func controlBackground(_ id: UUID, action: DesktopTaskWatches.Control, text: String? = nil) async throws {
         guard let record = agentTasks.records.first(where: { $0.id == id }), let work = record.background,
-              work.origin == resolvedMainConversationID, !isTerminating,
+              !isTerminating,
+              (action == .stop || work.origin == resolvedMainConversationID),
               [.running, .waiting, .interrupted].contains(record.status) || (work.paused && work.noticeID != nil) else {
             throw DesktopRuntimeError.message("找不到可操作的后台任务。")
         }

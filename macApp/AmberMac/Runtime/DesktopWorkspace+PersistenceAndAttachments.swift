@@ -58,6 +58,15 @@ extension DesktopWorkspace {
             recordError("请先停止正在这条会话中执行的 Mac 委派任务。", owner: id); return
         }
         if imageGeneration.ownerID == id { imageGeneration.cancel() }
+        agentTasks.revokeSessionTrust(for: id)
+        for record in agentTasks.records where record.background?.origin == id {
+            if let running = backgroundGenerations[record.id] {
+                agentTasks.cancel(record.id)
+                running.cancel()
+            } else if [.running, .waiting].contains(record.status) {
+                agentTasks.cancel(record.id)
+            }
+        }
         scheduledGenerations[id]?.cancel()
         queuedRequestTasks[id]?.task.cancel()
         queuedRequestTasks[id] = nil
@@ -580,7 +589,18 @@ extension DesktopWorkspace {
             case "archive", "unarchive":
                 let archive = action == "archive"
                 if archive && target == resolvedMainConversationID { return unsupported }
-                if archive { archivedConversationIDs.insert(target) } else { archivedConversationIDs.remove(target) }
+                if archive {
+                    archivedConversationIDs.insert(target)
+                    agentTasks.revokeSessionTrust(for: target)
+                    for record in agentTasks.records where record.background?.origin == target {
+                        if let running = backgroundGenerations[record.id] {
+                            agentTasks.cancel(record.id)
+                            running.cancel()
+                        } else if [.running, .waiting].contains(record.status) {
+                            agentTasks.cancel(record.id)
+                        }
+                    }
+                } else { archivedConversationIDs.remove(target) }
                 refreshSidebar()
                 return ["ok": archivedConversationIDs.contains(target) == archive, "id": id, "archived": archivedConversationIDs.contains(target)]
             case "rename":

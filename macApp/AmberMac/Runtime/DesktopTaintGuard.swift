@@ -28,6 +28,7 @@ enum DesktopTaintGuard {
         CrossDeviceToolNames.deviceCall,
         CrossDeviceToolNames.deviceScreenSnapshot,
         DesktopCrossDevicePhase2ToolNames.deviceScreenRecord,
+        "mcp_call_tool",
     ]
 
     static func isUntrustedSource(

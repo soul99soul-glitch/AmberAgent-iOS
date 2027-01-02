@@ -5,6 +5,10 @@ struct DesktopMCPOutcomeUnknown: LocalizedError, Sendable {
     var errorDescription: String? { "MCP 请求已发出，但未能确认执行结果。请先检查服务端状态，避免重复执行。" }
 }
 
+/// Thrown before dispatching `tools/call` when a call was admitted without approval solely because
+/// the cached catalog marked it read-only, and a reconnect/refresh showed `readOnlyHint` is no longer `true`.
+struct DesktopMCPReadOnlyChanged: Error, Sendable {}
+
 @MainActor @Observable
 final class DesktopMCPManager {
     let store: DesktopMCPStore
@@ -117,7 +121,7 @@ final class DesktopMCPManager {
         return .networkRead
     }
 
-    func perform(name: String, argumentsJSON: String) async throws -> String {
+    func perform(name: String, argumentsJSON: String, requireReadOnly: Bool = false) async throws -> String {
         guard let arguments = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else {
             throw DesktopRuntimeError.message("MCP 工具参数必须是 JSON 对象。")
         }
@@ -164,8 +168,11 @@ final class DesktopMCPManager {
             try await connect(id: id)
         }
         server = try store.runtimeServer(id: id)
-        guard server.tools.contains(where: { $0.name == toolName && $0.enabled }), let client = clients[id] else {
+        guard let discoveredTool = server.tools.first(where: { $0.name == toolName && $0.enabled }), let client = clients[id] else {
             throw DesktopBlockFailure("此 MCP 工具未启用或已被移除。")
+        }
+        if requireReadOnly, discoveredTool.readOnlyHint != true {
+            throw DesktopMCPReadOnlyChanged()
         }
         let toolArguments: [String: Any]
         if let value = arguments["arguments"] {
@@ -287,7 +294,7 @@ final class DesktopMCPManager {
             properties: ["refresh": ["type": "boolean"]], required: []),
         declaration("mcp_describe_tool", "读取 MCP 工具的真实输入 JSON Schema；调用前先检查该 schema。",
             properties: ["server_id": ["type": "string"], "name": ["type": "string"]], required: ["server_id", "name"]),
-        declaration("mcp_call_tool", "调用已配置并启用的 MCP 工具，需要用户批准。调用不会在失败后自动重放。",
+        declaration("mcp_call_tool", "调用已配置并启用的 MCP 工具。前台与主聊委托后台中，无污点且明确声明布尔 readOnlyHint=true 的只读工具可自动放行；写操作、缺少布尔只读标记、带污点非完全托管、重连后目录变更或无人值守任务均按审批策略处理。调用不会在失败后自动重放。",
             properties: ["server_id": ["type": "string"], "name": ["type": "string"],
                          "work_text": ["type": "string", "description": "主聊调用 Synara 等待或多步工作时必填，逐字摘录本轮工作，不含闲聊或附件正文。仅用于本地分流。"],
                          "arguments": ["type": "object", "additionalProperties": true]],
