@@ -30,6 +30,7 @@ extension DesktopWorkspace {
             if task.assistantID == messageID
                 || task.initialAssistantID == messageID
                 || task.effectiveTrailingStatusRowID == messageID
+                || task.detachedStatusRowID == messageID
                 || task.ownedMessageIDs.contains(messageID)
                 || task.userMessageID == messageID {
                 return task
@@ -216,7 +217,17 @@ extension DesktopWorkspace {
             return
         }
         do {
-            let request = try requestConfiguration(submission: composerSend ? nil : [], chatText: composerSend ? text : nil)
+            let deferCreds = provider.supportsDeferredCredentialLoading
+            let resolvedConfiguration: DesktopProviderConfiguration
+            let resolvedAPIKey: String
+            if deferCreds {
+                resolvedConfiguration = try requestConfigurationWithoutCredential(submission: composerSend ? nil : [], chatText: composerSend ? text : nil)
+                resolvedAPIKey = ""
+            } else {
+                let request = try requestConfiguration(submission: composerSend ? nil : [], chatText: composerSend ? text : nil)
+                resolvedConfiguration = request.0
+                resolvedAPIKey = request.1
+            }
             if selectedID == nil { createConversation() }
             guard let id = selectedID, let index = conversations.firstIndex(where: { $0.id == id }) else { return }
             let pendingReply = composerSend ? pendingReplyDrafts[id] : nil
@@ -278,8 +289,9 @@ extension DesktopWorkspace {
             if composerSend { clearComposerAfterSend(in: id) }
             startGeneration(
                 conversationID: id,
-                configuration: request.0,
-                apiKey: request.1,
+                configuration: resolvedConfiguration,
+                apiKey: resolvedAPIKey,
+                deferCredentialLoad: deferCreds,
                 triggerUserMessageID: message.id,
                 directComposerInput: composerSend,
                 taskTitle: taskTitle,
@@ -369,6 +381,17 @@ extension DesktopWorkspace {
         }.prefix(while: \.canInjectLive)
     }
 
+    /// Returns the `runID` of the latest pending supplement bubble visible in `owner`, if any.
+    func pendingFollowupTargetRunID(in owner: UUID) -> UUID? {
+        instructionQueue.last { item in
+            guard item.conversationID == owner, item.kind == .supplement else { return false }
+            if let active = activeTasks[item.runID] {
+                return !active.ownedMessageIDs.contains(item.id)
+            }
+            return item.status == .pending && readySupplementRuns[owner]?.contains(item.runID) == true
+        }?.runID
+    }
+
     /// Synthetic live status row projected at the bottom of the transcript whenever an active
     /// foreground run has consumed a follow-up (so `assistantID == nil` while waiting for the next
     /// model token), has pending follow-up bubbles below an existing visible reply, or is handing
@@ -378,8 +401,17 @@ extension DesktopWorkspace {
         hasPendingFollowups: Bool
     ) -> (message: DesktopMessage, task: ActiveGeneration?, fallbackPhrase: String)? {
         let foregroundTasks = activeTasks(in: owner).filter { backgroundTokens[$0.token] == nil }
-        if let active = foregroundTasks.last(where: { $0.assistantID == nil })
-            ?? (hasPendingFollowups ? foregroundTasks.last : nil) {
+        let followupRunID = hasPendingFollowups ? pendingFollowupTargetRunID(in: owner) : nil
+        let targetActive: ActiveGeneration? = {
+            if let followupRunID, let matched = foregroundTasks.first(where: { $0.token == followupRunID }) {
+                return matched
+            }
+            if let awaitingNextTurn = foregroundTasks.last(where: { $0.assistantID == nil }) {
+                return awaitingNextTurn
+            }
+            return hasPendingFollowups ? foregroundTasks.last : nil
+        }()
+        if let active = targetActive {
             let stopping = stoppingTaskIDs.contains(active.token)
             let fallback: String
             if stopping {
@@ -393,43 +425,50 @@ extension DesktopWorkspace {
             } else {
                 fallback = "想一下怎么说…"
             }
-            if owner == selectedID, bubbleArrivals[.local(owner, active.effectiveTrailingStatusRowID)] == nil {
-                bubbleArrivals.insert(.local(owner, active.effectiveTrailingStatusRowID))
+            // Always use `detachedStatusRowID` for synthetic trailing rows so they NEVER collide with
+            // an existing assistant row's `rowIdentity` still mounted above pending follow-ups.
+            let statusRowID = active.detachedStatusRowID
+            if owner == selectedID, bubbleArrivals[.local(owner, statusRowID)] == nil {
+                bubbleArrivals.insert(.local(owner, statusRowID))
             }
-            let row = DesktopMessage(id: active.effectiveTrailingStatusRowID, role: .assistant, text: "", state: .streaming)
+            let row = DesktopMessage(id: statusRowID, role: .assistant, text: "", state: .streaming)
             return (row, active, fallback)
         }
         let hasReadyTransition = readySupplementRuns[owner]?.isEmpty == false
             || (queuedRequestTasks[owner] != nil && instructionQueue.contains { $0.conversationID == owner && $0.status == .pending })
         if hasReadyTransition {
-            let id = pendingTransitionStatusRowIDs[owner] ?? {
-                let next = UUID()
-                pendingTransitionStatusRowIDs[owner] = next
-                return next
-            }()
+            let id = Self.transitionStatusRowID(for: owner)
             if owner == selectedID, bubbleArrivals[.local(owner, id)] == nil {
                 bubbleArrivals.insert(.local(owner, id))
             }
             let row = DesktopMessage(id: id, role: .assistant, text: "", state: .streaming)
             return (row, nil, "正在衔接下一轮…")
         }
-        let hasQueuedNewTask = instructionQueue.contains {
-            $0.conversationID == owner && $0.kind == .newTask && $0.status == .pending
+        let hasWaitingQueuedNewTask = instructionQueue.contains {
+            $0.conversationID == owner
+                && $0.kind == .newTask
+                && $0.status == .pending
+                && !failedQueuedNewTaskIDs.contains($0.id)
         }
-        if hasQueuedNewTask, foregroundTasks.isEmpty {
-            let id = pendingTransitionStatusRowIDs[owner] ?? {
-                let next = UUID()
-                pendingTransitionStatusRowIDs[owner] = next
-                return next
-            }()
+        let hasRunningWorkHoldingSlot = !activeTasks.isEmpty || queuedRequestTasks[owner] != nil
+        let waitingForCapacity = hasRunningWorkHoldingSlot
+            && (!canStartQueuedNewTask(in: owner) || activeTasks.count >= max(1, maxTotalConcurrentTasks))
+        if hasWaitingQueuedNewTask, foregroundTasks.isEmpty, waitingForCapacity {
+            let id = Self.transitionStatusRowID(for: owner)
             if owner == selectedID, bubbleArrivals[.local(owner, id)] == nil {
                 bubbleArrivals.insert(.local(owner, id))
             }
             let row = DesktopMessage(id: id, role: .assistant, text: "", state: .streaming)
             return (row, nil, "已排队，等待上一项完成…")
         }
-        pendingTransitionStatusRowIDs[owner] = nil
         return nil
+    }
+
+    private static func transitionStatusRowID(for owner: UUID) -> UUID {
+        var bytes = owner.uuid
+        bytes.15 ^= 0x5A
+        bytes.14 ^= 0xA5
+        return UUID(uuid: bytes)
     }
 
     private func hasVisibleStreamingReply(for active: ActiveGeneration, in conversation: DesktopConversation) -> Bool {
@@ -443,6 +482,11 @@ extension DesktopWorkspace {
         }
         if message.parts.contains(where: { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }) {
             return true
+        }
+        // An immediate-ack filler written before the primary model's first visible body arrives
+        // must not lock out mid-stream steering before the real answer starts.
+        if !active.hasMainVisibleBodyArrived, active.emittedImmediateAckText != nil {
+            return false
         }
         if settings.replyDeliveryMode == .segmentedBlocks {
             let blocks = message.orderedDisplayBlocks(streaming: true)
@@ -649,6 +693,7 @@ extension DesktopWorkspace {
             do {
                 let request = try requestConfiguration(conversationID: owner, submission: item.attachments, chatText: item.text)
                 let userMessage = try queuedMessage(item)
+                failedQueuedNewTaskIDs.remove(item.id)
                 instructionQueue[queueIndex].status = .delivering
                 announceInsertion(userMessage, in: owner, localSend: true)
                 conversations[convIndex].messages.append(userMessage)
@@ -665,6 +710,7 @@ extension DesktopWorkspace {
                     taskTitle: item.targetTitle, statusInput: item.originalDraft?.text ?? item.text
                 )
             } catch {
+                failedQueuedNewTaskIDs.insert(item.id)
                 recordError("排队任务未能开始，已保留在队列中。\(error.localizedDescription)", owner: owner)
                 break
             }
@@ -686,6 +732,7 @@ extension DesktopWorkspace {
         conversationID: UUID,
         configuration: DesktopProviderConfiguration,
         apiKey: String,
+        deferCredentialLoad: Bool = false,
         token: UUID = UUID(),
         preparedResponseID: UUID? = nil,
         triggerUserMessageID: UUID? = nil,
@@ -734,15 +781,15 @@ extension DesktopWorkspace {
             replyID = preparedResponseID
             messages.removeLast()
         } else {
-            let previousTransitionID = pendingTransitionStatusRowIDs.removeValue(forKey: conversationID)
+            let previousTransitionID = Self.transitionStatusRowID(for: conversationID)
             var reply = DesktopMessage(role: .assistant, text: "", state: .streaming, createdAt: Date())
             if let voiceCallID { reply.markCascadedSpokenReply(callID: voiceCallID) }
             replyID = reply.id
             announceInsertion(reply, in: conversationID)
-            if let previousTransitionID {
+            if let previousTicket = bubbleArrivals[.local(conversationID, previousTransitionID)] {
                 bubbleArrivals[.local(conversationID, reply.rowIdentity)]?.inheritShown(
                     [.header, .status],
-                    from: bubbleArrivals[.local(conversationID, previousTransitionID)]
+                    from: previousTicket
                 )
             }
             if let generativeUiRepairNoticeID,
@@ -933,7 +980,8 @@ extension DesktopWorkspace {
                         _ = active.personaStatus?.consumeImmediateAck()
                         self.activeTasks[token] = active
                         return ack
-                    }
+                    },
+                    loadAPIKey: deferCredentialLoad ? settings.makeLiveAPIKeyLoader(for: configuration.id) : nil
                 )
             )
             var state = ActiveGeneration(
@@ -1581,12 +1629,20 @@ extension DesktopWorkspace {
                     bubbleArrivals[.local(active.conversationID, turn.rowIdentity)]?.updated = .now
                 }
             }
-            if previousAssistantID == nil, let lastTurn = turns.last, lastTurn.role == .assistant,
-               lastTurn.rowIdentity != previousTrailingID {
-                bubbleArrivals[.local(active.conversationID, lastTurn.rowIdentity)]?.inheritShown(
-                    [.header, .status],
-                    from: bubbleArrivals[.local(active.conversationID, previousTrailingID)]
-                )
+            if previousAssistantID == nil, let lastTurn = turns.last, lastTurn.role == .assistant {
+                if let detachedTicket = bubbleArrivals[.local(active.conversationID, active.detachedStatusRowID)] {
+                    bubbleArrivals[.local(active.conversationID, lastTurn.rowIdentity)]?.inheritShown(
+                        [.header, .status],
+                        from: detachedTicket
+                    )
+                }
+                if lastTurn.rowIdentity != previousTrailingID,
+                   let previousTicket = bubbleArrivals[.local(active.conversationID, previousTrailingID)] {
+                    bubbleArrivals[.local(active.conversationID, lastTurn.rowIdentity)]?.inheritShown(
+                        [.header, .status],
+                        from: previousTicket
+                    )
+                }
             }
         }
         if let callID = active.voiceCallID {

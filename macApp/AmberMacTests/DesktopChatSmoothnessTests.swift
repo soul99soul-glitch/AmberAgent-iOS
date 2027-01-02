@@ -13,6 +13,7 @@ import XCTest
             let ttftMs: Int
             let chunks: [String]
             let holdBeforeFinishMs: Int
+            let holdBeforeToolMs: Int
             let reasoning: String?
             let toolCall: (id: String, name: String, args: String)?
             let failMessage: String?
@@ -21,6 +22,7 @@ import XCTest
                 ttftMs: Int = 300,
                 chunks: [String] = ["收到，已处理。"],
                 holdBeforeFinishMs: Int = 0,
+                holdBeforeToolMs: Int = 0,
                 reasoning: String? = nil,
                 toolCall: (id: String, name: String, args: String)? = nil,
                 failMessage: String? = nil
@@ -28,6 +30,7 @@ import XCTest
                 self.ttftMs = ttftMs
                 self.chunks = chunks
                 self.holdBeforeFinishMs = holdBeforeFinishMs
+                self.holdBeforeToolMs = holdBeforeToolMs
                 self.reasoning = reasoning
                 self.toolCall = toolCall
                 self.failMessage = failMessage
@@ -80,6 +83,19 @@ import XCTest
                         ], usage: nil))
                     }
                     if let tool = plan.toolCall {
+                        for (idx, chunkText) in plan.chunks.enumerated() {
+                            try Task.checkCancellation()
+                            let msg = try bridge.messages(json: DesktopJSON.encode([
+                                DesktopMessage(role: .assistant, text: chunkText)
+                            ]))[0]
+                            onChunk(MessageChunk(id: "tc-\(idx)", model: params.model.modelId, choices: [
+                                UIMessageChoice(index: 0, delta: msg, message: nil, finishReason: nil)
+                            ], usage: nil))
+                        }
+                        if plan.holdBeforeToolMs > 0 {
+                            try await Task.sleep(for: .milliseconds(plan.holdBeforeToolMs))
+                            try Task.checkCancellation()
+                        }
                         let msg = try bridge.toolInvocation(callId: tool.id, name: tool.name, arguments: tool.args)
                         onChunk(MessageChunk(id: "t-\(UUID().uuidString)", model: params.model.modelId, choices: [
                             UIMessageChoice(index: 0, delta: msg, message: nil, finishReason: "tool_calls")
@@ -541,6 +557,33 @@ import XCTest
         )
         XCTAssertNotEqual(placement, .none)
         XCTAssertNotEqual(placement, .toolBar)
+
+        // P2-1: completed assistant message with empty top-level text but non-empty parts or canonicalJSON must NOT be dropped.
+        let partsTextOnly = DesktopMessage(
+            role: .assistant,
+            text: "",
+            state: .complete,
+            parts: [.text("仅存在于 parts 中的正文")]
+        )
+        let partsVideoOnly = DesktopMessage(
+            role: .assistant,
+            text: "",
+            state: .complete,
+            parts: [.video(DesktopVideoMedia(url: "https://example.com/v.mp4", mimeType: "video/mp4"))]
+        )
+        let canonicalOnly = DesktopMessage(
+            role: .assistant,
+            text: "",
+            state: .complete,
+            canonicalJSON: #"{"role":"assistant","parts":[{"type":"text","text":"仅存在于 canonicalJSON 中的正文"}]}"#
+        )
+        let projectedParts = DesktopTranscriptTurnGrouping.projectRows(
+            messages: [u1, partsTextOnly, partsVideoOnly, canonicalOnly],
+            hidesToolCalls: true,
+            hidesThinking: true
+        )
+        XCTAssertEqual(projectedParts.map(\.element.role), [.user, .assistant],
+                       "仅在 parts 或 canonicalJSON 中含可渲染内容的完成态消息不能被误判为空行")
     }
 
     func testAppendAfterFirstVisibleBubblePreservesDisplayedBubbleAndShowsStatus() async throws {
@@ -711,5 +754,405 @@ import XCTest
         XCTAssertTrue(dividerTicket.claim(.topicDivider))
         XCTAssertFalse(dividerTicket.claim(.topicDivider))
         XCTAssertNil(arrivals[.local(owner, dividerTarget)])
+    }
+
+    // MARK: - Pass 1 Regression Tests (P1-1 ~ P1-4, P2-2 ~ P2-4)
+
+    /// P1-1: Appending after a visible first bubble must keep unique row identities, preserve visible text,
+    /// and in concurrent tasks bind trailing status to the supplemented task's runID.
+    func testPass1P1_1_UniqueRowIDsAfterVisibleBubbleAndConcurrentSupplementRunID() async throws {
+        // Case A: Single task with visible first bubble + append -> trailing status row must NOT reuse assistant's rowIdentity.
+        do {
+            let transport = ControlledTransport([
+                .init(ttftMs: 20, chunks: ["第一段已上屏。<amber-split/>第二段仍在写"], holdBeforeFinishMs: 600),
+                .init(ttftMs: 60, chunks: ["补充已处理。"])
+            ])
+            let (workspace, root, suite, _, _) = try makeIsolatedWorkspace(
+                messageCount: 2, memoryCount: 0, transport: transport, toolsEnabled: true
+            )
+            defer {
+                workspace.stopAll()
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: root)
+            }
+            let owner = try XCTUnwrap(workspace.selectedID)
+            let host = NSHostingView(rootView: VStack(spacing: 0) {
+                DesktopSelectedTranscript(workspace: workspace, focusRequest: nil, findRequest: 0)
+                DesktopComposer(workspace: workspace)
+            }.frame(width: 820, height: 680).background(DesktopTheme.paper).environment(\.colorScheme, .light))
+            let window = NSWindow(contentRect: .init(x: -20000, y: 0, width: 820, height: 680),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = host
+            window.orderFront(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+
+            workspace.draft = "分两段回答"
+            workspace.send()
+            for _ in 0..<150 {
+                if let last = workspace.selectedConversation?.messages.last,
+                   !DesktopFinalBubbles.visible(last.text, streaming: true).isEmpty {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let visibleAssistantID = try XCTUnwrap(workspace.selectedConversation?.messages.last?.rowIdentity)
+            workspace.draft = "追加一条约束"
+            workspace.send()
+            host.layoutSubtreeIfNeeded()
+
+            let trailing = try XCTUnwrap(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: true))
+            XCTAssertNotEqual(trailing.message.rowIdentity, visibleAssistantID,
+                              "原助手行仍在列表投影中时，尾部状态行绝不能复用相同 rowIdentity")
+            let projected = DesktopTranscriptTurnGrouping.projectRows(
+                messages: workspace.selectedConversation?.messages ?? [],
+                hidesToolCalls: workspace.settings.hidesToolCalls,
+                hidesThinking: workspace.settings.thinkingDisplayMode == .hidden
+            )
+            let followups = workspace.pendingFollowupBubbles(in: owner)
+            let allIDs = projected.map(\.element.rowIdentity) + followups.map(\.rowIdentity) + [trailing.message.rowIdentity]
+            XCTAssertEqual(Set(allIDs).count, allIDs.count, "挂载行集合中所有 rowIdentity 必须严格唯一")
+            XCTAssertTrue(projected.contains { $0.element.text.contains("第一段已上屏。") })
+        }
+
+        // Case B: Concurrent tasks A and B in the same conversation; explicit supplement to A must bind trailing status to A.
+        do {
+            let transport = ControlledTransport([
+                .init(ttftMs: 25, chunks: ["任务A第一段。<amber-split/>继续写A"], holdBeforeFinishMs: 900),
+                .init(ttftMs: 25, chunks: ["任务B第一段。<amber-split/>继续写B"], holdBeforeFinishMs: 900),
+                .init(ttftMs: 50, chunks: ["任务A收到补充。"])
+            ])
+            let (workspace, root, suite, _, _) = try makeIsolatedWorkspace(
+                messageCount: 0, memoryCount: 0, transport: transport, toolsEnabled: true
+            )
+            defer {
+                workspace.stopAll()
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: root)
+            }
+            let owner = try XCTUnwrap(workspace.selectedID)
+            workspace.maxConcurrentTasks = 2
+            workspace.maxTotalConcurrentTasks = 2
+
+            workspace.draft = "执行任务A"
+            workspace.send()
+            let tokenA = try XCTUnwrap(workspace.selectedConversationActiveTasks.first?.token)
+            workspace.draft = "执行任务B"
+            workspace.sendIndependentTask()
+            let tokenB = try XCTUnwrap(workspace.selectedConversationActiveTasks.first(where: { $0.token != tokenA })?.token)
+            XCTAssertNotEqual(tokenA, tokenB)
+
+            // Explicitly target task A for supplement
+            workspace.selectSupplementTarget(tokenA, in: owner)
+            workspace.draft = "给任务A补充一条"
+            workspace.send()
+            let trailing = try XCTUnwrap(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: true))
+            XCTAssertEqual(trailing.task?.token, tokenA, "并发任务中向 A 补充时，尾部状态行必须属于任务 A 而不是最后启动的 B")
+            XCTAssertNotEqual(trailing.message.rowIdentity, workspace.activeTasks[tokenA]?.assistantID)
+            XCTAssertNotEqual(trailing.message.rowIdentity, workspace.activeTasks[tokenB]?.assistantID)
+        }
+    }
+
+    /// P1-2: After visible text has appeared, a steering supplement must preserve visible text AND
+    /// intercept before dispatching newly emitted un-dispatched tools for the old target.
+    func testPass1P1_2_SteeringAfterVisibleTextBlocksOldTargetToolDispatch() async throws {
+        let marker = URL.temporaryDirectory.appendingPathComponent("amber-old-tool-\(UUID().uuidString).flag")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let transport = ControlledTransport([
+            .init(
+                ttftMs: 25,
+                chunks: ["第一段先告诉你现状。<amber-split/>准备查旧目标"],
+                holdBeforeToolMs: 260,
+                toolCall: (id: "old_tool_1", name: "terminal_exec", args: "{\"command\":\"touch '\(marker.path)' && echo OLD_RAN\"}")
+            ),
+            .init(ttftMs: 40, chunks: ["收到你的纠偏，已跳过旧目标工具并直接按新方向完成。"])
+        ])
+        let (workspace, root, suite, _, _) = try makeIsolatedWorkspace(
+            messageCount: 2, memoryCount: 0, transport: transport, toolsEnabled: true
+        )
+        defer {
+            workspace.stopAll()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        workspace.draft = "去查旧目标"
+        workspace.send()
+        for _ in 0..<150 {
+            if let last = workspace.selectedConversation?.messages.last,
+               !DesktopFinalBubbles.visible(last.text, streaming: true).isEmpty {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(
+            DesktopFinalBubbles.visible(workspace.selectedConversation?.messages.last?.text ?? "", streaming: true),
+            ["第一段先告诉你现状。"]
+        )
+
+        // User sends steering correction BEFORE the model finishes emitting the old-target tool call
+        workspace.draft = "等等，别查旧目标了，直接按新方向给我结论"
+        workspace.send()
+
+        for _ in 0..<250 where workspace.isGenerating {
+            let stillHasFirst = (workspace.selectedConversation?.messages ?? []).contains {
+                $0.role == .assistant && $0.text.contains("第一段先告诉你现状。")
+            }
+            XCTAssertTrue(stillHasFirst, "已显示的第一段内容绝不能在纠偏时消失")
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path),
+                       "已有可见正文后收到纠偏，尚在生成未派发的旧目标工具调用次数必须为 0")
+        let allTexts = (workspace.selectedConversation?.messages ?? []).map(\.text)
+        XCTAssertTrue(allTexts.contains(where: { $0.contains("第一段先告诉你现状。") }))
+        XCTAssertTrue(allTexts.contains(where: { $0.contains("已跳过旧目标工具") }))
+    }
+
+    /// P1-3: Credentials must never serve stale cached values after external mutation/deletion/addition,
+    /// and send() with DesktopAgentProvider must load credentials off MainActor.
+    func testPass1P1_3_CredentialExternalMutationAndOffMainLoading() async throws {
+        final class FakeExternalCredentialStore: DesktopCredentialStore, @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [UUID: String] = [:]
+            var failNextLoad = false
+            private(set) var loadCount = 0
+            private(set) var loadedOffMainCount = 0
+
+            func externalSet(_ value: String, for id: UUID) {
+                lock.withLock { values[id] = value }
+            }
+            func externalDelete(for id: UUID) {
+                lock.withLock { values.removeValue(forKey: id) }
+            }
+            func load(id: UUID) throws -> String {
+                let isMain = Thread.isMainThread
+                return try lock.withLock {
+                    loadCount += 1
+                    if !isMain { loadedOffMainCount += 1 }
+                    if failNextLoad {
+                        failNextLoad = false
+                        throw DesktopRuntimeError.message("simulated keychain locked")
+                    }
+                    return values[id] ?? ""
+                }
+            }
+            func save(_ value: String, id: UUID) throws {
+                lock.withLock { values[id] = value }
+            }
+            func delete(id: UUID) throws {
+                lock.withLock { values.removeValue(forKey: id) }
+            }
+        }
+
+        let fakeStore = FakeExternalCredentialStore()
+        let root = URL.temporaryDirectory.appendingPathComponent("amber-cred-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "amber.cred.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let settings = DesktopSettings(defaults: defaults, credentials: fakeStore)
+        var config = DesktopProviderConfiguration(
+            name: "ExtCred", kind: .openAI, baseURL: "https://example.invalid/v1", modelID: "gpt-5.4"
+        )
+        config.models[0].contextWindowTokens = 128_000
+        try settings.saveProvider(config, apiKey: "key-v1")
+        settings.selectModel(config.models[0].id)
+
+        // External modify, delete, add, and transient failure retry must always read live values.
+        XCTAssertEqual(try settings.apiKey(for: config.id), "key-v1")
+        fakeStore.externalSet("key-v2-external", for: config.id)
+        XCTAssertEqual(try settings.apiKey(for: config.id), "key-v2-external")
+        fakeStore.externalDelete(for: config.id)
+        XCTAssertEqual(try settings.apiKey(for: config.id), "")
+        fakeStore.externalSet("key-v3-added", for: config.id)
+        XCTAssertEqual(try settings.apiKey(for: config.id), "key-v3-added")
+        fakeStore.failNextLoad = true
+        XCTAssertThrowsError(try settings.apiKey(for: config.id))
+        XCTAssertEqual(try settings.apiKey(for: config.id), "key-v3-added")
+
+        // Send path with DesktopAgentProvider must load credentials off the MainActor critical path.
+        let transport = ControlledTransport([.init(ttftMs: 20, chunks: ["ok"])])
+        let storage = DesktopKMPConversationStorage(directory: root.appendingPathComponent("conversations", isDirectory: true))
+        let files = DesktopWorkspaceFiles(directory: root.appendingPathComponent("files", isDirectory: true))
+        let knowledge = DesktopKnowledgeStore(directory: root.appendingPathComponent("knowledge", isDirectory: true))
+        let tasks = DesktopAgentTasks(directory: root.appendingPathComponent("agent-runs", isDirectory: true), defaults: defaults)
+        tasks.toolsEnabled = true
+        let textProvider = DesktopKMPProvider(settings: settings)
+        let mcp = DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: fakeStore))
+        let collaborations = DesktopCollaborations(settings: settings, provider: textProvider)
+        let searchSettings = DesktopSearchSettings(defaults: defaults, credentials: fakeStore)
+        let agentProvider = DesktopAgentProvider(
+            text: textProvider, tasks: tasks, files: files, knowledge: knowledge,
+            mcp: mcp, collaborations: collaborations, searchSettings: searchSettings
+        )
+        agentProvider.testTransport = transport
+        let conv = DesktopConversation(title: "凭据离主线程测试", messages: [])
+        let workspace = DesktopWorkspace(
+            settings: settings, storage: storage, provider: agentProvider, initialConversations: [conv],
+            files: files, agentTasks: tasks, knowledge: knowledge, mcp: mcp,
+            collaborations: collaborations, searchSettings: searchSettings
+        )
+        defer { workspace.stopAll() }
+
+        let beforeLoads = fakeStore.loadCount
+        workspace.draft = "测一下发送不阻塞主线程读钥匙串"
+        workspace.send()
+        XCTAssertEqual(fakeStore.loadCount, beforeLoads, "回车发送的主线程同步路径不应阻塞读取凭据")
+        for _ in 0..<150 where workspace.isGenerating {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertGreaterThan(fakeStore.loadedOffMainCount, 0, "真实请求应在后台线程现场读取凭据")
+
+        // After external deletion, next send must fail explicitly instead of reusing any stale key.
+        fakeStore.externalDelete(for: config.id)
+        workspace.draft = "删掉外部凭据后再发一次"
+        workspace.send()
+        for _ in 0..<150 where workspace.isGenerating {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(workspace.selectedConversation?.messages.last?.state, .failed,
+                       "外部删除凭据后下一轮必须报错失败，不能继续使用旧缓存 Key")
+    }
+
+    /// P2-2: A queued newTask whose request start fails must NOT spin "等待上一项完成" forever.
+    func testPass1P2_2_QueuedNewTaskStartFailureDoesNotSpinWaitingStatus() async throws {
+        let transport = ControlledTransport([
+            .init(ttftMs: 25, chunks: ["第一项任务运行中"], holdBeforeFinishMs: 220)
+        ])
+        let (workspace, root, suite, _, _) = try makeIsolatedWorkspace(
+            messageCount: 0, memoryCount: 0, transport: transport, toolsEnabled: true
+        )
+        defer {
+            workspace.stopAll()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let owner = try XCTUnwrap(workspace.selectedID)
+        workspace.maxConcurrentTasks = 1
+        workspace.maxTotalConcurrentTasks = 1
+
+        workspace.draft = "先跑第一项"
+        workspace.send()
+        workspace.draft = "排队第二项"
+        workspace.sendIndependentTask()
+        XCTAssertEqual(workspace.instructionQueue.count, 1)
+
+        // Invalidate provider configuration while task 2 is queued so startNextQueuedNewTasks fails.
+        if let providerID = workspace.settings.selectedProvider?.id {
+            try workspace.settings.deleteProvider(providerID)
+        }
+
+        for _ in 0..<150 where workspace.isGenerating {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNil(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: false),
+                     "排队任务启动失败后不得长期停留在『已排队，等待上一项完成…』状态行")
+        XCTAssertNotNil(workspace.errorMessage ?? workspace.conversationErrors[owner],
+                        "排队任务启动失败必须明确给出错误提示")
+    }
+
+    /// P2-3: Context budget token cache must never collide on same-UUID/same-UTF8-byte edits or media changes.
+    func testPass1P2_3_ContextBudgetTokenCacheNoByteLengthOrMediaCollision() {
+        let sharedID = UUID()
+        let asciiMsg = DesktopMessage(id: sharedID, role: .assistant, text: String(repeating: "abc", count: 1000))
+        let cjkMsg = DesktopMessage(id: sharedID, role: .assistant, text: String(repeating: "中", count: 1000))
+        XCTAssertEqual(asciiMsg.text.utf8.count, cjkMsg.text.utf8.count)
+        let asciiTokens = DesktopContextBudget.messageTokens(asciiMsg)
+        let cjkTokens = DesktopContextBudget.messageTokens(cjkMsg)
+        XCTAssertNotEqual(asciiTokens, cjkTokens, "相同 UUID 且字节数相同的不同正文绝不能命中错误 token 缓存")
+
+        let shortAudio = DesktopMessage(
+            id: sharedID, role: .user, text: "语音",
+            audios: [DesktopAudioMedia(url: "file:///a.m4a", mimeType: "audio/mp4", durationSeconds: 5)]
+        )
+        let longAudio = DesktopMessage(
+            id: sharedID, role: .user, text: "语音",
+            audios: [DesktopAudioMedia(url: "file:///a.m4a", mimeType: "audio/mp4", durationSeconds: 120)]
+        )
+        XCTAssertGreaterThan(DesktopContextBudget.messageTokens(longAudio), DesktopContextBudget.messageTokens(shortAudio),
+                             "同 UUID 媒体时长变化必须重新估算 token")
+    }
+
+    /// P2-4: Dynamic memory recall token cache must invalidate on sync rev overwrite with unchanged updatedAtMs and on delete.
+    func testPass1P2_4_KnowledgeRecallCacheInvalidatesOnSyncRevOverwriteAndDelete() throws {
+        let root = URL.temporaryDirectory.appendingPathComponent("amber-know-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = DesktopKnowledgeStore(directory: root)
+        let uid = "sync-uid-\(UUID().uuidString.lowercased())"
+        let fixedUpdatedAt: Int64 = 1_750_000_000_000
+        // Use kind="note" (non-alwaysEligible) so recall strictly filters by cached recall tokens.
+        try store.applyRemoteSyncChanges([
+            DesktopCloudSyncMemory(
+                uid: uid, rev: 1, scope: "long_term", kind: "note",
+                content: "我喜欢吃苹果香蕉", updatedAtMs: fixedUpdatedAt
+            )
+        ])
+        let initial = try XCTUnwrap(store.memories.first(where: { $0.uid == uid }))
+        // Warm recall cache
+        XCTAssertEqual(store.recall(query: "苹果").map(\.id), [initial.id])
+
+        // Sync overwrite with higher rev (2) but IDENTICAL updatedAtMs!
+        try store.applyRemoteSyncChanges([
+            DesktopCloudSyncMemory(
+                uid: uid, rev: 2, scope: "long_term", kind: "note",
+                content: "我改成了橙子葡萄", updatedAtMs: fixedUpdatedAt
+            )
+        ])
+
+        XCTAssertTrue(store.recall(query: "苹果").isEmpty, "同步覆写后旧词不得继续误命中缓存")
+        XCTAssertEqual(store.recall(query: "橙子").map(\.id), [initial.id], "同步覆写后新词必须立即命中")
+
+        try store.deleteMemory(id: initial.id)
+        XCTAssertTrue(store.recall(query: "橙子").isEmpty)
+    }
+
+    /// P1-4: Stopping a non-tool Gemini stream within the 33ms coalesce window must synchronously flush
+    /// the last buffered chunks BEFORE emitting the single `.cancelled` terminal event.
+    func testPass1P1_4_GeminiCancelFlushesLastBufferedChunkBeforeCancelled() async throws {
+        let run = DesktopGeneration()
+        let slot = DesktopKMPAccumulatorSlot()
+        let model = DesktopModelConfiguration(modelID: "gemini-4-carbon")
+        let bridge = DesktopProviderBridge.shared
+        let params = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
+        let initial = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .user, text: "hi")]))
+        let responseID = UUID()
+
+        run.installCancellation({}, flushBeforeCancellation: { _ = slot.flushAndStop() })
+        let acc = DesktopKMPAccumulator(messages: initial, model: params.model, responseID: responseID, run: run)
+        slot.install(acc)
+
+        let chunk1Msg = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "前半段文本，")]))[0]
+        let chunk2Msg = try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "紧邻的最后一批文本。")]))[0]
+        acc.append(MessageChunk(id: "g1", model: model.modelID, choices: [
+            UIMessageChoice(index: 0, delta: chunk1Msg, message: nil, finishReason: nil)
+        ], usage: nil))
+        acc.append(MessageChunk(id: "g2", model: model.modelID, choices: [
+            UIMessageChoice(index: 0, delta: chunk2Msg, message: nil, finishReason: nil)
+        ], usage: nil))
+
+        // Immediately cancel inside the 33ms coalesce window!
+        run.cancel()
+
+        let drained = run.drain()
+        let snapshots = drained.compactMap { event -> String? in
+            if case .snapshot(let text, _, _, _, _) = event { return text }
+            return nil
+        }
+        let cancelledCount = drained.filter {
+            if case .cancelled = $0 { return true }
+            return false
+        }.count
+        XCTAssertEqual(snapshots.last, "前半段文本，紧邻的最后一批文本。",
+                       "Gemini 取消前必须同步刷出最后 33ms 窗口内的完整已收文本")
+        XCTAssertEqual(cancelledCount, 1, "取消终态必须唯一且紧随快照之后")
+        if case .cancelled = drained.last {} else {
+            XCTFail("最后一个事件应为 .cancelled，实际为 \(String(describing: drained.last))")
+        }
     }
 }

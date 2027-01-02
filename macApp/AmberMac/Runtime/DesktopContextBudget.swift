@@ -47,30 +47,65 @@ enum DesktopContextBudget {
         messages.reduce(0) { $0 + messageTokens($1) + 4 } + textTokens(extraText)
     }
 
-    private struct MessageTokenCacheKey: Hashable {
-        let id: UUID
-        let textBytes: Int
-        let reasoningBytes: Int
-        let canonicalBytes: Int
-        let partsCount: Int
-        let imagesCount: Int
-        let videosCount: Int
-        let audiosCount: Int
+    private struct MessageTokenCacheEntry {
+        let text: String
+        let reasoning: String
+        let canonicalJSON: String?
+        let parts: [DesktopMessageContentPart]
+        let images: [DesktopMessageImage]
+        let videos: [DesktopVideoMedia]
+        let audios: [DesktopAudioMedia]
+        let tools: [DesktopToolCall]
+        let tokens: Int
+
+        func matches(_ message: DesktopMessage) -> Bool {
+            text == message.text
+                && reasoning == message.reasoning
+                && canonicalJSON == message.canonicalJSON
+                && parts == message.parts
+                && images == message.images
+                && videos == message.videos
+                && audios == message.audios
+                && tools == message.tools
+        }
     }
 
     private final class MessageTokenCache: @unchecked Sendable {
         static let shared = MessageTokenCache()
         private let lock = NSLock()
-        private var entries: [MessageTokenCacheKey: Int] = [:]
+        private let capacity = 1024
+        private var entries: [UUID: MessageTokenCacheEntry] = [:]
+        private var order: [UUID] = []
 
-        func value(for key: MessageTokenCacheKey) -> Int? {
-            lock.withLock { entries[key] }
+        func value(for message: DesktopMessage) -> Int? {
+            lock.withLock {
+                guard let entry = entries[message.id], entry.matches(message) else { return nil }
+                return entry.tokens
+            }
         }
 
-        func store(_ value: Int, for key: MessageTokenCacheKey) {
+        func store(_ tokens: Int, for message: DesktopMessage) {
+            let entry = MessageTokenCacheEntry(
+                text: message.text,
+                reasoning: message.reasoning,
+                canonicalJSON: message.canonicalJSON,
+                parts: message.parts,
+                images: message.images,
+                videos: message.videos,
+                audios: message.audios,
+                tools: message.tools,
+                tokens: tokens
+            )
             lock.withLock {
-                if entries.count >= 512 { entries.removeAll(keepingCapacity: true) }
-                entries[key] = value
+                let existed = entries[message.id] != nil
+                entries[message.id] = entry
+                if !existed {
+                    order.append(message.id)
+                    if order.count > capacity {
+                        let oldest = order.removeFirst()
+                        entries.removeValue(forKey: oldest)
+                    }
+                }
             }
         }
     }
@@ -81,21 +116,11 @@ enum DesktopContextBudget {
         if let estimated = message.estimatedTokens {
             return estimated
         }
-        let cacheKey = MessageTokenCacheKey(
-            id: message.id,
-            textBytes: message.text.utf8.count,
-            reasoningBytes: message.reasoning.utf8.count,
-            canonicalBytes: message.canonicalJSON?.utf8.count ?? 0,
-            partsCount: message.parts.count,
-            imagesCount: message.images.count,
-            videosCount: message.videos.count,
-            audiosCount: message.audios.count
-        )
-        if let cached = MessageTokenCache.shared.value(for: cacheKey) {
+        if let cached = MessageTokenCache.shared.value(for: message) {
             return cached
         }
         let computed = computeMessageTokens(message)
-        MessageTokenCache.shared.store(computed, for: cacheKey)
+        MessageTokenCache.shared.store(computed, for: message)
         return computed
     }
 

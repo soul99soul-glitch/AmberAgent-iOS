@@ -197,6 +197,7 @@ final class DesktopGeneration: @unchecked Sendable {
 }
 
 @MainActor protocol DesktopTextProvider {
+    var supportsDeferredCredentialLoading: Bool { get }
     func userMessage(id: UUID, text: String, attachments: [DesktopMessageAttachment]) throws -> DesktopMessage
     func start(configuration: DesktopProviderConfiguration, apiKey: String,
         messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration
@@ -397,6 +398,8 @@ struct DesktopRunContext: Sendable {
     /// §4.1: Non-nil when this turn was triggered by an incoming cross-device roundtrip message.
     /// Keeps local tools enabled while hard-stripping `send_to_device` to prevent ping-pong loops.
     let roundtripId: String?
+    /// Live credential loader evaluated off MainActor when the caller defers Keychain I/O out of the send frame.
+    let loadAPIKey: (@Sendable () throws -> String)?
 
     init(conversationID: UUID, toolsEnabled: Bool, autonomous: AutonomousRun? = nil,
         localChat: Bool = false, subagentsEnabled: Bool = false, approvalPolicy: DesktopApprovalPolicy? = nil,
@@ -422,7 +425,8 @@ struct DesktopRunContext: Sendable {
         resolveEgressTarget: (@MainActor @Sendable (String, String) -> (deviceId: String?, displayName: String?, targetConversationId: String?, pairingDeviceId: String?))? = nil,
         currentPairedDeviceIDs: (@MainActor @Sendable () -> Set<String>)? = nil,
         onlineDevicesForToolSpecs: [DesktopCloudClient.PairedDeviceCapabilitiesSnapshot] = [],
-        roundtripId: String? = nil) {
+        roundtripId: String? = nil,
+        loadAPIKey: (@Sendable () throws -> String)? = nil) {
         self.autonomous = autonomous
         self.localChat = localChat
         self.conversationID = conversationID; self.toolsEnabled = toolsEnabled
@@ -448,10 +452,12 @@ struct DesktopRunContext: Sendable {
         self.currentPairedDeviceIDs = currentPairedDeviceIDs
         self.onlineDevicesForToolSpecs = onlineDevicesForToolSpecs
         self.roundtripId = roundtripId
+        self.loadAPIKey = loadAPIKey
     }
 }
 
 extension DesktopTextProvider {
+    var supportsDeferredCredentialLoading: Bool { false }
     func start(configuration: DesktopProviderConfiguration, apiKey: String,
         messages: [DesktopMessage], responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
         guard context.autonomous == nil else { throw CancellationError() }

@@ -69,29 +69,9 @@ protocol DesktopCredentialStore {
     func delete(id: UUID) throws
 }
 
-private final class DesktopKeychainCache: @unchecked Sendable {
-    static let shared = DesktopKeychainCache()
-    private let lock = NSLock()
-    private var entries: [String: String] = [:]
-
-    func value(for key: String) -> String? {
-        lock.withLock { entries[key] }
-    }
-
-    func store(_ value: String, for key: String) {
-        lock.withLock { entries[key] = value }
-    }
-
-    func remove(for key: String) {
-        lock.withLock { entries.removeValue(forKey: key) }
-    }
-}
-
-struct DesktopKeychain: DesktopCredentialStore {
+struct DesktopKeychain: DesktopCredentialStore, Sendable {
     private let service: String
     init(service: String = "app.amber.mac.providers") { self.service = service }
-
-    private func cacheKey(_ id: UUID) -> String { "\(service)/\(id.uuidString)" }
 
     private func query(_ id: UUID) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -100,22 +80,14 @@ struct DesktopKeychain: DesktopCredentialStore {
     }
 
     func load(id: UUID) throws -> String {
-        let key = cacheKey(id)
-        if let cached = DesktopKeychainCache.shared.value(for: key) {
-            return cached
-        }
         var request = query(id)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound {
-            DesktopKeychainCache.shared.store("", for: key)
-            return ""
-        }
+        if status == errSecItemNotFound { return "" }
         guard status == errSecSuccess, let data = result as? Data,
               let value = String(data: data, encoding: .utf8) else { throw failure(status) }
-        DesktopKeychainCache.shared.store(value, for: key)
         return value
     }
 
@@ -133,18 +105,20 @@ struct DesktopKeychain: DesktopCredentialStore {
             status = SecItemAdd(item as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw failure(status) }
-        DesktopKeychainCache.shared.store(value, for: cacheKey(id))
     }
 
     func delete(id: UUID) throws {
         let status = SecItemDelete(query(id) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw failure(status) }
-        DesktopKeychainCache.shared.store("", for: cacheKey(id))
     }
 
     private func failure(_ status: OSStatus) -> DesktopRuntimeError {
         .message("无法访问钥匙串（\(status)），请解锁钥匙串后重试。")
     }
+}
+
+private struct UncheckedDesktopCredentialBox: @unchecked Sendable {
+    let store: any DesktopCredentialStore
 }
 
 @MainActor @Observable
@@ -518,6 +492,18 @@ final class DesktopSettings {
     }
 
     func apiKey(for id: UUID) throws -> String { try credentials.load(id: id) }
+
+    /// Live credential loader safe to execute inside a detached task off MainActor.
+    /// Reads fresh from the underlying store on every call (never caches across requests).
+    func makeLiveAPIKeyLoader(for id: UUID) -> @Sendable () throws -> String {
+        let box = UncheckedDesktopCredentialBox(store: credentials)
+        return { try box.store.load(id: id) }
+    }
+
+    func loadAPIKeyOffMain(for id: UUID) async throws -> String {
+        let loader = makeLiveAPIKeyLoader(for: id)
+        return try await Task.detached(priority: .userInitiated) { try loader() }.value
+    }
 
     // A random generation, never the key or a fingerprint of it.
     func credentialGeneration(for id: UUID) -> String {

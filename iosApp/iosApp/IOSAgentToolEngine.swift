@@ -853,6 +853,43 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
                 )
             }
 
+            // Before dispatching newly emitted tools, check whether the user sent a steering
+            // supplement (e.g. after a visible text segment was already streamed). Preserve all
+            // already-committed visible content on the assistant turn, strip only the un-dispatched
+            // pending tools so old-target tools never run, and re-plan with the new user input.
+            if let drainSteer, steps + 1 < configuration.maxSteps {
+                let preToolSteers = await drainSteer()
+                if !preToolSteers.isEmpty {
+                    let pendingCallIDs = Set(pendingTools.map(\.toolCallId))
+                    if let current = assistantMessage {
+                        let retainedParts = current.parts.filter { part in
+                            guard let tool = part as? UIMessagePart.Tool else { return true }
+                            return !pendingCallIDs.contains(tool.toolCallId)
+                        }
+                        if retainedParts.isEmpty {
+                            working.removeLast()
+                        } else {
+                            let preserved = UIMessage(
+                                id: current.id,
+                                role: current.role,
+                                parts: retainedParts,
+                                annotations: current.annotations,
+                                createdAt: current.createdAt,
+                                finishedAt: current.finishedAt,
+                                modelId: current.modelId,
+                                usage: current.usage,
+                                translation: current.translation
+                            )
+                            working[working.count - 1] = preserved
+                        }
+                    }
+                    working.append(contentsOf: preToolSteers)
+                    onMessagesUpdated?(working)
+                    steps += 1
+                    continue
+                }
+            }
+
             // P0-2 hook: 批量准入闸门(前台预算/硬失败语义)。CGC 在流完成后、
             // 执行前裁定本轮未决调用——预算耗尽或彻底未知的名字不进入执行,
             // 整批以失败文案原地收口并终止 run。nil = 放行(引擎现状)。

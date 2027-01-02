@@ -86,7 +86,7 @@ struct DesktopBubbleEntrance: ViewModifier {
         static let duration: Double = 0.28
         static let reducedDuration: Double = 0.16
         static let offsetY: CGFloat = 8
-        static let initialOpacity: Double = 0
+        static let initialOpacity: Double = 0.38
 
         static func animation(reduceMotion: Bool) -> Animation {
             reduceMotion
@@ -137,15 +137,10 @@ private struct DesktopActiveBubbleEntrance: ViewModifier {
             .onAppear {
                 guard !visible else { return }
                 guard ticket.claim(part) else { visible = true; return }
-                // Commit the initial opacity/offset frame before starting the entrance curve so
-                // AppKit/SwiftUI never coalesces insertion and target state into a single snap.
-                let reduce = reduceMotion
-                DispatchQueue.main.async {
-                    var transaction = Transaction(animation: DesktopBubbleEntrance.Style.animation(reduceMotion: reduce))
-                    transaction.disablesAnimations = false
-                    withTransaction(transaction) {
-                        visible = true
-                    }
+                var transaction = Transaction(animation: DesktopBubbleEntrance.Style.animation(reduceMotion: reduceMotion))
+                transaction.disablesAnimations = false
+                withTransaction(transaction) {
+                    visible = true
                 }
             }
     }

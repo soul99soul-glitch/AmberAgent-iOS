@@ -97,7 +97,13 @@ final class DesktopKnowledgeStore {
         let maxChars: Int
     }
     @ObservationIgnored private var staticCoreCache: (key: StaticCoreCacheKey, earliestExpiryMs: Int64?, snapshot: StaticCoreMemorySnapshot, usage: CoreUsage)?
-    @ObservationIgnored private var recallTokenCache: [Int: (updatedAt: Int64, combined: Set<String>, content: Set<String>)] = [:]
+    @ObservationIgnored private var recallTokenCache: [Int: (updatedAt: Int64, syncedRev: Int64, content: String, topicTitle: String?, combined: Set<String>, contentTokens: Set<String>)] = [:]
+
+    private func pruneRecallTokenCache(keeping records: [DesktopMemoryRecord]) {
+        guard !recallTokenCache.isEmpty else { return }
+        let liveIDs = Set(records.map(\.id))
+        recallTokenCache = recallTokenCache.filter { liveIDs.contains($0.key) }
+    }
 
     static var defaultDirectory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("Amber/Knowledge", isDirectory: true)
@@ -355,6 +361,7 @@ final class DesktopKnowledgeStore {
         try persistMemories(next, tombstones: nextTombstones)
         memories = next
         tombstones = nextTombstones
+        recallTokenCache.removeValue(forKey: id)
         if shouldNotifySync {
             onLocalMemoryMutation?()
         }
@@ -543,6 +550,7 @@ final class DesktopKnowledgeStore {
         try persistMemories(nextLive, tombstones: nextTombstones)
         memories = nextLive
         tombstones = nextTombstones
+        pruneRecallTokenCache(keeping: nextLive)
     }
 
     func applyRemoteSyncChanges(_ items: [DesktopCloudSyncMemory], nowMs: Int64 = DesktopKnowledgeStore.now) throws {
@@ -556,6 +564,7 @@ final class DesktopKnowledgeStore {
         try persistMemories(nextLive, tombstones: nextTombstones)
         memories = nextLive
         tombstones = nextTombstones
+        pruneRecallTokenCache(keeping: nextLive)
     }
 
     func markUnsyncedRecordsDirtyAfterReset(knownCloudUids: Set<String>, includeBots: Bool = false) throws {
@@ -787,11 +796,16 @@ final class DesktopKnowledgeStore {
         }
         try persistMemories(next)
         memories = next
+        pruneRecallTokenCache(keeping: next)
     }
 
     private func cachedRecallTokens(for record: DesktopMemoryRecord) -> (combined: Set<String>, content: Set<String>) {
-        if let cached = recallTokenCache[record.id], cached.updatedAt == record.updatedAt {
-            return (cached.combined, cached.content)
+        if let cached = recallTokenCache[record.id],
+           cached.updatedAt == record.updatedAt,
+           cached.syncedRev == record.syncedRev,
+           cached.content == record.content,
+           cached.topicTitle == record.topicTitle {
+            return (cached.combined, cached.contentTokens)
         }
         let contentTokens = Set(Self.recallTokens(record.content))
         let combinedTokens: Set<String>
@@ -800,7 +814,7 @@ final class DesktopKnowledgeStore {
         } else {
             combinedTokens = contentTokens
         }
-        recallTokenCache[record.id] = (record.updatedAt, combinedTokens, contentTokens)
+        recallTokenCache[record.id] = (record.updatedAt, record.syncedRev, record.content, record.topicTitle, combinedTokens, contentTokens)
         return (combinedTokens, contentTokens)
     }
 

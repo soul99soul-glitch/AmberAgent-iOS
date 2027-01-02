@@ -308,13 +308,12 @@ final class DesktopConversationLayoutTests: XCTestCase {
         _ = DesktopSendShortcut.returnKey.handleReturn(in: NSTextView(), modifiers: []) { workspace.send() }
         XCTAssertEqual(workspace.selectedID, empty.id)
         XCTAssertTrue(workspace.selectedConversationHasMessages)
+        // Immediate frame-0 visibility check (no blind sleep): transcript scroll and ink render right away.
         host.layoutSubtreeIfNeeded()
-        // Allow the unified entrance fade-in (0 -> 1 over 0.28s) to render its first visible ink.
-        try await Task.sleep(for: .milliseconds(160))
         let scroll = try XCTUnwrap(findScroll(host))
         let groups = try visibleGroups(in: host, scroll: scroll, firstFrame: true)
-        XCTAssertEqual(groups.right, 1)
-        XCTAssertEqual(groups.left, 2)
+        XCTAssertEqual(groups.right, 1, "首次发送首帧应立即呈现用户气泡")
+        XCTAssertEqual(groups.left, 2, "首次发送首帧应立即呈现助手名与状态行")
     }
 
     @MainActor func testSendAndFinalBubbleAppearOnceInHostedTranscript() async throws {
@@ -345,14 +344,15 @@ final class DesktopConversationLayoutTests: XCTestCase {
         let sent = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, user.id)])
         let answer = try XCTUnwrap(workspace.bubbleArrivals[.local(owner, reply.id)])
         XCTAssertTrue(sent.localSend)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 0), reduceMotion: false), DesktopBubbleEntrance.Style.offsetY)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .text(0, 1), reduceMotion: true), 0)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .status, reduceMotion: false), DesktopBubbleEntrance.Style.offsetY)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .header, reduceMotion: false), DesktopBubbleEntrance.Style.offsetY)
-        XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: .status, reduceMotion: true), 0)
+        // Independent numeric assertions: gentle positive upward offset (>0 and <=12pt), zero under Reduce Motion.
+        for part in [DesktopBubbleArrivals.Part.text(0, 0), .status, .header] {
+            let offset = DesktopBubbleEntrance.initialOffset(for: part, reduceMotion: false)
+            XCTAssertGreaterThan(offset, 0, "入场位移必须大于 0（\(part)）")
+            XCTAssertLessThanOrEqual(offset, 12, "入场位移应保持克制轻微（\(part)）")
+            XCTAssertEqual(DesktopBubbleEntrance.initialOffset(for: part, reduceMotion: true), 0)
+        }
         XCTAssertNil(workspace.bubbleArrivals[.local(owner, original.rowIdentity)])
-        // Withhold the first provider event until the unified entrance completes and verify every sample stays steady.
-        try await Task.sleep(for: .milliseconds(160))
+        // Immediate frame-0 visibility check + continuous observation across full 400ms window without blank flashes.
         let start = ContinuousClock.now
         var samples = 0
         repeat {
@@ -362,7 +362,7 @@ final class DesktopConversationLayoutTests: XCTestCase {
             XCTAssertEqual(groups.right, 2, "历史和本次发送的气泡应同时可见，采样 \(samples)")
             XCTAssertEqual(groups.left, 2, "助手名和状态行应同时可见，采样 \(samples)")
             samples += 1
-        } while samples < 5 || ContinuousClock.now - start < .milliseconds(280)
+        } while samples < 5 || ContinuousClock.now - start < .milliseconds(400)
         XCTAssertFalse(sent.claim(.row))
         let first = "先写第一句。<amber-split/>"
         for tail in ["下一句", "下一句也写"] {

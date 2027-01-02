@@ -744,6 +744,7 @@ struct DesktopTranscript: View {
 
     private func isEmptyStreamingAssistantPlaceholder(_ message: DesktopMessage) -> Bool {
         guard message.role == .assistant, message.state == .streaming else { return false }
+        if message.scheduledSurface != nil { return false }
         if !message.images.isEmpty || !message.videos.isEmpty || !message.audios.isEmpty { return false }
         if message.replyTo != nil || !message.reactions.isEmpty || message.unsupportedPartCount > 0 { return false }
         if workspace.settings.thinkingDisplayMode != .hidden,
@@ -751,7 +752,13 @@ struct DesktopTranscript: View {
             return false
         }
         if !workspace.settings.hidesToolCalls, !message.tools.isEmpty { return false }
-        if message.parts.contains(where: { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }) {
+        if message.parts.contains(where: { part in
+            switch part.kind {
+            case .image, .video, .audio: return true
+            case .tool: return part.genUiSurfaceJSON != nil || part.tool?.genUiSurfaceJSON != nil
+            case .text, .reasoning: return false
+            }
+        }) {
             return false
         }
         if workspace.settings.replyDeliveryMode == .segmentedBlocks {
@@ -787,14 +794,17 @@ struct DesktopTranscript: View {
         rows.followups = pendingFollowups.enumerated().map { index, message in
             (conversation.messages.count + index, message, nil, index == 0)
         }
-        // If an empty streaming assistant placeholder sits right above newly appended follow-up bubbles,
-        // relocate it below the follow-ups so there is never an orphan header above or a dead gap below.
-        if !rows.followups.isEmpty, let tail = rows.tail, isEmptyStreamingAssistantPlaceholder(tail.element) {
-            let matchedTask = workspace.activeTask(forMessageID: tail.element.id)
+        // If an empty streaming assistant placeholder sits right above newly appended follow-up bubbles
+        // for the SAME task, relocate it below the follow-ups so there is never an orphan header above
+        // or a dead gap below. Otherwise project a distinct trailing status row owned by the supplemented task.
+        let followupRunID = rows.followups.isEmpty ? nil : workspace.pendingFollowupTargetRunID(in: conversation.id)
+        if !rows.followups.isEmpty, let tail = rows.tail, isEmptyStreamingAssistantPlaceholder(tail.element),
+           let matchedTask = workspace.activeTask(forMessageID: tail.element.id),
+           (followupRunID == nil || matchedTask.token == followupRunID) {
             rows.tail = nil
             rows.trailingStatus = (conversation.messages.count + rows.followups.count, tail.element, nil, true)
-            rows.trailingStatusTaskToken = matchedTask?.token
-            rows.trailingStatusFallbackPhrase = matchedTask.map { workspace.isTaskStopping($0.token) ? "正在停止…" : "已收到补充，接着处理…" }
+            rows.trailingStatusTaskToken = matchedTask.token
+            rows.trailingStatusFallbackPhrase = workspace.isTaskStopping(matchedTask.token) ? "正在停止…" : "已收到补充，接着处理…"
         } else if let liveTrailing = workspace.liveTrailingStatusInfo(
             in: conversation.id,
             hasPendingFollowups: !rows.followups.isEmpty
@@ -802,7 +812,9 @@ struct DesktopTranscript: View {
             let alreadyAtBottom = rows.followups.isEmpty
                 && rows.tail?.element.role == .assistant
                 && rows.tail?.element.state == .streaming
-            if !alreadyAtBottom {
+            let collidesWithExisting = rows.prefix.contains { $0.element.rowIdentity == liveTrailing.message.rowIdentity }
+                || rows.tail?.element.rowIdentity == liveTrailing.message.rowIdentity
+            if !alreadyAtBottom, !collidesWithExisting {
                 rows.trailingStatus = (conversation.messages.count + rows.followups.count, liveTrailing.message, nil, true)
                 rows.trailingStatusFallbackPhrase = liveTrailing.fallbackPhrase
                 rows.trailingStatusTaskToken = liveTrailing.task?.token

@@ -573,6 +573,9 @@ final class DesktopWorkspace {
         let userMessageID: UUID?
         let initialAssistantID: UUID
         var trailingStatusRowID: UUID? = nil
+        /// Dedicated synthetic row ID used only when a trailing status row is rendered outside
+        /// `conversation.messages`, so it never collides with an existing assistant row's `rowIdentity`.
+        let detachedStatusRowID: UUID = UUID()
         var effectiveTrailingStatusRowID: UUID { trailingStatusRowID ?? initialAssistantID }
         var voiceCallID: String?
         let run: DesktopGeneration
@@ -612,7 +615,7 @@ final class DesktopWorkspace {
     @ObservationIgnored var collabWrites: [UUID: [DesktopCollabWrite]] = [:]
     @ObservationIgnored var persistence: Task<Void, Never>?
     @ObservationIgnored var activeTasks: [UUID: ActiveGeneration] = [:]
-    @ObservationIgnored var pendingTransitionStatusRowIDs: [UUID: UUID] = [:]
+    var failedQueuedNewTaskIDs: Set<UUID> = []
     @ObservationIgnored var detaching = Set<UUID>()
     @ObservationIgnored var backgroundTokens: [UUID: UUID] = [:]
     @ObservationIgnored var backgroundGenerations: [UUID: DesktopGeneration] = [:]
@@ -1696,6 +1699,24 @@ final class DesktopWorkspace {
     func requestConfiguration(_ auxiliary: DesktopAuxiliaryModelTask? = nil,
         conversationID: UUID? = nil, submission: [DesktopMessageAttachment]? = nil,
         chatText: String? = nil) throws -> (DesktopProviderConfiguration, String) {
+        let (config, userText) = try resolveRequestConfiguration(
+            auxiliary, conversationID: conversationID, submission: submission, chatText: chatText
+        )
+        return try validatedRequest(config, chatText: userText)
+    }
+
+    func requestConfigurationWithoutCredential(_ auxiliary: DesktopAuxiliaryModelTask? = nil,
+        conversationID: UUID? = nil, submission: [DesktopMessageAttachment]? = nil,
+        chatText: String? = nil) throws -> DesktopProviderConfiguration {
+        let (config, userText) = try resolveRequestConfiguration(
+            auxiliary, conversationID: conversationID, submission: submission, chatText: chatText
+        )
+        return try validatedConfigurationWithoutCredential(config, chatText: userText)
+    }
+
+    private func resolveRequestConfiguration(_ auxiliary: DesktopAuxiliaryModelTask? = nil,
+        conversationID: UUID? = nil, submission: [DesktopMessageAttachment]? = nil,
+        chatText: String? = nil) throws -> (DesktopProviderConfiguration, String?) {
         guard !isStorageReadOnlyLegacyFallback else { throw DesktopRuntimeError.message(Self.readOnlyMessage) }
         let configuration: DesktopProviderConfiguration?
         var userText: String?
@@ -1734,18 +1755,13 @@ final class DesktopWorkspace {
             }
         }
         guard let config = configuration else { throw DesktopRuntimeError.message("请先在设置中添加并选择服务商。") }
-        return try validatedRequest(config, chatText: userText)
+        return (config, userText)
     }
 
-    func validatedRequest(_ config: DesktopProviderConfiguration, chatText: String? = nil) throws -> (DesktopProviderConfiguration, String) {
+    func validatedConfigurationWithoutCredential(_ config: DesktopProviderConfiguration, chatText: String? = nil) throws -> DesktopProviderConfiguration {
         if !config.usesMagpie { try DesktopSettings.validateEndpoint(config.baseURL) }
         guard !config.modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopRuntimeError.message("请先在服务商设置中填写 Model ID。")
-        }
-        let key = try settings.apiKey(for: config.id)
-        if config.usesMagpie { _ = try DesktopMagpieRoutes(config, key: key) }
-        else if config.authMode == .apiKey, key.isEmpty, !config.baseURL.hasPrefix("http://") {
-            throw DesktopRuntimeError.message("请先在服务商设置中填写 API Key。本机模型可留空。")
         }
         var resolved = config
         if let model = resolved.selectedModel,
@@ -1759,6 +1775,13 @@ final class DesktopWorkspace {
                 resolved.models[index].reasoning = DesktopThinkingPolicy.coercedLevel(model.reasoning, supported: supported, modelID: model.modelID)
             }
         }
+        return resolved
+    }
+
+    func validatedRequest(_ config: DesktopProviderConfiguration, chatText: String? = nil) throws -> (DesktopProviderConfiguration, String) {
+        let resolved = try validatedConfigurationWithoutCredential(config, chatText: chatText)
+        let key = try settings.apiKey(for: config.id)
+        try DesktopKMPProvider.validateLoadedAPIKey(key, for: config)
         return (resolved, key)
     }
 

@@ -888,6 +888,27 @@ enum DesktopTranscriptTurnGrouping {
         message.isCrossDeviceCard || message.remoteSourceLabel != nil
     }
 
+    private static func hasRenderableContentParts(
+        _ parts: [DesktopMessageContentPart],
+        hidesToolCalls: Bool,
+        hidesThinking: Bool
+    ) -> Bool {
+        for part in parts {
+            switch part.kind {
+            case .text:
+                if let s = part.text, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            case .reasoning:
+                if !hidesThinking, let r = part.text, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            case .image, .video, .audio:
+                return true
+            case .tool:
+                if part.genUiSurfaceJSON != nil || part.tool?.genUiSurfaceJSON != nil { return true }
+                if !hidesToolCalls { return true }
+            }
+        }
+        return false
+    }
+
     private static func hasRenderableCompletedAssistantBody(
         text: String,
         reasoning: String,
@@ -896,6 +917,8 @@ enum DesktopTranscriptTurnGrouping {
         audios: [DesktopAudioMedia],
         tools: [DesktopToolCall],
         parts: [DesktopMessageContentPart],
+        canonicalJSON: String? = nil,
+        hasScheduledSurface: Bool = false,
         unsupportedPartCount: Int,
         replyTo: DesktopReplyTo?,
         reactions: [String: DesktopMessageReactionState],
@@ -903,12 +926,18 @@ enum DesktopTranscriptTurnGrouping {
         hidesToolCalls: Bool,
         hidesThinking: Bool
     ) -> Bool {
+        if hasScheduledSurface { return true }
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if !images.isEmpty || !videos.isEmpty || !audios.isEmpty || unsupportedPartCount > 0 { return true }
         if replyTo != nil || !reactions.isEmpty || variantCount > 1 { return true }
         if !hidesThinking && !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if hasRenderableContentParts(parts, hidesToolCalls: hidesToolCalls, hidesThinking: hidesThinking) { return true }
+        if let canonicalJSON,
+           let parsed = DesktopMessage.parseCanonicalParts(from: canonicalJSON, fallbackTools: tools),
+           hasRenderableContentParts(parsed, hidesToolCalls: hidesToolCalls, hidesThinking: hidesThinking) {
+            return true
+        }
         let hasToolGenUISurface = tools.contains { $0.genUiSurfaceJSON != nil }
-            || parts.contains { $0.genUiSurfaceJSON != nil || $0.tool?.genUiSurfaceJSON != nil }
         if hasToolGenUISurface { return true }
         if !hidesToolCalls && !tools.isEmpty { return true }
         return false
@@ -922,6 +951,7 @@ enum DesktopTranscriptTurnGrouping {
         guard let first = messages.first, let last = messages.last else { return nil }
         if messages.count == 1 {
             if first.state == .complete,
+               !isStandaloneMediaCard(first),
                !hasRenderableCompletedAssistantBody(
                 text: first.text,
                 reasoning: first.reasoning,
@@ -930,6 +960,8 @@ enum DesktopTranscriptTurnGrouping {
                 audios: first.audios,
                 tools: first.tools,
                 parts: first.parts,
+                canonicalJSON: first.canonicalJSON,
+                hasScheduledSurface: first.scheduledSurface != nil,
                 unsupportedPartCount: first.unsupportedPartCount,
                 replyTo: first.replyTo,
                 reactions: first.reactions,
@@ -1020,7 +1052,13 @@ enum DesktopTranscriptTurnGrouping {
 
         let mergedUnsupported = messages.reduce(0) { $0 + $1.unsupportedPartCount }
         let mergedVariantCount = max(first.variantCount, last.variantCount)
+        let hasCanonicalBody = messages.contains { msg in
+            guard let json = msg.canonicalJSON,
+                  let parsed = DesktopMessage.parseCanonicalParts(from: json, fallbackTools: msg.tools) else { return false }
+            return hasRenderableContentParts(parsed, hidesToolCalls: hidesToolCalls, hidesThinking: hidesThinking)
+        }
         if resolvedState == .complete,
+           !hasCanonicalBody,
            !hasRenderableCompletedAssistantBody(
             text: combinedText,
             reasoning: combinedReasoning,
@@ -1029,6 +1067,7 @@ enum DesktopTranscriptTurnGrouping {
             audios: mergedAudios,
             tools: mergedTools,
             parts: mergedParts,
+            hasScheduledSurface: messages.contains { $0.scheduledSurface != nil },
             unsupportedPartCount: mergedUnsupported,
             replyTo: first.replyTo ?? last.replyTo,
             reactions: mergedReactions,

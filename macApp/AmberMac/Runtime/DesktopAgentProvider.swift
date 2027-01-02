@@ -138,6 +138,8 @@ private extension DesktopRunContext {
         try self.text.userMessage(id: id, text: text, attachments: attachments)
     }
 
+    var supportsDeferredCredentialLoading: Bool { true }
+
     func start(configuration: DesktopProviderConfiguration, apiKey: String,
         messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration {
         try text.start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID)
@@ -145,6 +147,7 @@ private extension DesktopRunContext {
 
     private struct PreparedAgentLaunch: @unchecked Sendable {
         let provider: ProviderSetting
+        let routes: DesktopMagpieRoutes?
         let input: [UIMessage]
         let rawParams: TextGenerationParams
         let params: TextGenerationParams
@@ -154,12 +157,12 @@ private extension DesktopRunContext {
     func start(configuration: DesktopProviderConfiguration, apiKey: String,
         messages: [DesktopMessage], responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
         guard context.autonomous == nil else { throw CancellationError() }
-        guard context.engineEnabled else { return try start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID) }
+        guard context.engineEnabled else { return try text.start(configuration: configuration, apiKey: apiKey, messages: messages, responseID: responseID, context: context) }
         guard let persistTurns = context.persistTurns else { throw DesktopRuntimeError.message("工具任务必须关联可保存的会话。") }
         guard let model = configuration.selectedModel else { throw DesktopRuntimeError.message("请先选择模型。") }
         // Grok OAuth always targets the CLI proxy so IOSGrokWebProviderResolver recognizes it per request.
         let baseURL = configuration.authMode == .grokOAuth ? IOSGrokOAuthConstants.cliProxyBaseUrl : configuration.baseURL
-        let routes = configuration.usesMagpie ? try DesktopMagpieRoutes(configuration, key: apiKey) : nil
+        let loadAPIKey = context.loadAPIKey
         let declarations = toolDeclarations(context)
         let hasVoiceCall = context.executeVoiceCall != nil
         var residentTools: [String] = []
@@ -231,15 +234,28 @@ private extension DesktopRunContext {
                 try Task.checkCancellation()
                 // Offload heavy KMP JSON serialization, history projection, and tool schema encoding
                 // off MainActor so the user's bubble and live status row render on the next frame.
-                let prepared = try await Task.detached(priority: .userInitiated) {
+                let prepWorker = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    let resolvedKey: String
+                    if let loadAPIKey {
+                        resolvedKey = try loadAPIKey()
+                        try DesktopKMPProvider.validateLoadedAPIKey(resolvedKey, for: configuration)
+                    } else {
+                        resolvedKey = apiKey
+                    }
+                    try Task.checkCancellation()
+                    let routes = configuration.usesMagpie ? try DesktopMagpieRoutes(configuration, key: resolvedKey) : nil
                     let bridge = DesktopProviderBridge.shared
                     let provider = try bridge.configurationWithAuth(
                         kind: configuration.kind.rawValue, id: configuration.id.uuidString,
-                        name: configuration.name, baseUrl: baseURL, apiKey: apiKey, authMode: configuration.authMode.rawValue
+                        name: configuration.name, baseUrl: baseURL, apiKey: resolvedKey, authMode: configuration.authMode.rawValue
                     )
+                    try Task.checkCancellation()
                     var input = try bridge.agentRequestHistory(messages: bridge.messages(json: DesktopJSON.encode(messages)))
+                    try Task.checkCancellation()
                     let rawParams = try bridge.paramsFromJSON(json: DesktopJSON.encode(model))
                     let tools = try bridge.declarations(json: Self.schemaJSON(model.supportsToolCall == false ? [] : declarations))
+                    try Task.checkCancellation()
                     let exposure = IosToolExposureBridge(tools: tools)
                     if hasVoiceCall { exposure.exposeToolNames(names: [VoiceCallTool.name]) }
                     if !capturedResidentTools.isEmpty { exposure.exposeToolNames(names: capturedResidentTools) }
@@ -251,10 +267,16 @@ private extension DesktopRunContext {
                         input.insert(contentsOf: try bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .system, text: guidance)])), at: 0)
                     }
                     let params = rawParams.replacingTools(exposure.visibleTools())
-                    return PreparedAgentLaunch(provider: provider, input: input, rawParams: rawParams, params: params, exposure: exposure)
-                }.value
+                    return PreparedAgentLaunch(provider: provider, routes: routes, input: input, rawParams: rawParams, params: params, exposure: exposure)
+                }
+                let prepared = try await withTaskCancellationHandler {
+                    try await prepWorker.value
+                } onCancel: {
+                    prepWorker.cancel()
+                }
                 try Task.checkCancellation()
                 let provider = prepared.provider
+                let routes = prepared.routes
                 var input = prepared.input
                 let rawParams = prepared.rawParams
                 let params = prepared.params
