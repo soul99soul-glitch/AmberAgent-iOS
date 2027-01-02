@@ -352,6 +352,11 @@ extension DesktopWorkspace {
     }
 
     func controlBackground(_ id: UUID, action: DesktopTaskWatches.Control, text: String? = nil) async throws {
+        if action == .stop,
+           let cancelled = agentTasks.records.first(where: { $0.id == id && $0.background != nil && $0.status == .cancelled }),
+           backgroundGenerations[cancelled.id] == nil {
+            return
+        }
         guard let record = agentTasks.records.first(where: { $0.id == id }), let work = record.background,
               !isTerminating,
               (action == .stop || work.origin == resolvedMainConversationID),

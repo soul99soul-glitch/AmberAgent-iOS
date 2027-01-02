@@ -391,10 +391,9 @@ import Observation
         var started = DesktopScheduleRunRecord(scheduledFor: scheduledFor, startedAt: clock(), status: .running)
         started.triggerContext = context
         update(task.id) { $0.record(started) }
-        // The runner only sees the prompt; the event's details ride along at its end.
+        // Keep `input.prompt` untouched as the user-confirmed mandate; event details ride on `lastRun.triggerContext` (Pass 2 P1-1).
         var input = task
         input.lastRun = started
-        if let context { input.prompt += "\n\n" + context }
         runTasks[task.id] = Task { [weak self, runner] in
             var record = await runner(input, scheduledFor)
             guard let self else { return }

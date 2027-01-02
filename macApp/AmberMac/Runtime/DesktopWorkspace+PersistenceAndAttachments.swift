@@ -65,6 +65,12 @@ extension DesktopWorkspace {
                 running.cancel()
             } else if [.running, .waiting].contains(record.status) {
                 agentTasks.cancel(record.id)
+            } else if record.status == .interrupted {
+                let recordID = record.id
+                agentTasks.cancel(recordID)
+                Task { @MainActor [agentTasks] in
+                    await agentTasks.finish(recordID, status: .cancelled, error: "原会话已删除，后台任务已停止。", notify: false)
+                }
             }
         }
         scheduledGenerations[id]?.cancel()
@@ -598,6 +604,12 @@ extension DesktopWorkspace {
                             running.cancel()
                         } else if [.running, .waiting].contains(record.status) {
                             agentTasks.cancel(record.id)
+                        } else if record.status == .interrupted {
+                            let recordID = record.id
+                            agentTasks.cancel(recordID)
+                            Task { @MainActor [agentTasks] in
+                                await agentTasks.finish(recordID, status: .cancelled, error: "原会话已归档，后台任务已停止。", notify: false)
+                            }
                         }
                     }
                 } else { archivedConversationIDs.remove(target) }
@@ -712,6 +724,9 @@ extension DesktopWorkspace {
                 if let error = scheduler.runNow(target) { throw DesktopRuntimeError.message(error) }
                 return ["ok": true, "id": id, "status": "started"]
             case "delete":
+                guard !task.hasUnattendedAutoOrDelegatedApproval else {
+                    return ["ok": false, "status": "requires_user_action"]
+                }
                 await scheduler.delete(target)
                 return scheduler.tasks.contains(where: { $0.id == target }) ? ["ok": false, "status": "failed"] : success
             default: return unsupported

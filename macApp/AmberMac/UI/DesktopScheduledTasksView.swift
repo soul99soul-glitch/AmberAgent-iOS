@@ -232,7 +232,7 @@ struct DesktopScheduledTasksView: View {
                         ? DesktopDelegatedMandate(promptDigest: DesktopScheduledTask.promptDigest(draft?.prompt ?? ""), confirmedAt: Date())
                         : nil
                 }))
-                if draft?.isDelegatedApprovalPausedByPromptChange == true {
+                if saved?.isDelegatedApprovalPausedByPromptChange == true {
                     Label("提示词已变，代我审批已暂停", systemImage: "exclamationmark.circle")
                         .font(.system(size: 12)).foregroundStyle(DesktopTheme.accent)
                 }

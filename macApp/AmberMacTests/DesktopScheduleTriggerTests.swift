@@ -9,7 +9,7 @@ import XCTest
         var clock: () -> Date = Date.init
         private var pending: [UUID: [CheckedContinuation<DesktopScheduleRunRecord, Never>]] = [:]
         func run(_ task: DesktopScheduledTask) async -> DesktopScheduleRunRecord {
-            prompts.append(task.prompt)
+            prompts.append(task.executionPrompt)
             return await withCheckedContinuation { pending[task.id, default: []].append($0) }
         }
         func finish(_ id: UUID) {

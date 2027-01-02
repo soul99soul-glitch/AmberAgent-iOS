@@ -99,9 +99,9 @@ struct DesktopDelegatedApprovalRequest: Sendable {
 }
 
 enum DesktopDelegatedApprovalDecision: Equatable, Sendable {
-    case allow(reason: String, auditID: UUID)
-    case deny(reason: String, abortRun: Bool, auditID: UUID)
-    case ask(reason: String, auditID: UUID)
+    case allow(reason: String, auditID: UUID, auditTime: Date)
+    case deny(reason: String, abortRun: Bool, auditID: UUID, auditTime: Date)
+    case ask(reason: String, auditID: UUID, auditTime: Date)
 }
 
 /// Per-run in-memory state cleared automatically when the run ends.
@@ -418,7 +418,7 @@ actor DesktopDelegatedApprovalAuditStore {
                 verdict: .hostAsk,
                 category: payment ? "payment" : "permission",
                 reason: hardAskReason,
-                decision: .ask(reason: hardAskReason, auditID: auditID)
+                decision: .ask(reason: hardAskReason, auditID: auditID, auditTime: started)
             )
         }
 
@@ -429,7 +429,7 @@ actor DesktopDelegatedApprovalAuditStore {
                 verdict: .hostDenyRepeat,
                 category: "out_of_scope",
                 reason: reason,
-                decision: .deny(reason: reason, abortRun: false, auditID: auditID)
+                decision: .deny(reason: reason, abortRun: false, auditID: auditID, auditTime: started)
             )
         }
 
@@ -440,7 +440,7 @@ actor DesktopDelegatedApprovalAuditStore {
                 verdict: .hostAsk,
                 category: "unclear",
                 reason: reason,
-                decision: .ask(reason: reason, auditID: auditID)
+                decision: .ask(reason: reason, auditID: auditID, auditTime: started)
             )
         }
 
@@ -452,7 +452,7 @@ actor DesktopDelegatedApprovalAuditStore {
                 category: "unclear",
                 reason: reason,
                 error: "reviewer_unavailable",
-                decision: .ask(reason: reason, auditID: auditID)
+                decision: .ask(reason: reason, auditID: auditID, auditTime: started)
             )
         }
         let reviewerInfo = DesktopDelegatedApprovalReviewerModel(
@@ -484,7 +484,7 @@ actor DesktopDelegatedApprovalAuditStore {
                 category: "unclear",
                 reason: reason,
                 error: errorCode,
-                decision: .ask(reason: reason, auditID: auditID)
+                decision: .ask(reason: reason, auditID: auditID, auditTime: started)
             )
         case .success(let rawText):
             guard let parsed = Self.parseVerdictJSON(rawText) else {
@@ -495,7 +495,7 @@ actor DesktopDelegatedApprovalAuditStore {
                     category: "unclear",
                     reason: reason,
                     error: "invalid_json",
-                    decision: .ask(reason: reason, auditID: auditID)
+                    decision: .ask(reason: reason, auditID: auditID, auditTime: started)
                 )
             }
 
@@ -509,7 +509,7 @@ actor DesktopDelegatedApprovalAuditStore {
                     basis: parsed.basis.isEmpty ? nil : parsed.basis,
                     reason: reason,
                     error: "contradictory_verdict",
-                    decision: .ask(reason: reason, auditID: auditID)
+                    decision: .ask(reason: reason, auditID: auditID, auditTime: started)
                 )
             }
 
@@ -529,7 +529,7 @@ actor DesktopDelegatedApprovalAuditStore {
                     category: parsed.category,
                     basis: parsed.basis.isEmpty ? nil : parsed.basis,
                     reason: reason,
-                    decision: .deny(reason: reason, abortRun: shouldAbort, auditID: auditID)
+                    decision: .deny(reason: reason, abortRun: shouldAbort, auditID: auditID, auditTime: started)
                 )
             }
 
@@ -546,7 +546,7 @@ actor DesktopDelegatedApprovalAuditStore {
                     category: parsed.category,
                     basis: parsed.basis.isEmpty ? nil : parsed.basis,
                     reason: reason,
-                    decision: .deny(reason: reason, abortRun: false, auditID: auditID)
+                    decision: .deny(reason: reason, abortRun: false, auditID: auditID, auditTime: started)
                 )
 
             case "allow":
@@ -560,7 +560,7 @@ actor DesktopDelegatedApprovalAuditStore {
                         category: parsed.category,
                         basis: parsed.basis.isEmpty ? nil : parsed.basis,
                         reason: reason,
-                        decision: .ask(reason: reason, auditID: auditID)
+                        decision: .ask(reason: reason, auditID: auditID, auditTime: started)
                     )
                 }
                 guard parsed.category == "in_scope" else {
@@ -572,7 +572,7 @@ actor DesktopDelegatedApprovalAuditStore {
                         basis: parsed.basis.isEmpty ? nil : parsed.basis,
                         reason: reason,
                         error: "contradictory_verdict",
-                        decision: .ask(reason: reason, auditID: auditID)
+                        decision: .ask(reason: reason, auditID: auditID, auditTime: started)
                     )
                 }
                 let trimmedBasis = parsed.basis.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -585,7 +585,7 @@ actor DesktopDelegatedApprovalAuditStore {
                         basis: trimmedBasis.isEmpty ? nil : trimmedBasis,
                         reason: reason,
                         error: "basis_mismatch",
-                        decision: .ask(reason: reason, auditID: auditID)
+                        decision: .ask(reason: reason, auditID: auditID, auditTime: started)
                     )
                 }
                 if request.taintedTurn && request.isProtectedOutboundSink {
@@ -597,7 +597,7 @@ actor DesktopDelegatedApprovalAuditStore {
                         basis: trimmedBasis,
                         reason: reason,
                         error: "taint_outbound_gate",
-                        decision: .ask(reason: reason, auditID: auditID)
+                        decision: .ask(reason: reason, auditID: auditID, auditTime: started)
                     )
                 }
                 let safeParsedReason = Self.redactedText(parsed.reason)
@@ -608,7 +608,7 @@ actor DesktopDelegatedApprovalAuditStore {
                     category: parsed.category,
                     basis: trimmedBasis,
                     reason: reason,
-                    decision: .allow(reason: reason, auditID: auditID)
+                    decision: .allow(reason: reason, auditID: auditID, auditTime: started)
                 )
 
             default:
@@ -620,10 +620,60 @@ actor DesktopDelegatedApprovalAuditStore {
                     category: parsed.category,
                     basis: parsed.basis.isEmpty ? nil : parsed.basis,
                     reason: reason,
-                    decision: .ask(reason: reason, auditID: auditID)
+                    decision: .ask(reason: reason, auditID: auditID, auditTime: started)
                 )
             }
         }
+    }
+
+    /// Records a host-side escalation entry when delegated review is bypassed (e.g. cloud reviewer under confirmed local inference, Pass 2 P2-1).
+    func recordHostEscalation(
+        request: DesktopDelegatedApprovalRequest,
+        reason: String,
+        error: String
+    ) async -> (id: UUID, time: Date) {
+        let now = Date()
+        let id = UUID()
+        let argsDigest = Self.canonicalArgsDigest(request.arguments)
+        let redactedArgs = Self.redactedArguments(request.arguments)
+        let payment = Self.mayInvolvePayment(tool: request.tool, arguments: redactedArgs)
+        let reversible = request.riskLevel == .l2 && DesktopToolRegistry.l2ReversibleWriteTools.contains(request.tool)
+        let facts = DesktopDelegatedApprovalFacts(
+            effect: request.effect.rawValue,
+            riskLevel: request.riskLevel.rawValue,
+            reversible: reversible,
+            destination: Self.redactedText(request.destination),
+            taintedTurn: request.taintedTurn,
+            mayInvolvePayment: payment,
+            priorDenials: []
+        )
+        let entry = DesktopDelegatedApprovalAuditEntry(
+            id: id,
+            time: now,
+            runKind: request.runKind,
+            taskID: request.taskID,
+            taskName: request.taskName,
+            runID: request.runID,
+            callID: request.callID,
+            tool: request.tool,
+            target: Self.redactedText(request.target),
+            argsDigest: argsDigest,
+            argsPreview: Self.redactedPreview(request.arguments),
+            facts: facts,
+            mandateSource: request.mandate.source.rawValue,
+            mandateDigest: request.mandate.digest,
+            reviewerModel: nil,
+            verdict: .hostAsk,
+            category: "unclear",
+            basis: nil,
+            reason: Self.redactedText(reason),
+            latencyMs: 0,
+            error: error,
+            followUp: nil,
+            executionOutcome: nil
+        )
+        await auditStore.record(entry)
+        return (id, now)
     }
 
     // MARK: - Model Transport
@@ -767,7 +817,7 @@ actor DesktopDelegatedApprovalAuditStore {
         let jsonKeyMasked = sensitiveJSONStringValuePattern.stringByReplacingMatches(
             in: text, options: [], range: range, withTemplate: "$1\(IOSCredentialRedactor.redactionMask)$3"
         )
-        return DesktopHistoryRedaction.redact(IOSCredentialRedactor.redactCredentials(jsonKeyMasked))
+        return DesktopBackgroundWork.redact(jsonKeyMasked)
     }
 
     nonisolated static func redactedArguments(_ arguments: String) -> String {
@@ -857,7 +907,7 @@ actor DesktopDelegatedApprovalAuditStore {
            let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
            (args["domain"] as? String)?.lowercased() == "extensions",
            ["upsert", "set"].contains((args["action"] as? String)?.lowercased() ?? ""),
-           args["id"] == nil {
+           (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             return "新增 MCP 服务需用户确认。"
         }
         if paymentDetected ?? mayInvolvePayment(tool: tool, arguments: arguments) {

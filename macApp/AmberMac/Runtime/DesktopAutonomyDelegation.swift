@@ -46,6 +46,7 @@ import Foundation
         isLocalInferenceConfirmed: Bool,
         reviewer: @escaping @MainActor () -> (DesktopProviderConfiguration, String)?,
         isLocalReviewer: @escaping @MainActor (DesktopProviderConfiguration, String) -> Bool,
+        pairedDeviceIDs: @escaping @MainActor () -> Set<String> = { [] },
         current: @escaping () -> Bool
     ) -> Self {
         let fallback = interactive(tasks: tasks, current: current)
@@ -54,11 +55,7 @@ import Foundation
         return Self(current: current) { approval in
             guard current() else { throw CancellationError() }
             let resolved = reviewer()
-            if isLocalInferenceConfirmed {
-                guard let pair = resolved, isLocalReviewer(pair.0, pair.1) else {
-                    return try await fallback.request(approval)
-                }
-            }
+            let ownPaired = pairedDeviceIDs()
             let request = DesktopDelegatedApprovalRequest(
                 runKind: .autonomy,
                 taskID: nil,
@@ -71,20 +68,47 @@ import Foundation
                 target: DesktopDelegatedApprover.normalizedTarget(tool: approval.name, arguments: approval.arguments),
                 effect: DesktopToolRegistry.effect(for: approval.name, arguments: approval.arguments),
                 riskLevel: DesktopToolRegistry.riskLevel(for: approval.name, arguments: approval.arguments),
-                destination: DesktopDelegatedApprover.classifyDestination(tool: approval.name, arguments: approval.arguments),
+                destination: DesktopDelegatedApprover.classifyDestination(
+                    tool: approval.name, arguments: approval.arguments, pairedDeviceIDs: ownPaired
+                ),
                 taintedTurn: false,
                 isProtectedOutboundSink: DesktopTaintGuard.isProtectedSink(toolName: approval.name, arguments: approval.arguments),
                 currentProfile: .cautious
             )
+            if isLocalInferenceConfirmed {
+                guard let pair = resolved, isLocalReviewer(pair.0, pair.1) else {
+                    let escalation = await approver.recordHostEscalation(
+                        request: request,
+                        reason: "本机推理审阅开启时禁止使用云端审批模型，已转人工确认。",
+                        error: "local_inference_cloud_reviewer_blocked"
+                    )
+                    let granted = try await fallback.request(approval)
+                    await approver.auditStore.updateFollowUp(
+                        id: escalation.id, at: escalation.time,
+                        followUp: granted ? "user_approved" : "user_denied",
+                        executionOutcome: granted ? "approved" : "not_executed"
+                    )
+                    return granted
+                }
+            }
             let decision = await approver.evaluate(request: request, runState: runState, reviewer: resolved)
             guard current() else { throw CancellationError() }
             switch decision {
-            case .allow:
+            case .allow(_, let auditID, let auditTime):
+                await approver.auditStore.updateFollowUp(
+                    id: auditID, at: auditTime, followUp: "delegate_allowed", executionOutcome: "approved"
+                )
                 return true
             case .deny:
                 return false
-            case .ask:
-                return try await fallback.request(approval)
+            case .ask(_, let auditID, let auditTime):
+                let granted = try await fallback.request(approval)
+                await approver.auditStore.updateFollowUp(
+                    id: auditID, at: auditTime,
+                    followUp: granted ? "user_approved" : "user_denied",
+                    executionOutcome: granted ? "approved" : "not_executed"
+                )
+                return granted
             }
         }
     }

@@ -513,6 +513,9 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
                   var task = scheduler.tasks.first(where: { $0.id == id }) else {
                 return (false, ["reason": "not_found", "message": "找不到对应的定时任务"])
             }
+            if enabled && task.hasUnattendedAutoOrDelegatedApproval {
+                return (false, ["reason": "requires_user_action", "message": "已开启无人值守自动批准或代我审批的任务须在 Mac 定时任务页启用。"])
+            }
             task.enabled = enabled
             if let error = await scheduler.save(task: task) {
                 return (false, ["reason": "save_failed", "message": error])
@@ -523,8 +526,11 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
         case "run":
             guard let idStr = args["scheduleId"]?.stringValue,
                   let id = UUID(uuidString: idStr),
-                  scheduler.tasks.contains(where: { $0.id == id }) else {
+                  let task = scheduler.tasks.first(where: { $0.id == id }) else {
                 return (false, ["reason": "not_found", "message": "找不到对应的定时任务"])
+            }
+            if task.hasUnattendedAutoOrDelegatedApproval {
+                return (false, ["reason": "requires_user_action", "message": "已开启无人值守自动批准或代我审批的任务须在 Mac 定时任务页手动运行。"])
             }
             if let error = scheduler.runNow(id) {
                 return (false, ["reason": "run_failed", "message": error])

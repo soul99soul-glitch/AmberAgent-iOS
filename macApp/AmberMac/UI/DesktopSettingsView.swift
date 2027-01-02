@@ -1509,43 +1509,53 @@ struct DesktopDefaultModelRows: View {
         } else {
             helpText = value
         }
-        return HStack(spacing: 14) {
-            Text(title)
-                .padding(.leading, task == nil || task == .voice ? 0 : 17)
-                .frame(width: 122, alignment: .leading)
-            Menu {
-                Picker(title, selection: binding) {
-                    if task != nil || id == nil { Text(placeholder).tag(nil as UUID?) }
-                    ForEach(choices) { model in
-                        Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
+        let crossProviderHint: String? = (task == .approvalReview && current != nil && current?.providerID != settings.selectedProviderID)
+            ? "工具参数将发往 \(current!.providerName)" : nil
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 14) {
+                Text(title)
+                    .padding(.leading, task == nil || task == .voice ? 0 : 17)
+                    .frame(width: 122, alignment: .leading)
+                Menu {
+                    Picker(title, selection: binding) {
+                        if task != nil || id == nil { Text(placeholder).tag(nil as UUID?) }
+                        ForEach(choices) { model in
+                            Text("\(model.providerName) · \(model.modelName)").tag(Optional(model.id))
+                        }
+                    }.pickerStyle(.inline)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(verbatim: value)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
                     }
-                }.pickerStyle(.inline)
-            } label: {
-                HStack(spacing: 8) {
-                    Text(verbatim: value)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
-                }
-                .foregroundStyle(approvalUnavailable ? DesktopTheme.danger : (current == nil ? DesktopTheme.inkSecondary : DesktopTheme.accent))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(DesktopTheme.field.opacity(0.7), in: RoundedRectangle(cornerRadius: 7))
-                .overlay {
-                    if colorScheme == .light {
-                        RoundedRectangle(cornerRadius: 7).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                    .foregroundStyle(approvalUnavailable ? DesktopTheme.danger : (current == nil ? DesktopTheme.inkSecondary : DesktopTheme.accent))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(DesktopTheme.field.opacity(0.7), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay {
+                        if colorScheme == .light {
+                            RoundedRectangle(cornerRadius: 7).strokeBorder(DesktopTheme.hairline, lineWidth: 0.75)
+                        }
                     }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .accessibilityLabel(title).accessibilityValue(value)
+                .help(helpText)
+                if let task, !levels.isEmpty {
+                    thinkingMenu(task, levels: levels).frame(width: 124)
+                } else {
+                    Color.clear.frame(width: 124, height: 0)
+                }
             }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-            .accessibilityLabel(title).accessibilityValue(value)
-            .help(helpText)
-            if let task, !levels.isEmpty {
-                thinkingMenu(task, levels: levels).frame(width: 124)
-            } else {
-                Color.clear.frame(width: 124, height: 0)
+            if let crossProviderHint {
+                Text(crossProviderHint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .padding(.leading, 136)
             }
         }
         .padding(.vertical, 8)

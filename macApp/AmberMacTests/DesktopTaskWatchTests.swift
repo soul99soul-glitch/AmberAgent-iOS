@@ -2721,6 +2721,49 @@ import CryptoKit
         try await wait { f.workspace.backgroundConsumers.isEmpty }
     }
 
+    func testPass2P1_5OrphanBackgroundRevokesInteractiveForReadOnlyMCPAndCancelsInterrupted() async throws {
+        let f = try await fixture()
+        f.channel.includeReadOnlyHints = true
+        try await f.prepareMCP("synara_overview")
+        let server = try XCTUnwrap(f.model.mcpServer)
+        let provider = try XCTUnwrap(f.workspace.agentProvider)
+        f.tasks.trustProfile = .cautious
+
+        // Seed an interrupted background record tied to f.origin
+        let bgSession = UUID()
+        let bgID = UUID()
+        let now = Date()
+        let interrupted = try await f.tasks.journal.save(DesktopAgentTask(
+            id: bgID, conversationID: bgSession, title: "中断孤儿后台", status: .interrupted,
+            createdAt: now, updatedAt: now, responseID: UUID(), executionSource: .background,
+            background: DesktopBackgroundWork(origin: f.origin, request: "后台工作",
+                deadline: now.addingTimeInterval(600), maxRounds: 8, tools: true)
+        ))
+        f.tasks.publish(interrupted)
+
+        // Delete origin conversation -> interrupted orphan MUST be cancelled AND read-only MCP MUST require confirmation!
+        f.workspace.delete(f.origin)
+        let dl = Date().addingTimeInterval(2)
+        while f.tasks.records.first(where: { $0.id == bgID })?.status == .interrupted, Date() < dl {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(f.tasks.records.first(where: { $0.id == bgID })?.status, .cancelled,
+            "Deleting origin session must cancel interrupted orphan background records (Pass 2 P1-5)")
+
+        let runID = try await f.tasks.begin(conversationID: bgSession, title: "孤儿只读MCP", cancel: {})
+        let readsBefore = f.channel.reads
+        let orphanPolicy = DesktopApprovalPolicy.inheritingSession(f.origin)
+        let res = try await provider.executeToolForTesting(
+            runID: runID, owner: bgSession, name: "mcp_call_tool",
+            argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_overview","arguments":{}}"#,
+            callID: "p2-orphan-ro", approvalPolicy: orphanPolicy
+        )
+        XCTAssertFalse(res.succeeded)
+        XCTAssertTrue(res.message.hasPrefix("needs_approval:"), "Orphan background task after origin deletion must gate read-only MCP (Pass 2 P1-5): \(res.message)")
+        XCTAssertEqual(f.channel.reads, readsBefore, "0 MCP calls dispatched on orphan background session before approval")
+        await f.tasks.finish(runID, status: .cancelled)
+    }
+
     func testSplitFragmentAndRestartRecoveryInheritLiveSessionProfile() async throws {
         // 1. Split fragment under fullAutonomy auto-approves write without prompt
         let f = try await fixture()

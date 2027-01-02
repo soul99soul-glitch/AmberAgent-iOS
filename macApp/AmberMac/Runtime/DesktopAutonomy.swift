@@ -2307,6 +2307,7 @@ import Observation
                     isLocalInferenceConfirmed: localConfirmed,
                     reviewer: { [weak w] in w?.delegatedReviewerRequest(for: selected) },
                     isLocalReviewer: { config, key in key.isEmpty && Self.localCandidate(config) },
+                    pairedDeviceIDs: { [weak w] in Set(w?.cloudSelf?.pairedDevicesCapabilities.map(\.deviceId) ?? []) },
                     current: currentCheck
                 )
             } else {
