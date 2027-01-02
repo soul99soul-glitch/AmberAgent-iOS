@@ -22,6 +22,10 @@ struct AutonomyBudget: Codable, Equatable, Sendable {
     var activeNotes = 100
     var retentionDays = 30
     var reviews = 12
+    var clueItems = 32
+    var clueCharacters = 8_000
+    var continuationPerTurn = 2
+    var continuationPerNote = 5
 
     static var fields: [(key: String, title: String, path: WritableKeyPath<Self, Int>)] { [
         ("runTokens","单次 Token",\.runTokens), ("dailyTokens","每日 Token",\.dailyTokens),
@@ -30,7 +34,9 @@ struct AutonomyBudget: Codable, Equatable, Sendable {
         ("toolCalls","工具总次数",\.toolCalls), ("summaryCharacters","意图摘要字数",\.summaryCharacters),
         ("activeNotes","活跃笔记",\.activeNotes), ("characters","读取字数",\.characters), ("outputTokens","每轮输出 Token",\.outputTokens),
         ("cooldownMinutes","冷却分钟",\.cooldownMinutes), ("intentCount","关注数量",\.intentCount),
-        ("retentionDays","关注天数",\.retentionDays), ("reviews","复评次数",\.reviews)
+        ("retentionDays","关注天数",\.retentionDays), ("reviews","复评次数",\.reviews),
+        ("clueItems","线索条数",\.clueItems), ("clueCharacters","线索字数",\.clueCharacters),
+        ("continuationPerTurn","每轮接续条数",\.continuationPerTurn), ("continuationPerNote","单条接续回合",\.continuationPerNote)
     ] }
     var values: [String:Int] { Dictionary(uniqueKeysWithValues: Self.fields.map { ($0.key, self[keyPath: $0.path]) }) }
 
@@ -105,7 +111,7 @@ enum AutonomyGrant: String, Codable, CaseIterable {
 
     var title: String {
         switch self {
-        case .continuation: "确认主聊仅在本机推理，允许接续待聊笔记"
+        case .continuation: "允许主聊自然接续工作笔记"
         case .contact: "允许在本机动态给我留言"
         case .delegation: "允许申请跨端协作（逐次确认）"
         case .drafts: "允许在本机存开发需求草稿"
@@ -205,8 +211,10 @@ struct AutonomyState: Codable {
         (budget.values[key] != nil || Self.contactLockLabels[key] != nil) && (0...Int(Int32.max)).contains(value)
     }
     var grants: Set<AutonomyGrant>?
-    // A legacy grant to share a summary did not confirm local inference.
+    // Separate local-inference confirmation for local-only work notes.
     var confirmedLocalChat: AutonomyBinding?
+    var sharedIdentity: String?
+    var seenClueDigests: [String]?
     var refused: Set<String>?
     struct PendingWork: Codable, Equatable {
         let id: UUID
@@ -434,10 +442,11 @@ extension Date {
         }
     }
 
-    func enable(_ binding: AutonomyBinding, context: String, now: Int64, lastUserID: String = "") throws {
+    func enable(_ binding: AutonomyBinding, context: String, now: Int64, lastUserID: String = "",
+                sharedIdentity: String? = nil) throws {
         try update { s in
             guard !s.enabled, s.activeRun == nil else { throw CancellationError() }
-            if s.binding?.identityId != binding.identityId { s.budget = AutonomyBudget(); s.locks = nil }
+            if s.binding?.identityId != binding.identityId { s.budget = AutonomyBudget(); s.locks = nil; s.seenClueDigests = nil }
             s.nextWindow = nil
             s.windowID = UUID()
             s.windowReason = nil
@@ -447,6 +456,7 @@ extension Date {
             s.backoff = 0
             s.grants = []
             s.confirmedLocalChat = nil
+            s.sharedIdentity = sharedIdentity
             s.binding = binding
             s.policyVersion += 1
             s.enabled = true
@@ -466,7 +476,7 @@ extension Date {
                 s.pendingWork?.stopRequested = true
             }
             if action == .disable { s.enabled = false; s.grants = []; s.confirmedLocalChat = nil }
-            if action == .clear { s.last = nil; s.intents.removeAll { $0.identityId == s.binding?.identityId } }
+            if action == .clear { s.last = nil; s.seenClueDigests = nil; s.intents.removeAll { $0.identityId == s.binding?.identityId } }
             for i in s.intents.indices where s.intents[i].pending && !s.intents[i].frozen {
                 if action == .disable {
                     s.intents[i].frozen = true
@@ -628,7 +638,8 @@ extension Date {
         }
     }
 
-    func finish(_ run: AutonomousRun, decision: AutonomousDecision, refs: [AutonomousSource], now: Int64, feedback: [AutonomousSource] = []) throws {
+    func finish(_ run: AutonomousRun, decision: AutonomousDecision, refs: [AutonomousSource], now: Int64,
+                feedback: [AutonomousSource] = [], seenClues: [String] = []) throws {
         try update { s in
             guard s.valid(run, now: now), (decision.revisitAfter ?? .max) > now, s.activeRun?.rounds.last?.sent == true,
                   (s.activeRun?.tokens ?? 0) <= s.limit("runTokens"), s.tokens <= s.limit("dailyTokens") else { throw CancellationError() }
@@ -701,14 +712,18 @@ extension Date {
                 try s.changeBudget(s.budget.changing(patch), id: run.runId, now: now, reason: decision.reason)
             }
             if decision.result != .blocked {
+                if !seenClues.isEmpty {
+                    var seen = s.seenClueDigests ?? []
+                    for digest in seenClues where !digest.isEmpty && !seen.contains(digest) {
+                        seen.append(digest)
+                    }
+                    if seen.count > 256 { seen.removeFirst(seen.count - 256) }
+                    s.seenClueDigests = seen
+                }
                 let advanced = progress || [.note, .later, .contact, .proposal, .delegate].contains(decision.result)
                     || decision.operation == "complete" || decision.operation == "abandon"
+                // Free wakeup cadence (1m–24h) is planned independently of any intent's own revisitAfter.
                 s.planWindow(now: now, progress: advanced, suggested: decision.nextOpportunityAt)
-                if decision.operation == "defer", !progress, (s.backoff ?? 0) > 1,
-                   let i = s.intents.firstIndex(where: { $0.intentId == run.intentId }),
-                   let proposed = s.intents[i].revisitAfter, let retry = s.nextWindow {
-                    s.intents[i].revisitAfter = max(proposed, retry)
-                }
             }
         }
     }

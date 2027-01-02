@@ -148,7 +148,7 @@ struct DesktopAutonomyPanelView: View {
                     }
                 }
             }
-            Section("本机笔记") {
+            Section("工作笔记") {
                 if snapshot.notes.isEmpty { empty }
                 ForEach(snapshot.notes) { note in
                     HStack(alignment: .firstTextBaseline) {
@@ -200,7 +200,9 @@ private extension DesktopAutonomyNotes.Note {
         case .medium: "中"
         case .high: "高"
         }
-        return "\(category)  ·  \(status)  ·  不确定性\(degree)"
+        let scopeLabel = share == .account ? "共享" : "仅本机"
+        let verifyLabel = verified == false ? "  ·  待核实" : ""
+        return "\(scopeLabel)  ·  \(category)  ·  \(status)  ·  不确定性\(degree)\(verifyLabel)"
     }
 
     var sourceLabels: String {

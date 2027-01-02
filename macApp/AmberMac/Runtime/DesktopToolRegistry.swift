@@ -789,8 +789,8 @@ extension DesktopToolRegistry {
         autonomyStatus,
         .init(name: "history_search", description: "关键词查主聊正文，返回本轮引用 id。",
               parametersJSON: #"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"#, needsApproval: false),
-        .init(name: "history_fetch", description: "按本轮引用 id 展开主聊正文。",
-              parametersJSON: #"{"type":"object","properties":{"message_id":{"type":"string"}},"required":["message_id"],"additionalProperties":false}"#, needsApproval: false),
+        .init(name: "history_fetch", description: "按本轮引用 id（r 或 c 编号）展开主聊正文，可选 around（0–4）展开获准范围内的前后文。",
+              parametersJSON: #"{"type":"object","properties":{"message_id":{"type":"string"},"around":{"type":"integer","minimum":0,"maximum":4}},"required":["message_id"],"additionalProperties":false}"#, needsApproval: false),
         .init(name: "memory_tool", description: "search 用 query 查有效记忆，read 用本轮引用 id 展开。",
               parametersJSON: #"{"type":"object","properties":{"action":{"enum":["search","read"],"type":"string"},"query":{"type":"string"},"id":{"type":"string"}},"required":["action"],"additionalProperties":false}"#, needsApproval: false)
     ]

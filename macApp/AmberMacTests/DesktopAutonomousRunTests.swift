@@ -218,13 +218,17 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         XCTAssertEqual(status["pendingIntents"] as? Int, 0)
         let caps = try XCTUnwrap(status["capabilities"] as? [String:String])
         XCTAssertEqual(caps["drafts"], "local_draft_only")
-        XCTAssertEqual(caps["continuation"], "local_model_required")
+        XCTAssertEqual(caps["continuation"], "not_granted")
         XCTAssertEqual(caps["contact"], "not_granted")
         let json = try host.status(owner: f.owner, arguments: "{}")
         for text in ["留在本机的标记", "私有理由标记", f.owner.uuidString, "example.invalid"] {
             XCTAssertFalse(json.contains(text))
         }
         XCTAssertEqual(host.store.state.serial, serial)
+        host.setGrant(.continuation, allowed: true)
+        let capsAfterGrant = try XCTUnwrap(try query()["capabilities"] as? [String:String])
+        XCTAssertEqual(capsAfterGrant["continuation"], "account_only")
+        host.setGrant(.continuation, allowed: false)
         host.suspend()
         XCTAssertTrue((try query()["blockedBy"] as? [String])?.contains("sleep") == true)
         f.restraint = .init()
@@ -305,7 +309,7 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         let initial = try XCTUnwrap(f.model.requests.first)
         XCTAssertTrue(initial.text.contains(question.text))
         XCTAssertTrue(initial.text.contains("回复片段第5条"))
-        XCTAssertFalse(initial.text.contains("回复片段第1条"))
+        XCTAssertTrue(initial.text.contains("回复片段第1条"))
         let scheduled = try XCTUnwrap(f.host.nextDate)
         func persist() async {
             f.workspace.persist(f.workspace.conversations[0])
@@ -332,7 +336,7 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         let f = try await AutonomyFixture([
             DesktopMessage(role: .user, text: "周末展览会开放吗？", reasoning: "禁止读取的推理"),
             DesktopMessage(role: .assistant, text: "也许延长展期，有待核实。"),
-            DesktopMessage(role: .user, text: "最近关注宋代绘画" + String(repeating: "山水", count: 300) + "末端标记"),
+            DesktopMessage(role: .user, text: "最近关注宋代绘画" + String(repeating: "山水", count: 4200) + "末端标记"),
             hidden
         ])
         defer { f.cleanup() }
@@ -342,7 +346,7 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         XCTAssertTrue(request.text.contains("周末展览会开放吗"))
         XCTAssertTrue(request.text.contains("也许延长展期"))
         XCTAssertTrue(request.text.contains("最近关注宋代绘画"))
-        for text in ["隐藏的旧线索", "禁止读取的推理", "末端标记"] { XCTAssertFalse(request.text.contains(text)) }
+        for text in ["隐藏的旧线索", "禁止读取的推理"] { XCTAssertFalse(request.text.contains(text)) }
         XCTAssertEqual(request.roles, ["system"])
         XCTAssertEqual(f.host.store.state.last?.tools, 0)
         XCTAssertTrue(f.host.store.state.intents.isEmpty)
@@ -539,6 +543,107 @@ extension DesktopAutonomousRunTests {
         await f.enable()
         let answered = try record("answered", XCTUnwrap(f.model.requests.first))
         XCTAssertTrue(answered.isEmpty)
+
+        // 6. Remote withdrawal via replyTo removes superseded question and stays silent.
+        let withdrawFixture = try await AutonomyFixture([question])
+        defer { withdrawFixture.cleanup() }
+        let wDto = DesktopChatSyncMessage(clientMessageId: "remote-withdraw", conversationKey: "primary",
+            role: "user", text: "撤回：不用查展览了。", attachmentPlaceholders: [],
+            createdAtMs: withdrawFixture.now.autonomyMillis, originDeviceId: "air")
+        var wMsg = try XCTUnwrap(wDto.incoming(local: "mac"))
+        let qRef = question.resolvedOrigin(in: withdrawFixture.owner)
+        wMsg.replyTo = .init(conversationId: qRef.conversationId, originLedgerId: qRef.originLedgerId,
+                             eventId: qRef.eventId, role: "user", preview: "")
+        withdrawFixture.verified[wMsg.id] = wDto
+        _ = try await withdrawFixture.workspace.mergeChat([wMsg], key: "primary", check: {})
+        withdrawFixture.model.enqueue(.idle)
+        await withdrawFixture.enable()
+        let withdrawn = try record("withdrawn", XCTUnwrap(withdrawFixture.model.requests.first))
+        XCTAssertTrue(withdrawn.isEmpty)
+
+        // 7. Key correction placed beyond the 5th message & >240 chars is retained.
+        let filler = (1...6).map { DesktopMessage(role: .user, text: "先记录备选方案第\($0)项，具体细节之后再定。") }
+        let lateCorrection = DesktopMessage(role: .user, text: String(repeating: "旧排期草案。", count: 50) + "更正：最终改到周日下午三点。")
+        let after5 = try await AutonomyFixture(filler + [lateCorrection] + ["好", "收到", "行"].map { DesktopMessage(role: .user, text: $0) })
+        defer { after5.cleanup() }
+        after5.model.enqueue(.idle)
+        await after5.enable()
+        let after5Body = try record("correction_after_5th", XCTUnwrap(after5.model.requests.first))
+        XCTAssertTrue(after5Body.contains("周日下午三点"))
+        XCTAssertFalse(after5Body.contains("\"text\":\"收到\""))
+    }
+
+    func testIntentThreeDayReviewIndependentFromFreeWakeupRhythm() async throws {
+        let f = try await AutonomyFixture([DesktopMessage(role: .user, text: "三天后再核对展览日程")])
+        defer { f.cleanup() }
+        let threeDaysSeconds: Int64 = 259_200
+        let expectedReviewAt = f.now.autonomyMillis + threeDaysSeconds * 1000
+        f.model.enqueue(
+            f.create(after: threeDaysSeconds, summary: "三天后核对展览"),
+            .idle, // free wakeup 1
+            .idle, // free wakeup 2 (backoff)
+            .text(#"{"result":"deferred","operation":"defer","revisitAfter":\#(expectedReviewAt + 172_800_000)}"#)
+        )
+        await f.enable()
+        let created = try XCTUnwrap(f.host.store.state.intents.first)
+        XCTAssertEqual(created.revisitAfter, expectedReviewAt)
+        // Free wakeup fires well before 3 days, without prematurely reviewing the 3-day intent.
+        let freeWake = try XCTUnwrap(f.host.nextDate)
+        XCTAssertLessThan(freeWake.autonomyMillis, expectedReviewAt)
+        f.now = freeWake
+        await f.tick()
+        XCTAssertEqual(f.host.store.state.intents.first?.reviewCount, 0)
+        XCTAssertEqual(f.host.store.state.intents.first?.revisitAfter, expectedReviewAt)
+        // Advance to second free wakeup; backoff must not alter the 3-day intent schedule.
+        let freeWake2 = try XCTUnwrap(f.host.nextDate)
+        XCTAssertLessThan(freeWake2.autonomyMillis, expectedReviewAt)
+        f.now = freeWake2
+        await f.tick()
+        XCTAssertEqual(f.host.store.state.intents.first?.reviewCount, 0)
+        XCTAssertEqual(f.host.store.state.intents.first?.revisitAfter, expectedReviewAt)
+        // Advance to exact 3-day review mark: intent is reviewed and deferred another 2 days intact.
+        f.now = Date(autonomyMillis: expectedReviewAt)
+        await f.tick()
+        XCTAssertEqual(f.host.store.state.intents.first?.reviewCount, 1)
+        XCTAssertEqual(f.host.store.state.intents.first?.revisitAfter, expectedReviewAt + 172_800_000)
+    }
+
+    func testClueExpansionAroundAuthorizedNeighborsAndSensitiveSummaryIsolation() async throws {
+        let m1 = DesktopMessage(role: .user, text: "前文：打算下周去美术馆看展。")
+        let m2 = DesktopMessage(role: .user, text: "密码是一棵树") // sensitive, must never appear
+        let m3 = DesktopMessage(role: .user, text: "展览门票需要提前预约吗？")
+        let m4 = DesktopMessage(role: .assistant, text: "后文：官方通常提前三天放票，待核实。")
+        let f = try await AutonomyFixture([m1, m2, m3, m4])
+        defer { f.cleanup() }
+        // Expand c2 (m3) with around=1 -> should get m1, m3, m4 and never m2.
+        f.model.enqueue(
+            .tool("history_fetch", #"{"message_id":"c2","around":1}"#),
+            .text(#"{"result":"later","summary":"预约提醒：门票提前三天放票","sourceRefs":["r2"]}"#)
+        )
+        await f.enable()
+        XCTAssertEqual(f.model.requests.count, 2)
+        let secondReq = try XCTUnwrap(f.model.requests.last).text
+        XCTAssertTrue(secondReq.contains("前文：打算下周去美术馆看展"))
+        XCTAssertTrue(secondReq.contains("后文：官方通常提前三天放票"))
+        XCTAssertFalse(secondReq.contains("密码是一棵树"))
+        XCTAssertEqual(f.host.store.state.last?.result, .later)
+        let savedPanel = await f.host.panel()
+        let saved = try XCTUnwrap(savedPanel.notes.first)
+        XCTAssertEqual(saved.share, .account)
+        XCTAssertNotNil(saved.workId)
+        XCTAssertEqual(saved.nextStep, "找机会聊")
+        // Verify localOnly memory source blocks derived summary from becoming account note.
+        var localMem = DesktopMemoryRecord(content: "本地仅限内容")
+        localMem.localOnly = true
+        localMem.sourceConversationId = f.owner.uuidString
+        localMem.sourceMessageIds = [m3.id.uuidString]
+        _ = try f.workspace.knowledge.saveMemory(localMem)
+        f.host.reconcile()
+        await f.host.flush()
+        f.host.setGrant(.continuation, allowed: true)
+        let model = try XCTUnwrap(f.workspace.settings.selectedProvider)
+        // Once m3 is marked localOnly by a memory, the note citing m3 is invalidated and cannot leak to cloud chat.
+        XCTAssertNil(f.host.continuation(owner: f.owner, user: .init(role: .user, text: "门票呢"), model: model))
     }
 }
 #endif

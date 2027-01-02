@@ -839,7 +839,7 @@ extension DesktopWorkspace {
             run.submittedText = statusInput?.trimmingCharacters(in: .whitespacesAndNewlines)
             state.replyTools = replyTools
             #if !AMBER_MAC_PREVIEW && canImport(Shared)
-            if directComposerInput, apiKey.isEmpty, run.requiresAgentJournal,
+            if directComposerInput, run.requiresAgentJournal,
                !isPluginWake, !isSpecialistBotForPlanning, !resolvedIsVoiceDelegation, voiceCallID == nil,
                transientUserPrompt == nil, roundtripId == nil, autoGreetContinuityId == nil,
                !generativeUiRepairAttempted, let user = resolvedUserMessage, triggerUserMessageID == user.id,
@@ -854,7 +854,8 @@ extension DesktopWorkspace {
                           !self.stoppingTaskIDs.contains(token), self.backgroundTokens[token] == nil,
                           let current = self.conversations.first(where: { $0.id == conversationID })?.messages
                             .first(where: { $0.id == user.id }), current.text == user.text,
-                          let offer = self.autonomy?.continuation(owner: conversationID, user: current, model: configuration)
+                          let offer = self.autonomy?.continuation(owner: conversationID, user: current,
+                                                                  model: configuration, apiKeyIsEmpty: apiKey.isEmpty)
                     else { return nil }
                     self.activeTasks[token]?.run.permitsAutonomyOutput = offer.permits
                     return offer.text

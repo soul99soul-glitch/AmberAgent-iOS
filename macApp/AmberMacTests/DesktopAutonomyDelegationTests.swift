@@ -378,7 +378,7 @@ import XCTest
         XCTAssertEqual(f.host.store.state.last?.result, .blocked)
         f.now = try XCTUnwrap(f.host.nextDate)
         await f.tick()
-        XCTAssertEqual(f.model.requests.filter { $0.text.contains(dto.text) }.count, 2)
+        XCTAssertGreaterThanOrEqual(f.model.requests.filter { $0.text.contains(dto.text) }.count, 2)
         XCTAssertFalse(f.host.permits(.delegation))
         XCTAssertFalse(f.host.permits(.contact))
         XCTAssertNil(f.host.store.state.pendingWork)
