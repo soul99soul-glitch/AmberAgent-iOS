@@ -324,7 +324,15 @@ final class KMPProviderIntegrationTests: XCTestCase {
     }
 
     func testComposerSupplementDuringToolApprovalReachesNextRequestOnce() async throws {
-        let (workspace, _, _, root) = try scheduledWorkspace(approval: .init(), modelID: "mock-interjection-tool")
+        try await checkSupplementDuringApproval(allow: true)
+    }
+
+    func testComposerSupplementDoesNotBypassToolDenial() async throws {
+        try await checkSupplementDuringApproval(allow: false)
+    }
+
+    private func checkSupplementDuringApproval(allow: Bool) async throws {
+        let (workspace, files, _, root) = try scheduledWorkspace(approval: .init(), modelID: "mock-interjection-tool")
         defer { try? FileManager.default.removeItem(at: root) }
         workspace.agentTasks.toolsEnabled = true
         workspace.agentTasks.autoApprove = false
@@ -341,14 +349,25 @@ final class KMPProviderIntegrationTests: XCTestCase {
         workspace.send()
         XCTAssertEqual(workspace.selectedConversationActiveTasks.count, 1)
         XCTAssertEqual(workspace.agentTasks.records.first?.status, .waiting)
-        workspace.agentTasks.decide(runID: task.id, allow: true)
+        workspace.agentTasks.decide(runID: task.id, allow: allow)
         for _ in 0..<250 where workspace.isGenerating { try await Task.sleep(for: .milliseconds(20)) }
         _ = await workspace.flush()
         XCTAssertFalse(workspace.isGenerating)
         let messages = try XCTUnwrap(workspace.selectedConversation?.messages)
         XCTAssertEqual(messages.filter { $0.role == .user }.map(\.text), ["steer-one", "steer-two"])
         XCTAssertEqual(messages.flatMap(\.tools).map(\.id), ["scheduled-write-call"])
-        XCTAssertEqual(messages.last?.text, "steer-one,steer-two", workspace.errorMessage ?? "")
+        let outcome = allow ? "completed" : "denied"
+        XCTAssertEqual(messages.last?.text, "\(outcome):steer-one,steer-two", workspace.errorMessage ?? "")
+        let calls = try XCTUnwrap(workspace.agentTasks.records.first).transactions.filter { $0.name == "workspace_file_write" }
+        XCTAssertEqual(calls.map(\.state), ["finished"])
+        XCTAssertEqual(calls.map(\.outcome), [outcome])
+        let owner = try XCTUnwrap(task.conversationID)
+        let listing = try await files.list(conversationID: owner)
+        XCTAssertEqual(listing.map(\.id), allow ? ["summary.txt"] : [])
+        if allow {
+            let data = try await files.read(conversationID: owner, path: "summary.txt")
+            XCTAssertEqual(String(decoding: data, as: UTF8.self), "scheduled")
+        }
         XCTAssertEqual(workspace.agentTasks.records.map(\.status), [.completed])
         XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
     }

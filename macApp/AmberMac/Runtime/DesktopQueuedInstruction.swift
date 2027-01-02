@@ -13,10 +13,11 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
         let anchors: [UUID: String]
     }
 
+    let directComposerInput: Bool
     let originalDraft: OriginalDraft?
     let id: UUID
     let conversationID: UUID
-    let runID: UUID
+    var runID: UUID
     var kind: Kind = .supplement
     var targetTitle: String? = nil
     let text: String
@@ -25,7 +26,9 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
     var status: Status = .pending
 
     // Quotes and media need the full request builder. Preserve FIFO through the normal continuation.
-    var canInjectLive: Bool { kind == .supplement && replyTo == nil && attachments.isEmpty }
+    var waitsForPreviousReply = false
+    var requiresSeparateRequest: Bool { replyTo != nil || !attachments.isEmpty }
+    var canInjectLive: Bool { kind == .supplement && !waitsForPreviousReply && !requiresSeparateRequest }
 
     init(
         id: UUID = UUID(),
@@ -35,10 +38,12 @@ struct DesktopQueuedInstruction: Identifiable, Equatable, Sendable {
         targetTitle: String? = nil,
         text: String,
         attachments: [DesktopMessageAttachment] = [],
+        directComposerInput: Bool = false,
         originalDraft: OriginalDraft? = nil,
         replyTo: DesktopReplyTo? = nil,
         status: Status = .pending
     ) {
+        self.directComposerInput = directComposerInput
         self.originalDraft = originalDraft
         self.id = id
         self.conversationID = conversationID

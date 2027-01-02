@@ -571,7 +571,8 @@ private extension DesktopRunContext {
         let consumeEmittedImmediateAck: (@MainActor @Sendable () async -> String?)?
     }
 
-    private func resume(_ wiring: ResumeWiring, messages: sending [UIMessage], budget: Int) async -> IOSAgentToolEngineResult {
+    private func resume(_ wiring: ResumeWiring, messages: sending [UIMessage], budget: Int,
+                        resumingApproval: Bool = false) async -> IOSAgentToolEngineResult {
         let executor = wiring.executor
         let macInput = executor.macUI?.input
         let voiceFinished = DesktopRunSignal()
@@ -585,8 +586,10 @@ private extension DesktopRunContext {
         #else
         let provider = transport
         #endif
+        var configuration = IOSAgentToolEngine.Configuration(maxSteps: max(0, budget), honorApprovalPause: true)
+        configuration.resumingApproval = resumingApproval
         let engine = IOSAgentToolEngine(provider: provider, executors: registry,
-            configuration: .init(maxSteps: max(0, budget), honorApprovalPause: true), ledger: wiring.ledger,
+            configuration: configuration, ledger: wiring.ledger,
             ledgerRunId: wiring.runID.uuidString,
             automationModel: { [weak controlWorkspace] input in
                 guard wiring.sink.allowsAutomationRoute else { return nil }
@@ -623,7 +626,9 @@ private extension DesktopRunContext {
                 // This projection never becomes the engine history, the durable
                 // task, or input to a later automation model.
                 if values.last(where: { $0.role != .system })?.role == .user,
-                   let context = await wiring.sink.initialLocalContext(count: values.count) {
+                   let context = try await wiring.sink.initialLocalContext(
+                       count: values.count, trailingUsers: values.reversed().prefix { $0.role == .user }.count
+                   ) {
                     let note = DesktopMessage(role: .system, text: context)
                     projection.insert(contentsOf: try DesktopProviderBridge.shared.messages(json: DesktopJSON.encode([note])), at: 0)
                 }
@@ -658,7 +663,8 @@ private extension DesktopRunContext {
                 // Resume the same pending batch through the engine. Completed calls replay their durable result.
                 var resumed = wiring
                 resumed.params = wiring.params.replacingTools(wiring.exposure.visibleTools())
-                return await resume(resumed, messages: result.messages, budget: max(0, budget - result.stepsExecuted))
+                return await resume(resumed, messages: result.messages, budget: max(0, budget - result.stepsExecuted),
+                                    resumingApproval: true)
             }
         }
         return result
@@ -924,10 +930,18 @@ final class DesktopEngineTranscript: @unchecked Sendable {
 
     @MainActor var allowsAutomationRoute: Bool { generation.permitsAutonomyOutput == nil }
 
-    @MainActor func initialLocalContext(count: Int) async -> String? {
-        guard count == inputCount, let prepare = generation.prepareAutonomyContext else { return nil }
-        generation.prepareAutonomyContext = nil
-        return await prepare()
+    // Superseding the first upload adds user turns but no assistant or tool turns.
+    // Reuse its one-time offer only for that upload, never in the durable transcript.
+    @MainActor private var initialContext: String?
+
+    @MainActor func initialLocalContext(count: Int, trailingUsers: Int = 0) async throws -> String? {
+        guard count >= inputCount, count - inputCount <= trailingUsers else { return nil }
+        if let prepare = generation.prepareAutonomyContext {
+            generation.prepareAutonomyContext = nil
+            initialContext = await prepare()
+        }
+        guard generation.permitsOutput([]) else { throw CancellationError() }
+        return initialContext
     }
 
     func checkpoint(_ values: [UIMessage], persist: @MainActor @Sendable ([DesktopMessage]) async -> Bool) async -> Bool {

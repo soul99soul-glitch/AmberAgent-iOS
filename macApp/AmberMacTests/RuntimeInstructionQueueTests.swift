@@ -3,13 +3,14 @@ import XCTest
 
 @MainActor final class RuntimeInstructionQueueTests: XCTestCase {
     private final class Provider: DesktopTextProvider {
+        var asynchronous = false
         var runs: [DesktopGeneration] = []
         var inputs: [[DesktopMessage]] = []
         var contexts: [DesktopRunContext] = []
         var responseIDs: [UUID] = []
         func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID) throws -> DesktopGeneration { DesktopGeneration() }
         func start(configuration: DesktopProviderConfiguration, apiKey: String, messages: [DesktopMessage], responseID: UUID, context: DesktopRunContext) throws -> DesktopGeneration {
-            let run = DesktopGeneration()
+            let run = DesktopGeneration(cancellationCompletesAsynchronously: asynchronous)
             runs.append(run); inputs.append(messages); contexts.append(context); responseIDs.append(responseID)
             return run
         }
@@ -30,7 +31,7 @@ import XCTest
             values.removeAll { $0.id == id }
         }
     }
-    private func setup(tools: Bool = false) throws -> (DesktopWorkspace, Provider, Storage, UUID, UUID) {
+    private func setup(tools: Bool = false, asynchronous: Bool = false) throws -> (DesktopWorkspace, Provider, Storage, UUID, UUID) {
         let defaults = UserDefaults(suiteName: "amber.queue.\(UUID().uuidString)")!
         let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
         settings.injectCurrentTimePerTurn = false
@@ -41,11 +42,37 @@ import XCTest
         try settings.saveProvider(config, apiKey: "test-key")
         let first = DesktopConversation(title: "first"), second = DesktopConversation(title: "second")
         let storage = Storage([first, second]), provider = Provider()
+        provider.asynchronous = asynchronous
         let tasks = DesktopAgentTasks(defaults: defaults); tasks.toolsEnabled = tools
         let workspace = DesktopWorkspace(settings: settings, storage: storage, provider: provider,
             initialConversations: [first, second], agentTasks: tasks)
         workspace.draft = "initial"; workspace.send()
         return (workspace, provider, storage, first.id, second.id)
+    }
+
+    func testHandoffIncludesOnlyAcknowledgedSupplementsOnce() async throws {
+        let (workspace, _, _, owner, _) = try setup(tools: true)
+        let active = try XCTUnwrap(workspace.composerFollowupTask)
+        for text in ["two", "three"] { workspace.draft = text; workspace.send() }
+        let turns = workspace.drainQueuedInstructions(owner: owner, token: active.token)
+        XCTAssertEqual(active.run.submittedText, "initial")
+        for _ in 0..<2 {
+            let saved = await workspace.persistAgentTurns(turns, owner: owner, token: active.token)
+            XCTAssertTrue(saved)
+            XCTAssertEqual(active.run.submittedText, "initial\ntwo\nthree")
+        }
+        workspace.stopAll()
+    }
+
+    func testDeferredBatchKeepsSourceAndAllSubmittedText() async throws {
+        let (workspace, provider, _, _, _) = try setup()
+        for text in ["two", "three"] { workspace.draft = text; workspace.send() }
+        XCTAssertTrue(workspace.instructionQueue.allSatisfy { $0.directComposerInput && $0.originalDraft == nil })
+        provider.runs[0].yield(.complete)
+        for _ in 0..<200 where provider.runs.count < 2 { await Task.yield() }
+        XCTAssertEqual(provider.runs.count, 2)
+        XCTAssertEqual(provider.runs.last?.submittedText, "two\nthree")
+        workspace.stopAll()
     }
 
     func testConsecutiveSendsStayOnOriginalRunAndProjectEachBubbleOnce() async throws {
@@ -102,6 +129,168 @@ import XCTest
         _ = await workspace.flush()
         XCTAssertTrue(workspace.instructionQueue.allSatisfy { $0.status == .pending })
         XCTAssertEqual(workspace.instructionQueue.count, 4)
+    }
+
+    func testStopWithBufferedCompletionKeepsReplyWithoutResendingQuote() async throws {
+        let (workspace, provider, _, owner, _) = try setup()
+        workspace.startReply(to: try XCTUnwrap(workspace.selectedConversation?.messages.first), in: owner)
+        workspace.draft = "withheld"; workspace.send()
+        provider.runs[0].yield(.snapshot(text: "done", reasoning: ""))
+        provider.runs[0].yield(.complete)
+        workspace.stop()
+        _ = await workspace.flush()
+        XCTAssertEqual(provider.runs.count, 1)
+        XCTAssertEqual(workspace.selectedConversation?.messages.last?.text, "done")
+        XCTAssertEqual(workspace.selectedConversation?.messages.last?.state, .complete)
+        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.status), [.pending])
+    }
+
+    func testQuoteAndTextContinueInOrderOnlyAfterEachSuccess() async throws {
+        let (workspace, provider, _, owner, _) = try setup()
+        workspace.startReply(to: try XCTUnwrap(workspace.selectedConversation?.messages.first), in: owner)
+        workspace.draft = "quote"; workspace.send()
+        workspace.draft = "text"; workspace.send()
+        workspace.apply([.complete], for: owner)
+        _ = await workspace.flush()
+        XCTAssertEqual(provider.runs.count, 2)
+        let quoted = try XCTUnwrap(provider.inputs.last?.last)
+        XCTAssertTrue(quoted.text.contains("引用的消息："))
+        XCTAssertTrue(quoted.text.contains("initial"))
+        XCTAssertTrue(quoted.text.contains("quote"))
+        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.text), ["text"])
+        let live = await provider.contexts.last?.drainSteer?()
+        XCTAssertEqual(live, [])
+        workspace.apply([.complete], for: owner)
+        _ = await workspace.flush()
+        XCTAssertEqual(provider.runs.count, 3)
+        XCTAssertEqual(provider.inputs.last?.last?.text, "text")
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+        workspace.stop()
+    }
+
+    func testManualContinuationValidatesEachMediaSubmissionSeparately() async throws {
+        let (workspace, provider, _, owner, _) = try setup()
+        var config = try XCTUnwrap(workspace.settings.selectedProvider)
+        let idx = try XCTUnwrap(config.models.firstIndex { $0.id == config.selectedModelID })
+        config.models[idx].inputModalities = [.text, .audio]
+        try workspace.settings.saveProvider(config, apiKey: "test-key")
+        let token = try XCTUnwrap(workspace.composerFollowupTask?.token)
+        for name in ["first", "second"] {
+            let media = DesktopMessageAttachment(name: "\(name).wav", mimeType: "audio/wav", kind: .audio,
+                                                 dataURL: "data:audio/wav;base64,YWJj", byteCount: 8 * 1024 * 1024)
+            _ = try workspace.requestConfiguration(submission: [media])
+            workspace.instructionQueue.append(.init(conversationID: owner, runID: token, text: name, attachments: [media]))
+        }
+        workspace.stop()
+        _ = await workspace.flush()
+        workspace.sendQueuedInstructions()
+        XCTAssertEqual(provider.runs.count, 2, workspace.errorMessage ?? "")
+        XCTAssertEqual(provider.inputs.last?.last?.text, "first")
+        XCTAssertEqual(workspace.selectedQueuedMessages.filter { $0.status == .pending }.map(\.text), ["second"])
+        workspace.apply([.complete], for: owner)
+        _ = await workspace.flush()
+        XCTAssertEqual(provider.runs.count, 3)
+        XCTAssertEqual(provider.inputs.last?.last?.text, "second")
+        workspace.stop()
+    }
+
+    func testDeferredHeadDoesNotInterruptMacUIAndWithdrawalWakesLiveText() async throws {
+        let (workspace, provider, _, owner, _) = try setup(tools: true)
+        let pending = try XCTUnwrap(provider.contexts[0].macUIAccess?.hasPending)
+        var wakes = 0
+        provider.runs[0].onSupplement = { wakes += 1 }
+        workspace.startReply(to: try XCTUnwrap(workspace.selectedConversation?.messages.first), in: owner)
+        workspace.draft = "quote"; workspace.send()
+        workspace.draft = "redirect"; workspace.send()
+        XCTAssertFalse(pending())
+        XCTAssertEqual(wakes, 0)
+        let before = await provider.contexts[0].drainSteer?()
+        XCTAssertEqual(before, [])
+        workspace.withdrawQueuedInstruction(try XCTUnwrap(workspace.selectedQueuedMessages.first?.id))
+        XCTAssertTrue(pending())
+        XCTAssertEqual(wakes, 1)
+        let after = await provider.contexts[0].drainSteer?()
+        XCTAssertEqual(after?.map(\.text), ["redirect"])
+        XCTAssertFalse(pending())
+        workspace.stop()
+    }
+
+    func testTwoCompletionsBeforePersistenceResumeBothQueues() async throws {
+        let (workspace, provider, _, owner, _) = try setup()
+        let first = try XCTUnwrap(workspace.composerFollowupTask?.token)
+        workspace.draft = "A1"; workspace.send()
+        workspace.draft = "B"; workspace.sendIndependentTask()
+        let second = try XCTUnwrap(workspace.composerFollowupTask?.token)
+        workspace.draft = "B1"; workspace.send()
+        workspace.apply([.complete], for: owner, token: first)
+        workspace.apply([.complete], for: owner, token: second)
+        _ = await workspace.flush()
+        XCTAssertEqual(provider.inputs.dropFirst(2).compactMap { $0.last?.text }, ["A1", "B1"])
+        XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+        workspace.stopAll()
+    }
+
+    func testWaitingContinuationRemainsVisibleAndStartsWhenSlotReopens() async throws {
+        let (workspace, provider, _, owner, _) = try setup()
+        workspace.maxConcurrentTasks = 1
+        workspace.draft = "A1"; workspace.send()
+        workspace.apply([.complete], for: owner)
+        workspace.draft = "B"; workspace.sendIndependentTask()
+        _ = await workspace.flush()
+        XCTAssertEqual(provider.runs.count, 2)
+        XCTAssertEqual(workspace.pendingFollowupBubbles(in: owner).map(\.text), ["A1"])
+        workspace.apply([.complete], for: owner)
+        _ = await workspace.flush()
+        XCTAssertEqual(provider.runs.count, 3)
+        XCTAssertEqual(provider.inputs.last?.last?.text, "A1")
+        XCTAssertTrue(workspace.pendingFollowupBubbles(in: owner).isEmpty)
+        workspace.stop()
+    }
+
+    func testFailedPreRequestSaveRestoresWithdrawableInputDespiteFinalSnapshot() async throws {
+        let (workspace, provider, storage, owner, _) = try setup(tools: true)
+        _ = await workspace.flush()
+        workspace.draft = "not sent"; workspace.send()
+        let inputs = await provider.contexts[0].drainSteer?() ?? []
+        let input = try XCTUnwrap(inputs.first)
+        storage.failSave = true
+        let saved = await provider.contexts[0].persistTurns?(inputs)
+        XCTAssertEqual(saved, false)
+        let failure = DesktopMessage(id: provider.responseIDs[0], role: .assistant, text: "checkpoint failed")
+        workspace.apply([.transcript(inputs + [failure]), .failed("checkpoint failed")], for: owner)
+        storage.failSave = false
+        _ = await workspace.flush()
+        XCTAssertEqual(workspace.selectedQueuedMessages.map(\.status), [.pending])
+        XCTAssertFalse(storage.values.flatMap(\.messages).contains { $0.id == input.id })
+        workspace.withdrawQueuedInstruction(input.id)
+        XCTAssertEqual(workspace.draft, "not sent")
+        XCTAssertEqual(provider.runs.count, 1)
+    }
+
+    func testDeleteRollbackResolvesLeasedInputsByCanonicalID() async throws {
+        for accepted in [false, true] {
+            let (workspace, provider, storage, owner, _) = try setup(asynchronous: true)
+            _ = await workspace.flush()
+            workspace.draft = "leased"; workspace.send()
+            let inputs = await provider.contexts[0].drainSteer?() ?? []
+            if accepted { workspace.apply([.transcript(inputs)], for: owner, checkpoint: false) }
+            storage.failDelete = true
+            workspace.delete(owner)
+            _ = await workspace.flush()
+            workspace.select(owner)
+            let restored = try XCTUnwrap(workspace.selectedQueuedMessages.first)
+            XCTAssertEqual(restored.status, accepted ? .awaitingSave : .pending)
+            if accepted {
+                workspace.retryQueuedMessageSave()
+                _ = await workspace.flush()
+                XCTAssertEqual(storage.values.flatMap(\.messages).filter { $0.id == restored.id }.count, 1)
+            } else {
+                workspace.withdrawQueuedInstruction(restored.id)
+                XCTAssertEqual(workspace.draft, "leased")
+            }
+            XCTAssertTrue(workspace.selectedQueuedMessages.isEmpty)
+            XCTAssertEqual(provider.runs.count, 1)
+        }
     }
 
     func testQueuedQuoteStaysWithItsSubmissionAndReturnsWhenWithdrawn() throws {

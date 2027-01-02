@@ -273,6 +273,10 @@ import Observation
         for task in runTasks.values { task.cancel() }
     }
 
+    func resumeAfterCancelledTermination() {
+        cancelReason = nil
+    }
+
     func flush() async {
         for task in Array(runTasks.values) + Array(eventRuns.values) { await task.value }
     }

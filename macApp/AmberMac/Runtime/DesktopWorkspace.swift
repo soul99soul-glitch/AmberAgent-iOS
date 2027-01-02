@@ -551,6 +551,7 @@ final class DesktopWorkspace {
         var onVoiceReplyFinished: ((DesktopMessage?) -> Void)?
         let usesTools: Bool
         var acceptsComposerFollowups = false
+        var failedInputCheckpoint: Set<UUID> = []
         var task: Task<Void, Never>?
         var lastCheckpoint: Date
         var personaStatus: DesktopPersonaStatus?
@@ -604,6 +605,7 @@ final class DesktopWorkspace {
     }
     @ObservationIgnored var isTerminating = false
     @ObservationIgnored var queuedRequestTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
+    var readySupplementRuns: [UUID: [UUID]] = [:]
     @ObservationIgnored var inFlightHandoffAcceptIds: Set<String> = []
     @ObservationIgnored var inFlightAutoGreetKeys: Set<String> = []
     @ObservationIgnored var pendingAutoGreetByConversation: [UUID: (continuityId: String, sourceDeviceName: String)] = [:]

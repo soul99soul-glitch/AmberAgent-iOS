@@ -192,8 +192,21 @@ class ProviderHandler(BaseHTTPRequestHandler):
                 self.event(chunk({"content": " obsolete"}, "stop"))
                 self.event("[DONE]")
                 return
-            if body["model"] == "mock-interjection" or any(m["role"] == "tool" for m in body["messages"]):
-                self.event(chunk({"role": "assistant", "content": ",".join(markers)}, "stop"))
+            outputs = [m for m in body["messages"] if m["role"] == "tool"]
+            if body["model"] == "mock-interjection" or outputs:
+                prefix = ""
+                if outputs:
+                    prefix = "invalid:"
+                    if len(outputs) == 1 and outputs[0].get("tool_call_id") == "scheduled-write-call":
+                        raw = outputs[0]["content"]
+                        if isinstance(raw, list):
+                            raw = "".join(p.get("text", "") for p in raw)
+                        result = json.loads(raw)
+                        if result.get("ok") is True and result.get("path") == "summary.txt" and result.get("bytes") == 9:
+                            prefix = "completed:"
+                        elif result.get("denied") is True and result.get("status") == "denied":
+                            prefix = "denied:"
+                self.event(chunk({"role": "assistant", "content": prefix + ",".join(markers)}, "stop"))
                 self.event("[DONE]")
                 return
         if body["model"] in ("mock-scheduled-write", "mock-interjection-tool"):

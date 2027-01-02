@@ -814,6 +814,26 @@ final class DesktopStage2AlignmentTests: XCTestCase {
         XCTAssertTrue(inheritedGated.message.hasPrefix("needs_approval:"))
     }
 
+    func testDeferredFollowupDoesNotRefreshStatusOrPublishAnAck() async throws {
+        let auxiliary = ControlledProvider()
+        let (workspace, _, conv, root) = try makeConfiguredWorkspace(
+            mainProvider: ControlledProvider(), statusProvider: auxiliary, withTitleAuxiliaryModel: true)
+        defer { workspace.stopAll(); try? FileManager.default.removeItem(at: root) }
+        workspace.draft = "original"; workspace.send()
+        let active = try XCTUnwrap(workspace.composerFollowupTask)
+        let status = try XCTUnwrap(active.personaStatus)
+        workspace.apply([.snapshot(text: "answer", reasoning: "")], for: conv.id)
+        status.publishPhrase("在看原文")
+        workspace.startReply(to: try XCTUnwrap(workspace.selectedConversation?.messages.first), in: conv.id)
+        workspace.draft = "deferred quote"; workspace.send()
+        workspace.draft = "deferred text"; workspace.send()
+        for _ in 0..<30 { await Task.yield() }
+        XCTAssertFalse(auxiliary.runs.flatMap(\.messages).contains { $0.text.contains("deferred") })
+        workspace.applyPublishedImmediateAck("不应出现", conversationID: conv.id, token: active.token, isAddition: true)
+        XCTAssertEqual(status.phrase, "在看原文")
+        XCTAssertNil(workspace.activeTasks[active.token]?.emittedImmediateAckText)
+    }
+
     func testMidTurnSupplementImmediateAckUpdatesPhraseWithoutPollutingRoundZeroAndRespectsWithdraw() throws {
         let mainProvider = ControlledProvider()
         let statusProvider = ControlledProvider()

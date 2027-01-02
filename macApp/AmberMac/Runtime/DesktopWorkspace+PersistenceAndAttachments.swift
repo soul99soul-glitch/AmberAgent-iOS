@@ -61,6 +61,7 @@ extension DesktopWorkspace {
         scheduledGenerations[id]?.cancel()
         queuedRequestTasks[id]?.task.cancel()
         queuedRequestTasks[id] = nil
+        readySupplementRuns[id] = nil
         botDispatchQueues[id] = nil
         if generatingConversationIDs.contains(id) {
             stop(id)
@@ -132,7 +133,13 @@ extension DesktopWorkspace {
                 self.refreshSidebar()
                 self.drafts[id] = savedDraft
                 self.attachments[id] = savedAttachments
-                self.instructionQueue.append(contentsOf: savedQueue)
+                let restoredIDs = Set(recoverable?.messages.map(\.id) ?? [])
+                for var item in savedQueue {
+                    if item.status == .delivering {
+                        item.status = restoredIDs.contains(item.id) ? .awaitingSave : .pending
+                    }
+                    self.instructionQueue.append(item)
+                }
                 if self.selectedID == nil { self.select(id) }
                 self.recordError("删除失败，会话已恢复。请检查磁盘或文件权限后重试。", owner: id)
             }
@@ -195,6 +202,13 @@ extension DesktopWorkspace {
                 savedByID[message.id] = message
             }
             let durableIDs = Set(savedByID.keys)
+            // Only the first durable acknowledgement adds a live follow-up to the handoff request.
+            for item in self.instructionQueue where item.conversationID == value.id && item.kind == .supplement
+                && durableIDs.contains(item.id) {
+                guard let active = self.activeTasks[item.runID], active.ownedMessageIDs.contains(item.id),
+                      let source = self.handoffSource(active) else { continue }
+                active.run.submittedText = [self.instruction(active, source), item.text].joined(separator: "\n")
+            }
             self.instructionQueue.removeAll { $0.conversationID == value.id && durableIDs.contains($0.id) }
             // The saved full document is the next base; newer visible messages remain owned by their run.
             if let canonical = saved.canonicalJSON { self.conversations[index].canonicalJSON = canonical }

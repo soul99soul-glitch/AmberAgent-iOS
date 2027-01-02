@@ -5,6 +5,27 @@ import XCTest
 /// P2 review B3 and the tool-mode overflow message. These need `DesktopAgentProvider`, which the SwiftPM runtime
 /// host cannot compile (it links the KMP Shared framework), so they live in the Xcode test target.
 @MainActor final class DesktopAgentProviderPathTests: XCTestCase {
+    func testWrappedProviderCancellationYieldsToNewerInput() async throws {
+        let signal = IOSLiveInterjectionSignal()
+        let (started, ready) = AsyncStream<Void>.makeStream()
+        let request = Task {
+            do {
+                _ = try await signal.stream(at: 0) {
+                    ready.yield(())
+                    do { try await Task.sleep(for: .seconds(5)) }
+                    catch { throw StreamStepFailure(underlying: error, assistant: nil) }
+                    throw CancellationError()
+                }
+                return false
+            } catch is IOSLiveInterjectionSignal.Superseded { return true }
+        }
+        for await _ in started { break }
+        signal.signalModelBoundaryOnly()
+        let superseded = try await request.value
+        XCTAssertTrue(superseded)
+        XCTAssertEqual(signal.toolInterruptRevision, 0)
+    }
+
     func testAutomationModelSettingsRouteAndStatus() async throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "amber.automation.\(UUID())"))
         let credentials = DesktopMemoryCredentials()

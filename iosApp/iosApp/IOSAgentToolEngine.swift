@@ -86,6 +86,9 @@ public final class IOSLiveInterjectionSignal: @unchecked Sendable {
                 // assistant snapshot. Await the already-cancelled provider to preserve it.
                 return try await provider.value.value
             } catch let failure as StreamStepFailure {
+                // The cancelled provider can finish its wrapped failure before the supersession
+                // signal finishes the result stream. A real stop still owns the partial snapshot.
+                if !Task.isCancelled, self.revision != revision { throw Superseded() }
                 throw failure
             } catch {
                 if self.revision != revision { throw Superseded() }
@@ -114,6 +117,7 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         public let honorApprovalPause: Bool
         /// Silent workers have no user-facing summary and must not exceed their provider turn budget.
         var summarizeLoopGuardStop = true
+        var resumingApproval = false
         public let fastFirstReasoning: Bool
         public let routerReasoningName: String?
         public let workerReasoningName: String?
@@ -460,7 +464,9 @@ public final class IOSAgentToolEngine: @unchecked Sendable {
         let hasPendingTools = interjections != nil && working.contains { message in
             message.role == .assistant && message.getTools().contains { $0.output.isEmpty }
         }
-        let pendingInput = hasPendingTools ? await drainSteer?() ?? [] : []
+        // An approval decision belongs to the suspended batch. Ordinary follow-ups are read
+        // at the next model boundary, after that decision has been applied.
+        let pendingInput = hasPendingTools && !configuration.resumingApproval ? await drainSteer?() ?? [] : []
         let hadPendingInput = !pendingInput.isEmpty
         let preExistingResult = await batchExecutor.executePreExistingPendingTools(
             in: working,

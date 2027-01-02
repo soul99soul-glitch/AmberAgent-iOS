@@ -52,7 +52,7 @@ extension DesktopWorkspace {
     var selectedSupplementRunID: UUID? {
         guard let selectedID, let runID = supplementTargets[selectedID],
               let active = activeTasks[runID], active.conversationID == selectedID,
-              !stoppingTaskIDs.contains(runID) else {
+              backgroundTokens[runID] == nil, !stoppingTaskIDs.contains(runID) else {
             return nil
         }
         return runID
@@ -66,7 +66,7 @@ extension DesktopWorkspace {
     var composerFollowupTask: ActiveGeneration? {
         guard !generatingTaskIDs.isEmpty else { return nil }
         return selectedSupplementTask ?? selectedConversationActiveTasks.last {
-            $0.acceptsComposerFollowups && !stoppingTaskIDs.contains($0.token)
+            $0.acceptsComposerFollowups && backgroundTokens[$0.token] == nil && !stoppingTaskIDs.contains($0.token)
         }
     }
 
@@ -74,8 +74,12 @@ extension DesktopWorkspace {
     // The canonical transcript takes over the same ID when the engine consumes it.
     func pendingFollowupBubbles(in owner: UUID) -> [DesktopMessage] {
         instructionQueue.compactMap { item in
-            guard item.conversationID == owner, item.kind == .supplement,
-                  let active = activeTasks[item.runID], !active.ownedMessageIDs.contains(item.id) else { return nil }
+            guard item.conversationID == owner, item.kind == .supplement else { return nil }
+            if let active = activeTasks[item.runID] {
+                guard !active.ownedMessageIDs.contains(item.id) else { return nil }
+            } else {
+                guard item.status == .pending, readySupplementRuns[owner]?.contains(item.runID) == true else { return nil }
+            }
             let text = item.originalDraft?.text ?? item.text
             let names = item.attachments.map(\.name).joined(separator: "、")
             return DesktopMessage(id: item.id, role: .user, text: [text, names].filter { !$0.isEmpty }.joined(separator: "\n"),
@@ -194,10 +198,6 @@ extension DesktopWorkspace {
             errorMessage = "附件正在读取，请稍候再发送。"
             return
         }
-        if composerSend, !independent, let task = composerFollowupTask {
-            queueInstruction(for: task.token)
-            return
-        }
         let rawDraft = widgetAction ?? draft
         let text = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentAttachments = composerSend ? pendingAttachments : []
@@ -206,6 +206,14 @@ extension DesktopWorkspace {
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         autonomy?.interrupt()
         #endif
+        if composerSend, !independent, let task = composerFollowupTask {
+            guard !detaching.contains(task.token) else {
+                errorMessage = "任务正在转后台，请稍后再发送。"
+                return
+            }
+            queueInstruction(for: task.token)
+            return
+        }
         do {
             let request = try requestConfiguration(submission: composerSend ? nil : [], chatText: composerSend ? text : nil)
             if selectedID == nil { createConversation() }
@@ -235,6 +243,7 @@ extension DesktopWorkspace {
                         targetTitle: taskTitle,
                         text: submission.text,
                         attachments: submission.attachments,
+                        directComposerInput: composerSend,
                         originalDraft: composerSend ? .init(text: rawDraft, documents: currentAttachments, anchors: currentAnchors) : nil,
                         replyTo: pendingReply,
                         status: .pending
@@ -297,7 +306,7 @@ extension DesktopWorkspace {
         guard let targetRunID = resolvedRunID,
               let active = activeTasks[targetRunID],
               active.conversationID == owner,
-              !stoppingTaskIDs.contains(targetRunID) else { return false }
+              backgroundTokens[targetRunID] == nil, !stoppingTaskIDs.contains(targetRunID) else { return false }
         guard !isReadingAttachments else { return false }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !pendingAttachments.isEmpty else { return false }
@@ -310,6 +319,7 @@ extension DesktopWorkspace {
         let item = DesktopQueuedInstruction(
             conversationID: owner, runID: active.token, targetTitle: active.title,
             text: submission.text, attachments: submission.attachments,
+            directComposerInput: true,
             originalDraft: pendingAttachments.isEmpty ? nil : .init(text: draft, documents: pendingAttachments, anchors: anchors),
             replyTo: pendingReplyDrafts[owner]
         )
@@ -317,9 +327,22 @@ extension DesktopWorkspace {
         clearComposerAfterSend(in: owner)
         bubbleArrivals.insert(.local(owner, item.id), localSend: true)
         lastLocalSendID = item.id
-        if instructionQueue.first(where: { $0.runID == active.token && $0.status == .pending })?.canInjectLive == true {
-            active.run.onSupplement?()
+        if liveSupplements(owner: owner, token: active.token).last?.id == item.id {
+            wakeForSupplement(item, active: active)
         }
+        return true
+    }
+
+    private func liveSupplements(owner: UUID, token: UUID) -> ArraySlice<DesktopQueuedInstruction> {
+        instructionQueue.filter {
+            $0.conversationID == owner && $0.kind == .supplement && $0.runID == token && $0.status == .pending
+        }.prefix(while: \.canInjectLive)
+    }
+
+    private func wakeForSupplement(_ item: DesktopQueuedInstruction, active: ActiveGeneration) {
+        let owner = item.conversationID
+        let text = item.text
+        active.run.onSupplement?()
         if let conversation = conversations.first(where: { $0.id == owner }) {
             active.personaStatus?.refresh(soul: agentSoul, systemPrompt: settings.systemPrompt, history: insights.currentTopic(conversation.messages, owner: conversation.id),
                                          latest: text, isAddition: true)
@@ -336,7 +359,6 @@ extension DesktopWorkspace {
                 }
             }
         }
-        return true
     }
 
     func withdrawQueuedInstruction(_ id: UUID) {
@@ -367,9 +389,13 @@ extension DesktopWorkspace {
         let restored = [existing, item.originalDraft?.text ?? item.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
         if item.conversationID == selectedID { draft = restored }
         drafts[item.conversationID] = restored
-        let latestSupplement = instructionQueue.last { $0.kind == .supplement && $0.runID == item.runID }
+        let prior = liveSupplements(owner: owner, token: item.runID)
         instructionQueue.removeAll { $0.id == id }
-        if latestSupplement?.id == id { activeTasks[item.runID]?.personaStatus?.clear() }
+        guard let active = activeTasks[item.runID], !stoppingTaskIDs.contains(item.runID) else { return }
+        if prior.last?.id == id { active.personaStatus?.clear() }
+        if prior.isEmpty, let next = liveSupplements(owner: owner, token: item.runID).last {
+            wakeForSupplement(next, active: active)
+        }
     }
 
     func sendQueuedInstructions() {
@@ -408,9 +434,7 @@ extension DesktopWorkspace {
         if let id = backgroundTokens[token] { return agentTasks.backgroundNotes(id) }
         guard let active = activeTasks[token], active.conversationID == owner,
               !stoppingTaskIDs.contains(token) else { return [] }
-        let pending = instructionQueue.filter {
-            $0.conversationID == owner && $0.kind == .supplement && $0.runID == token && $0.status == .pending
-        }.prefix(while: \.canInjectLive)
+        let pending = liveSupplements(owner: owner, token: token)
         guard !pending.isEmpty else { return [] }
         do {
             let messages = try pending.map(queuedMessage)
@@ -429,49 +453,21 @@ extension DesktopWorkspace {
               !unsavedConversationIDs.contains(owner),
               canStartNewTaskImmediately(in: owner) else { return }
 
-        if let runID {
-            let pendingSupplements = instructionQueue.filter {
-                $0.conversationID == owner && $0.kind == .supplement && $0.runID == runID && $0.status == .pending
-            }
-            if !pendingSupplements.isEmpty {
-                do {
-                    let messages = try pendingSupplements.map(queuedMessage)
-                    let request = try requestConfiguration(
-                        conversationID: owner, submission: pendingSupplements.flatMap(\.attachments),
-                        chatText: messages.map(\.text).joined(separator: "\n")
-                    )
-                    let ids = Set(pendingSupplements.map(\.id))
-                    for queueIndex in instructionQueue.indices where ids.contains(instructionQueue[queueIndex].id) {
-                        instructionQueue[queueIndex].status = .delivering
-                    }
-                    for message in messages { announceInsertion(message, in: owner, localSend: true) }
-                    conversations[index].messages.append(contentsOf: messages)
-                    startGeneration(
-                        conversationID: owner,
-                        configuration: request.0,
-                        apiKey: request.1,
-                        triggerUserMessageID: messages.last?.id,
-                        directComposerInput: pendingSupplements.last?.originalDraft != nil
-                    )
-                } catch {
-                    recordError("排队指令尚未发送，已保留在队列中。\(error.localizedDescription)", owner: owner)
-                }
+        if runID == nil {
+            if instructionQueue.contains(where: { $0.conversationID == owner && $0.kind == .newTask && $0.status == .pending }) {
+                startNextQueuedNewTasks(preferredOwner: owner)
                 return
             }
+            guard !generatingConversationIDs.contains(owner) else { return }
         }
-
-        // If there is a pending newTask in this conversation, start one per available concurrency slot.
-        if instructionQueue.contains(where: { $0.conversationID == owner && $0.kind == .newTask && $0.status == .pending }) {
-            startNextQueuedNewTasks(preferredOwner: owner)
-            return
+        let waiting = instructionQueue.filter {
+            $0.conversationID == owner && $0.kind == .supplement && $0.status == .pending
+                && (runID == nil || $0.runID == runID)
         }
-
-        // Fallback: manual send of any remaining pending supplement items when the conversation is idle.
-        guard !generatingConversationIDs.contains(owner) else { return }
-        let pending = instructionQueue.filter {
-            $0.conversationID == owner && $0.status == .pending && (runID == nil || $0.runID == runID)
-        }
-        guard !pending.isEmpty else { return }
+        guard let first = waiting.first else { return }
+        // Only adjacent plain inputs can share a request. A quote must be the triggering
+        // user message, and media limits apply to each original submission.
+        let pending = first.requiresSeparateRequest ? waiting.prefix(1) : waiting.prefix { !$0.requiresSeparateRequest }
         do {
             let messages = try pending.map(queuedMessage)
             let request = try requestConfiguration(
@@ -484,18 +480,32 @@ extension DesktopWorkspace {
             }
             for message in messages { announceInsertion(message, in: owner, localSend: true) }
             conversations[index].messages.append(contentsOf: messages)
-            startGeneration(
-                conversationID: owner,
-                configuration: request.0,
-                apiKey: request.1,
-                triggerUserMessageID: messages.last?.id,
-                directComposerInput: pending.last?.originalDraft != nil
-            )
+            let next = UUID()
+            if startGeneration(conversationID: owner, configuration: request.0, apiKey: request.1,
+                               token: next, triggerUserMessageID: messages.last?.id,
+                               directComposerInput: pending.last?.directComposerInput == true,
+                               statusInput: pending.map { $0.originalDraft?.text ?? $0.text }.joined(separator: "\n")),
+               waiting.count > pending.count {
+                // The remainder advances only if this batch succeeds. New input cannot overtake it.
+                let remaining = Set(waiting.dropFirst(pending.count).map(\.id))
+                for index in instructionQueue.indices where remaining.contains(instructionQueue[index].id) {
+                    instructionQueue[index].runID = next
+                    instructionQueue[index].waitsForPreviousReply = true
+                }
+            }
         } catch { recordError("排队指令尚未发送，已保留在队列中。\(error.localizedDescription)", owner: owner) }
     }
 
     func startNextQueuedNewTasks(preferredOwner: UUID? = nil) {
         guard !isLoading, !isManagingBackup else { return }
+        // One writer may cover several completions. Keep their run IDs until capacity returns.
+        for owner in Array(readySupplementRuns.keys) where queuedRequestTasks[owner] == nil {
+            while let token = readySupplementRuns[owner]?.first, canStartQueuedNewTask(in: owner) {
+                readySupplementRuns[owner]?.removeFirst()
+                startQueuedRequest(owner: owner, runID: token)
+            }
+            if readySupplementRuns[owner]?.isEmpty == true { readySupplementRuns[owner] = nil }
+        }
         while activeTasks.count < max(1, maxTotalConcurrentTasks) {
             let candidateIndex = instructionQueue.indices.first { idx in
                 let item = instructionQueue[idx]
@@ -525,7 +535,7 @@ extension DesktopWorkspace {
                     configuration: request.0,
                     apiKey: request.1,
                     triggerUserMessageID: userMessage.id,
-                    directComposerInput: item.originalDraft != nil,
+                    directComposerInput: item.directComposerInput,
                     taskTitle: item.targetTitle, statusInput: item.originalDraft?.text ?? item.text
                 )
             } catch {
@@ -550,6 +560,7 @@ extension DesktopWorkspace {
         conversationID: UUID,
         configuration: DesktopProviderConfiguration,
         apiKey: String,
+        token: UUID = UUID(),
         preparedResponseID: UUID? = nil,
         triggerUserMessageID: UUID? = nil,
         directComposerInput: Bool = false,
@@ -740,7 +751,6 @@ extension DesktopWorkspace {
             if selectedID == conversationID { errorMessage = nil }
             conversationErrors[conversationID] = nil
         }
-        let token = UUID()
         let usesTools = effectiveToolsEnabled || effectiveSubagentsEnabled
         generatingTaskIDs.insert(token)
         stoppingTaskIDs.remove(token)
@@ -778,10 +788,7 @@ extension DesktopWorkspace {
                         return await self.persistAgentTurns(turns, owner: conversationID, token: token)
                     },
                     hasPendingSteer: { [weak self] in
-                        self?.instructionQueue.contains {
-                            $0.conversationID == conversationID && $0.runID == token &&
-                                $0.kind == .supplement && $0.status == .pending
-                        } ?? true
+                        self?.liveSupplements(owner: conversationID, token: token).isEmpty != true
                     },
                     drainSteer: { [weak self] in
                         self?.drainQueuedInstructions(owner: conversationID, token: token) ?? []
@@ -946,9 +953,8 @@ extension DesktopWorkspace {
         if isAddition {
             // Interjection ack updates only the single-line status (matching iOS) and is discarded
             // if the user withdrew all supplements for this run before the callback arrived.
-            let hasActiveSupplement = instructionQueue.contains {
-                $0.conversationID == conversationID && $0.kind == .supplement
-                    && $0.runID == token && ($0.status == .pending || $0.status == .delivering)
+            let hasActiveSupplement = !liveSupplements(owner: conversationID, token: token).isEmpty || instructionQueue.contains {
+                $0.conversationID == conversationID && $0.runID == token && $0.canInjectLive && $0.status == .delivering
             }
             guard hasActiveSupplement else { return }
             active.personaStatus?.publishPhrase(trimmed)
@@ -1071,6 +1077,12 @@ extension DesktopWorkspace {
         activeTasks[resolvedToken] = active
         if let rawTerminal = terminal {
             var resolvedTerminal = rawTerminal
+            // The engine's last error snapshot still contains input rejected by the
+            // pre-request checkpoint. Leave that input in the queue, not in sent history.
+            if rawTerminal != .complete, !active.failedInputCheckpoint.isEmpty {
+                conversations[index].messages.removeAll { active.failedInputCheckpoint.contains($0.id) }
+                active.ownedMessageIDs.removeAll { active.failedInputCheckpoint.contains($0) }
+            }
             let ownedSet = Set(active.ownedMessageIDs)
             if active.assistantID == nil, resolvedTerminal != .complete {
                 let reply = DesktopMessage(role: .assistant, text: "", state: resolvedTerminal)
@@ -1236,6 +1248,7 @@ extension DesktopWorkspace {
                 speech.announce(replies, route: DesktopVoiceAudioPipeline.detectCoreAudioOutputRoute())
             }
             active.onVoiceReplyFinished?(finalAssistant)
+            let continueSupplements = resolvedTerminal == .complete && pendingSupplement && !stoppingTaskIDs.contains(completedToken)
             let notify = !active.isPluginWake && !active.usesTools && (terminal == .complete || terminal == .failed)
             clearTask(token: completedToken, conversationID: conversationID)
             if let roundtripId = active.roundtripId {
@@ -1310,23 +1323,23 @@ extension DesktopWorkspace {
                     toolCallCount: turnAssistants.reduce(0) { $0 + $1.tools.count }, hadError: terminal == .failed),
                     automatic: active.isPluginWake || active.autoGreetContinuityId != nil)
             }
-            let hasPendingSupplement = terminal == .complete && pendingSupplement
-            let hasPendingNewTask = instructionQueue.contains(where: {
+            if continueSupplements {
+                readySupplementRuns[conversationID, default: []].append(completedToken)
+            }
+            let hasQueuedWork = !readySupplementRuns.isEmpty || instructionQueue.contains {
                 $0.kind == .newTask && $0.status == .pending
-            })
-            if hasPendingSupplement || hasPendingNewTask {
+            }
+            if hasQueuedWork {
                 let followupToken = UUID()
                 let task = Task { [weak self] in
                     await writer?.value
                     guard let self, self.queuedRequestTasks[conversationID]?.token == followupToken else { return }
                     self.queuedRequestTasks[conversationID] = nil
                     guard !Task.isCancelled else { return }
-                    if hasPendingSupplement {
-                        self.startQueuedRequest(owner: conversationID, runID: completedToken)
+                    if self.unsavedConversationIDs.contains(conversationID) {
+                        self.readySupplementRuns[conversationID] = nil
                     }
-                    if hasPendingNewTask {
-                        self.startNextQueuedNewTasks(preferredOwner: conversationID)
-                    }
+                    self.startNextQueuedNewTasks(preferredOwner: conversationID)
                     _ = self.dispatchNextPendingRoundtripIfIdle(for: conversationID)
                 }
                 queuedRequestTasks[conversationID] = (followupToken, task)
@@ -1335,7 +1348,7 @@ extension DesktopWorkspace {
             if terminal == .complete && !generatingConversationIDs.contains(conversationID) {
                 scheduleAutomaticCompaction(owner: conversationID)
             }
-            if !hasPendingSupplement, !hasPendingNewTask {
+            if !hasQueuedWork {
                 if !dispatchNextPendingRoundtripIfIdle(for: conversationID) {
                     dispatchPendingHandoffAutoGreetIfIdle(for: conversationID)
                 }
@@ -1462,6 +1475,14 @@ extension DesktopWorkspace {
             apply([.cancelled], for: owner, token: token)
             return false
         }
+        if unsavedConversationIDs.contains(owner), turns.last?.role == .user {
+            let tail = Set(turns.reversed().prefix { $0.role == .user }.map(\.id))
+            activeTasks[token]?.failedInputCheckpoint = Set(instructionQueue.filter {
+                $0.conversationID == owner && $0.runID == token && $0.kind == .supplement && tail.contains($0.id)
+            }.map(\.id))
+        } else {
+            activeTasks[token]?.failedInputCheckpoint = []
+        }
         return activeTasks[token] != nil
             && conversations.contains(where: { $0.id == owner })
             && !unsavedConversationIDs.contains(owner)
@@ -1508,6 +1529,7 @@ extension DesktopWorkspace {
             target = generationConversationID ?? mutatingBranchConversationIDs.first ?? queuedRequestTasks.keys.first
         }
         guard let owner = target else { return }
+        readySupplementRuns[owner] = nil
         queuedRequestTasks[owner]?.task.cancel()
         queuedRequestTasks[owner] = nil
         if mutatingBranchConversationIDs.contains(owner) { branchGenerationCancelled.insert(owner) }
@@ -1518,6 +1540,7 @@ extension DesktopWorkspace {
     }
 
     func stopAll() {
+        readySupplementRuns.removeAll()
         botDispatchQueues.removeAll()
         for owner in Array(queuedRequestTasks.keys) {
             queuedRequestTasks[owner]?.task.cancel()
@@ -1535,9 +1558,10 @@ extension DesktopWorkspace {
         voiceCall.endCall()
     }
 
-    func resumeAfterCancelledTermination() {
+    func resumeAfterCancelledTermination(resumeQueue: Bool = true) {
+        scheduler?.resumeAfterCancelledTermination()
         isTerminating = false
-        startNextQueuedNewTasks()
+        if resumeQueue { startNextQueuedNewTasks() }
     }
 
     private func updateAvatarToolActivity(token: UUID, tools: [DesktopToolCall]) {

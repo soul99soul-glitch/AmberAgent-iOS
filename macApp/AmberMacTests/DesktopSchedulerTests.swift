@@ -17,9 +17,9 @@ import XCTest
             started.append((task, slot))
             return await withCheckedContinuation { pending[task.id, default: []].append($0) }
         }
-        func finish(_ id: UUID, status: DesktopScheduleRunStatus = .completed) {
+        func finish(_ id: UUID, status: DesktopScheduleRunStatus = .completed, error: String? = nil) {
             guard var list = pending[id], !list.isEmpty else { return XCTFail("no run in flight") }
-            list.removeFirst().resume(returning: DesktopScheduleRunRecord(startedAt: Date(), finishedAt: Date(), status: status))
+            list.removeFirst().resume(returning: DesktopScheduleRunRecord(startedAt: Date(), finishedAt: Date(), status: status, error: error))
             pending[id] = list
         }
         func inFlight(_ id: UUID) -> Int { pending[id]?.count ?? 0 }
@@ -53,6 +53,22 @@ import XCTest
 
     private func daily(_ name: String = "汇总", hour: Int = 9) -> DesktopScheduledTask {
         DesktopScheduledTask(name: name, prompt: "做点事", schedule: .daily(hour: hour, minute: 0))
+    }
+
+    func testCancelledQuitDoesNotMaskNextScheduleFailure() async throws {
+        let task = daily()
+        let (scheduler, runner, _, _) = try await make()
+        let error = await scheduler.save(task: task)
+        XCTAssertNil(error)
+        scheduler.cancelAll(reason: "应用退出，本次运行已中断。")
+        await scheduler.flush()
+        scheduler.resumeAfterCancelledTermination()
+        XCTAssertNil(scheduler.runNow(task.id))
+        await settle()
+        runner.finish(task.id, status: .failed, error: "实际失败原因")
+        await scheduler.flush()
+        XCTAssertEqual(scheduler.tasks.first?.lastRun?.status, .failed)
+        XCTAssertEqual(scheduler.tasks.first?.lastRun?.error, "实际失败原因")
     }
 
     func testFiresOnceAtTheSlotAndAdvances() async throws {

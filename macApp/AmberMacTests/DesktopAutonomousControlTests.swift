@@ -183,6 +183,35 @@ import XCTest
         XCTAssertEqual(chat.messages.last?.text, "聊聊新的理解。")
     }
 
+    func testDirectFollowupReusesTransientContextOnlyForSupersededFirstRequest() async throws {
+        let f = try await AutonomyFixture(localChat: true)
+        defer { f.cleanup() }
+        f.provider.testTransport = f.model
+        f.model.enqueue(.text(#"{"result":"later","summary":"只在本机的接续线索"}"#), .wait, .wait)
+        await f.enable()
+        f.host.setGrant(.continuation, allowed: true)
+        let w = f.workspace
+        w.draft = "接着说"
+        w.send()
+        try await f.waitForRequest(2)
+        let active = try XCTUnwrap(w.composerFollowupTask)
+        w.draft = "先谈重点"
+        w.send()
+        try await f.waitForRequest(3)
+        for request in f.model.requests.suffix(2) {
+            XCTAssertTrue(request.text.contains("只在本机的接续线索"))
+        }
+        XCTAssertTrue(try XCTUnwrap(f.model.requests.last).text.contains("先谈重点"))
+        XCTAssertFalse(w.canDetach(active))
+        XCTAssertNotNil(active.run.permitsAutonomyOutput)
+        f.host.setGrant(.continuation, allowed: false)
+        w.apply([.snapshot(text: "不能展示", reasoning: ""), .complete], for: f.owner, token: active.token)
+        await w.persistence?.value
+        XCTAssertEqual(w.selectedConversation?.messages.filter { $0.role == .user }.suffix(2).map(\.text), ["接着说", "先谈重点"])
+        XCTAssertFalse(try DesktopJSON.encode(f.storage.values).contains("只在本机的接续线索"))
+        XCTAssertFalse(try DesktopJSON.encode(f.storage.values).contains("不能展示"))
+    }
+
     func testContinuationCannotDetachAfterCheckpointAndRevocationClearsDisk() async throws {
         let f = try await AutonomyFixture(localChat: true, diskBacked: true)
         defer { f.cleanup() }
@@ -291,6 +320,24 @@ import XCTest
         XCTAssertEqual(f.model.requests.count, 2)
     }
 
+    func testFollowupBeforeInitialUploadBindsOnceAndRechecksPermission() async throws {
+        let generation = DesktopGeneration()
+        let sink = DesktopEngineTranscript(input: [], responseID: UUID(), generation: generation)
+        var permitted = true
+        generation.prepareAutonomyContext = {
+            generation.permitsAutonomyOutput = { _ in permitted }
+            return "接续"
+        }
+        let first = try await sink.initialLocalContext(count: 1, trailingUsers: 1)
+        XCTAssertEqual(first, "接续")
+        XCTAssertFalse(sink.allowsAutomationRoute)
+        permitted = false
+        do {
+            _ = try await sink.initialLocalContext(count: 2, trailingUsers: 2)
+            XCTFail("撤权后不得重发接续线索")
+        } catch is CancellationError {}
+    }
+
     func testLocalContinuationPinsSubsequentAutomationToChat() async throws {
         let generation = DesktopGeneration()
         let sink = DesktopEngineTranscript(input: [], responseID: UUID(), generation: generation)
@@ -299,10 +346,10 @@ import XCTest
             generation.permitsAutonomyOutput = { _ in true }
             return "本机接续"
         }
-        let context = await sink.initialLocalContext(count: 0)
+        let context = try await sink.initialLocalContext(count: 0)
         XCTAssertNotNil(context)
         XCTAssertFalse(sink.allowsAutomationRoute)
-        let later = await sink.initialLocalContext(count: 2)
+        let later = try await sink.initialLocalContext(count: 2)
         XCTAssertNil(later)
         XCTAssertFalse(sink.allowsAutomationRoute)
     }

@@ -115,6 +115,15 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
     var testTerminationReply: ((Bool) -> Void)?
     #endif
 
+    var confirmDiscardUnsent: (Int) -> Bool = { count in
+        let alert = NSAlert()
+        alert.messageText = "还有 \(count) 条消息未发送"
+        alert.informativeText = "退出会丢弃这些消息。你可以返回对话处理。"
+        alert.addButton(withTitle: "返回处理")
+        alert.addButton(withTitle: "放弃并退出").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let workspace else { return .terminateNow }
         guard !workspace.isTerminating else { return .terminateLater }
@@ -156,18 +165,22 @@ final class AmberMacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrenc
             await workspace.insights.flush()
             let conversationsSaved = await workspace.flush()
             let saved = conversationsSaved && collaborationsSaved
-            if !saved {
-                workspace.resumeAfterCancelledTermination()
+            let unsent = workspace.instructionQueue.filter { $0.status == .pending }.count
+            let shouldQuit = saved && (unsent == 0 || confirmDiscardUnsent(unsent))
+            if !shouldQuit {
+                workspace.resumeAfterCancelledTermination(resumeQueue: unsent == 0)
                 workspace.scheduler?.taskWatches?.resumeAfterCancelledTermination()
                 await workspace.restoreBackgroundTasks()
-                workspace.errorMessage = "仍有会话未能保存，已取消退出。请检查磁盘空间或文件权限，并导出重要会话备份。"
+                if !saved {
+                    workspace.errorMessage = "仍有会话未能保存，已取消退出。请检查磁盘空间或文件权限，并导出重要会话备份。"
+                }
                 workspace.gatewayControl?.start()
                 openMainWindow?()
             }
             #if DEBUG
-            if let testTerminationReply { testTerminationReply(saved); return }
+            if let testTerminationReply { testTerminationReply(shouldQuit); return }
             #endif
-            sender.reply(toApplicationShouldTerminate: saved)
+            sender.reply(toApplicationShouldTerminate: shouldQuit)
         }
         return .terminateLater
     }

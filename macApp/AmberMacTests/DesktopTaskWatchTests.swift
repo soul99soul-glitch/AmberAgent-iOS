@@ -840,11 +840,37 @@ import CryptoKit
         f.send("主聊继续")
         try await wait { f.workspace.activeTasks.isEmpty && f.model.calls.count == 3 }
         XCTAssertEqual(f.tasks.records.first { $0.id == record.id }?.status, .waiting)
+        try await f.workspace.controlBackground(record.id, action: .supplement, text: "定向问答补充")
         let allowed = await f.tasks.decide(runID: record.id, toolID: "choice", allow: true, answer: "同意这一步")?.value
         XCTAssertEqual(allowed, true)
         try await wait { f.workspace.backgroundGenerations.isEmpty && f.model.calls.count == 4 }
+        XCTAssertEqual(f.model.calls.last?.filter { $0 == "定向问答补充" }.count, 1)
+        let resolved = try await f.tasks.journal.value(record.id)
+        XCTAssertEqual(resolved.transactions.first { $0.id == "choice" }?.outcome, "completed")
         XCTAssertFalse(f.model.calls.last?.contains("主聊继续") == true)
         XCTAssertNil(f.tasks.decide(runID: record.id, toolID: "choice", allow: true, answer: "late"))
+    }
+
+    func testRevokedBackgroundOutputDoesNotDeliverCachedTailOrReceiveOrdinaryInput() async throws {
+        let f = try await fixture(plain: true)
+        f.send("整理这份文档")
+        let active = try XCTUnwrap(f.workspace.composerFollowupTask)
+        f.workspace.apply([.snapshot(text: "已展示", reasoning: "")], for: f.origin, token: active.token)
+        let id = try await f.workspace.detachToBackground(active.token)
+        XCTAssertNil(f.workspace.composerFollowupTask)
+        f.send("新的主聊消息")
+        XCTAssertNotEqual(f.workspace.composerFollowupTask?.token, active.token)
+        XCTAssertTrue(f.workspace.instructionQueue.isEmpty)
+        f.workspace.backgroundResults[id] = [DesktopMessage(id: active.initialAssistantID, role: .assistant, text: "已展示，不能发出的正文")]
+        active.run.permitsAutonomyOutput = { !$0.contains("不能发出") }
+        active.run.yield(.complete)
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+        let record = try await f.tasks.journal.value(id)
+        XCTAssertEqual(record.status, .cancelled)
+        XCTAssertEqual(record.resultText, "后台任务已停止。")
+        XCTAssertFalse(record.background?.notice?.contains("不能发出") == true)
+        XCTAssertFalse(f.workspace.selectedConversation?.messages.contains { $0.text.contains("不能发出") } == true)
+        f.workspace.stop()
     }
 
     func testNonToolStreamingTailSurvivesHandoffAndCompleteWithoutNewSnapshot() async throws {
@@ -910,10 +936,14 @@ import CryptoKit
         let other = f.root.appendingPathComponent("switched")
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
         try f.workspace.files.locations.bindExternal(other, to: f.origin)
+        try await f.workspace.controlBackground(record.id, action: .supplement, text: "定向写入补充")
         let allowed = await f.tasks.decide(runID: record.id, toolID: "write", allow: true)?.value
         XCTAssertEqual(allowed, true)
         try await wait { f.workspace.backgroundConsumers.isEmpty }
         XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "only once")
+        XCTAssertEqual(f.model.calls.last?.filter { $0 == "定向写入补充" }.count, 1)
+        let finished = try await f.tasks.journal.value(record.id)
+        XCTAssertEqual(finished.transactions.filter { $0.id == "write" }.map(\.outcome), ["completed"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: other.appendingPathComponent("approved.txt").path))
         XCTAssertEqual(f.tasks.records.first?.status, .completed)
     }
@@ -924,6 +954,10 @@ import CryptoKit
         let active = try XCTUnwrap(f.workspace.selectedConversationActiveTasks.first)
         f.workspace.beforeHandoffCommit = {
             f.send("连发一")
+            XCTAssertEqual(f.workspace.draft, "连发一")
+            XCTAssertTrue(f.workspace.instructionQueue.isEmpty)
+            XCTAssertEqual(f.workspace.activeTasks.count, 1)
+            XCTAssertTrue(f.workspace.queueInstruction(for: active.token))
             f.workspace.draft = "连发二"
             XCTAssertTrue(f.workspace.queueInstruction(for: active.token))
         }
@@ -967,6 +1001,32 @@ import CryptoKit
         try await wait { answer != nil }
         XCTAssertEqual(answer, !failSave)
         XCTAssertEqual(f.workspace.isTerminating, !failSave)
+    }
+
+    func testTerminationRequiresExplicitDiscardOfPendingSupplement() async throws {
+        for discard in [false, true] {
+            let f = try await fixture(plain: true)
+            f.send("in progress")
+            f.send("unsent")
+            let pending = try XCTUnwrap(f.workspace.selectedQueuedMessages.first)
+            let delegate = AmberMacAppDelegate()
+            delegate.workspace = f.workspace
+            var prompts: [Int] = []
+            delegate.confirmDiscardUnsent = { count in prompts.append(count); return discard }
+            var answer: Bool?
+            delegate.testTerminationReply = { answer = $0 }
+            XCTAssertEqual(delegate.applicationShouldTerminate(NSApp), .terminateLater)
+            try await wait { answer != nil }
+            XCTAssertEqual(prompts, [1])
+            XCTAssertEqual(answer, discard)
+            XCTAssertEqual(f.workspace.isTerminating, discard)
+            XCTAssertFalse(f.workspace.isGenerating)
+            XCTAssertFalse(f.workspace.conversations.flatMap(\.messages).contains { $0.id == pending.id })
+            if !discard {
+                f.workspace.withdrawQueuedInstruction(pending.id)
+                XCTAssertEqual(f.workspace.draft, "unsent")
+            }
+        }
     }
 
     func testApplicationShouldTerminateDrainsBackgroundBeforeShutdownAndReopensOriginalID() async throws {
