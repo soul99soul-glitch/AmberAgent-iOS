@@ -91,6 +91,7 @@ final class DesktopTranscriptScrollBox {
 struct DesktopTranscriptScrollPositionModifier: ViewModifier {
     let box: DesktopTranscriptScrollBox
     let enabled: Bool
+    var scopeID: UUID? = nil
     var onUserScroll: (Bool) -> Void = { _ in }
     var onApproachTop: () -> Void = {}
     @Environment(\.desktopWindowVisible) private var windowVisible
@@ -98,6 +99,8 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var position = ScrollPosition()
     @State private var showsReturn = false
+    // Local and cloud lists can recreate a bubble when scrolling or retiring its entrance ticket.
+    @State private var expandedVoiceClips: Set<URL> = []
 
     private func update() {
         let show = box.showsReturnButton(previous: showsReturn)
@@ -112,6 +115,8 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .environment(\.desktopVoiceCaptions, $expandedVoiceClips)
+            .onChange(of: scopeID) { expandedVoiceClips.removeAll() }
             .scrollPosition($position)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.top, for: .sizeChanges)
@@ -540,7 +545,7 @@ struct DesktopTranscript: View {
                 .environment(\.desktopGenerativeWidgetActionHandler, workspace.generativeWidgetActionHandler)
             }
             .modifier(DesktopTranscriptScrollPositionModifier(
-                box: scrollBox, enabled: workspace.settings.automaticallyFollowGeneration,
+                box: scrollBox, enabled: workspace.settings.automaticallyFollowGeneration, scopeID: conversation.id,
                 onUserScroll: { workspace.transcriptIsUserScrolling = $0 },
                 onApproachTop: { triggerLoadOlder(anchorID: rows.first?.element.rowIdentity, proxy: proxy) }
             ))

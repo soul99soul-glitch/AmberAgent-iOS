@@ -668,21 +668,32 @@ struct DesktopAudioCard: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var desktopVoiceCaptions: Binding<Set<URL>>?
+}
+
 struct DesktopVoiceBubble<Transcript: View>: View {
     let clip: VoiceClip
     @ViewBuilder let transcript: () -> Transcript
     private let player = DesktopAudioPlayerController.voice
     private var playing: Bool { player.owns(clip) && player.isPlaying }
     private var failed: Bool { player.owns(clip) && player.hasFailed }
-    @State private var expanded = false
+    @Environment(\.desktopVoiceCaptions) private var listCaptions
+    @State private var localCaptions: Set<URL> = []
     @State private var heard = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var heardKey: String { "voice.heard." + VoiceMessageTool.cacheName(clip.url.absoluteString) }
+    // A standalone note has no transcript. Both surfaces key the choice by the clip, like playback.
+    private var captions: Binding<Set<URL>> { listCaptions ?? $localCaptions }
+    private var expanded: Bool { captions.wrappedValue.contains(clip.url) }
     private var caption: String { expanded ? "收起文字" : "转文字" }
 
     private func toggleCaption() {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            if expanded { captions.wrappedValue.remove(clip.url) }
+            else { captions.wrappedValue.insert(clip.url) }
+        }
     }
 
     var body: some View {
@@ -721,7 +732,6 @@ struct DesktopVoiceBubble<Transcript: View>: View {
             }
         }
         .task(id: clip.url) {
-            expanded = false
             heard = UserDefaults.standard.bool(forKey: heardKey)
         }
         .onChange(of: VoiceCallRuntimeRegistry.shared.hasActiveCall) { _, active in

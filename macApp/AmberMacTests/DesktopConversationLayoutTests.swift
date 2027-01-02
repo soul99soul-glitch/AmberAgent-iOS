@@ -391,6 +391,74 @@ final class DesktopConversationLayoutTests: XCTestCase {
         }
     }
 
+    @MainActor func testVoiceCaptionStaysOpenWhenArrivalWrapperIsRemoved() async throws {
+        try await checkVoiceCaption(switchConversation: false)
+    }
+
+    @MainActor func testSwitchingConversationClearsVoiceCaptionForSharedClip() async throws {
+        try await checkVoiceCaption(switchConversation: true)
+    }
+
+    @MainActor private func checkVoiceCaption(switchConversation: Bool) async throws {
+        let clip = VoiceClip(url: URL.temporaryDirectory.appendingPathComponent("\(UUID()).wav"),
+                             seconds: 11, transcript: "这是合成语音的完整原文。")
+        let box = DesktopTranscriptScrollBox()
+        var frame = CGRect.zero
+        let original = UUID()
+        func list(_ scopeID: UUID, _ ticket: DesktopBubbleArrivals.Ticket?) -> some View {
+            ScrollView {
+                LazyVStack(alignment: .leading) {
+                    DesktopVoiceBubble(clip: clip) {
+                        Text(clip.transcript).frame(height: 80)
+                    }
+                    .fixedSize()
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }
+                    .modifier(DesktopBubbleEntrance(ticket, part: .media(0)))
+                }
+            }
+            .modifier(DesktopTranscriptScrollPositionModifier(box: box, enabled: false, scopeID: scopeID))
+        }
+        let ticket = DesktopBubbleArrivals.Ticket(localSend: false, now: .now)
+        let host = NSHostingView(rootView: list(original, ticket))
+        let window = NSPanel(contentRect: NSRect(x: -20000, y: -20000, width: 480, height: 240),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try await Task.sleep(for: .milliseconds(450))
+        let collapsed = frame
+        XCTAssertGreaterThan(collapsed.width, 0)
+        // The caption button occupies the trailing 36 points of the collapsed bar.
+        let point = NSPoint(x: collapsed.maxX - 18, y: host.bounds.height - collapsed.midY)
+        func clickCaption() throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)))
+            }
+        }
+        try clickCaption()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertGreaterThan(frame.height, collapsed.height + 70)
+        XCTAssertFalse(DesktopAudioPlayerController.voice.owns(clip))
+        if switchConversation {
+            // An imported copy has a new conversation ID but retains the original clip URL.
+            for id in [UUID(), original] {
+                host.rootView = list(id, ticket)
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertEqual(frame.height, collapsed.height, accuracy: 1, "切换会话应清空展开选择")
+            }
+            return
+        }
+        // New arrivals evict the old ticket, rebuilding the bubble in the same list.
+        host.rootView = list(original, nil)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertGreaterThan(frame.height, collapsed.height + 70, "同一语音重挂后原文应保持展开")
+        try clickCaption()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(frame.height, collapsed.height, accuracy: 1)
+    }
+
     @MainActor func testTerminalInsertionDoesNotRearmOnReplayOrAfterExpiry() throws {
         let arrivals = DesktopBubbleArrivals()
         let slot = DesktopBubbleArrivals.Slot.local(UUID(), UUID())
