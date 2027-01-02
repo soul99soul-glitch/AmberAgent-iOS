@@ -656,6 +656,29 @@ final class IOSMcpClientTests: XCTestCase {
         XCTAssertEqual(last.inputSchema, #"{"properties":{"q":{"type":"string"}},"required":["q"],"type":"object"}"#)
     }
 
+    func testStrictBooleanRejectsNonBooleanReadOnlyHintValues() async throws {
+        let transport = FakeMcpHTTPTransport(responses: [
+            ["jsonrpc": "2.0", "id": 1, "result": ["protocolVersion": "2024-11-05", "capabilities": [:]]],
+            ["jsonrpc": "2.0", "id": 2, "result": ["tools": [
+                ["name": "real_true", "annotations": ["readOnlyHint": true]],
+                ["name": "real_false", "annotations": ["readOnlyHint": false]],
+                ["name": "int_one", "annotations": ["readOnlyHint": 1]],
+                ["name": "int_zero", "annotations": ["readOnlyHint": 0]],
+                ["name": "str_true", "annotations": ["readOnlyHint": "true"]],
+            ]]],
+        ])
+        let client = IOSMcpClient(transport: transport)
+        _ = try await client.connect(config: .streamableHTTP(name: "strict", url: "https://example.com/mcp"))
+
+        let tools = try await client.listTools()
+        let byName = Dictionary(uniqueKeysWithValues: tools.map { ($0.name, $0.readOnlyHint) })
+        XCTAssertEqual(byName["real_true"] ?? nil, true)
+        XCTAssertEqual(byName["real_false"] ?? nil, false)
+        XCTAssertNil(byName["int_one"] ?? nil, "Numeric 1 must NOT be coerced to true for readOnlyHint")
+        XCTAssertNil(byName["int_zero"] ?? nil, "Numeric 0 must NOT be coerced to false for readOnlyHint")
+        XCTAssertNil(byName["str_true"] ?? nil, "String \"true\" must NOT be coerced to true for readOnlyHint")
+    }
+
     func testMcpManagerDiscoversAndCallsToolFromLastPage() async throws {
         let transport = FakeMcpHTTPTransport(responses: paginatedToolResponses() + [
             ["jsonrpc": "2.0", "id": 5, "result": ["content": [["type": "text", "text": "last-page-result"]]]],

@@ -1705,6 +1705,7 @@ final class DesktopWorkspace {
                 branchGenerationCancelled.remove(owner)
                 branchMutationTasks[owner] = nil
                 drainNextBotDispatch(for: owner)
+                scheduleReturnResultFlushIfIdle(for: owner)
                 completion?(committed)
             }
             await precedingWrites?.value

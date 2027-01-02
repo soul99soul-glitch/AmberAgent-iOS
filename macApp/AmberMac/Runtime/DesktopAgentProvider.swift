@@ -737,7 +737,8 @@ private extension DesktopRunContext {
         executeHealthTool: (@MainActor @Sendable (String, String) async -> String)? = nil,
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         taintState: DesktopTurnTaintState? = nil,
-        delegatedApproval: DesktopDelegatedApprovalRunContext? = nil
+        delegatedApproval: DesktopDelegatedApprovalRunContext? = nil,
+        allowedSkillTools: [String]? = nil
     ) async throws -> (succeeded: Bool, message: String) {
         let isBackground = isBackgroundTask || approvalPolicy?.followsOriginSession != nil
         var declarations = DesktopToolRegistry.declarations + DesktopMCPManager.declarations + (plugins?.activeToolDeclarations ?? []) + (blocks?.declarations ?? [])
@@ -759,6 +760,9 @@ private extension DesktopRunContext {
             executor.controlWorkspace = controlWorkspace
         } else if isBackground {
             executor.backgroundDecisionWorkspace = controlWorkspace
+        }
+        if let allowedSkillTools {
+            executor.applySkillScopeForTesting(allowedSkillTools)
         }
         let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: argumentsJSON)
         guard let tool = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
@@ -1097,6 +1101,9 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
     @MainActor var remoteAuthorization: (@MainActor @Sendable () -> Bool)?
     private let scopeLock = NSLock()
     private var skillScope = DesktopSkillToolScope()
+    func applySkillScopeForTesting(_ allowed: [String]) {
+        scopeLock.withLock { skillScope.apply(allowed) }
+    }
     /// Read-only access to the stored transcript, including turns a summary folded away.
     let historySnapshot: DesktopHistorySnapshotProvider?
     let approvalPolicy: DesktopApprovalPolicy?
@@ -2042,7 +2049,12 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
     ) async -> Bool {
         let callKey = DesktopDelegatedApprovalRunState.ExactCallKey(tool: tool.toolName, argsDigest: argsDigest)
         let alreadyPending = await MainActor.run { delegated.runState.pendingAskRunIDs[callKey] != nil }
-        if alreadyPending { return true }
+        if alreadyPending {
+            await delegated.approver.auditStore.updateFollowUp(
+                id: auditID, at: auditTime, followUp: "duplicate_pending", executionOutcome: "not_executed"
+            )
+            return true
+        }
 
         let capturedBlockFrames = DesktopBlockStack.frames
         var preparedEgressGrant: CrossDeviceEgressAuthorization? = nil
@@ -2201,7 +2213,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
             let toolsStillEnabled: Bool = (delegated.runKind == .scheduled && !isBackgroundTask)
                 ? true
                 : await MainActor.run { tasks.toolsEnabled }
-            let allowedByPolicy = approvalPolicy?.denies(capturedName) != true
+            let livePolicy = await MainActor.run { delegated.liveApprovalPolicy?() } ?? approvalPolicy
+            let allowedByPolicy = livePolicy?.denies(capturedName) != true
             let liveAuthError = await MainActor.run { delegated.reverifyLiveAuthorization?(capturedName, false) }
             let coreEnabled = await MainActor.run { plugins?.disabledCorePlugin(governing: capturedName) == nil }
             let scopePermits = scopeLock.withLock { skillScope.permits(capturedName) }
@@ -2253,7 +2266,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 searchSettings: searchSettings,
                 plugins: plugins,
                 blocks: blocks,
-                approvalPolicy: approvalPolicy,
+                approvalPolicy: livePolicy,
                 isBackgroundTask: isBackgroundTask,
                 delegatedApproval: nil,
                 historySnapshot: historySnapshot,
@@ -2277,6 +2290,8 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
                 genUIPolicy: genUIPolicy,
                 genUiTurnArbiter: genUiTurnArbiter
             )
+            let inheritedSkillScope = scopeLock.withLock { skillScope }
+            miniExecutor.scopeLock.withLock { miniExecutor.skillScope = inheritedSkillScope }
             await MainActor.run {
                 miniExecutor.videoSettings = videoSettings
                 miniExecutor.scheduler = scheduler

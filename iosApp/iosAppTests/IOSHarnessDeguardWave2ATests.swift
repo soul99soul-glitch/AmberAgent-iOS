@@ -277,4 +277,78 @@ final class IOSHarnessDeguardWave2ATests: XCTestCase {
         let assets = try XCTUnwrap(object["assets"] as? [String: Any])
         XCTAssertEqual(assets.count, 1)
     }
+
+    private final class SourceRecordingExecutor: IOSToolExecutor {
+        var sawTaint: [String: Bool] = [:]
+        var sawSources: [String: Set<String>?] = [:]
+        func execute(name: String, arguments: String, isUserInitiated: Bool) async -> IOSAgentToolOutcome {
+            sawTaint[name] = IOSTaintEgressGate.inheritedTaint
+            sawSources[name] = IOSTaintEgressGate.inheritedTaintSources
+            return .filled(#"{"ok":true}"#)
+        }
+    }
+
+    func testCurrentTurnTaintSourcesAndInheritedTaintSourcesPropagation() async {
+        let serverA = "11111111-1111-1111-1111-111111111111"
+        let serverB = "22222222-2222-2222-2222-222222222222"
+
+        // 1. taintSourceTag normalizes valid UUID server_id and degrades invalid/missing IDs
+        XCTAssertEqual(
+            IOSTaintEgressGate.taintSourceTag(toolName: "mcp_call_tool", input: #"{"server_id":"11111111-1111-1111-1111-111111111111","name":"read"}"#),
+            "mcp_server:\(serverA)"
+        )
+        XCTAssertEqual(
+            IOSTaintEgressGate.taintSourceTag(toolName: "mcp_describe_tool", input: #"{"server_id":"  22222222-2222-2222-2222-222222222222  "}"#),
+            "mcp_server:\(serverB)"
+        )
+        XCTAssertEqual(
+            IOSTaintEgressGate.taintSourceTag(toolName: "mcp_call_tool", input: #"{"server_id":"not-a-uuid"}"#),
+            "mcp_call_tool"
+        )
+        XCTAssertEqual(IOSTaintEgressGate.taintSourceTag(toolName: "scrape_web", input: "{}"), "scrape_web")
+
+        // 2. currentTurnTaintSources scopes strictly to current turn (including applied follow-ups, excluding prior turns and pending calls)
+        let priorTurn = assistant([tool("old", "scrape_web", output: "old-page")])
+        let user = UIMessage.companion.user(prompt: "查 MCP")
+        let mcpA = tool("m1", "mcp_call_tool", input: #"{"server_id":"\#(serverA)","name":"list"}"#, output: "items")
+        let pendingWeb = tool("p1", "scrape_web", input: "{}", output: nil)
+        let appliedFollowup = UIMessage(
+            id: KotlinUuid.companion.random(), role: .user,
+            parts: [IosToolOutputJsonBridge.shared.textPart(text: "继续", metadata: [
+                "chat_followup_state": Kotlinx_serialization_jsonJson.companion.parseToJsonElement(string: #""applied""#)
+            ])], annotations: [], createdAt: user.createdAt, finishedAt: nil, modelId: nil, usage: nil, translation: nil
+        )
+        let mcpB = tool("m2", "mcp_call_tool", input: #"{"server_id":"\#(serverB)","name":"read"}"#, output: "doc")
+
+        XCTAssertEqual(
+            IOSTaintEgressGate.currentTurnTaintSources([priorTurn, user, assistant([mcpA, pendingWeb])]),
+            Set(["mcp_server:\(serverA)"])
+        )
+        XCTAssertEqual(
+            IOSTaintEgressGate.currentTurnTaintSources([priorTurn, user, assistant([mcpA]), appliedFollowup, assistant([mcpB])]),
+            Set(["mcp_server:\(serverA)", "mcp_server:\(serverB)"])
+        )
+
+        // 3. Batch executor propagates accumulated inheritedTaintSources across calls in the same batch
+        let recorder = SourceRecordingExecutor()
+        let executor = IOSAgentToolBatchExecutor(
+            executors: ["mcp_call_tool": recorder, "scrape_web": recorder, "mcp_call": recorder],
+            ledger: nil, ledgerRunId: nil
+        )
+        var guardState = IOSToolLoopGuard()
+        let batchMessages = [
+            user,
+            assistant([
+                tool("b1", "mcp_call_tool", input: #"{"server_id":"\#(serverA)","name":"list"}"#),
+                tool("b2", "scrape_web", input: "{}"),
+                tool("b3", "mcp_call", input: "{}"),
+            ]),
+        ]
+        _ = await executor.executePreExistingPendingTools(in: batchMessages, loopGuard: &guardState, onToolExecutionStarted: nil)
+        XCTAssertEqual(recorder.sawTaint["mcp_call_tool"], false)
+        XCTAssertEqual(recorder.sawTaint["scrape_web"], true)
+        XCTAssertEqual(recorder.sawSources["scrape_web"] ?? nil, Set(["mcp_server:\(serverA)"]))
+        XCTAssertEqual(recorder.sawTaint["mcp_call"], true)
+        XCTAssertEqual(recorder.sawSources["mcp_call"] ?? nil, Set(["mcp_server:\(serverA)", "scrape_web"]))
+    }
 }

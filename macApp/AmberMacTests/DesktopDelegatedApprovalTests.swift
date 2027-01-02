@@ -1819,5 +1819,184 @@ import XCTest
         XCTAssertEqual(cloudEntry.followUp, "user_denied")
         await tasks.finish(runID, status: .completed)
     }
+
+    func testResidualP1_1MiniExecutorInheritsSkillScopeAndLiveApprovalPolicyForNestedTool() async throws {
+        let dir = tempDir("residual-p1-1-mini")
+        let defaults = UserDefaults(suiteName: "amber.res.p11.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let files = DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files"))
+        let kmp = DesktopKMPProvider()
+        let plugins = DesktopPluginStore(directory: dir.appendingPathComponent("plugins"), workspaceDirectory: dir,
+            defaults: defaults, credentials: DesktopMemoryCredentials())
+        let blocks = DesktopBlockCatalog(recipes: DesktopRecipeStore(directory: dir.appendingPathComponent("blocks"), registeredTools: []), plugins: plugins)
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks, files: files,
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())),
+            collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()),
+            plugins: plugins)
+        provider.blocks = blocks
+
+        // Side-effect JS plugin whose body invokes nested host tool `plugins_list` (subject to both live allowedTools and skillScope)
+        let pluginFolder = dir.appendingPathComponent("nested-guard")
+        try FileManager.default.createDirectory(at: pluginFolder, withIntermediateDirectories: true)
+        try Data(#"{"id":"guarddemo","name":"GuardDemo","tools":[{"name":"run","effect":"sideEffect","host_tools":["plugins_list"]}]}"#.utf8)
+            .write(to: pluginFolder.appendingPathComponent("plugin.json"))
+        try Data("function run(){ return amber.call('plugins_list'); }".utf8)
+            .write(to: pluginFolder.appendingPathComponent("main.js"))
+        _ = try plugins.executePluginImport(argumentsJSON: #"{"workspace_directory":"nested-guard","enable_on_import":true}"#)
+
+        let stub = StubTextProvider()
+        stub.responses = [
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认执行插件"}"#, nil),
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认执行插件"}"#, nil),
+        ]
+        let (approver, _) = makeApprover(provider: stub, timeout: .seconds(5), auditDir: dir.appendingPathComponent("audit"))
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = "内层授权收窄"
+        let runID = try await tasks.begin(conversationID: owner, title: "内层授权收窄", source: .scheduled, independentPolicy: true, cancel: {})
+
+        // A. Waiting period narrows task `allowedTools` to remove inner tool `plugins_list` while keeping outer `plugin__guarddemo__run`
+        var livePolicy = DesktopUnattendedApproval(allowedTools: ["plugin__guarddemo__run", "plugins_list"]).policy
+        let ctxA = DesktopDelegatedApprovalRunContext(
+            mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "执行插件"),
+            runKind: .scheduled, taskID: UUID().uuidString, taskName: "内层授权收窄",
+            approvalWaitTimeout: .seconds(5), approver: approver,
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: { (settings.selectedProvider!, "sk-test") },
+            liveApprovalPolicy: { livePolicy }
+        )
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "plugin__guarddemo__run",
+            argumentsJSON: "{}", callID: "res-p1-1-policy",
+            approvalPolicy: livePolicy, delegatedApproval: ctxA
+        )
+        let miniA = try XCTUnwrap(tasks.records.first { $0.approval?.id == "res-p1-1-policy" })
+        // Narrow live policy while approval card is waiting: remove `plugins_list`
+        livePolicy = DesktopUnattendedApproval(allowedTools: ["plugin__guarddemo__run"]).policy
+        _ = await tasks.decide(runID: miniA.id, toolID: "res-p1-1-policy", allow: true)?.value
+        let dlA = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.id == miniA.id })?.status == .waiting || tasks.records.first(where: { $0.id == miniA.id })?.status == .running, Date() < dlA {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let finishedA = try XCTUnwrap(tasks.records.first { $0.id == miniA.id })
+        XCTAssertEqual(finishedA.status, .failed, "Inner tool removed from live allowedTools during wait must fail nested execution (Residual P1-1)")
+        XCTAssertFalse(finishedA.transactions.contains { $0.name == "plugins_list" },
+            "Removed inner tool plugins_list must not be prepared/executed on miniRunID (Residual P1-1)")
+
+        // B. Parent run carries skillScope allowing only outer tool `plugin__guarddemo__run` -> miniExecutor must inherit skillScope and block inner `plugins_list`
+        let openPolicy = DesktopUnattendedApproval().policy
+        let ctxB = DesktopDelegatedApprovalRunContext(
+            mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "执行插件"),
+            runKind: .scheduled, taskID: UUID().uuidString, taskName: "技能范围继承",
+            approvalWaitTimeout: .seconds(5), approver: approver,
+            runState: DesktopDelegatedApprovalRunState(),
+            reviewer: { (settings.selectedProvider!, "sk-test") },
+            liveApprovalPolicy: { openPolicy }
+        )
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "plugin__guarddemo__run",
+            argumentsJSON: "{}", callID: "res-p1-1-scope",
+            approvalPolicy: openPolicy, delegatedApproval: ctxB,
+            allowedSkillTools: ["plugin__guarddemo__run"]
+        )
+        let miniB = try XCTUnwrap(tasks.records.first { $0.approval?.id == "res-p1-1-scope" })
+        _ = await tasks.decide(runID: miniB.id, toolID: "res-p1-1-scope", allow: true)?.value
+        let dlB = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.id == miniB.id })?.status == .waiting || tasks.records.first(where: { $0.id == miniB.id })?.status == .running, Date() < dlB {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        let finishedB = try XCTUnwrap(tasks.records.first { $0.id == miniB.id })
+        XCTAssertEqual(finishedB.status, .failed, "miniExecutor must inherit parent skillScope and block disallowed inner tool (Residual P1-1)")
+        XCTAssertFalse(finishedB.transactions.contains { $0.name == "plugins_list" },
+            "Disallowed inner tool plugins_list must not execute under inherited skillScope (Residual P1-1)")
+        await tasks.finish(runID, status: .completed)
+    }
+
+    func testResidualP2_1AndP2_3AuditDuplicatePendingAutonomyCancelAndExtendedRedaction() async throws {
+        // 1. P2-3: Extended sensitive keys + escaped quotes in JSON values
+        let raw = #"{"cookie":"sid=abc\"def","set-cookie":"tok=xyz","x-api-key":"k-secret-1","x-auth-token":"t-secret-2","credentials":"multi word \"quoted\" cred"}"#
+        let redacted = DesktopDelegatedApprover.redactedArguments(raw)
+        for leaked in ["sid=abc", "def", "tok=xyz", "k-secret-1", "t-secret-2", "multi word", "quoted"] {
+            XCTAssertFalse(redacted.contains(leaked), "Extended redaction leaked '\(leaked)': \(redacted)")
+        }
+
+        // 2. P2-1a: Duplicate pending ask writes followUp == "duplicate_pending"
+        let dir = tempDir("residual-p2-1")
+        let defaults = UserDefaults(suiteName: "amber.res.p21.\(UUID().uuidString)")!
+        let settings = makeSettings()
+        let tasks = DesktopAgentTasks(directory: dir.appendingPathComponent("tasks"), defaults: defaults)
+        await tasks.waitUntilLoaded()
+        let kmp = DesktopKMPProvider()
+        let provider = DesktopAgentProvider(text: kmp, tasks: tasks,
+            files: DesktopWorkspaceFiles(directory: dir.appendingPathComponent("files")),
+            knowledge: DesktopKnowledgeStore(directory: dir.appendingPathComponent("knowledge")),
+            mcp: DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials())),
+            collaborations: DesktopCollaborations(settings: settings, provider: kmp),
+            searchSettings: DesktopSearchSettings(defaults: defaults, credentials: DesktopMemoryCredentials()))
+        let stub = StubTextProvider()
+        stub.responses = [
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认"}"#, nil),
+            (nil, #"{"verdict":"ask","category":"unclear","basis":"","repeat_of_denied":false,"reason":"请确认"}"#, nil),
+        ]
+        let (approver, auditStore) = makeApprover(provider: stub, timeout: .seconds(5), auditDir: dir.appendingPathComponent("audit"))
+        let owner = UUID()
+        tasks.unattendedConversations[owner] = "重复挂起"
+        let runID = try await tasks.begin(conversationID: owner, title: "重复挂起", source: .scheduled, independentPolicy: true, cancel: {})
+        let runState = DesktopDelegatedApprovalRunState()
+        let ctx = DesktopDelegatedApprovalRunContext(
+            mandate: DesktopDelegatedApprovalMandate(source: .scheduleEditor, text: "写文件"),
+            runKind: .scheduled, taskID: UUID().uuidString, taskName: "重复挂起",
+            approvalWaitTimeout: .seconds(30), approver: approver, runState: runState,
+            reviewer: { (settings.selectedProvider!, "sk-test") }
+        )
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"dup.txt","content":"1"}"#, callID: "dup-1",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        _ = try await provider.executeToolForTesting(
+            runID: runID, owner: owner, name: "workspace_file_write",
+            argumentsJSON: #"{"path":"dup.txt","content":"1"}"#, callID: "dup-2",
+            approvalPolicy: DesktopUnattendedApproval().policy, delegatedApproval: ctx
+        )
+        let entries = await auditStore.loadAll()
+        let dupEntry = try XCTUnwrap(entries.first { $0.callID == "dup-2" })
+        XCTAssertEqual(dupEntry.followUp, "duplicate_pending")
+        XCTAssertEqual(dupEntry.executionOutcome, "not_executed")
+        if let mini = tasks.records.first(where: { $0.approval?.id == "dup-1" }) {
+            tasks.cancel(mini.id)
+        }
+
+        // 3. P2-1b: Autonomy fallback cancellation records followUp == "cancelled"
+        let cloudConfig = DesktopProviderConfiguration(name: "Cloud", kind: .openAI, baseURL: "https://api.openai.com/v1", modelID: "gpt-test")
+        var keepActive = true
+        let cancelAuth = DesktopAutonomyAuthorization.delegated(
+            tasks: tasks, approver: approver, mandateText: AutonomyGrant.delegation.title,
+            runID: "auto-cancel-1", isLocalInferenceConfirmed: true,
+            reviewer: { (cloudConfig, "sk-cloud") },
+            isLocalReviewer: { _, _ in false },
+            current: { keepActive }
+        )
+        let cancelApproval = DesktopToolApproval(id: "auto-cancel-call", name: CrossDeviceToolNames.deviceCall,
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#, reason: "查状态")
+        let reqTask = Task { try await cancelAuth.request(cancelApproval) }
+        let dl = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.approval?.id == "auto-cancel-call" }) == nil, Date() < dl {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        keepActive = false
+        if let waiting = tasks.records.first(where: { $0.approval?.id == "auto-cancel-call" }) {
+            tasks.cancel(waiting.id)
+        }
+        _ = try? await reqTask.value
+        let afterCancelEntries = await auditStore.loadAll()
+        let cancelEntry = try XCTUnwrap(afterCancelEntries.first { $0.callID == "auto-cancel-call" })
+        XCTAssertEqual(cancelEntry.followUp, "cancelled")
+        XCTAssertEqual(cancelEntry.executionOutcome, "not_executed")
+        await tasks.finish(runID, status: .completed)
+    }
     #endif
 }

@@ -82,13 +82,21 @@ import Foundation
                         reason: "本机推理审阅开启时禁止使用云端审批模型，已转人工确认。",
                         error: "local_inference_cloud_reviewer_blocked"
                     )
-                    let granted = try await fallback.request(approval)
-                    await approver.auditStore.updateFollowUp(
-                        id: escalation.id, at: escalation.time,
-                        followUp: granted ? "user_approved" : "user_denied",
-                        executionOutcome: granted ? "approved" : "not_executed"
-                    )
-                    return granted
+                    do {
+                        let granted = try await fallback.request(approval)
+                        await approver.auditStore.updateFollowUp(
+                            id: escalation.id, at: escalation.time,
+                            followUp: granted ? "user_approved" : "user_denied",
+                            executionOutcome: granted ? "approved" : "not_executed"
+                        )
+                        return granted
+                    } catch {
+                        await approver.auditStore.updateFollowUp(
+                            id: escalation.id, at: escalation.time,
+                            followUp: "cancelled", executionOutcome: "not_executed"
+                        )
+                        throw error
+                    }
                 }
             }
             let decision = await approver.evaluate(request: request, runState: runState, reviewer: resolved)
@@ -102,13 +110,21 @@ import Foundation
             case .deny:
                 return false
             case .ask(_, let auditID, let auditTime):
-                let granted = try await fallback.request(approval)
-                await approver.auditStore.updateFollowUp(
-                    id: auditID, at: auditTime,
-                    followUp: granted ? "user_approved" : "user_denied",
-                    executionOutcome: granted ? "approved" : "not_executed"
-                )
-                return granted
+                do {
+                    let granted = try await fallback.request(approval)
+                    await approver.auditStore.updateFollowUp(
+                        id: auditID, at: auditTime,
+                        followUp: granted ? "user_approved" : "user_denied",
+                        executionOutcome: granted ? "approved" : "not_executed"
+                    )
+                    return granted
+                } catch {
+                    await approver.auditStore.updateFollowUp(
+                        id: auditID, at: auditTime,
+                        followUp: "cancelled", executionOutcome: "not_executed"
+                    )
+                    throw error
+                }
             }
         }
     }

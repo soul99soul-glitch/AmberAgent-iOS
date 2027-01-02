@@ -302,6 +302,7 @@ extension DesktopWorkspace {
                     mutatingBranchConversationIDs.remove(owner)
                     branchMutationTasks[owner] = nil
                     drainNextBotDispatch(for: owner)
+                    scheduleReturnResultFlushIfIdle(for: owner)
                 }
                 await previous?.value
                 _ = await olderConversationLoads[owner]?.value
@@ -638,6 +639,9 @@ extension DesktopWorkspace {
                         return "定时任务代我审批授权已停用或变更，未执行。"
                     }
                     return nil
+                },
+                liveApprovalPolicy: { [weak self] in
+                    self?.scheduler?.tasks.first(where: { $0.id == taskID })?.approval.policy
                 },
                 onMiniRunCompleted: { [weak self] callID, toolName, outcome, summary in
                     self?.appendDelegatedMiniRunResult(

@@ -129,6 +129,7 @@ enum DesktopDelegatedApprovalDecision: Equatable, Sendable {
     let runState: DesktopDelegatedApprovalRunState
     let reviewer: @MainActor () -> (DesktopProviderConfiguration, String)?
     let reverifyLiveAuthorization: (@MainActor (_ toolName: String, _ requireDelegatedValid: Bool) -> String?)?
+    let liveApprovalPolicy: (@MainActor () -> DesktopApprovalPolicy?)?
     let onMiniRunCompleted: (@MainActor (_ callID: String, _ toolName: String, _ outcome: String, _ summary: String) async -> Void)?
     let onRunAborted: (@MainActor (String) -> Void)?
 
@@ -142,6 +143,7 @@ enum DesktopDelegatedApprovalDecision: Equatable, Sendable {
         runState: DesktopDelegatedApprovalRunState = DesktopDelegatedApprovalRunState(),
         reviewer: @escaping @MainActor () -> (DesktopProviderConfiguration, String)?,
         reverifyLiveAuthorization: (@MainActor (_ toolName: String, _ requireDelegatedValid: Bool) -> String?)? = nil,
+        liveApprovalPolicy: (@MainActor () -> DesktopApprovalPolicy?)? = nil,
         onMiniRunCompleted: (@MainActor (_ callID: String, _ toolName: String, _ outcome: String, _ summary: String) async -> Void)? = nil,
         onRunAborted: (@MainActor (String) -> Void)? = nil
     ) {
@@ -154,6 +156,7 @@ enum DesktopDelegatedApprovalDecision: Equatable, Sendable {
         self.runState = runState
         self.reviewer = reviewer
         self.reverifyLiveAuthorization = reverifyLiveAuthorization
+        self.liveApprovalPolicy = liveApprovalPolicy
         self.onMiniRunCompleted = onMiniRunCompleted
         self.onRunAborted = onRunAborted
     }
@@ -319,7 +322,7 @@ actor DesktopDelegatedApprovalAuditStore {
     nonisolated private static let camelBoundary1 = try! NSRegularExpression(pattern: #"([a-z0-9])([A-Z])"#)
     nonisolated private static let camelBoundary2 = try! NSRegularExpression(pattern: #"([A-Z]+)([A-Z][a-z])"#)
     nonisolated private static let sensitiveJSONStringValuePattern = try! NSRegularExpression(
-        pattern: #"(?i)("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|passphrase|secret|token|authorization)"\s*:\s*")([^"]+)(")"#
+        pattern: #"(?i)("(?:x[_-]?api[_-]?key|x[_-]?auth[_-]?token|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|set[_-]?cookie|cookie|credentials?|password|passwd|passphrase|secret|token|authorization)"\s*:\s*")((?:[^"\\]|\\.)+)(")"#
     )
 
     private let provider: any DesktopTextProvider
