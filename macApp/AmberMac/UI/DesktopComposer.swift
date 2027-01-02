@@ -31,7 +31,7 @@ extension View {
 struct DesktopComposer: View {
     @Bindable var workspace: DesktopWorkspace
     var focusRequest: Int = 0
-    var workBarInitialCollapsed: Bool = false
+    var workBarInitialCollapsed: Bool = true
     var onOpenCollaborations: () -> Void = {}
     var onOpenPersona: () -> Void = {}
     var onOpenCommandPalette: () -> Void = {}

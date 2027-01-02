@@ -448,6 +448,7 @@ struct DesktopContinuousWorkItem: Identifiable, Equatable {
     let progressLabel: String?
     let latestProgress: String
     let executionDevice: String
+    let isLocalDevice: Bool
     let blockedReason: String?
     let isPaused: Bool
     let isInterrupted: Bool
@@ -530,7 +531,8 @@ enum DesktopContinuousWorkProjector {
                 stage: stage,
                 progressLabel: progressLabel,
                 latestProgress: latest,
-                executionDevice: device,
+                executionDevice: device.name,
+                isLocalDevice: device.isLocal,
                 blockedReason: blocked,
                 isPaused: watch.paused,
                 isInterrupted: false,
@@ -623,7 +625,8 @@ enum DesktopContinuousWorkProjector {
                 stage: stage,
                 progressLabel: progressLabel,
                 latestProgress: latest,
-                executionDevice: device,
+                executionDevice: device.name,
+                isLocalDevice: device.isLocal,
                 blockedReason: blocked,
                 isPaused: isPaused,
                 isInterrupted: isInterrupted,
@@ -687,7 +690,8 @@ enum DesktopContinuousWorkProjector {
                 progressLabel: progressLabel,
                 latestProgress: latest,
                 executionDevice: localDeviceName,
-                blockedReason: reminder?.isPending == true ? "等待拍板：\(reminder?.question ?? "")" : nil,
+                isLocalDevice: true,
+                blockedReason: nil,
                 isPaused: false,
                 isInterrupted: false,
                 isWaitingApproval: false,
@@ -760,14 +764,14 @@ enum DesktopContinuousWorkProjector {
         watch: DesktopTaskWatch,
         localDeviceName: String,
         resolve: (String) -> String?
-    ) -> String {
+    ) -> (name: String, isLocal: Bool) {
         if watch.binding.mcpServerID != nil {
-            return "Synara · 外部协作"
+            return ("Synara · 外部协作", false)
         }
         if let resolved = resolve(watch.ownerDeviceID), !resolved.isEmpty {
-            return resolved
+            return (resolved, resolved == localDeviceName)
         }
-        return localDeviceName
+        return (localDeviceName, true)
     }
 
     private static func runExecutionDevice(
@@ -775,18 +779,18 @@ enum DesktopContinuousWorkProjector {
         record: DesktopAgentTask?,
         localDeviceName: String,
         resolve: (String) -> String?
-    ) -> String {
+    ) -> (name: String, isLocal: Bool) {
         if kind == .dialogue {
-            return "\(localDeviceName)（跨端执行）"
+            return ("\(localDeviceName)（跨端执行）", true)
         }
         if let route = record?.route {
             switch route {
             case .call, .roundtrip:
-                return "\(localDeviceName)（跨端委派）"
+                return ("\(localDeviceName)（跨端委派）", true)
             }
         }
         _ = resolve
-        return localDeviceName
+        return (localDeviceName, true)
     }
 
     private static func watchDetails(
@@ -819,10 +823,8 @@ enum DesktopContinuousWorkProjector {
         var blocked: String? = nil
         if let approval = record?.approval, approval.question == nil {
             blocked = approval.reason.isEmpty ? "等待你批准外部跟进操作" : approval.reason
-        } else if let decision, decision.isPending {
-            blocked = decision.affectedPart.map { "仅暂停「\($0)」等待拍板" } ?? "等待你拍板：\(decision.question)"
         } else if watch.paused {
-            blocked = watch.detail.contains("保存失败") ? watch.detail : "本机盯守已暂停（原任务不受影响）"
+            blocked = watch.detail.contains("保存失败") ? watch.detail : "本机盯守已暂停"
         } else if let failure = watch.sendFailure, !failure.isEmpty {
             blocked = failure
         } else if watch.phase == .permission {
@@ -934,12 +936,6 @@ enum DesktopContinuousWorkProjector {
                 fallbackTitle: approval.hostSummary ?? DesktopToolHumanDetailFormatter.humanTitle(for: approval.name, arguments: approval.arguments)
             )
             return clean
-        }
-        if let decision, decision.isPending {
-            if let part = decision.affectedPart, !part.isEmpty {
-                return "依赖部分「\(part)」等待拍板"
-            }
-            return "等待拍板：\(decision.question)"
         }
         if let inactive = run.inactiveLabel {
             if let err = run.record?.error, !err.isEmpty { return err }

@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// Live monospaced elapsed duration for a continuous work item (`MM:SS`, switching to `H:MM:SS` past 1 hour).
+/// Live monospaced elapsed duration (`MM:SS`, switching to `H:MM:SS` past 1 hour).
 struct DesktopWorkElapsedClock: View {
     let startedAt: Date
     let emphasized: Bool
     var isPaused: Bool = false
-    var fontSize: CGFloat = 11
+    var fontSize: CGFloat = 11.5
 
     static func formattedDuration(from startedAt: Date, to now: Date) -> String {
         let total = max(0, Int(now.timeIntervalSince(startedAt)))
@@ -20,222 +20,15 @@ struct DesktopWorkElapsedClock: View {
 
     var body: some View {
         TimelineView(.periodic(from: startedAt, by: 1)) { tick in
-            HStack(spacing: 3) {
-                Image(systemName: isPaused ? "pause.fill" : (emphasized ? "clock.fill" : "clock"))
-                    .font(.system(size: max(8.5, fontSize - 2), weight: .semibold))
-                Text(Self.formattedDuration(from: startedAt, to: tick.date))
-                    .font(.system(size: fontSize, weight: .medium).monospacedDigit())
-            }
-            .foregroundStyle(emphasized ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
-            .fixedSize()
+            Text(Self.formattedDuration(from: startedAt, to: tick.date))
+                .font(.system(size: fontSize, weight: .regular).monospacedDigit())
+                .foregroundStyle(emphasized ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
+                .fixedSize()
         }
     }
 }
 
-/// Structured decision reminder card (distinct from formal `DesktopToolApprovalCard`).
-/// Shows the question, recommendation, rationale, partial-pause vs continuing-work scope,
-/// immediate choice / custom reply, and a non-blocking 「稍后再答」 option.
-struct DesktopWorkDecisionCard: View {
-    let reminder: DesktopWorkDecisionReminder
-    let workspace: DesktopWorkspace
-    var compact: Bool = false
-
-    @State private var customAnswer = ""
-    @State private var submitting = false
-
-    private var orderedOptions: [String] {
-        guard let rec = reminder.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rec.isEmpty else { return reminder.options }
-        let matched = reminder.options.filter { $0.caseInsensitiveCompare(rec) == .orderedSame }
-        let rest = reminder.options.filter { $0.caseInsensitiveCompare(rec) != .orderedSame }
-        return matched + rest
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles.rectangle.stack")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("需要你拍板")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundStyle(DesktopTheme.accentInk)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(DesktopTheme.honeySoft, in: Capsule())
-                .overlay(Capsule().strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.7))
-
-                Spacer(minLength: 4)
-
-                Button("稍后再答") {
-                    workspace.deferWorkDecision(reminder)
-                }
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(DesktopTheme.inkSecondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3.5)
-                .background(DesktopTheme.card.opacity(0.85), in: Capsule())
-                .overlay(Capsule().strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.7))
-                .buttonStyle(DesktopPressButtonStyle())
-                .help("暂缓回答此决定；仅依赖该决定的部分保持等待，其余部分继续推进")
-                .accessibilityIdentifier("work-decision-defer")
-            }
-
-            Text(reminder.question)
-                .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
-                .foregroundStyle(DesktopTheme.ink)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if reminder.recommendation != nil || reminder.rationale != nil {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let rec = reminder.recommendation, !rec.isEmpty {
-                        HStack(alignment: .top, spacing: 5) {
-                            Text("推荐")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(DesktopTheme.accentInk)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(DesktopTheme.honeySoft, in: Capsule())
-                            Text(rec)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(DesktopTheme.ink)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    if let rationale = reminder.rationale, !rationale.isEmpty {
-                        Text("理由：\(rationale)")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(DesktopTheme.inkSecondary)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DesktopTheme.paper.opacity(0.8), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(DesktopTheme.honeyEdge.opacity(0.7), lineWidth: 0.75)
-                )
-            }
-
-            if reminder.affectedPart != nil || reminder.continuingPart != nil {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let affected = reminder.affectedPart, !affected.isEmpty {
-                        Label("仅暂停依赖部分：\(affected)", systemImage: "pause.circle")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(DesktopTheme.accentInk)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let continuing = reminder.continuingPart, !continuing.isEmpty {
-                        Label("其余继续推进：\(continuing)", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.success)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            if !orderedOptions.isEmpty {
-                let rec = reminder.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                FlowLayoutRow(items: orderedOptions) { option in
-                    let isRecommended = !rec.isEmpty && option.caseInsensitiveCompare(rec) == .orderedSame
-                    Button {
-                        submit(option)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isRecommended {
-                                Image(systemName: "star.fill")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
-                            Text(option)
-                                .font(.system(size: 12, weight: isRecommended ? .semibold : .medium))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(isRecommended ? DesktopTheme.paper : DesktopTheme.ink)
-                        .padding(.horizontal, 11)
-                        .frame(height: 27)
-                        .background(
-                            isRecommended ? DesktopTheme.accent : DesktopTheme.card,
-                            in: Capsule()
-                        )
-                        .overlay(
-                            Capsule().strokeBorder(
-                                isRecommended ? DesktopTheme.accent : DesktopTheme.hairlineStrong,
-                                lineWidth: 0.75
-                            )
-                        )
-                    }
-                    .buttonStyle(DesktopPressButtonStyle())
-                    .disabled(submitting)
-                }
-            }
-
-            HStack(spacing: 6) {
-                TextField("或输入你的决定…", text: $customAnswer)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(DesktopTheme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.75)
-                    )
-                    .onSubmit {
-                        if !customAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            submit(customAnswer)
-                        }
-                    }
-
-                Button("确认") {
-                    submit(customAnswer)
-                }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(DesktopTheme.paper)
-                .padding(.horizontal, 11)
-                .frame(height: 26)
-                .background(
-                    customAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? DesktopTheme.inkTertiary : DesktopTheme.ink,
-                    in: Capsule()
-                )
-                .buttonStyle(DesktopPressButtonStyle())
-                .disabled(submitting || customAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(compact ? 10 : 12)
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [DesktopTheme.honeySoft, DesktopTheme.card.opacity(0.92)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.9)
-        )
-        .accessibilityIdentifier("work-decision-card")
-    }
-
-    private func submit(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !submitting else { return }
-        submitting = true
-        Task {
-            await workspace.answerWorkDecision(reminder, answer: trimmed)
-            customAnswer = ""
-            submitting = false
-        }
-    }
-}
-
-/// True wrapping flow layout so option pills wrap cleanly in narrow panels (e.g. 344pt Inspector) without clipping.
+/// True wrapping flow layout so option pills wrap cleanly without clipping in narrow widths.
 private struct DesktopFlowWrapLayout: Layout {
     var spacing: CGFloat = 6
     var lineSpacing: CGFloat = 6
@@ -273,107 +66,293 @@ private struct DesktopFlowWrapLayout: Layout {
                 x = bounds.minX
                 rowHeight = 0
             }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height))
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
+            )
             rowHeight = max(rowHeight, size.height)
             x += size.width + spacing
         }
     }
 }
 
-/// Compact wrapping row for decision option pills.
-private struct FlowLayoutRow<Content: View>: View {
-    let items: [String]
-    @ViewBuilder let content: (String) -> Content
+/// Minimal expanded decision prompt shared by the Work Bar and Right Inspector.
+/// Shows question, optional 1-line rationale, wrapped options (recommended highlighted),
+/// custom input, and 「稍后再答」. Never replaces formal `DesktopToolApprovalCard`.
+struct DesktopWorkDecisionCard: View {
+    let reminder: DesktopWorkDecisionReminder
+    let workspace: DesktopWorkspace
+    var compact: Bool = false
+    var onCollapse: (() -> Void)? = nil
+
+    @State private var customAnswer = ""
+    @State private var submitting = false
+
+    private var orderedOptions: [String] {
+        guard let rec = reminder.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rec.isEmpty else { return reminder.options }
+        let matched = reminder.options.filter { $0.caseInsensitiveCompare(rec) == .orderedSame }
+        let rest = reminder.options.filter { $0.caseInsensitiveCompare(rec) != .orderedSame }
+        return matched + rest
+    }
 
     var body: some View {
-        DesktopFlowWrapLayout(spacing: 6, lineSpacing: 6) {
-            ForEach(items, id: \.self) { item in
-                content(item)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Circle()
+                    .fill(DesktopTheme.accent)
+                    .frame(width: 6.5, height: 6.5)
+                    .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + 3 }
+                Text("需要你定：\(reminder.question)")
+                    .font(.system(size: compact ? 12.5 : 13, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let onCollapse {
+                    Button(action: onCollapse) {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("收起")
+                }
+            }
+
+            if let rationale = reminder.rationale, !rationale.isEmpty {
+                Text(rationale)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if !orderedOptions.isEmpty {
+                let rec = reminder.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                DesktopFlowWrapLayout(spacing: 6, lineSpacing: 6) {
+                    ForEach(orderedOptions, id: \.self) { option in
+                        let isRecommended = !rec.isEmpty && option.caseInsensitiveCompare(rec) == .orderedSame
+                        Button {
+                            submit(option)
+                        } label: {
+                            Text(option)
+                                .font(.system(size: 12, weight: isRecommended ? .semibold : .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(isRecommended ? DesktopTheme.paper : DesktopTheme.ink)
+                                .padding(.horizontal, 11)
+                                .frame(height: 26)
+                                .background(
+                                    isRecommended ? DesktopTheme.accent : DesktopTheme.card,
+                                    in: Capsule(style: .circular)
+                                )
+                                .overlay(
+                                    Capsule(style: .circular).strokeBorder(
+                                        isRecommended ? DesktopTheme.accent : DesktopTheme.hairlineStrong,
+                                        lineWidth: 0.75
+                                    )
+                                )
+                        }
+                        .buttonStyle(DesktopPressButtonStyle())
+                        .disabled(submitting)
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("输入其他想法…", text: $customAnswer)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(DesktopTheme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(DesktopTheme.hairlineStrong, lineWidth: 0.75)
+                    )
+                    .onSubmit {
+                        if !customAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            submit(customAnswer)
+                        }
+                    }
+
+                Button("确认") {
+                    submit(customAnswer)
+                }
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(DesktopTheme.paper)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(
+                    customAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? DesktopTheme.inkTertiary : DesktopTheme.ink,
+                    in: Capsule(style: .circular)
+                )
+                .buttonStyle(DesktopPressButtonStyle())
+                .disabled(submitting || customAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Button("稍后再答") {
+                    workspace.deferWorkDecision(reminder)
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(DesktopTheme.inkSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("work-decision-defer")
+            }
+        }
+        .accessibilityIdentifier("work-decision-card")
+    }
+
+    private func submit(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !submitting else { return }
+        submitting = true
+        Task {
+            await workspace.answerWorkDecision(reminder, answer: trimmed)
+            customAnswer = ""
+            submitting = false
+        }
+    }
+}
+
+/// Shared overflow action menu (`…`) for both the Work Bar rows and Right Inspector cards.
+struct DesktopContinuousWorkActionMenu: View {
+    let item: DesktopContinuousWorkItem
+    let workspace: DesktopWorkspace
+    var onStartSupplement: () -> Void
+    var onOpenCollaborations: () -> Void = {}
+    var onError: (String?) -> Void = { _ in }
+
+    var body: some View {
+        Menu {
+            if item.capabilities.canSupplement {
+                Button("补充…", systemImage: "text.badge.plus") {
+                    onStartSupplement()
+                }
+            }
+            if item.capabilities.canPauseResume {
+                Button(
+                    (item.isPaused || item.isInterrupted) ? "恢复" : "暂停",
+                    systemImage: (item.isPaused || item.isInterrupted) ? "play.fill" : "pause.fill"
+                ) {
+                    run { try await workspace.togglePauseWorkItem(item) }
+                }
+            }
+            if item.capabilities.canTransferToBackground, let token = item.token,
+               let active = workspace.activeTasks[token], let call = workspace.transferableCall(active) {
+                Button("转后台", systemImage: "arrow.down.right.and.arrow.up.left") {
+                    run { try await workspace.detachToBackground(token, selectedCall: call) }
+                }
+            }
+            if item.capabilities.canOpenDetail {
+                Button("查看详情", systemImage: "rectangle.stack", action: onOpenCollaborations)
+            }
+            Divider()
+            if item.capabilities.stopsWatchOnly {
+                Button("停止盯守（保留原任务）", systemImage: "eye.slash") {
+                    run { try await workspace.stopWorkItem(item) }
+                }
+            } else {
+                Button("取消原任务", systemImage: "stop.circle", role: .destructive) {
+                    run { try await workspace.stopWorkItem(item) }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(DesktopTheme.inkTertiary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("任务操作")
+        .accessibilityLabel("更多操作")
+    }
+
+    private func run(_ work: @escaping () async throws -> Void) {
+        Task {
+            do {
+                try await work()
+                onError(nil)
+            } catch {
+                onError(error.localizedDescription)
             }
         }
     }
 }
 
-/// Collapsible warm-translucent Continuous Work Bar above the macOS composer.
-/// Coexists seamlessly with `DesktopVoiceCallTalkBar`, aggregates multiple tasks without polluting main chat,
-/// merges collaboration runs (no duplicate `DesktopCollaborationProgress`), and disappears completely when idle.
+/// Calm, minimalist collapsible Continuous Work Bar above the macOS composer.
+/// - Default: 1-line slim strip with zero buttons (or 1-line decision quick-pick bar when waiting for a decision).
+/// - Expanded: 1 line per task (`名称 · 进展 · 用时` + `…` menu), capped to ~3 rows height with internal scroll.
+/// - Coexists with `DesktopVoiceCallTalkBar` and disappears completely when idle.
 struct DesktopWorkBar: View {
     @Bindable var workspace: DesktopWorkspace
     var onOpenCollaborations: () -> Void = {}
-    var initialCollapsed: Bool = false
-    var initialSelectedID: String? = nil
+    var initialCollapsed: Bool = true
 
     @State private var isCollapsed: Bool
-    @State private var selectedItemID: String?
-    @State private var showingSupplementInput = false
+    @State private var supplementTargetID: String?
     @State private var supplementDraft = ""
     @State private var actionError: String?
+    @State private var submittingQuickDecision = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Caps expanded task list to roughly 3 compact rows so chat always stays spacious.
+    private static let expandedListMaxHeight: CGFloat = 108
 
     init(
         workspace: DesktopWorkspace,
         onOpenCollaborations: @escaping () -> Void = {},
-        initialCollapsed: Bool = false,
-        initialSelectedID: String? = nil
+        initialCollapsed: Bool = true
     ) {
         self.workspace = workspace
         self.onOpenCollaborations = onOpenCollaborations
         self.initialCollapsed = initialCollapsed
-        self.initialSelectedID = initialSelectedID
         _isCollapsed = State(initialValue: initialCollapsed)
-        _selectedItemID = State(initialValue: initialSelectedID)
     }
 
     private var items: [DesktopContinuousWorkItem] {
         workspace.continuousWorkItems()
     }
 
-    private var activeItem: DesktopContinuousWorkItem? {
-        if let selectedItemID, let matched = items.first(where: { $0.id == selectedItemID }) {
-            return matched
-        }
-        return items.first
-    }
-
-    private var urgentCount: Int {
-        items.filter(\.needsImmediateAttention).count
-    }
-
-    private var waitingDecisionCount: Int {
-        items.filter(\.isWaitingDecision).count
-    }
-
-    private var waitingApprovalCount: Int {
-        items.filter(\.isWaitingApproval).count
+    private var pendingDecisionItem: DesktopContinuousWorkItem? {
+        items.first(where: \.isWaitingDecision)
     }
 
     private var hasHighlight: Bool {
-        urgentCount > 0
+        items.contains(where: \.needsImmediateAttention)
     }
 
     private var barAnimation: Animation? {
-        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)
+        reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84)
     }
 
     var body: some View {
         let currentItems = items
-        if !currentItems.isEmpty, let focused = activeItem {
+        if !currentItems.isEmpty, let primary = currentItems.first {
             Group {
                 if isCollapsed {
-                    collapsedCapsule(primary: focused, total: currentItems.count)
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    if let decisionItem = pendingDecisionItem, let decision = decisionItem.decision {
+                        decisionSlimBar(decision: decision, total: currentItems.count)
+                            .transition(.opacity)
+                    } else {
+                        defaultSlimBar(primary: primary, total: currentItems.count)
+                            .transition(.opacity)
+                    }
                 } else {
-                    expandedCard(items: currentItems, focused: focused)
+                    expandedPanel(items: currentItems)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
             .animation(barAnimation, value: isCollapsed)
-            .animation(barAnimation, value: focused.id)
-            .animation(barAnimation, value: urgentCount)
+            .animation(barAnimation, value: currentItems.map(\.id))
             .onChange(of: currentItems.map(\.id)) { _, ids in
-                if let current = selectedItemID, !ids.contains(current) {
-                    selectedItemID = ids.first
-                    showingSupplementInput = false
+                if let target = supplementTargetID, !ids.contains(target) {
+                    supplementTargetID = nil
                     supplementDraft = ""
                 }
             }
@@ -381,96 +360,55 @@ struct DesktopWorkBar: View {
         }
     }
 
-    // MARK: - Collapsed Capsule
+    // MARK: - 1. Default 1-Line Slim Strip (Zero Buttons)
 
-    private func collapsedCapsule(primary: DesktopContinuousWorkItem, total: Int) -> some View {
-        let tint = statusColor(for: primary)
-        return HStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [tint.opacity(0.92), tint.opacity(0.52)],
-                            center: .topLeading,
-                            startRadius: 2,
-                            endRadius: 15
-                        )
-                    )
-                    .frame(width: 26, height: 26)
-                    .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 0.7))
-                    .shadow(color: tint.opacity(0.24), radius: 4, y: 1.5)
-                Image(systemName: statusSymbol(for: primary))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
+    private func defaultSlimBar(primary: DesktopContinuousWorkItem, total: Int) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(statusDotColor(for: primary))
+                .frame(width: 6.5, height: 6.5)
 
-            HStack(spacing: 6) {
-                if waitingApprovalCount > 0 {
-                    statusPill("待审批 \(waitingApprovalCount)", color: DesktopTheme.danger, soft: DesktopTheme.danger.opacity(0.12))
-                } else if waitingDecisionCount > 0 {
-                    statusPill("待拍板 \(waitingDecisionCount)", color: DesktopTheme.accentInk, soft: DesktopTheme.honeySoft)
-                } else if total > 1 {
-                    statusPill("\(total) 项进行中", color: DesktopTheme.accentInk, soft: DesktopTheme.honeySoft)
-                }
+            Text(primary.title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DesktopTheme.ink)
+                .lineLimit(1)
+                .layoutPriority(1)
 
-                Text(primary.title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(DesktopTheme.ink)
-                    .lineLimit(1)
+            Text("·")
+                .font(.system(size: 12))
+                .foregroundStyle(DesktopTheme.inkTertiary)
 
-                Text("·")
+            Text(primary.latestProgress)
+                .font(.system(size: 12))
+                .foregroundStyle(DesktopTheme.inkSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !primary.isLocalDevice {
+                Text(primary.executionDevice)
+                    .font(.system(size: 11))
                     .foregroundStyle(DesktopTheme.inkTertiary)
-
-                Text(primary.stage)
-                    .font(.system(size: 12))
-                    .foregroundStyle(primary.needsImmediateAttention ? DesktopTheme.accentInk : DesktopTheme.inkSecondary)
                     .lineLimit(1)
-
-                if let label = primary.progressLabel {
-                    Text(label)
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                        .fixedSize()
-                }
+                    .fixedSize()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
             DesktopWorkElapsedClock(
                 startedAt: primary.startedAt,
                 emphasized: primary.needsImmediateAttention,
                 isPaused: primary.isPaused || primary.isInterrupted,
-                fontSize: 11
+                fontSize: 11.5
             )
 
-            Text(primary.executionDevice)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(DesktopTheme.inkSecondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(DesktopTheme.paperDeep, in: Capsule())
-                .lineLimit(1)
-                .fixedSize()
-
-            Button {
-                withAnimation(barAnimation) { isCollapsed = false }
-            } label: {
-                HStack(spacing: 3) {
-                    Text("展开")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 9.5, weight: .semibold))
-                }
-                .foregroundStyle(DesktopTheme.inkSecondary)
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(DesktopTheme.paperDeep, in: Capsule())
+            if total > 1 {
+                Text("+\(total - 1)")
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .fixedSize()
             }
-            .buttonStyle(DesktopPressButtonStyle())
-            .help("展开持续工作详情与操作")
-            .accessibilityIdentifier("work-bar-expand")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 14)
+        .frame(height: 36)
         .background(DesktopTheme.card, in: Capsule(style: .circular))
         .overlay(
             Capsule(style: .circular).strokeBorder(
@@ -478,7 +416,7 @@ struct DesktopWorkBar: View {
                 lineWidth: 1.0
             )
         )
-        .shadow(color: .black.opacity(0.05), radius: 10, x: 0, y: 3)
+        .shadow(color: .black.opacity(0.04), radius: 8, x: 0, y: 2)
         .contentShape(Capsule(style: .circular))
         .onTapGesture {
             withAnimation(barAnimation) { isCollapsed = false }
@@ -486,260 +424,128 @@ struct DesktopWorkBar: View {
         .accessibilityIdentifier("work-bar-collapsed-capsule")
     }
 
-    // MARK: - Expanded Work Bar
+    // MARK: - 2. Default 1-Line Decision Slim Strip
 
-    private func expandedCard(items: [DesktopContinuousWorkItem], focused: DesktopContinuousWorkItem) -> some View {
-        let tint = statusColor(for: focused)
-        return VStack(alignment: .leading, spacing: 10) {
-            // Header row
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [tint.opacity(0.95), tint.opacity(0.55)],
-                                center: .topLeading,
-                                startRadius: 2,
-                                endRadius: 18
-                            )
-                        )
-                        .frame(width: 32, height: 32)
-                        .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 0.75))
-                        .shadow(color: tint.opacity(0.25), radius: 5, y: 2)
-                    Image(systemName: statusSymbol(for: focused))
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
+    private func decisionSlimBar(decision: DesktopWorkDecisionReminder, total: Int) -> some View {
+        let recommended = decision.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonblank ?? decision.options.first
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(DesktopTheme.accent)
+                .frame(width: 6.5, height: 6.5)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(focused.title)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.ink)
-                            .lineLimit(1)
-
-                        Text(focused.stage)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(focused.needsImmediateAttention ? DesktopTheme.accentInk : DesktopTheme.inkSecondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                focused.needsImmediateAttention ? DesktopTheme.honeySoft : DesktopTheme.paperDeep,
-                                in: Capsule()
-                            )
-                            .lineLimit(1)
-
-                        if let label = focused.progressLabel {
-                            Text(label)
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                                .fixedSize()
-                        }
-                    }
-
-                    HStack(spacing: 7) {
-                        DesktopWorkElapsedClock(
-                            startedAt: focused.startedAt,
-                            emphasized: focused.needsImmediateAttention,
-                            isPaused: focused.isPaused || focused.isInterrupted,
-                            fontSize: 11
-                        )
-
-                        Text("·")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-
-                        Label(focused.executionDevice, systemImage: deviceSymbol(for: focused))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(DesktopTheme.inkSecondary)
-                            .lineLimit(1)
-
-                        if focused.capabilities.stopsWatchOnly {
-                            Text("· 后台盯守")
-                                .font(.system(size: 11))
-                                .foregroundStyle(DesktopTheme.inkTertiary)
-                        }
-                    }
-                }
+            Text("需要你定：\(decision.question)")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(DesktopTheme.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-                if items.count > 1 {
-                    Text("\(items.count) 项")
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(DesktopTheme.accentInk)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(DesktopTheme.honeySoft, in: Capsule())
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(barAnimation) { isCollapsed = false }
                 }
 
+            if let recommended, !recommended.isEmpty {
                 Button {
-                    withAnimation(barAnimation) { isCollapsed = true }
+                    submitQuickDecision(decision, answer: recommended)
                 } label: {
-                    HStack(spacing: 3) {
-                        Text("收起")
-                            .font(.system(size: 11.5, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .foregroundStyle(DesktopTheme.inkSecondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(DesktopTheme.paperDeep, in: Capsule())
+                    Text(recommended)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.paper)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(DesktopTheme.accent, in: Capsule(style: .circular))
                 }
                 .buttonStyle(DesktopPressButtonStyle())
-                .help("折叠为胶囊")
-                .accessibilityIdentifier("work-bar-collapse")
+                .disabled(submittingQuickDecision)
+                .help("采纳推荐方案：\(recommended)")
+                .accessibilityIdentifier("work-decision-quick-accept")
             }
 
-            // Multi-task switcher row when >1 task is active
-            if items.count > 1 {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(items) { item in
-                            let selected = item.id == focused.id
-                            Button {
-                                withAnimation(barAnimation) {
-                                    selectedItemID = item.id
-                                    showingSupplementInput = false
-                                    actionError = nil
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(statusColor(for: item))
-                                        .frame(width: 6, height: 6)
-                                    Text(item.title)
-                                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                        .lineLimit(1)
-                                        .frame(maxWidth: 150, alignment: .leading)
-                                    if item.isWaitingDecision {
-                                        Text("拍板")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .foregroundStyle(DesktopTheme.accentInk)
-                                            .padding(.horizontal, 4.5)
-                                            .padding(.vertical, 1)
-                                            .background(DesktopTheme.honeySoft, in: Capsule())
-                                    } else if item.isWaitingApproval {
-                                        Text("审批")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .foregroundStyle(DesktopTheme.danger)
-                                            .padding(.horizontal, 4.5)
-                                            .padding(.vertical, 1)
-                                            .background(DesktopTheme.danger.opacity(0.12), in: Capsule())
-                                    }
-                                    DesktopWorkElapsedClock(
-                                        startedAt: item.startedAt,
-                                        emphasized: item.needsImmediateAttention,
-                                        isPaused: item.isPaused || item.isInterrupted,
-                                        fontSize: 10
-                                    )
-                                }
-                                .foregroundStyle(selected ? DesktopTheme.ink : DesktopTheme.inkSecondary)
-                                .padding(.horizontal, 9)
-                                .frame(height: 27)
-                                .background(
-                                    selected ? DesktopTheme.card : DesktopTheme.paperDeep.opacity(0.78),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        selected ? DesktopTheme.honeyEdge : DesktopTheme.hairline,
-                                        lineWidth: selected ? 1.0 : 0.7
-                                    )
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 1)
-                    .padding(.trailing, 18)
-                }
-                .scrollIndicators(.hidden)
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black, location: 0.93),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
+            Button("其他…") {
+                withAnimation(barAnimation) { isCollapsed = false }
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(DesktopTheme.inkSecondary)
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(DesktopTheme.paperDeep, in: Capsule(style: .circular))
+            .buttonStyle(DesktopPressButtonStyle())
+            .accessibilityIdentifier("work-decision-more")
+
+            if total > 1 {
+                Text("+\(total - 1)")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                    .fixedSize()
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .frame(height: 38)
+        .background(DesktopTheme.card, in: Capsule(style: .circular))
+        .overlay(
+            Capsule(style: .circular).strokeBorder(DesktopTheme.honeyEdge, lineWidth: 1.0)
+        )
+        .shadow(color: DesktopTheme.accent.opacity(0.08), radius: 10, x: 0, y: 2)
+        .accessibilityIdentifier("work-bar-decision-slim")
+    }
+
+    // MARK: - 3. Expanded Panel (Single-Line Rows, Capped Height + Internal Scroll)
+
+    private func expandedPanel(items: [DesktopContinuousWorkItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let decisionItem = pendingDecisionItem, let decision = decisionItem.decision {
+                DesktopWorkDecisionCard(
+                    reminder: decision,
+                    workspace: workspace,
+                    compact: true,
+                    onCollapse: { withAnimation(barAnimation) { isCollapsed = true } }
                 )
+                .padding(.horizontal, 4)
+                .padding(.top, 2)
+
+                if items.count > 1 {
+                    Divider()
+                }
             }
 
-            // Latest valid progress + blocked reason
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .top, spacing: 6) {
-                    Text("最新进展")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                        .padding(.top, 1.5)
-                    Text(focused.latestProgress)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DesktopTheme.inkSecondary)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                if let blocked = focused.blockedReason, !blocked.isEmpty {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: focused.isWaitingApproval ? "hand.raised.fill" : "exclamationmark.circle.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(focused.isWaitingApproval ? DesktopTheme.danger : DesktopTheme.accentInk)
-                            .padding(.top, 1)
-                        Text("阻塞原因：\(blocked)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(focused.isWaitingApproval ? DesktopTheme.danger : DesktopTheme.accentInk)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            let listItems = pendingDecisionItem == nil ? items : items.filter { $0.id != pendingDecisionItem?.id }
+            if !listItems.isEmpty {
+                let rowHeight: CGFloat = 34
+                let needsScroll = listItems.count > 3
+                let listContent = VStack(spacing: 2) {
+                    ForEach(listItems) { item in
+                        expandedTaskRow(item)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        (focused.isWaitingApproval ? DesktopTheme.danger.opacity(0.08) : DesktopTheme.honeySoft),
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    )
                 }
-            }
 
-            // Decision reminder (or deferred reopen chip)
-            if let decision = focused.decision {
-                if decision.isPending {
-                    DesktopWorkDecisionCard(reminder: decision, workspace: workspace, compact: true)
-                } else if decision.isDeferred {
-                    HStack(spacing: 8) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.accentInk)
-                        Text("已暂缓拍板：\(decision.question)")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(DesktopTheme.inkSecondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Button("现在回答") {
-                            workspace.reopenWorkDecision(decision)
-                        }
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(DesktopTheme.accentInk)
-                        .buttonStyle(.plain)
+                if needsScroll {
+                    ScrollView(.vertical) {
+                        listContent
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(DesktopTheme.paperDeep, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .scrollIndicators(.automatic)
+                    .frame(height: Self.expandedListMaxHeight)
+                } else {
+                    listContent
+                        .frame(maxHeight: max(rowHeight, CGFloat(listItems.count) * (rowHeight + 2)))
                 }
             }
 
-            // Formal approval card (never replaced by decision reminder)
-            if let formalTask = focused.formalApprovalTask, let approval = formalTask.approval {
-                DesktopToolApprovalCard(task: formalTask, tasks: workspace.agentTasks, compact: true)
-                    .id(DesktopCloudMacBridge.canonicalApprovalId(runID: formalTask.id, toolCallId: approval.id))
+            // Formal approvals remain strictly on DesktopToolApprovalCard (never replaced)
+            ForEach(items.filter(\.isWaitingApproval)) { item in
+                if let formalTask = item.formalApprovalTask, let approval = formalTask.approval {
+                    DesktopToolApprovalCard(task: formalTask, tasks: workspace.agentTasks, compact: true)
+                        .id(DesktopCloudMacBridge.canonicalApprovalId(runID: formalTask.id, toolCallId: approval.id))
+                }
             }
 
-            // Inline targeted supplement box
-            if showingSupplementInput && focused.capabilities.canSupplement {
+            // Inline targeted supplement input when opened from a row's 「…」 menu
+            if let targetID = supplementTargetID,
+               let target = items.first(where: { $0.id == targetID && $0.capabilities.canSupplement }) {
                 HStack(spacing: 6) {
-                    TextField(focused.capabilities.supplementPlaceholder, text: $supplementDraft)
+                    TextField("补充给「\(target.title)」…", text: $supplementDraft)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .padding(.horizontal, 9)
@@ -749,124 +555,124 @@ struct DesktopWorkBar: View {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.85)
                         )
-                        .onSubmit { sendSupplement(for: focused) }
+                        .onSubmit { sendSupplement(for: target) }
 
-                    Button("发送补充") { sendSupplement(for: focused) }
+                    Button("发送") { sendSupplement(for: target) }
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(DesktopTheme.paper)
                         .padding(.horizontal, 10)
-                        .frame(height: 26)
+                        .frame(height: 25)
                         .background(
                             supplementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? DesktopTheme.inkTertiary : DesktopTheme.ink,
-                            in: Capsule()
+                            in: Capsule(style: .circular)
                         )
                         .buttonStyle(DesktopPressButtonStyle())
                         .disabled(supplementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     Button("取消") {
-                        showingSupplementInput = false
+                        supplementTargetID = nil
                         supplementDraft = ""
                     }
                     .font(.system(size: 11.5))
                     .foregroundStyle(DesktopTheme.inkSecondary)
                     .buttonStyle(.plain)
                 }
+                .padding(.top, 2)
             }
 
             if let actionError {
                 Text(actionError)
                     .font(.system(size: 11.5))
                     .foregroundStyle(DesktopTheme.danger)
-            }
-
-            // Footer action controls
-            HStack(spacing: 8) {
-                if focused.capabilities.canSupplement {
-                    Button {
-                        withAnimation(barAnimation) { showingSupplementInput.toggle() }
-                    } label: {
-                        Label("定向补充", systemImage: "text.badge.plus")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .buttonStyle(.desktopActionPill)
-                    .help(focused.capabilities.supplementPlaceholder)
-                }
-
-                if focused.capabilities.canPauseResume {
-                    Button {
-                        runAction { try await workspace.togglePauseWorkItem(focused) }
-                    } label: {
-                        Label(
-                            (focused.isPaused || focused.isInterrupted) ? "恢复" : "暂停",
-                            systemImage: (focused.isPaused || focused.isInterrupted) ? "play.fill" : "pause.fill"
-                        )
-                        .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .buttonStyle(.desktopActionPill)
-                }
-
-                if focused.capabilities.canOpenDetail {
-                    Button {
-                        onOpenCollaborations()
-                    } label: {
-                        Label("查看详情", systemImage: "rectangle.stack")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .buttonStyle(.desktopActionPill)
-                }
-
-                Spacer(minLength: 4)
-
-                if focused.capabilities.stopsWatchOnly {
-                    Text("保留原任务")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(DesktopTheme.inkTertiary)
-                }
-
-                Button {
-                    runAction { try await workspace.stopWorkItem(focused) }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: focused.capabilities.stopsWatchOnly ? "eye.slash" : "stop.circle.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(focused.capabilities.stopActionTitle)
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(focused.capabilities.stopsWatchOnly ? DesktopTheme.accentInk : DesktopTheme.danger)
-                    .padding(.horizontal, 10)
-                    .frame(height: 25)
-                    .background(
-                        (focused.capabilities.stopsWatchOnly ? DesktopTheme.honeySoft : DesktopTheme.danger.opacity(0.11)),
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(DesktopPressButtonStyle())
-                .help(focused.capabilities.stopActionHelp)
-                .accessibilityIdentifier(focused.capabilities.stopsWatchOnly ? "work-bar-stop-watch" : "work-bar-cancel-task")
+                    .padding(.horizontal, 4)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .desktopGlass(cornerRadius: 22, highlighted: hasHighlight)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .desktopGlass(cornerRadius: 18, highlighted: hasHighlight)
         .accessibilityIdentifier("work-bar-expanded-card")
     }
 
-    // MARK: - Actions & Visual Tokens
+    private func expandedTaskRow(_ item: DesktopContinuousWorkItem) -> some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(statusDotColor(for: item))
+                .frame(width: 6, height: 6)
+
+            Text(item.title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(DesktopTheme.ink)
+                .lineLimit(1)
+                .layoutPriority(1)
+
+            Text("·")
+                .font(.system(size: 12))
+                .foregroundStyle(DesktopTheme.inkTertiary)
+
+            Text(item.latestProgress)
+                .font(.system(size: 12))
+                .foregroundStyle(DesktopTheme.inkSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if item.hasDeferredDecision, let decision = item.decision {
+                Button("回答") {
+                    workspace.reopenWorkDecision(decision)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(DesktopTheme.accentInk)
+                .buttonStyle(.plain)
+            }
+
+            DesktopWorkElapsedClock(
+                startedAt: item.startedAt,
+                emphasized: item.needsImmediateAttention,
+                isPaused: item.isPaused || item.isInterrupted,
+                fontSize: 11.5
+            )
+
+            DesktopContinuousWorkActionMenu(
+                item: item,
+                workspace: workspace,
+                onStartSupplement: {
+                    supplementTargetID = item.id
+                    supplementDraft = ""
+                    actionError = nil
+                },
+                onOpenCollaborations: onOpenCollaborations,
+                onError: { actionError = $0 }
+            )
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 34)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if pendingDecisionItem == nil {
+                withAnimation(barAnimation) { isCollapsed = true }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func submitQuickDecision(_ decision: DesktopWorkDecisionReminder, answer: String) {
+        guard !submittingQuickDecision else { return }
+        submittingQuickDecision = true
+        Task {
+            await workspace.answerWorkDecision(decision, answer: answer)
+            submittingQuickDecision = false
+        }
+    }
 
     private func sendSupplement(for item: DesktopContinuousWorkItem) {
         let text = supplementDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        runAction {
-            try await workspace.supplementWorkItem(item, text: text)
-            supplementDraft = ""
-            showingSupplementInput = false
-        }
-    }
-
-    private func runAction(_ work: @escaping () async throws -> Void) {
         Task {
             do {
-                try await work()
+                try await workspace.supplementWorkItem(item, text: text)
+                supplementDraft = ""
+                supplementTargetID = nil
                 actionError = nil
             } catch {
                 actionError = error.localizedDescription
@@ -874,38 +680,10 @@ struct DesktopWorkBar: View {
         }
     }
 
-    private func statusPill(_ text: String, color: Color, soft: Color) -> some View {
-        Text(text)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(soft, in: Capsule())
-            .fixedSize()
-    }
-
-    private func statusColor(for item: DesktopContinuousWorkItem) -> Color {
+    private func statusDotColor(for item: DesktopContinuousWorkItem) -> Color {
         if item.isWaitingApproval { return DesktopTheme.danger }
         if item.isWaitingDecision { return DesktopTheme.accent }
         if item.isPaused || item.isInterrupted { return DesktopTheme.inkTertiary }
         return DesktopTheme.accent
-    }
-
-    private func statusSymbol(for item: DesktopContinuousWorkItem) -> String {
-        if item.isWaitingApproval { return "hand.raised.fill" }
-        if item.isWaitingDecision { return "sparkles" }
-        if item.isPaused { return "pause.fill" }
-        if item.isInterrupted { return "exclamationmark.triangle.fill" }
-        if item.kind == .watch { return "eye.fill" }
-        if item.kind == .collaboration { return "person.3.fill" }
-        return "bolt.fill"
-    }
-
-    private func deviceSymbol(for item: DesktopContinuousWorkItem) -> String {
-        switch item.kind {
-        case .watch: "arrow.triangle.branch"
-        case .dialogue: "iphone.and.arrow.forward"
-        default: "desktopcomputer"
-        }
     }
 }

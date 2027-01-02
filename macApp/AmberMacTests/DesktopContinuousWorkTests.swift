@@ -352,10 +352,12 @@ final class DesktopContinuousWorkTests: XCTestCase {
         XCTAssertEqual(sameReminder.id, reminder.id)
         XCTAssertEqual(workspace.workDecisions.reminders.count, 1)
 
-        // Underlying background task is NOT globally paused while decision waits
+        // Underlying background task is NOT globally paused while decision waits, and blockedReason does NOT duplicate decision content
         let projectedPending = try XCTUnwrap(workspace.continuousWorkItems().first { $0.taskID == bgID })
         XCTAssertTrue(projectedPending.isWaitingDecision)
         XCTAssertFalse(projectedPending.isPaused)
+        XCTAssertNil(projectedPending.blockedReason, "Blocked reason must not duplicate the pending decision content")
+        XCTAssertTrue(projectedPending.isLocalDevice)
         XCTAssertEqual(projectedPending.pausedPartNote, "图标导出分支")
         XCTAssertEqual(projectedPending.continuingPartNote, "其余 4 项脚本校验与清单比对继续执行")
         XCTAssertNil(projectedPending.formalApprovalTask, "Decision reminder must remain distinct from formal approval")
@@ -761,77 +763,120 @@ final class DesktopContinuousWorkSnapshotTests: XCTestCase {
         }
         tasks.publish(recipeRecord)
 
-        // Screenshot 1: 运行中（多任务展开）
-        try await renderToPNG(
-            VStack(spacing: 0) {
-                Spacer(minLength: 14)
-                DesktopComposer(workspace: workspace)
-            }
-            .background(DesktopTheme.paper),
-            size: CGSize(width: 820, height: 420),
-            outputURL: outDir.appendingPathComponent("01-running-multi-expanded.png")
+        // Task 4: Fourth running background task (so expanded view clearly demonstrates ~3-row cap + internal scroll)
+        let extraID = try await tasks.begin(
+            conversationID: UUID(),
+            title: "校验语音通话断网重连日志",
+            source: .background,
+            independentPolicy: true,
+            cancel: {}
         )
-
-        // Add structured decision reminder (non-blocking partial pause: dependent part waits, rest continues)
-        let decisionOutcome = workspace.workDecisions.raise(
-            taskID: bgID,
-            workItemID: "work:sync-schema-1",
-            explicitKey: "sync-conflict-strategy",
-            question: "跨端任务快照字段冲突时，优先采用哪种合并策略？",
-            options: ["以最新修订号优先", "保留双方变更待人工合并"],
-            recommendation: "以最新修订号优先",
-            rationale: "状态类字段天然幂等，按修订号收敛可避免手机与 Mac 互相覆盖进度。",
-            affectedPart: "跨端快照合并写入",
-            continuingPart: "其余日志采样、差异统计与手册核对继续推进"
-        )
-        guard case .created = decisionOutcome else {
-            return XCTFail("Expected decision reminder for screenshot")
+        let extraRecord = try await tasks.journal.change(extraID) {
+            $0.createdAt = now.addingTimeInterval(-42)
+            $0.background = DesktopBackgroundWork(
+                origin: mainConv.id,
+                request: "排查语音重连日志",
+                deadline: now.addingTimeInterval(1800),
+                maxRounds: 10,
+                tools: true,
+                checkpoint: "已抽取近 3 次重连片段，正在比对状态机迁移"
+            )
         }
+        tasks.publish(extraRecord)
 
-        // Screenshot 2: 等待拍板
+        // Screenshot 3: 默认细条（单行无按钮：状态点、任务名、一句最新进展、用时、+3；本机设备不展示）
         try await renderToPNG(
             VStack(spacing: 0) {
-                Spacer(minLength: 12)
-                DesktopComposer(workspace: workspace)
-            }
-            .background(DesktopTheme.paper),
-            size: CGSize(width: 820, height: 590),
-            outputURL: outDir.appendingPathComponent("02-waiting-decision.png")
-        )
-
-        // Screenshot 3: 折叠胶囊 (real DesktopComposer with collapsed work bar capsule above composer)
-        try await renderToPNG(
-            VStack(spacing: 0) {
-                Spacer(minLength: 16)
+                Spacer(minLength: 18)
                 DesktopComposer(workspace: workspace, workBarInitialCollapsed: true)
             }
             .background(DesktopTheme.paper),
-            size: CGSize(width: 820, height: 215),
+            size: CGSize(width: 820, height: 196),
             outputURL: outDir.appendingPathComponent("03-collapsed-capsule.png")
         )
 
-        // Screenshot 4: 与语音通话条共存 (real DesktopComposer with work bar stacked above real DesktopVoiceCallTalkBar)
-        workspace.voiceCall.phase = .listening
-        workspace.voiceCall.callStartedAt = now.addingTimeInterval(-142)
-        workspace.voiceCall.liveAgentCaption = "我在听，后台那几项任务还在稳步推进。"
+        // Screenshot 1: 多任务展开（点细条展开：每任务一行 名称 · 进展 · 用时 + 「…」菜单，最多约 3 行高超出滚动）
         try await renderToPNG(
             VStack(spacing: 0) {
-                Spacer(minLength: 14)
+                Spacer(minLength: 16)
+                DesktopComposer(workspace: workspace, workBarInitialCollapsed: false)
+            }
+            .background(DesktopTheme.paper),
+            size: CGSize(width: 820, height: 296),
+            outputURL: outDir.appendingPathComponent("01-running-multi-expanded.png")
+        )
+
+        // Screenshot 4: 和语音条共存（默认一行细条在真实语音通话条上方共存，简洁克制无按钮）
+        workspace.voiceCall.phase = .listening
+        workspace.voiceCall.callStartedAt = now.addingTimeInterval(-142)
+        workspace.voiceCall.liveAgentCaption = "我在听，后台几项任务还在稳步推进。"
+        try await renderToPNG(
+            VStack(spacing: 0) {
+                Spacer(minLength: 16)
                 DesktopComposer(workspace: workspace, workBarInitialCollapsed: true)
             }
             .background(alignment: .bottom) {
                 DesktopVoiceCallBottomGlow(phase: workspace.voiceCall.phase, isMuted: false)
             }
             .background(DesktopTheme.paper),
-            size: CGSize(width: 820, height: 260),
+            size: CGSize(width: 820, height: 245),
             outputURL: outDir.appendingPathComponent("04-coexist-voice-call.png")
         )
         workspace.voiceCall.phase = .idle
         workspace.voiceCall.callStartedAt = nil
 
-        // Screenshot 5: 右栏详情面板（位于「委派与来信」上方，使用隔离 initialTab 不写 UserDefaults.standard）
-        // Keep 2 representative active items (waiting-decision background task + Synara watch) so「持续工作详情」
-        // and「委派与来信」below it are both clearly visible in the same frame.
+        // Add structured decision reminder (non-blocking partial pause: dependent part waits, rest continues)
+        let decisionOutcome = workspace.workDecisions.raise(
+            taskID: bgID,
+            workItemID: "work:sync-schema-1",
+            explicitKey: "sync-conflict-strategy",
+            question: "跨端任务快照字段冲突时，采用哪种合并策略？",
+            options: ["以最新修订号优先", "保留双方变更待合并"],
+            recommendation: "以最新修订号优先",
+            rationale: "状态类字段天然幂等，按修订号收敛可避免多端互相覆盖。",
+            affectedPart: "跨端快照合并写入",
+            continuingPart: "其余日志采样与手册核对继续推进"
+        )
+        guard case .created = decisionOutcome else {
+            return XCTFail("Expected decision reminder for screenshot")
+        }
+
+        // Screenshot 2: 需要拍板（上方展示默认一行拍板细条，下方展示点「其他…」后的展开态 + 输入框）
+        try await renderToPNG(
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("默认拍板细条")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .padding(.horizontal, 4)
+                    DesktopWorkBar(workspace: workspace, initialCollapsed: true)
+                }
+                .frame(maxWidth: DesktopTheme.contentWidth)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity)
+
+                Divider()
+                    .frame(maxWidth: DesktopTheme.contentWidth)
+                    .padding(.horizontal, 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("点「其他…」展开完整选项")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .frame(maxWidth: DesktopTheme.contentWidth, alignment: .leading)
+                        .padding(.horizontal, 28)
+                        .frame(maxWidth: .infinity)
+                    DesktopComposer(workspace: workspace, workBarInitialCollapsed: false)
+                }
+            }
+            .padding(.top, 18)
+            .background(DesktopTheme.paper),
+            size: CGSize(width: 820, height: 500),
+            outputURL: outDir.appendingPathComponent("02-waiting-decision.png")
+        )
+
+        // Screenshot 5: 右栏详情面板（精简每任务一块，操作收进「…」菜单，位于「委派与来信」上方）
+        await tasks.finish(extraID, status: .completed)
         await tasks.finish(recipeID, status: .completed)
         try await renderToPNG(
             DesktopInspector(
@@ -842,7 +887,7 @@ final class DesktopContinuousWorkSnapshotTests: XCTestCase {
                 initialTab: .activity
             )
             .background(DesktopTheme.paper),
-            size: CGSize(width: 344, height: 1180),
+            size: CGSize(width: 344, height: 860),
             outputURL: outDir.appendingPathComponent("05-inspector-detail-panel.png")
         )
 
