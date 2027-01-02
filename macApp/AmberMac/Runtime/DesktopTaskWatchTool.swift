@@ -9,9 +9,13 @@ enum DesktopTaskWatchTool {
         binding 填本轮委托原话、已确认的 Hub 和子线程网关会话键（如 codex:…）、原工作项、目标版本、回归项及观察秒数。已配对 Synara 外部 MCP 时传 mcpServerID 和 projectID，hubID/threadIDs 填真实线程 ID。
         禁止虚构、重派或用消息正文充当验收。status 查进度，明确点名才 supplement，暂停/恢复/停止只管盯守。
         多项时按 taskID 定向，歧义才询问。普通任务补充只进后台。Synara 外部 MCP 的补充须逐次批准，原任务审批和取消在来源处理。
+        重大取舍且可局部继续推进时，可用 decision 发出非阻塞决策提醒（写清问题、推荐和理由，注明 affectedPart 与 continuingPart），不替代正式审批卡；同一问题已答时直接返回已有答案。
         """, parametersJSON: #"""
-        {"type":"object","properties":{"action":{"type":"string","enum":["background","start","status","pause","resume","stop","supplement"]},
+        {"type":"object","properties":{"action":{"type":"string","enum":["background","start","status","pause","resume","stop","supplement","decision"]},
         "taskID":{"type":"string"},"text":{"type":"string"},
+        "question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},
+        "recommendation":{"type":"string"},"rationale":{"type":"string"},"decisionKey":{"type":"string"},
+        "affectedPart":{"type":"string"},"continuingPart":{"type":"string"},
         "binding":{"type":"object","properties":{"requirement":{"type":"string"},"hubID":{"type":"string"},
         "mcpServerID":{"type":"string"},"projectID":{"type":"string"},"workItemID":{"type":"string"},"threadIDs":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},
         "targetVersion":{"type":"string"},"regression":{"type":"string"},"observationSeconds":{"type":"integer","minimum":1,"maximum":86400}},
@@ -19,11 +23,31 @@ enum DesktopTaskWatchTool {
         "required":["action"],"additionalProperties":false}
         """#, needsApproval: false)
 
+    /// Restricted schema exposed only to independent background runs so they can emit non-blocking decision reminders
+    /// without relaxing any approval boundaries or touching other tasks/watches.
+    static let backgroundDecisionDeclaration = DesktopToolDeclaration(name: name, description: """
+        后台长任务遇到重大取舍且可自行继续不依赖该决定的步骤时，调用 action="decision" 发出非阻塞拍板提醒（必须填写 question、recommendation、rationale，可选 options、decisionKey、affectedPart、continuingPart）。不替代正式审批卡；同一问题已答时直接返回已有答案。
+        """, parametersJSON: #"""
+        {"type":"object","properties":{"action":{"type":"string","enum":["decision"]},
+        "taskID":{"type":"string"},
+        "question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},
+        "recommendation":{"type":"string"},"rationale":{"type":"string"},"decisionKey":{"type":"string"},
+        "affectedPart":{"type":"string"},"continuingPart":{"type":"string"}},
+        "required":["action","question","recommendation","rationale"],"additionalProperties":false}
+        """#, needsApproval: false)
+
     struct Input: Decodable {
         let action: String
         let taskID: UUID?
         let text: String?
         let binding: DesktopWatchBinding?
+        var question: String? = nil
+        var options: [String]? = nil
+        var recommendation: String? = nil
+        var rationale: String? = nil
+        var decisionKey: String? = nil
+        var affectedPart: String? = nil
+        var continuingPart: String? = nil
     }
 }
 
@@ -49,6 +73,18 @@ extension DesktopWorkspace {
             let pending = agentTasks.records.filter { $0.background?.noticeID != nil && $0.background?.paused != true }
             for item in pending { Task { await self.deliverBackgroundResult(item.id) } }
             return !pending.isEmpty
+        }
+        watches.onWatchFinished = { [weak self] id in
+            self?.workDecisions.clearReminders(for: id)
+        }
+        watches.onSupplementSettled = { [weak self] watchID, supplementID, delivered, _ in
+            guard let self else { return }
+            if delivered {
+                _ = self.workDecisions.confirmPendingApprovalDelivered(taskID: watchID, supplementID: supplementID)
+            } else {
+                self.workDecisions.revertPendingApproval(taskID: watchID, supplementID: supplementID)
+            }
+            self.cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
         }
     }
 
@@ -122,6 +158,76 @@ extension DesktopWorkspace {
         } else if input.action == "status" {
             result = input.taskID != nil ? selected :
                 selected.filter { !$0.phase.terminal } + selected.filter { $0.phase.terminal }.prefix(8)
+        } else if input.action == "decision" {
+            let live = selected.filter { !$0.phase.terminal }
+            let currentRun: DesktopAgentTask? = runID.flatMap { rid in
+                agentTasks.records.first {
+                    $0.id == rid
+                        && ($0.conversationID == owner || $0.background?.origin == owner)
+                        && [.running, .waiting].contains($0.status)
+                }
+            }
+            let targetTaskID: UUID
+            if let requested = input.taskID {
+                let ownedWatch = live.first { $0.id == requested }
+                let ownedLocal = local.first { $0.id == requested }
+                let ownedCurrent = currentRun?.id == requested ? currentRun : nil
+                guard ownedWatch != nil || ownedLocal != nil || ownedCurrent != nil else {
+                    throw DesktopRuntimeError.message("找不到属于当前会话的进行中任务，无法读取或发出决策提醒。")
+                }
+                targetTaskID = requested
+            } else {
+                var candidateIDs: [UUID] = []
+                for id in live.map(\.id) + local.map(\.id) where !candidateIDs.contains(id) {
+                    candidateIDs.append(id)
+                }
+                if candidateIDs.count > 1 {
+                    throw DesktopRuntimeError.message("当前有多个进行中的任务，请用 status 核对后指定唯一 taskID。")
+                } else if let single = candidateIDs.first {
+                    targetTaskID = single
+                } else if let current = currentRun {
+                    targetTaskID = current.id
+                } else {
+                    throw DesktopRuntimeError.message("当前会话没有进行中的目标任务，请先提供有效的 taskID。")
+                }
+            }
+            guard let rawQ = input.question?.trimmingCharacters(in: .whitespacesAndNewlines), !rawQ.isEmpty,
+                  let rawRecommendation = input.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRecommendation.isEmpty,
+                  let rawRationale = input.rationale?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRationale.isEmpty else {
+                throw DesktopRuntimeError.message("发出决策提醒必须提供非空的 question、recommendation 与 rationale。")
+            }
+            let workItemID = live.first(where: { $0.id == targetTaskID })?.binding.workItemID
+            let outcome = workDecisions.raise(
+                taskID: targetTaskID,
+                workItemID: workItemID,
+                explicitKey: input.decisionKey,
+                question: rawQ,
+                options: input.options ?? [],
+                recommendation: rawRecommendation,
+                rationale: rawRationale,
+                affectedPart: input.affectedPart,
+                continuingPart: input.continuingPart
+            )
+            cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
+            switch outcome {
+            case .alreadyAnswered(let prior):
+                return try DesktopJSON.encode([
+                    "status": "already_answered",
+                    "decisionKey": prior.decisionKey,
+                    "answer": prior.answer,
+                    "answeredByDeviceID": prior.answeredByDeviceID
+                ])
+            case .alreadyActive(let existing):
+                return try DesktopJSON.encode([
+                    "status": existing.isDeferred ? "deferred" : "pending",
+                    "decisionKey": existing.decisionKey
+                ])
+            case .created(let created):
+                return try DesktopJSON.encode([
+                    "status": "pending",
+                    "decisionKey": created.decisionKey
+                ])
+            }
         } else {
             let live = selected.filter { !$0.phase.terminal }
             guard let action = DesktopTaskWatches.Control(rawValue: input.action), live.count + local.count == 1 else {

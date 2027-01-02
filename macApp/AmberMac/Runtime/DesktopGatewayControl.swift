@@ -283,7 +283,8 @@ import Foundation
             return response
         }
         let applied = await tasks.resolveRemoteDecision(runID: run.id, toolID: call, allow: allow,
-                                                        verifiedGatewayApp: proofFailure(request) == nil)
+                                                        verifiedGatewayApp: proofFailure(request) == nil,
+                                                        actorDeviceID: request.deviceId)
         guard applied == .applied else {
             if applied == .storageFailed { return .failure(500, "无法保存审批决定，请重试") }
             audit.record("amber-decision-result", [
@@ -399,6 +400,22 @@ import Foundation
         if decision == "answer" && answer?.isEmpty != false { return .failure(400, "empty_answer") }
         let allow = decision != "deny"
         let meta = approval.metadata
+        if let claimedActor = req.actorDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !claimedActor.isEmpty,
+           let authenticatedDevice = request.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !authenticatedDevice.isEmpty,
+           claimedActor.caseInsensitiveCompare(authenticatedDevice) != .orderedSame {
+            var response = AmberControl.Response.failure(
+                403, "审批操作设备与当前已认证设备不一致。",
+                riskLevel: meta.requiresLocalApproval ? meta.riskLevel.rawValue : nil,
+                targetDevice: meta.requiresLocalApproval ? meta.targetDevice : nil,
+                targetSummary: meta.requiresLocalApproval ? meta.targetSummary : nil,
+                diffPreview: meta.requiresLocalApproval ? meta.diffPreview : nil,
+                requiresLocalApproval: meta.requiresLocalApproval ? true : nil
+            )
+            response.code = "approval_actor_mismatch"
+            return response
+        }
         if allow && meta.requiresLocalApproval, let failure = proofFailure(request, body: req) {
             var response = AmberControl.Response.failure(
                 403, failure.1,
@@ -414,7 +431,8 @@ import Foundation
         let canonicalId = unifiedApprovalId(runID: run.id, toolCallId: approval.id)
         let result = await tasks.resolveRemoteDecision(runID: run.id, toolID: approval.id, allow: allow,
                                                        answer: decision == "answer" ? answer : nil,
-                                                       verifiedGatewayApp: proofFailure(request, body: req) == nil)
+                                                       verifiedGatewayApp: proofFailure(request, body: req) == nil,
+                                                       actorDeviceID: request.deviceId)
         let statusText: String
         switch result {
         case .applied:

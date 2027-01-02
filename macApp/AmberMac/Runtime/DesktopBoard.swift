@@ -17,7 +17,12 @@ import Foundation
     static let runsPerTask = 3
 
     static func build(tasks: [DesktopScheduledTask], live: [LiveRun], paused: Bool,
-                      sessions: [SessionRecord], now: Date) -> [AmberControl.BoardItem] {
+                      sessions: [SessionRecord], now: Date,
+                      backgroundRuns: [DesktopAgentTask] = [],
+                      watches: [DesktopTaskWatch] = [],
+                      decisions: [DesktopWorkDecisionReminder] = [],
+                      waitingRunIDs: Set<UUID> = [],
+                      includePrivateDetails: Bool = false) -> [AmberControl.BoardItem] {
         var items: [AmberControl.BoardItem] = []
         let liveByTask = Dictionary(live.map { ($0.taskID, $0) }, uniquingKeysWith: { first, _ in first })
 
@@ -90,6 +95,111 @@ import Foundation
                                conversationId: rec.conversationId, failed: rec.abnormal, approval: approval))
         }
 
+        // Active Mac watches & independent background work.
+        // Cross-device exports (`includePrivateDetails == false`) redact purely local titles, details, and origin conversation IDs,
+        // and paused/interrupted tasks never report `.running` so they do not hold a sleep assertion.
+        var includedWatchIDs = Set<UUID>()
+        for watch in watches where !watch.phase.terminal {
+            includedWatchIDs.insert(watch.id)
+            let pendingDecision = decisions.first { ($0.taskID == watch.id || $0.workItemID == watch.binding.workItemID) && $0.isPending }
+            let hasLocalApproval = waitingRunIDs.contains(watch.id)
+            let needsUser = pendingDecision != nil || watch.phase == .permission || hasLocalApproval
+            let column: AmberControl.BoardItem.Column = needsUser ? .needsYou : (watch.paused ? .scheduled : .running)
+            let title: String
+            let detail: String
+            let conversationId: String?
+            if includePrivateDetails {
+                title = String(watch.binding.requirement.prefix(80))
+                if hasLocalApproval {
+                    detail = "等待审批 · " + (watch.detail.isEmpty ? watch.summary : watch.detail)
+                } else if let pendingDecision {
+                    detail = "等待拍板 · " + pendingDecision.question
+                } else if watch.paused {
+                    detail = "本机盯守已暂停"
+                } else {
+                    detail = watch.summary
+                }
+                conversationId = watch.originConversationID.uuidString
+            } else {
+                title = "Mac 后台盯守"
+                if hasLocalApproval || watch.phase == .permission {
+                    detail = "等待确认"
+                } else if pendingDecision != nil {
+                    detail = "等待拍板"
+                } else if watch.paused {
+                    detail = "已暂停"
+                } else {
+                    detail = "进行中"
+                }
+                conversationId = nil
+            }
+            items.append(.init(
+                id: "watch:\(watch.id.uuidString)",
+                kind: .run,
+                column: column,
+                title: title,
+                detail: detail,
+                updatedAt: watch.createdAt ?? now,
+                conversationId: conversationId,
+                waitingForReply: needsUser,
+                failed: watch.phase == .failed
+            ))
+        }
+        for run in backgroundRuns where run.background != nil && !includedWatchIDs.contains(run.id) {
+            guard [.running, .waiting, .interrupted].contains(run.status) || run.background?.paused == true else { continue }
+            let pendingDecision = decisions.first { $0.taskID == run.id && $0.isPending }
+            let needsUser = run.approval != nil || pendingDecision != nil
+            let isPausedOrInterrupted = run.background?.paused == true || run.status == .interrupted
+            let column: AmberControl.BoardItem.Column = needsUser ? .needsYou : (isPausedOrInterrupted ? .scheduled : .running)
+            let isCrossDeviceRun = run.route != nil || run.unattended == true
+            let title: String
+            let detail: String
+            let conversationId: String?
+            if includePrivateDetails || isCrossDeviceRun {
+                title = run.title
+                if let approval = run.approval {
+                    detail = approval.question.map { "等待拍板 · \($0.question)" }
+                        ?? ("等你确认 · " + DesktopHumanStatusPhrase.stepTitle(approval.name))
+                } else if let pendingDecision {
+                    detail = "等待拍板 · " + pendingDecision.question
+                } else if run.background?.paused == true {
+                    detail = "后台已暂停"
+                } else if run.status == .interrupted {
+                    detail = "后台已中断"
+                } else {
+                    detail = DesktopHumanStatusPhrase.taskLine(phase: "running", steps: DesktopTaskStep.project(run))
+                }
+                conversationId = includePrivateDetails
+                    ? (run.background?.origin.uuidString ?? run.conversationID.uuidString)
+                    : nil
+            } else {
+                title = "Mac 后台任务"
+                if let approval = run.approval {
+                    detail = approval.question != nil ? "等待拍板" : "等待确认"
+                } else if pendingDecision != nil {
+                    detail = "等待拍板"
+                } else if run.background?.paused == true {
+                    detail = "已暂停"
+                } else if run.status == .interrupted {
+                    detail = "已中断"
+                } else {
+                    detail = "进行中"
+                }
+                conversationId = nil
+            }
+            items.append(.init(
+                id: "bg:\(run.id.uuidString)",
+                kind: .run,
+                column: column,
+                title: title,
+                detail: detail,
+                updatedAt: run.updatedAt,
+                conversationId: conversationId,
+                waitingForReply: needsUser,
+                failed: run.status == .failed
+            ))
+        }
+
         return items.sorted { a, b in
             let (ac, bc) = (columnOrder(a.column), columnOrder(b.column))
             if ac != bc { return ac < bc }
@@ -99,6 +209,65 @@ import Foundation
             }
             return a.updatedAt.timeIntervalSince(b.updatedAt) > 0
         }
+    }
+
+    /// Resolves a local Mac approval strictly for the exact run/watch represented by `item`.
+    /// Never falls back to an unrelated main-chat waiting approval sharing `originConversationID`.
+    static func resolveLocalApproval(
+        for item: AmberControl.BoardItem,
+        records: [DesktopAgentTask]
+    ) -> AmberControl.BoardItem.Approval? {
+        guard item.kind == .run, item.column == .needsYou else { return nil }
+        let waitingRun: DesktopAgentTask?
+        if let targetID = exactRunID(forBoardItemID: item.id) {
+            waitingRun = records.first { $0.id == targetID && $0.status == .waiting }
+        } else if let conversationID = item.conversationId.flatMap(UUID.init(uuidString:)) {
+            waitingRun = records.first { $0.conversationID == conversationID && $0.status == .waiting }
+        } else {
+            waitingRun = nil
+        }
+        guard let approval = waitingRun?.approval else { return nil }
+        return .init(
+            sessionKey: "",
+            toolCallId: approval.id,
+            tool: approval.name,
+            detail: approval.hostSummary ?? DesktopGatewayReporter.excerpt(approval.arguments),
+            highRisk: approval.metadata.riskLevel == .l3
+        )
+    }
+
+    static func matchedWaitingRun(
+        for item: AmberControl.BoardItem,
+        approval: AmberControl.BoardItem.Approval,
+        records: [DesktopAgentTask]
+    ) -> DesktopAgentTask? {
+        let matches: [DesktopAgentTask]
+        if let targetID = exactRunID(forBoardItemID: item.id) {
+            matches = records.filter {
+                $0.id == targetID && $0.status == .waiting
+                    && $0.approval?.id == approval.toolCallId
+                    && $0.approval?.name == approval.tool
+            }
+        } else if let conversationID = item.conversationId.flatMap(UUID.init(uuidString:)) {
+            matches = records.filter {
+                $0.conversationID == conversationID && $0.status == .waiting
+                    && $0.approval?.id == approval.toolCallId
+                    && $0.approval?.name == approval.tool
+            }
+        } else {
+            matches = []
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private static func exactRunID(forBoardItemID id: String) -> UUID? {
+        if id.hasPrefix("bg:") {
+            return UUID(uuidString: String(id.dropFirst(3)))
+        }
+        if id.hasPrefix("watch:") {
+            return UUID(uuidString: String(id.dropFirst(6)))
+        }
+        return nil
     }
 
     private static func columnOrder(_ column: AmberControl.BoardItem.Column) -> Int {

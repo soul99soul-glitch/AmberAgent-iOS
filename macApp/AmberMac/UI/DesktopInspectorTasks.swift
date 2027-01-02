@@ -18,54 +18,229 @@ enum DesktopActivityModule: Int, Hashable {
     }
 }
 
-struct DesktopInspectorRun: Identifiable {
-    let id: UUID
-    let title: String
-    let started: Date
-    let record: DesktopAgentTask?
-    var token: UUID?
-    var workItem: String?
-    var waiting: Bool { record?.approval != nil }
-    var inactiveLabel: String? {
-        if record?.status == .interrupted { return "后台已中断" }
-        if record?.background?.paused == true { return "后台已暂停" }
-        return nil
-    }
+/// Right-hand Inspector detail panel placed directly above 「委派与来信」.
+/// Minimalist per-task cards showing stage, execution device, latest progress, and non-duplicate blocked reason,
+/// with all controls tucked cleanly inside each card's 「…」 menu.
+struct DesktopInspectorContinuousWorkSection: View {
+    @Bindable var workspace: DesktopWorkspace
+    let focus: () -> Void
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
 
-    static func ordered(_ items: [Self]) -> [Self] {
-        items.sorted {
-            if $0.waiting != $1.waiting { return $0.waiting }
-            let delta = $0.started.timeIntervalSince($1.started)
-            return delta == 0 ? $0.id.uuidString < $1.id.uuidString : delta < 0
+    var body: some View {
+        let items = workspace.continuousWorkItems()
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("持续工作")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                    Spacer(minLength: 4)
+                    Text("\(items.count)")
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+                .padding(.horizontal, 4)
+
+                ForEach(items) { item in
+                    DesktopInspectorContinuousWorkCard(
+                        item: item,
+                        workspace: workspace,
+                        focus: focus,
+                        onOpenCollaborations: onOpenCollaborations
+                    )
+                }
+            }
+            .accessibilityIdentifier("inspector-continuous-work-section")
         }
     }
 }
 
-extension DesktopWorkspace {
-    var inspectorRuns: [DesktopInspectorRun] {
-        var records = agentTasks.records.filter {
-            $0.status == .running || $0.status == .waiting || ($0.status == .interrupted && $0.background != nil) || $0.background?.paused == true
-        }
-        var result = [DesktopInspectorRun]()
-        for token in generatingTaskIDs {
-            guard let active = activeTasks[token] else { continue }
-            let match = records.firstIndex { $0.responseID == active.initialAssistantID }
-            let run = match.map { records.remove(at: $0) }
-            result.append(.init(id: token, title: active.title, started: active.startedAt, record: run, token: token))
-        }
-        for run in records {
-            let work = dialogueWorkItemByConversation[run.conversationID]
-            result.append(.init(id: run.id, title: run.title, started: run.createdAt, record: run, workItem: work))
-        }
-        return DesktopInspectorRun.ordered(result)
+struct DesktopInspectorContinuousWorkCard: View {
+    let item: DesktopContinuousWorkItem
+    let workspace: DesktopWorkspace
+    let focus: () -> Void
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
+
+    @State private var supplementing = false
+    @State private var addition = ""
+    @State private var actionError: String?
+
+    private var statusDotColor: Color {
+        if item.isWaitingApproval { return DesktopTheme.danger }
+        if item.isWaitingDecision { return DesktopTheme.accent }
+        if item.isPaused || item.isInterrupted { return DesktopTheme.inkTertiary }
+        return DesktopTheme.accent
     }
 
-    func changeDialogueTask(_ id: String, followup: String? = nil) {
-        guard let macDialogue, !macDialogue.isStoppingOrTerminal(id) else { return }
-        do {
-            _ = try macDialogue.submit(deviceId: "local-mac", requestId: UUID().uuidString,
-                text: followup ?? "", kind: followup == nil ? "stop" : "followup", workItemId: id)
-        } catch { errorMessage = error.localizedDescription }
+    private var metaLine: String {
+        var parts = [item.stage]
+        if let label = item.progressLabel, !label.isEmpty {
+            parts.append(label)
+        }
+        parts.append(item.executionDevice)
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            // Row 1: status dot + title + elapsed time + 「…」 menu
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 6, height: 6)
+
+                Text(item.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                DesktopWorkElapsedClock(
+                    startedAt: item.startedAt,
+                    emphasized: item.needsImmediateAttention,
+                    isPaused: item.isPaused || item.isInterrupted,
+                    pausedAt: item.updatedAt,
+                    fontSize: 11
+                )
+
+                DesktopContinuousWorkActionMenu(
+                    item: item,
+                    workspace: workspace,
+                    onStartSupplement: {
+                        if item.kind == .foreground, let token = item.token, let active = workspace.activeTasks[token] {
+                            guard workspace.isChatDestination(active.conversationID) else {
+                                workspace.openConversationRecord(active.conversationID)
+                                return
+                            }
+                            workspace.select(active.conversationID)
+                            workspace.cloudDialoguePresented = false
+                            workspace.toggleSupplementTarget(token)
+                            focus()
+                        } else {
+                            supplementing.toggle()
+                        }
+                    },
+                    onOpenCollaborations: onOpenCollaborations,
+                    onError: { actionError = $0 }
+                )
+            }
+
+            // Row 2: stage · (optional known count) · execution device
+            Text(metaLine)
+                .font(.system(size: 11.5))
+                .foregroundStyle(DesktopTheme.inkTertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            // Row 3: concise latest valid progress
+            Text(item.latestProgress)
+                .font(.system(size: 12))
+                .foregroundStyle(DesktopTheme.inkSecondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Row 4: non-duplicate blocked reason (never repeats pending decision question)
+            if let blocked = item.blockedReason, !blocked.isEmpty {
+                Text(blocked)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(item.isWaitingApproval ? DesktopTheme.danger : DesktopTheme.accentInk)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Decision prompt (or compact pending-approval / deferred row)
+            if let decision = item.decision {
+                if decision.isPending {
+                    Divider()
+                        .padding(.vertical, 1)
+                    DesktopWorkDecisionCard(reminder: decision, workspace: workspace, compact: true)
+                        .id(decision.id)
+                } else if decision.isPendingApproval {
+                    HStack(spacing: 6) {
+                        Text("待批准发送：\(decision.pendingAnswer ?? decision.question)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(DesktopTheme.accentInk)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else if decision.isDeferred {
+                    HStack(spacing: 6) {
+                        Text("已暂缓：\(decision.question)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(DesktopTheme.inkTertiary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("回答") { workspace.reopenWorkDecision(decision) }
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(DesktopTheme.accentInk)
+                            .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Formal approval card (never replaced)
+            if let record = item.formalApprovalTask, let approval = record.approval {
+                DesktopToolApprovalCard(task: record, tasks: workspace.agentTasks, compact: true)
+                    .id(DesktopCloudMacBridge.canonicalApprovalId(runID: record.id, toolCallId: approval.id))
+            }
+
+            // Inline targeted supplement box (shown on demand from 「…」 menu)
+            if supplementing && item.capabilities.canSupplement {
+                HStack(spacing: 6) {
+                    TextField(item.capabilities.supplementPlaceholder, text: $addition)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(DesktopTheme.field, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(DesktopTheme.honeyEdge, lineWidth: 0.75)
+                        )
+                        .onSubmit { submitSupplement() }
+                    Button("发送") { submitSupplement() }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(DesktopTheme.accentInk)
+                        .disabled(addition.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("取消") {
+                        supplementing = false
+                        addition = ""
+                    }
+                    .font(.system(size: 11.5))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                }
+            }
+
+            if let actionError {
+                Text(actionError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DesktopTheme.danger)
+            }
+        }
+        .padding(12)
+        .desktopGlass(cornerRadius: 14, highlighted: item.needsImmediateAttention)
+        .onChange(of: item.id) { _, _ in
+            supplementing = false
+            addition = ""
+            actionError = nil
+        }
+    }
+
+    private func submitSupplement() {
+        let text = addition.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        Task {
+            do {
+                try await workspace.supplementWorkItem(item, text: text)
+                addition = ""
+                supplementing = false
+                actionError = nil
+            } catch {
+                actionError = error.localizedDescription
+            }
+        }
     }
 }
 

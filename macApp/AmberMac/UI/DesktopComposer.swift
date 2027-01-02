@@ -31,7 +31,8 @@ extension View {
 struct DesktopComposer: View {
     @Bindable var workspace: DesktopWorkspace
     var focusRequest: Int = 0
-    var onOpenCollaborations: () -> Void = {}
+    var workBarInitialCollapsed: Bool = true
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
     var onOpenPersona: () -> Void = {}
     var onOpenCommandPalette: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
@@ -48,6 +49,11 @@ struct DesktopComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            DesktopWorkBar(
+                workspace: workspace,
+                onOpenCollaborations: onOpenCollaborations,
+                initialCollapsed: workBarInitialCollapsed
+            )
             if workspace.voiceCall.keepsCallSurfaceVisible {
                 DesktopVoiceCallTalkBar(
                     session: workspace.voiceCall,
@@ -727,7 +733,7 @@ struct DesktopComposer: View {
                 }
             }
             Divider()
-            Button("协作详细设置…", systemImage: "slider.horizontal.3") { onOpenCollaborations() }
+            Button("协作详细设置…", systemImage: "slider.horizontal.3") { onOpenCollaborations(nil) }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: workspace.composerMode.symbol).font(.system(size: 11.5))

@@ -44,7 +44,7 @@ struct DesktopBoardView: View {
         .task(id: windowVisible) {
             guard windowVisible else { return }
             while !Task.isCancelled {
-                let next = workspace.boardItems()
+                let next = workspace.boardItems(includePrivateDetails: true)
                 if items != next { items = next }
                 try? await Task.sleep(for: .seconds(2))
             }
@@ -127,20 +127,12 @@ struct DesktopBoardView: View {
 
     /// A run that waits on an approval the gateway didn't see (gateway off) is still answered here on the Mac.
     private func localApproval(_ item: AmberControl.BoardItem) -> AmberControl.BoardItem.Approval? {
-        guard item.kind == .run, item.column == .needsYou, let id = item.conversationId.flatMap(UUID.init(uuidString:)),
-              let approval = workspace.agentTasks.records.first(where: { $0.conversationID == id && $0.status == .waiting })?.approval
-        else { return nil }
-        return .init(sessionKey: "", toolCallId: approval.id, tool: approval.name, detail: approval.hostSummary ?? DesktopGatewayReporter.excerpt(approval.arguments),
-            highRisk: approval.metadata.riskLevel == .l3)
+        DesktopBoard.resolveLocalApproval(for: item, records: workspace.agentTasks.records)
     }
 
     private func approvalBlock(_ item: AmberControl.BoardItem, _ approval: AmberControl.BoardItem.Approval) -> some View {
         let isCrossDevice = DesktopToolRegistry.fullAutonomousCrossDeviceTools.contains(approval.tool)
-        let matches = workspace.agentTasks.records.filter {
-            $0.conversationID == item.conversationId.flatMap(UUID.init(uuidString:)) && $0.status == .waiting
-                && $0.approval?.id == approval.toolCallId && $0.approval?.name == approval.tool
-        }
-        let bound = matches.count == 1 ? matches.first : nil
+        let bound = DesktopBoard.matchedWaitingRun(for: item, approval: approval, records: workspace.agentTasks.records)
         let arguments = bound?.approval?.arguments ?? approval.detail ?? ""
         let title = isCrossDevice
             ? DesktopToolHumanDetailFormatter.humanTitle(for: approval.tool, arguments: arguments)
@@ -222,7 +214,7 @@ struct DesktopBoardView: View {
 
     private func refresh() {
         message = nil
-        let next = workspace.boardItems()
+        let next = workspace.boardItems(includePrivateDetails: true)
         if items != next { items = next }
     }
 

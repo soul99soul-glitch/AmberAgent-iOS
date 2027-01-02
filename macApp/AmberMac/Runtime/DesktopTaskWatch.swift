@@ -153,10 +153,13 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
     let ownerDeviceID: String
     let binding: DesktopWatchBinding
     let deadline: Date
+    var createdAt: Date? = nil
     var paused = false
+    var pausedAt: Date? = nil
     var phase = Phase.dispatching
     var revision: Int64 = -1
     var detail = ""
+    var activeThreadStates: [String: String]? = nil
     var evidence: DesktopWatchReceipt.Evidence?
     var supplement: String?
     var supplementID: UUID?
@@ -199,6 +202,8 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
     @ObservationIgnored private var withdrawing: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var delivering = Set<UUID>()
     @ObservationIgnored var deliver: ((DesktopTaskWatch) async -> Bool)?
+    @ObservationIgnored var onWatchFinished: (@MainActor (UUID) -> Void)?
+    @ObservationIgnored var onSupplementSettled: (@MainActor (_ watchID: UUID, _ supplementID: UUID, _ delivered: Bool, _ failureReason: String?) -> Void)?
     @ObservationIgnored var flushBackground: (() -> Bool)?
     @ObservationIgnored private var retryBrief: Date?
     func scheduleBrief() {
@@ -378,6 +383,9 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
             snapshots[item.id] = nil
             withdrawApproval(item.id)
         }
+        if finished || discardUnconfirmed {
+            onWatchFinished?(item.id)
+        }
         if finished {
             Task { await tasks.finish(item.id, status: item.phase == .verified ? .completed : .cancelled) }
         }
@@ -404,7 +412,8 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         }
         defer { starting.remove(binding.workItemID) }
         let watch = DesktopTaskWatch(id: UUID(), sessionID: UUID(), originConversationID: origin,
-                                     ownerDeviceID: deviceID, binding: binding, deadline: clock().addingTimeInterval(86400))
+                                     ownerDeviceID: deviceID, binding: binding, deadline: clock().addingTimeInterval(86400),
+                                     createdAt: clock())
         tasks.showHandoffProblem(nil)
         let checking = binding.mcpServerID != nil && checkRemotelyInBackground
         if binding.mcpServerID != nil {
@@ -447,13 +456,18 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
               watch.ownerDeviceID == deviceID, !shuttingDown else {
             throw DesktopRuntimeError.message("本机没有可控制的这项盯守。")
         }
+        var supersededSupplementID: UUID?
         switch action {
-        case .pause: watch.paused = true
+        case .pause:
+            watch.paused = true
+            watch.pausedAt = clock()
         case .resume:
             watch.paused = false
+            watch.pausedAt = nil
             if watch.awaitingReceipt == nil { watch.sendFailure = nil }
         case .stop:
             watch.paused = false
+            watch.pausedAt = nil
             watch.phase = .stopped
             watch.detail = "原任务未取消"
             watch.pendingNotice = nil
@@ -462,10 +476,20 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                 throw DesktopRuntimeError.message("请补充 1–500 字。")
             }
             guard DesktopBackgroundWork.redact(note) == note else { throw DesktopRuntimeError.message("补充中含凭据，请移除后再发。") }
+            supersededSupplementID = watch.supplementID
+            if watch.awaitingReceipt == nil {
+                watch.sendFailure = nil
+            }
             watch.supplement = note
             watch.supplementID = UUID()
         }
         try save(watch)
+        if let supersededSupplementID {
+            if approvals[id]?.request.action == .supplement {
+                withdrawApproval(id)
+            }
+            onSupplementSettled?(id, supersededSupplementID, false, "补充已被新内容覆盖")
+        }
         if watch.active { due[id] = clock() }
         tick()
     }
@@ -546,6 +570,7 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         watch.revision = receipt.revision
         watch.phase = receipt.phase(for: watch.binding, now: now)
         watch.detail = ""
+        watch.activeThreadStates = receipt.threads.isEmpty ? nil : receipt.threads.mapValues(\.rawValue)
         watch.evidence = receipt.evidence
         if let reason = receipt.readOnlyReason {
             watch.detail = reason
@@ -561,7 +586,10 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                 if !watch.phase.terminal { watch.detail = watch.sendFailure ?? "正在核对上次操作回执" }
                 return nil
             }
-            if let note = watch.supplementID, pending.hasSuffix(note.uuidString) { watch.supplementID = nil }
+            if let note = watch.supplementID, pending.hasSuffix(note.uuidString) {
+                watch.supplementID = nil
+                onSupplementSettled?(watch.id, note, true, nil)
+            }
             watch.awaitingReceipt = nil
             watch.acceptedMessageID = nil
             watch.sendFailure = nil
@@ -609,7 +637,11 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                     current.issued[request.id] = nil
                     current.awaitingReceipt = nil
                     current.sendFailure = "跟进未送达，请检查权限后暂停再恢复，重新确认"
+                    if request.action == .supplement, let supID = current.supplementID {
+                        onSupplementSettled?(current.id, supID, false, current.sendFailure)
+                    }
                 case .unknown:
+                    // Keep pending confirmation state so a late receipt ACK can still confirm delivery.
                     current.sendFailure = "发送结果不明，请在 Synara 核对，未重发"
                 }
                 if let failure = current.sendFailure {
@@ -636,7 +668,20 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
             await previous?.value
             guard let self else { return }
             if approvals[id]?.call == call { withdrawing[id] = nil }
-            defer { if approvals[id]?.call == call { approvals[id] = nil } }
+            var handedOffOrSettled = false
+            defer {
+                if approvals[id]?.call == call { approvals[id] = nil }
+                if !handedOffOrSettled, !shuttingDown, request.action == .supplement, let supID = watch.supplementID {
+                    let latest = watches.first(where: { $0.id == id })
+                    let abandoned = latest == nil
+                        || latest?.phase.terminal == true
+                        || latest?.supplementID != supID
+                        || latest?.denied == request.id
+                    if abandoned && latest?.awaitingReceipt != request.id {
+                        onSupplementSettled?(id, supID, false, "外发审批未完成")
+                    }
+                }
+            }
             do {
                 try Task.checkCancellation()
                 var args = ["action": request.action.title, "work_item": watch.binding.workItemID,
@@ -675,7 +720,16 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                       current.issued[request.id] == nil, current.awaitingReceipt == nil else { return }
                 if allowed {
                     try issue(request, watch: &current)
-                } else { current.denied = request.id; try save(current) }
+                    handedOffOrSettled = true
+                } else {
+                    current.denied = request.id
+                    let deniedSupID = request.action == .supplement ? current.supplementID : nil
+                    try save(current)
+                    handedOffOrSettled = true
+                    if let deniedSupID {
+                        onSupplementSettled?(current.id, deniedSupID, false, "本次外发补充未获批准")
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {

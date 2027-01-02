@@ -22,9 +22,21 @@ struct DesktopToolApproval: Identifiable, Codable, Equatable, Sendable {
         return DesktopToolRegistry.approvalMetadata(for: name, arguments: arguments)
     }
 
-    struct Question: Decodable {
+    struct Question: Decodable, Equatable, Sendable {
         let question: String
         let options: [String]?
+        let recommendation: String?
+        let rationale: String?
+        let decisionKey: String?
+        let affectedPart: String?
+        let continuingPart: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case question, options, recommendation, rationale
+            case decisionKey = "decision_key"
+            case affectedPart = "affected_part"
+            case continuingPart = "continuing_part"
+        }
 
         static func parse(_ arguments: String) -> Self? {
             guard let raw = try? JSONDecoder().decode(Self.self, from: Data(arguments.utf8)) else { return nil }
@@ -34,7 +46,20 @@ struct DesktopToolApproval: Identifiable, Codable, Equatable, Sendable {
             let options = (raw.options ?? []).map {
                 String(DesktopHistoryRedaction.redact($0).trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
             }.filter { !$0.isEmpty && seen.insert($0).inserted }
-            return Self(question: String(question.prefix(600)), options: Array(options.prefix(8)))
+            func clean(_ value: String?, limit: Int) -> String? {
+                guard let value else { return nil }
+                let trimmed = DesktopHistoryRedaction.redact(value).trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : String(trimmed.prefix(limit))
+            }
+            return Self(
+                question: String(question.prefix(600)),
+                options: Array(options.prefix(8)),
+                recommendation: clean(raw.recommendation, limit: 120),
+                rationale: clean(raw.rationale, limit: 240),
+                decisionKey: clean(raw.decisionKey, limit: 128),
+                affectedPart: clean(raw.affectedPart, limit: 120),
+                continuingPart: clean(raw.continuingPart, limit: 160)
+            )
         }
     }
 
@@ -430,6 +455,13 @@ final class DesktopAgentTasks {
     }
     @ObservationIgnored var onUnattendedApproval: (@MainActor (UUID, DesktopToolApproval?) -> Void)?
     @ObservationIgnored var onUnattendedApprovalDecision: (@MainActor (UUID, String, Bool, String?) -> Void)?
+    /// Fires whenever any approval or `ask_user` decision is applied (local or cross-device), for answered-decision dedup.
+    /// Final Bool parameter is `isRemote` (`true` when resolved via cloud/gateway/notification rather than local Mac UI).
+    @ObservationIgnored var onApprovalResolved: (@MainActor (DesktopAgentTask, DesktopToolApproval, Bool, String?, String?, Bool) -> Void)?
+    /// Fires when a task reaches a terminal non-interrupted state so orphaned decision reminders can be cleared.
+    @ObservationIgnored var onTaskFinished: (@MainActor (UUID, DesktopAgentStatus) -> Void)?
+    /// Looks up a previously answered decision (local or cross-device) so `ask_user` never re-prompts the same question.
+    @ObservationIgnored var answeredDecisionLookup: (@MainActor (_ runID: UUID, _ explicitKey: String?, _ question: String) -> String?)?
 
     init(
         directory: URL? = nil,
@@ -595,7 +627,7 @@ final class DesktopAgentTasks {
     }
 
     private func applyDecision(
-        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?, scope: DesktopApprovalScope = .once, fromCloud: Bool = false, localUI: Bool = true
+        runID: UUID, approval: DesktopToolApproval, allow: Bool, answer: String?, scope: DesktopApprovalScope = .once, fromCloud: Bool = false, localUI: Bool = true, actorDeviceID: String? = nil
     ) -> Task<DesktopApprovalDecisionResult, Never>? {
         guard !invalidated.contains(runID), cancellations[runID] != nil,
               !allow || approval.name != "ask_user" || answer?.isEmpty == false,
@@ -624,6 +656,7 @@ final class DesktopAgentTasks {
                 publish(record)
                 notifications?.clearApproval(runID: runID)
                 if !fromCloud { reportingBridge?.handleUnattendedApprovalDecision(runID: runID, toolCallId: approval.id, allow: allow, answer: answer) }
+                onApprovalResolved?(record, approval, allow, answer, actorDeviceID, !localUI)
                 if unattendedConversations[record.conversationID] != nil {
                     onUnattendedApproval?(record.conversationID, nil)
                     if !fromCloud { onUnattendedApprovalDecision?(runID, approval.id, allow, answer) }
@@ -653,7 +686,8 @@ final class DesktopAgentTasks {
         answer: String? = nil,
         fromCloud: Bool = false,
         verifiedIndependentRemoteActor: Bool = false,
-        verifiedGatewayApp: Bool = false
+        verifiedGatewayApp: Bool = false,
+        actorDeviceID: String? = nil
     ) async -> DesktopApprovalDecisionResult {
         await loading?.value
         guard let approval = records.first(where: { $0.id == runID && $0.status == .waiting })?.approval,
@@ -663,7 +697,7 @@ final class DesktopAgentTasks {
         }
         if deciding.contains(runID) { return .busy }
         // Waits for the decision to be written, so a remote caller's next status read already reflects it.
-        return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer, fromCloud: fromCloud, localUI: false)?.value ?? .stale
+        return await applyDecision(runID: runID, approval: approval, allow: allow, answer: answer, fromCloud: fromCloud, localUI: false, actorDeviceID: actorDeviceID)?.value ?? .stale
     }
 
     // A transferred stream settles once, with its complete result, in consumeBackground.
@@ -700,6 +734,9 @@ final class DesktopAgentTasks {
         approvalAnswers[runID] = nil
         localMacDecisions[runID] = nil
         endpointTargets[runID] = nil
+        if status != .interrupted {
+            onTaskFinished?(runID, status)
+        }
     }
 
     func cancel(_ runID: UUID) {
