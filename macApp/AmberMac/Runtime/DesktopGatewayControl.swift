@@ -172,18 +172,12 @@ import Foundation
         case .setScheduleEnabled:
             guard let id = request.scheduleId.flatMap(UUID.init(uuidString:)), let enabled = request.enabled,
                   var task = scheduler.tasks.first(where: { $0.id == id }) else { return .failure(404, "找不到这个定时任务") }
-            if enabled && task.hasUnattendedAutoOrDelegatedApproval {
-                return .failure(403, "已开启无人值守自动批准或代我审批的任务须在 Mac 定时任务页启用。")
-            }
             task.enabled = enabled
             if let error = await scheduler.save(task: task) { return .failure(409, error) }
             return AmberControl.Response(status: 200, schedule: scheduler.tasks.first { $0.id == id }.map { Self.summary($0, scheduler) })
         case .runSchedule:
-            guard let id = request.scheduleId.flatMap(UUID.init(uuidString:)), let task = scheduler.tasks.first(where: { $0.id == id }) else {
+            guard let id = request.scheduleId.flatMap(UUID.init(uuidString:)), scheduler.tasks.contains(where: { $0.id == id }) else {
                 return .failure(404, "找不到这个定时任务")
-            }
-            if task.hasUnattendedAutoOrDelegatedApproval {
-                return .failure(403, "已开启无人值守自动批准或代我审批的任务须在 Mac 定时任务页手动运行。")
             }
             if let error = scheduler.runNow(id) { return .failure(409, error) }
             return AmberControl.Response(status: 200, schedule: scheduler.tasks.first { $0.id == id }.map { Self.summary($0, scheduler) })

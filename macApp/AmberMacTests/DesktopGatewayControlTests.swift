@@ -147,13 +147,10 @@ import XCTest
         let missing = await control.handle(.init(action: .setScheduleEnabled, scheduleId: UUID().uuidString, enabled: true))
         XCTAssertEqual(missing.status, 404)
 
-        let blockedAutoRun = await control.handle(.init(action: .runSchedule, scheduleId: existing.id.uuidString))
-        XCTAssertEqual(blockedAutoRun.status, 403, "tasks with unattended auto-approval cannot be run remotely (Pass 2 P1-6)")
-
-        let run = await control.handle(.init(action: .runSchedule, scheduleId: task.id.uuidString))
+        let run = await control.handle(.init(action: .runSchedule, scheduleId: existing.id.uuidString))
         XCTAssertEqual(run.status, 200)
         XCTAssertEqual(run.schedule?.running, true)
-        let twice = await control.handle(.init(action: .runSchedule, scheduleId: task.id.uuidString))
+        let twice = await control.handle(.init(action: .runSchedule, scheduleId: existing.id.uuidString))
         XCTAssertEqual(twice.status, 409)
         await scheduler.flush()
     }

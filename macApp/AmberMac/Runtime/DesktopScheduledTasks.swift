@@ -240,9 +240,6 @@ struct DesktopScheduledTask: ScheduledCardOwner, Identifiable, Codable, Equatabl
     }
 
     var hasDelegatedApprovalEnabled: Bool { approval.delegated != nil }
-    var hasUnattendedAutoOrDelegatedApproval: Bool {
-        approval.delegated != nil || approval.autoApproveOrdinary || approval.autoApproveHighRisk
-    }
     /// Prompt sent to the model for execution; appends event `triggerContext` without mutating user-confirmed `prompt` (Pass 2 P1-1).
     var executionPrompt: String {
         if let context = lastRun?.triggerContext, !context.isEmpty {

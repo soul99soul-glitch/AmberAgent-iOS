@@ -724,9 +724,6 @@ extension DesktopWorkspace {
                 if let error = scheduler.runNow(target) { throw DesktopRuntimeError.message(error) }
                 return ["ok": true, "id": id, "status": "started"]
             case "delete":
-                guard !task.hasUnattendedAutoOrDelegatedApproval else {
-                    return ["ok": false, "status": "requires_user_action"]
-                }
                 await scheduler.delete(target)
                 return scheduler.tasks.contains(where: { $0.id == target }) ? ["ok": false, "status": "failed"] : success
             default: return unsupported
