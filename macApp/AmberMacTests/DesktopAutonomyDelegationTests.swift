@@ -575,6 +575,107 @@ import XCTest
             XCTAssertNil(f.host.store.state.pendingWork)
         }
     }
+
+    func testAutonomyMandateResolutionCoversMissingRevokedConflictingArchivedAndHostMetadata() async throws {
+        let userMsg = DesktopMessage(role: .user, text: "请帮我查询已配对 Mac 的设备状态",
+                                     createdAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let assistantMsg = DesktopMessage(role: .assistant, text: "好的，我留意一下。",
+                                          createdAt: Date(timeIntervalSince1970: 1_800_000_010))
+        let f = try await AutonomyFixture([userMsg, assistantMsg])
+        defer { f.cleanup() }
+        f.model.enqueue(.idle)
+        await f.enable()
+        f.host.setGrant(.delegation, allowed: true)
+        f.host.setDelegatedApproval(true)
+
+        // 1. Permission metadata carries grant keys & flags only (never UI switch titles)
+        let perms = f.host.delegatedApprovalPermissionMetadata
+        XCTAssertEqual(perms.enabledGrants, [AutonomyGrant.delegation.rawValue])
+        XCTAssertTrue(perms.delegatedApprovalEnabled)
+        XCTAssertTrue(perms.requiresPerRequestConfirmationByDefault)
+        XCTAssertFalse(perms.enabledGrants.contains(AutonomyGrant.delegation.title))
+
+        let userRef = AutonomousSource(
+            kind: "history",
+            id: userMsg.id.uuidString,
+            conversation: f.owner,
+            version: AutonomousSource.digest(userMsg.text),
+            role: "user",
+            category: "user_statement",
+            device: nil
+        )
+        let assistantRef = AutonomousSource(
+            kind: "history",
+            id: assistantMsg.id.uuidString,
+            conversation: f.owner,
+            version: AutonomousSource.digest(assistantMsg.text),
+            role: "assistant",
+            category: "assistant_expression",
+            device: nil
+        )
+
+        // 2. Cited live user message -> active real user mandate
+        let activeMandate = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [userRef], owner: f.owner)
+        XCTAssertEqual(activeMandate.source, .autonomyUserMessage)
+        XCTAssertEqual(activeMandate.state, .active)
+        XCTAssertEqual(activeMandate.text, userMsg.text)
+
+        // 3. 无原文: empty refs or assistant-only refs -> .missing (never fabricates host text)
+        let missingEmpty = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [], owner: f.owner)
+        XCTAssertEqual(missingEmpty.state, .missing)
+        XCTAssertEqual(missingEmpty.text, "")
+        let missingAssistant = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [assistantRef], owner: f.owner)
+        XCTAssertEqual(missingAssistant.state, .missing)
+        XCTAssertEqual(missingAssistant.text, "")
+
+        // 4. 归档后 (conversation-level archive) -> .archived
+        f.workspace.archivedConversationIDs.insert(f.owner)
+        let archivedConv = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [userRef], owner: f.owner)
+        XCTAssertEqual(archivedConv.state, .archived)
+        XCTAssertEqual(archivedConv.text, "")
+        f.workspace.archivedConversationIDs.remove(f.owner)
+
+        // 5. 冲突: subsequent live user message cancels / demands per-request confirmation -> .conflicting
+        let conflictMsg = DesktopMessage(role: .user, text: "算了别查设备状态了，以后跨端协作都逐次确认",
+                                         createdAt: Date(timeIntervalSince1970: 1_800_000_020))
+        f.workspace.conversations[0].messages.append(conflictMsg)
+        try await f.workspace.storage.save(f.workspace.conversations[0])
+        let conflicting = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [userRef], owner: f.owner)
+        XCTAssertEqual(conflicting.state, .conflicting)
+        XCTAssertEqual(conflicting.text, "")
+
+        // 6. 撤销: withdrawal quoting the original message removes it from live history -> .revoked
+        var withdrawMsg = DesktopMessage(role: .user, text: "撤回：不再查设备状态",
+                                         createdAt: Date(timeIntervalSince1970: 1_800_000_030))
+        let originRef = userMsg.resolvedOrigin(in: f.owner)
+        withdrawMsg.replyTo = DesktopReplyTo(
+            conversationId: originRef.conversationId,
+            originLedgerId: originRef.originLedgerId,
+            eventId: originRef.eventId,
+            role: "user",
+            preview: userMsg.text
+        )
+        f.workspace.conversations[0].messages = [userMsg, assistantMsg, withdrawMsg]
+        try await f.workspace.storage.save(f.workspace.conversations[0])
+        let revokedByWithdraw = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [userRef], owner: f.owner)
+        XCTAssertEqual(revokedByWithdraw.state, .revoked)
+        XCTAssertEqual(revokedByWithdraw.text, "")
+
+        // 7. 归档后 (checkpoint covers the user message -> stale == true) -> .archived
+        f.workspace.conversations[0].messages = [userMsg, assistantMsg]
+        try await f.workspace.storage.save(f.workspace.conversations[0])
+        let checkpoint = DesktopCompactCheckpoint(coveredMessageIDs: [userMsg.id], handoff: "旧轮已归档")
+        try await f.workspace.insights.restoreRecord(JSONEncoder().encode(["compacts": [checkpoint]]), for: f.owner)
+        let archivedByCheckpoint = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [userRef], owner: f.owner)
+        XCTAssertEqual(archivedByCheckpoint.state, .archived)
+        XCTAssertEqual(archivedByCheckpoint.text, "")
+
+        // 8. 撤销 (toggle off): disabling delegatedApproval immediately yields .revoked
+        f.host.setDelegatedApproval(false)
+        let revokedByToggle = await f.host.resolveDelegatedApprovalMandate(explicitRefs: [userRef], owner: f.owner)
+        XCTAssertEqual(revokedByToggle.state, .revoked)
+        XCTAssertEqual(revokedByToggle.text, "")
+    }
     #endif
 
     @MainActor private final class Mailbox: DesktopAutonomyDelegationMailbox {

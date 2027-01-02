@@ -37,11 +37,14 @@ import Foundation
     }
 
     /// Delegated approval for autonomous cross-device delegation (§15.5):
-    /// falls back to `interactive` on `.ask`, unavailable reviewer, or cloud reviewer under confirmed local inference.
+    /// separates real user mandate text from host permission metadata, re-verifies live state on every call,
+    /// and falls back to `interactive` on missing/revoked/archived/conflicting mandate, `.ask`, unavailable reviewer,
+    /// or cloud reviewer under confirmed local inference.
     static func delegated(
         tasks: DesktopAgentTasks,
         approver: DesktopDelegatedApprover,
-        mandateText: String,
+        mandate: @escaping @MainActor () async -> DesktopDelegatedApprovalMandate,
+        permissions: @escaping @MainActor () -> DesktopDelegatedApprovalPermissions,
         runID: String,
         isLocalInferenceConfirmed: Bool,
         reviewer: @escaping @MainActor () -> (DesktopProviderConfiguration, String)?,
@@ -51,18 +54,21 @@ import Foundation
     ) -> Self {
         let fallback = interactive(tasks: tasks, current: current)
         let runState = DesktopDelegatedApprovalRunState()
-        let mandate = DesktopDelegatedApprovalMandate(source: .autonomyGrants, text: mandateText)
         return Self(current: current) { approval in
             guard current() else { throw CancellationError() }
             let resolved = reviewer()
             let ownPaired = pairedDeviceIDs()
+            let liveMandate = await mandate()
+            let livePermissions = permissions()
+            guard current() else { throw CancellationError() }
             let request = DesktopDelegatedApprovalRequest(
                 runKind: .autonomy,
                 taskID: nil,
                 taskName: "本机自主运行",
                 runID: runID,
                 callID: approval.id,
-                mandate: mandate,
+                mandate: liveMandate,
+                permissions: livePermissions,
                 tool: approval.name,
                 arguments: approval.arguments,
                 target: DesktopDelegatedApprover.normalizedTarget(tool: approval.name, arguments: approval.arguments),
@@ -103,6 +109,30 @@ import Foundation
             guard current() else { throw CancellationError() }
             switch decision {
             case .allow(_, let auditID, let auditTime):
+                let postMandate = await mandate()
+                let postPermissions = permissions()
+                guard current() else { throw CancellationError() }
+                guard postMandate == liveMandate,
+                      postMandate.isUserAuthored,
+                      postMandate.state == .active,
+                      postPermissions.delegatedApprovalEnabled,
+                      postPermissions.enabledGrants.contains(AutonomyGrant.delegation.rawValue) else {
+                    do {
+                        let granted = try await fallback.request(approval)
+                        await approver.auditStore.updateFollowUp(
+                            id: auditID, at: auditTime,
+                            followUp: granted ? "user_approved" : "user_denied",
+                            executionOutcome: granted ? "approved" : "not_executed"
+                        )
+                        return granted
+                    } catch {
+                        await approver.auditStore.updateFollowUp(
+                            id: auditID, at: auditTime,
+                            followUp: "cancelled", executionOutcome: "not_executed"
+                        )
+                        throw error
+                    }
+                }
                 await approver.auditStore.updateFollowUp(
                     id: auditID, at: auditTime, followUp: "delegate_allowed", executionOutcome: "approved"
                 )

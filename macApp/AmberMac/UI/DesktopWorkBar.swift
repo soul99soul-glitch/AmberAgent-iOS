@@ -558,9 +558,14 @@ struct DesktopWorkBar: View {
 
     // MARK: - 2. Default 1-Line Decision Slim Strip
 
+    /// Returns the explicit recommendation for the 1-line quick-accept button, or `nil` when absent.
+    /// Never guesses a recommendation by falling back to `options.first`.
+    static func quickAcceptRecommendation(for decision: DesktopWorkDecisionReminder) -> String? {
+        decision.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines).nonblank
+    }
+
     private func decisionSlimBar(decision: DesktopWorkDecisionReminder, total: Int) -> some View {
-        let recommended = decision.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .nonblank ?? decision.options.first
+        let recommended = Self.quickAcceptRecommendation(for: decision)
         return HStack(spacing: 8) {
             Circle()
                 .fill(DesktopTheme.accent)

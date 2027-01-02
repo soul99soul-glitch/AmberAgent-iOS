@@ -117,10 +117,20 @@ final class DesktopTimeTasksNotesTests: XCTestCase {
         XCTAssertEqual(fp1, fp2, "时间注入不应破坏系统前缀缓存指纹")
         XCTAssertTrue(req2.last(where: { $0.role == .user })?.text.contains("13:15") == true)
 
-        // Turning off the setting disables injection.
+        // Turning off the setting disables time injection while preserving other Layer-5 leading prompts and user text.
         settings.injectCurrentTimePerTurn = false
         let reqOff = try workspace.requestMessages(conv.messages, conversationID: conv.id, configuration: config, now: t2, timeZone: shanghai)
-        XCTAssertEqual(reqOff.last(where: { $0.role == .user })?.text, "现在几点了？")
+        let lastUserOff = try XCTUnwrap(reqOff.last(where: { $0.role == .user }))
+        XCTAssertFalse(lastUserOff.text.contains("<current_time>"))
+        XCTAssertFalse(lastUserOff.text.contains("2026-11-30"))
+        XCTAssertTrue(lastUserOff.text.hasSuffix("现在几点了？"))
+        let timeTagPrefix = "<current_time>2026-11-30 12:43 星期一 (Asia/Shanghai, UTC+08:00)</current_time>\n\n"
+        XCTAssertEqual(String(lastUser1.text.dropFirst(timeTagPrefix.count)), lastUserOff.text)
+
+        // With intelligent UI planning also disabled, the triggering user message has no injected prefix at all.
+        settings.intelligentUIEnabled = false
+        let reqOffPlain = try workspace.requestMessages(conv.messages, conversationID: conv.id, configuration: config, now: t2, timeZone: shanghai)
+        XCTAssertEqual(reqOffPlain.last(where: { $0.role == .user })?.text, "现在几点了？")
     }
 
     func testGetTimeInfoToolContractAndOutput() throws {

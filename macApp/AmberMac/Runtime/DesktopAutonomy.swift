@@ -1866,8 +1866,82 @@ import Observation
         w.scheduler?.autonomyChanged()
     }
 
-    var delegatedApprovalMandateText: String {
-        AutonomyGrant.allCases.filter { permits($0) }.map(\.title).joined(separator: "\n")
+    /// Host-owned permission toggle metadata only. Never passed as user mandate text.
+    var delegatedApprovalPermissionMetadata: DesktopDelegatedApprovalPermissions {
+        DesktopDelegatedApprovalPermissions(
+            enabledGrants: AutonomyGrant.allCases.filter { permits($0) }.map(\.rawValue).sorted(),
+            delegatedApprovalEnabled: delegatedApprovalEnabled,
+            requiresPerRequestConfirmationByDefault: true
+        )
+    }
+
+    /// Resolves ONLY genuine, live, unarchived, un-withdrawn, non-conflicting user utterances
+    /// explicitly cited by the current autonomous delegation decision. Never fabricates text
+    /// from permission toggles, assistant turns, memories, work notes, or archived history.
+    func resolveDelegatedApprovalMandate(
+        explicitRefs: [AutonomousSource],
+        owner: UUID
+    ) async -> DesktopDelegatedApprovalMandate {
+        if let w = workspace, w.archivedConversationIDs.contains(owner) {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .archived)
+        }
+        guard enabled, let w = workspace, let bound = store.state.binding,
+              bound.owner == owner, binding(w) == bound,
+              permits(.delegation), delegatedApprovalEnabled else {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+        }
+        let userRefs = explicitRefs.filter { $0.kind == "history" && $0.role == "user" }
+        guard !userRefs.isEmpty else {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
+        }
+        guard stillVerified(userRefs) else {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+        }
+        guard let live = try? await snapshot(owner) else {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
+        }
+        var matchedIndices = [Int]()
+        var matchedRows = [AutonomousEvidence]()
+        for ref in userRefs {
+            guard let idx = live.history.firstIndex(where: { $0.ref == ref }) else {
+                return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+            }
+            let row = live.history[idx]
+            if row.stale {
+                return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .archived)
+            }
+            guard !live.privateSources.contains(row.ref.id),
+                  DesktopAutonomyNotes.safe(row.text) else {
+                return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
+            }
+            if !matchedIndices.contains(idx) {
+                matchedIndices.append(idx)
+                matchedRows.append(row)
+            }
+        }
+        let sortedPairs = zip(matchedIndices, matchedRows).sorted { $0.0 < $1.0 }
+        guard let earliestIndex = sortedPairs.first?.0 else {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
+        }
+        for (_, row) in sortedPairs {
+            if DesktopDelegatedApprover.containsAutonomyMandateConflictOrRevocation(row.text) {
+                return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .conflicting)
+            }
+        }
+        if earliestIndex + 1 < live.history.count {
+            for laterRow in live.history[(earliestIndex + 1)...] where laterRow.ref.role == "user" && !laterRow.stale {
+                if DesktopAutonomySession.isPureWithdrawal(laterRow.text)
+                    || DesktopAutonomySession.hasCorrectionOrUpdateSignal(laterRow.text)
+                    || DesktopDelegatedApprover.containsAutonomyMandateConflictOrRevocation(laterRow.text) {
+                    return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .conflicting)
+                }
+            }
+        }
+        let verbatim = sortedPairs.map(\.1.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !verbatim.isEmpty else {
+            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
+        }
+        return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: verbatim, state: .active)
     }
 
     func setGrant(_ grant: AutonomyGrant, allowed: Bool) {
@@ -2295,14 +2369,26 @@ import Observation
                 session.current && self.permits(.delegation) && self.chatCaughtUp(w) &&
                     self.mailbox()?.connection == connection && self.stillVerified(refs)
             }
+            let explicitRefs = try session.explicitReferences(for: decision)
             let approval: DesktopAutonomyAuthorization
             if delegatedApprovalEnabled, let approver = w.delegatedApprover, let selected = w.settings.selectedProvider {
-                let mandateText = delegatedApprovalMandateText
                 let localConfirmed = isLocalInferenceConfirmed
+                let boundOwner = bound.owner
                 approval = DesktopAutonomyAuthorization.delegated(
                     tasks: w.agentTasks,
                     approver: approver,
-                    mandateText: mandateText,
+                    mandate: { [weak self] in
+                        guard let self else {
+                            return DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+                        }
+                        return await self.resolveDelegatedApprovalMandate(explicitRefs: explicitRefs, owner: boundOwner)
+                    },
+                    permissions: { [weak self] in
+                        self?.delegatedApprovalPermissionMetadata ?? DesktopDelegatedApprovalPermissions(
+                            enabledGrants: [],
+                            delegatedApprovalEnabled: false
+                        )
+                    },
                     runID: run.runId,
                     isLocalInferenceConfirmed: localConfirmed,
                     reviewer: { [weak w] in w?.delegatedReviewerRequest(for: selected) },

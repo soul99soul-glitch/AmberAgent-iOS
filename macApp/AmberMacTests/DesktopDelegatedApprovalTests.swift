@@ -502,7 +502,7 @@ import XCTest
 
         let stub = StubTextProvider()
         stub.responses = [
-            (nil, #"{"verdict":"allow","category":"in_scope","basis":"允许申请跨端协作","repeat_of_denied":false,"reason":"授权内"}"#, nil),
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"帮我查询已配对设备的设备状态","repeat_of_denied":false,"reason":"授权内"}"#, nil),
         ]
         let (approver, _) = makeApprover(provider: stub)
 
@@ -510,6 +510,14 @@ import XCTest
             baseURL: "https://api.openai.com/v1", modelID: "gpt-test")
         let localConfig = DesktopProviderConfiguration(name: "Ollama", kind: .openAI,
             baseURL: "http://127.0.0.1:11434/v1", modelID: "qwen3:8b")
+        let realMandate = DesktopDelegatedApprovalMandate(
+            source: .autonomyUserMessage,
+            text: "请帮我查询已配对设备的设备状态"
+        )
+        let permissions = DesktopDelegatedApprovalPermissions(
+            enabledGrants: [AutonomyGrant.delegation.rawValue],
+            delegatedApprovalEnabled: true
+        )
 
         // 1. Local inference confirmed + cloud reviewer -> delegated approval DISABLED, falls back to interactive (0 stub calls)
         let approval = DesktopToolApproval(id: "auto-call-1", name: CrossDeviceToolNames.deviceCall,
@@ -517,7 +525,8 @@ import XCTest
         let cloudBlockedAuth = DesktopAutonomyAuthorization.delegated(
             tasks: tasks,
             approver: approver,
-            mandateText: AutonomyGrant.delegation.title,
+            mandate: { realMandate },
+            permissions: { permissions },
             runID: "auto-run-1",
             isLocalInferenceConfirmed: true,
             reviewer: { (cloudConfig, "sk-cloud") },
@@ -536,11 +545,12 @@ import XCTest
         let allowed1 = try await interactiveTask.value
         XCTAssertFalse(allowed1)
 
-        // 2. Local inference confirmed + local reviewer -> delegated approval runs and allows
+        // 2. Local inference confirmed + local reviewer -> delegated approval runs and allows with real user mandate
         let localAllowedAuth = DesktopAutonomyAuthorization.delegated(
             tasks: tasks,
             approver: approver,
-            mandateText: AutonomyGrant.delegation.title,
+            mandate: { realMandate },
+            permissions: { permissions },
             runID: "auto-run-2",
             isLocalInferenceConfirmed: true,
             reviewer: { (localConfig, "") },
@@ -553,6 +563,153 @@ import XCTest
         ))
         XCTAssertTrue(allowed2)
         XCTAssertEqual(stub.callCount, 1)
+    }
+
+    func testAutonomyDelegatedApprovalSeparatesMandateFromPermissionsAndNeverCarriesOverAllow() async throws {
+        let tasksDir = tempDir("autonomy-mandate-reg")
+        let tasks = DesktopAgentTasks(directory: tasksDir, defaults: UserDefaults(suiteName: "amber.auto.reg.\(UUID().uuidString)")!)
+        await tasks.waitUntilLoaded()
+
+        let stub = StubTextProvider()
+        stub.responses = [
+            // 1. Initial call with genuine user mandate -> allowed
+            (nil, #"{"verdict":"allow","category":"in_scope","basis":"查询 peer-1 的设备状态","repeat_of_denied":false,"reason":"符合用户原话"}"#, nil),
+            // 2. Changed-parameters call -> reviewer re-evaluates fresh and asks (does not reuse prior allow)
+            (nil, #"{"verdict":"ask","category":"out_of_scope","basis":"","repeat_of_denied":false,"reason":"换了目标设备，原话仅涵盖 peer-1"}"#, nil),
+            // 3. Mid-review revocation call -> reviewer says allow, but mandate gets revoked while in flight
+            (.milliseconds(40), #"{"verdict":"allow","category":"in_scope","basis":"查询 peer-1 的设备状态","repeat_of_denied":false,"reason":"符合原话"}"#, nil),
+        ]
+        let (approver, auditStore) = makeApprover(provider: stub)
+        let config = DesktopProviderConfiguration(name: "Local", kind: .openAI,
+            baseURL: "http://127.0.0.1:11434/v1", modelID: "qwen3:8b")
+
+        var liveMandate = DesktopDelegatedApprovalMandate(
+            source: .autonomyUserMessage,
+            text: "请帮我查询 peer-1 的设备状态"
+        )
+        let livePermissions = DesktopDelegatedApprovalPermissions(
+            enabledGrants: [AutonomyGrant.delegation.rawValue],
+            delegatedApprovalEnabled: true
+        )
+
+        let auth = DesktopAutonomyAuthorization.delegated(
+            tasks: tasks,
+            approver: approver,
+            mandate: { liveMandate },
+            permissions: { livePermissions },
+            runID: "auto-reg-run",
+            isLocalInferenceConfirmed: true,
+            reviewer: { (config, "") },
+            isLocalReviewer: { cfg, key in key.isEmpty && cfg.baseURL.contains("127.0.0.1") },
+            pairedDeviceIDs: { ["peer-1", "peer-2"] },
+            current: { true }
+        )
+
+        func expectInteractiveFallbackDenied(callID: String, arguments: String) async throws {
+            let approval = DesktopToolApproval(id: callID, name: CrossDeviceToolNames.deviceCall,
+                arguments: arguments, reason: "跨端协作")
+            let reqTask = Task { try await auth.request(approval) }
+            let deadline = Date().addingTimeInterval(3)
+            while tasks.records.first(where: { $0.approval?.id == callID }) == nil, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let waiting = try XCTUnwrap(tasks.records.first(where: { $0.approval?.id == callID }),
+                "Expected interactive human fallback for \(callID)")
+            _ = await tasks.decide(runID: waiting.id, toolID: callID, allow: false)?.value
+            let granted = try await reqTask.value
+            XCTAssertFalse(granted, "\(callID) must not execute without human approval")
+        }
+
+        // Baseline: valid user mandate allows peer-1 and sends mandate + permissions as separate JSON keys
+        let allowedFirst = try await auth.request(DesktopToolApproval(
+            id: "reg-allow-1", name: CrossDeviceToolNames.deviceCall,
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#, reason: "查状态"
+        ))
+        XCTAssertTrue(allowedFirst)
+        XCTAssertEqual(stub.callCount, 1)
+        let firstPayloadText = try XCTUnwrap(stub.recordedMessages.first?.last?.text)
+        let payloadObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(firstPayloadText.utf8)) as? [String: Any])
+        let mandateObj = try XCTUnwrap(payloadObj["mandate"] as? [String: Any])
+        let permObj = try XCTUnwrap(payloadObj["permissions"] as? [String: Any])
+        XCTAssertEqual(mandateObj["source"] as? String, "autonomy_user_message")
+        XCTAssertEqual(mandateObj["text"] as? String, "请帮我查询 peer-1 的设备状态")
+        XCTAssertEqual(permObj["enabledGrants"] as? [String], ["delegation"])
+        XCTAssertEqual(permObj["delegatedApprovalEnabled"] as? Bool, true)
+        XCTAssertFalse((mandateObj["text"] as? String ?? "").contains(AutonomyGrant.delegation.title))
+
+        // Host switch titles must NEVER masquerade as user mandate text (0 extra model calls)
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyGrants, text: AutonomyGrant.delegation.title)
+        try await expectInteractiveFallbackDenied(callID: "reg-host-source",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1, "Deprecated autonomy_grants source must fail closed at host with 0 model calls")
+
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: AutonomyGrant.delegation.title)
+        try await expectInteractiveFallbackDenied(callID: "reg-host-title",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1, "Host grant switch title text must fail closed at host with 0 model calls")
+
+        // Case 1 (无原文): empty/missing mandate must NOT carry over prior allow (0 model calls)
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .missing)
+        try await expectInteractiveFallbackDenied(callID: "reg-missing",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1)
+
+        // Case 2 (撤销): revoked mandate must NOT carry over prior allow (0 model calls)
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+        try await expectInteractiveFallbackDenied(callID: "reg-revoked",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1)
+
+        // Case 3 (冲突): conflicting / per-request-confirmation wording must NOT carry over prior allow (0 model calls)
+        liveMandate = DesktopDelegatedApprovalMandate(
+            source: .autonomyUserMessage,
+            text: "请帮我查询 peer-1 的设备状态，但先别自动执行，改成逐次确认"
+        )
+        try await expectInteractiveFallbackDenied(callID: "reg-conflict",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1)
+
+        // Case 4 (归档后): archived mandate must NOT carry over prior allow (0 model calls)
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .archived)
+        try await expectInteractiveFallbackDenied(callID: "reg-archived",
+            arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 1)
+
+        // Case 5 (换参数): restore active mandate, change target device to peer-2 -> must re-evaluate freshly, never reuse prior allow
+        liveMandate = DesktopDelegatedApprovalMandate(
+            source: .autonomyUserMessage,
+            text: "请帮我查询 peer-1 的设备状态"
+        )
+        try await expectInteractiveFallbackDenied(callID: "reg-changed-args",
+            arguments: #"{"deviceId":"peer-2","tool":"device_status"}"#)
+        XCTAssertEqual(stub.callCount, 2, "Changed arguments must trigger fresh evaluation rather than reusing prior allow")
+
+        // Bonus: revocation while reviewer model is in flight blocks execution and falls back to human
+        let inflightTask = Task {
+            try await auth.request(DesktopToolApproval(
+                id: "reg-mid-revoke", name: CrossDeviceToolNames.deviceCall,
+                arguments: #"{"deviceId":"peer-1","tool":"device_status"}"#, reason: "查状态"
+            ))
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+        liveMandate = DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "", state: .revoked)
+        let dl = Date().addingTimeInterval(3)
+        while tasks.records.first(where: { $0.approval?.id == "reg-mid-revoke" }) == nil, Date() < dl {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let midWaiting = try XCTUnwrap(tasks.records.first(where: { $0.approval?.id == "reg-mid-revoke" }))
+        _ = await tasks.decide(runID: midWaiting.id, toolID: "reg-mid-revoke", allow: false)?.value
+        let midGranted = try await inflightTask.value
+        XCTAssertFalse(midGranted, "Mid-review revocation must prevent execution even if reviewer returned allow")
+        XCTAssertEqual(stub.callCount, 3)
+
+        let audits = await auditStore.loadAll()
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-host-source" })?.error, "host_text_not_user_mandate")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-host-title" })?.error, "host_text_not_user_mandate")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-missing" })?.error, "missing_user_mandate")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-revoked" })?.error, "mandate_revoked")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-conflict" })?.error, "mandate_conflicting")
+        XCTAssertEqual(audits.first(where: { $0.callID == "reg-archived" })?.error, "mandate_archived")
     }
 
     // MARK: - §11.15: Restart invalidates pending ask-user mini-run
@@ -1712,7 +1869,7 @@ import XCTest
         // C. Disabling global tasks.toolsEnabled before approval blocks pending non-scheduled (background/autonomy) mini-run execution
         tasks.toolsEnabled = true
         let bgCtx = DesktopDelegatedApprovalRunContext(
-            mandate: DesktopDelegatedApprovalMandate(source: .autonomyGrants, text: "后台协作"),
+            mandate: DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "帮我整理并写入后台汇总"),
             runKind: .autonomy, taskID: UUID().uuidString, taskName: "自主后台",
             approvalWaitTimeout: .seconds(5), approver: approver,
             runState: DesktopDelegatedApprovalRunState(),
@@ -1797,7 +1954,9 @@ import XCTest
         let approval = DesktopToolApproval(id: "p2-auto-cloud", name: CrossDeviceToolNames.deviceCall,
             arguments: #"{"deviceId":"peer-own-1","tool":"device_status"}"#, reason: "查状态")
         let cloudBlockedAuth = DesktopAutonomyAuthorization.delegated(
-            tasks: tasks, approver: approver, mandateText: AutonomyGrant.delegation.title,
+            tasks: tasks, approver: approver,
+            mandate: { DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "请帮我查设备状态") },
+            permissions: { DesktopDelegatedApprovalPermissions(enabledGrants: [AutonomyGrant.delegation.rawValue], delegatedApprovalEnabled: true) },
             runID: "auto-audit-1", isLocalInferenceConfirmed: true,
             reviewer: { (cloudConfig, "sk-cloud") },
             isLocalReviewer: { config, key in key.isEmpty && config.baseURL.contains("127.0.0.1") },
@@ -1974,7 +2133,9 @@ import XCTest
         let cloudConfig = DesktopProviderConfiguration(name: "Cloud", kind: .openAI, baseURL: "https://api.openai.com/v1", modelID: "gpt-test")
         var keepActive = true
         let cancelAuth = DesktopAutonomyAuthorization.delegated(
-            tasks: tasks, approver: approver, mandateText: AutonomyGrant.delegation.title,
+            tasks: tasks, approver: approver,
+            mandate: { DesktopDelegatedApprovalMandate(source: .autonomyUserMessage, text: "请帮我查设备状态") },
+            permissions: { DesktopDelegatedApprovalPermissions(enabledGrants: [AutonomyGrant.delegation.rawValue], delegatedApprovalEnabled: true) },
             runID: "auto-cancel-1", isLocalInferenceConfirmed: true,
             reviewer: { (cloudConfig, "sk-cloud") },
             isLocalReviewer: { _, _ in false },

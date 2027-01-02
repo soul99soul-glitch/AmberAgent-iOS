@@ -1836,7 +1836,8 @@ final class DesktopWorkBarPass1FixTests: XCTestCase {
             name: DesktopTaskWatchTool.name,
             argumentsJSON: decisionArgs,
             callID: "bg-dec-1",
-            approvalPolicy: .background
+            approvalPolicy: .background,
+            isBackgroundTask: true
         )
         XCTAssertTrue(decisionRes.succeeded, "Background task_watch(decision) must NOT be blocked by backgroundWrite: \(decisionRes.message)")
         let afterDecision = try XCTUnwrap(workspace.agentTasks.records.first { $0.id == bgID })
@@ -1851,13 +1852,72 @@ final class DesktopWorkBarPass1FixTests: XCTestCase {
             name: "workspace_file_write",
             argumentsJSON: #"{"path":"result.txt","content":"hello"}"#,
             callID: "bg-write-1",
-            approvalPolicy: .background
+            approvalPolicy: .background,
+            isBackgroundTask: true
         )
         XCTAssertFalse(writeRes.succeeded)
         XCTAssertTrue(writeRes.message.hasPrefix("needs_approval:"), "Background write tool must still require approval, got: \(writeRes.message)")
         let afterWrite = try XCTUnwrap(workspace.agentTasks.records.first { $0.id == bgID })
         XCTAssertEqual(afterWrite.status, .waiting)
         XCTAssertEqual(afterWrite.approval?.name, "workspace_file_write")
+    }
+
+    func testWorkBarQuickAcceptRecommendationOnlyWhenExplicitlyPresent() async throws {
+        let dir = try makeTempDir()
+        let (workspace, _, _, origin) = try await makeFixture(tempDir: dir)
+        let bgID = try await workspace.agentTasks.begin(
+            conversationID: UUID(),
+            title: "拍板推荐回归",
+            source: .background,
+            independentPolicy: true,
+            cancel: {}
+        )
+        let savedBg = try await workspace.agentTasks.journal.change(bgID) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "分析方案", deadline: Date().addingTimeInterval(600), maxRounds: 8, tools: true)
+        }
+        workspace.agentTasks.publish(savedBg)
+
+        // 1. Explicit recommendation present -> quick-accept returns trimmed recommendation
+        guard case .created(let withRec) = workspace.workDecisions.raise(
+            taskID: bgID,
+            explicitKey: "wb-with-rec",
+            question: "采用哪种同步策略？",
+            options: ["以最新修订号优先", "保留双方变更待合并"],
+            recommendation: "  以最新修订号优先  ",
+            rationale: "状态字段天然幂等"
+        ) else {
+            return XCTFail("Expected reminder with recommendation")
+        }
+        XCTAssertEqual(DesktopWorkBar.quickAcceptRecommendation(for: withRec), "以最新修订号优先")
+        XCTAssertTrue(DesktopWorkBar.collapsedShowsDecisionSlimBar(items: workspace.continuousWorkItems()))
+        _ = DesktopWorkBar(workspace: workspace, initialCollapsed: true)
+
+        // 2. No recommendation (nil) with non-empty options -> MUST NOT guess options.first
+        workspace.workDecisions.clearReminder(id: withRec.id)
+        guard case .created(let withoutRec) = workspace.workDecisions.raise(
+            taskID: bgID,
+            explicitKey: "wb-without-rec",
+            question: "优先处理哪一项？",
+            options: ["方案 A", "方案 B"],
+            recommendation: nil,
+            rationale: nil
+        ) else {
+            return XCTFail("Expected reminder without recommendation")
+        }
+        XCTAssertNil(
+            DesktopWorkBar.quickAcceptRecommendation(for: withoutRec),
+            "WorkBar slim decision strip must NOT fall back to options.first when recommendation is nil"
+        )
+        XCTAssertTrue(DesktopWorkBar.collapsedShowsDecisionSlimBar(items: workspace.continuousWorkItems()))
+        _ = DesktopWorkBar(workspace: workspace, initialCollapsed: true)
+
+        // 3. Whitespace-only recommendation with non-empty options -> MUST return nil
+        var blankRec = withoutRec
+        blankRec.recommendation = "   \n\t  "
+        XCTAssertNil(
+            DesktopWorkBar.quickAcceptRecommendation(for: blankRec),
+            "WorkBar slim decision strip must NOT fall back to options.first when recommendation is blank"
+        )
     }
 
     // R-P1-2: 外部盯守 .notSent 重试清 sendFailure、.unknown 保留待确认可收晚到回执、手动新补充覆盖旧待批自动退回
