@@ -526,6 +526,9 @@ private extension DesktopRunContext {
             if !context.isSpecialistBot && !context.isDeviceToolTask && !context.isRoundtripTurn {
                 executor.controlWorkspace = controlWorkspace
             }
+        } else if context.approvalPolicy == .background,
+                  !context.isSpecialistBot && !context.isDeviceToolTask && !context.isRoundtripTurn {
+            executor.backgroundDecisionWorkspace = controlWorkspace
         }
         return executor
     }
@@ -696,7 +699,10 @@ private extension DesktopRunContext {
         executeRelayTool: (@MainActor @Sendable (String, String, CrossDeviceEgressAuthorization?) async -> String)? = nil,
         taintState: DesktopTurnTaintState? = nil
     ) async throws -> (succeeded: Bool, message: String) {
-        let declarations = DesktopToolRegistry.declarations + (plugins?.activeToolDeclarations ?? [])
+        var declarations = DesktopToolRegistry.declarations + (plugins?.activeToolDeclarations ?? [])
+        if approvalPolicy == .background {
+            declarations.append(DesktopTaskWatchTool.backgroundDecisionDeclaration)
+        }
         let tools = try DesktopProviderBridge.shared.declarations(json: Self.schemaJSON(declarations))
         let exposure = IosToolExposureBridge(tools: tools)
         exposure.exposeToolNames(names: [name])
@@ -707,7 +713,11 @@ private extension DesktopRunContext {
             executeRelayTool: executeRelayTool,
             executeHealthTool: executeHealthTool,
             taintState: taintState)
-        if approvalPolicy == nil { executor.controlWorkspace = controlWorkspace }
+        if approvalPolicy == nil {
+            executor.controlWorkspace = controlWorkspace
+        } else if approvalPolicy == .background {
+            executor.backgroundDecisionWorkspace = controlWorkspace
+        }
         let message = try DesktopProviderBridge.shared.toolInvocation(callId: callID, name: name, arguments: argumentsJSON)
         guard let tool = message.parts.compactMap({ $0 as? UIMessagePart.Tool }).first else {
             throw DesktopRuntimeError.message("无法构造测试工具调用。")
@@ -1072,6 +1082,9 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
     /// Only for conversation runs; nil makes `schedule_*` unavailable even if a model names them.
     weak var scheduler: DesktopScheduler?
     weak var controlWorkspace: DesktopWorkspace?
+    /// Scoped workspace reference injected ONLY for `.background` runs so `task_watch(action: "decision")`
+    /// can emit non-blocking reminders for itself without exposing any other control tool.
+    weak var backgroundDecisionWorkspace: DesktopWorkspace?
 
     @MainActor private(set) var backgroundExecutor: DesktopAgentExecutor?
 
@@ -1969,16 +1982,18 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 guard let result else { throw DesktopRuntimeError.message("协作任务未返回记录。") }
                 output = try DesktopJSON.encode(result)
             case DesktopTaskWatchTool.name:
-                guard let controlWorkspace, !isSpecialistBot,
+                guard !isSpecialistBot,
                       var input = try? JSONDecoder().decode(DesktopTaskWatchTool.Input.self, from: Data(tool.input.utf8)) else {
                     return .denied("请在主聊提供有效的盯守参数。")
                 }
                 let currentRecord = await tasks.records.first(where: { $0.id == runID })
+                let targetWorkspace: DesktopWorkspace
                 let resolvedOwner: UUID
                 if let bg = currentRecord?.background {
                     // Background tasks may ONLY emit non-blocking decision reminders targeting themselves,
                     // without relaxing any approval boundaries.
-                    guard approvalPolicy == .background, input.action == "decision",
+                    guard let bgWorkspace = backgroundDecisionWorkspace,
+                          approvalPolicy == .background, input.action == "decision",
                           input.taskID == nil || input.taskID == runID else {
                         return .denied("后台任务仅允许调用 task_watch(decision) 为本任务发出非阻塞拍板提醒。")
                     }
@@ -1995,26 +2010,28 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                         affectedPart: input.affectedPart,
                         continuingPart: input.continuingPart
                     )
+                    targetWorkspace = bgWorkspace
                     resolvedOwner = bg.origin
                 } else {
-                    guard approvalPolicy == nil else {
+                    guard let controlWorkspace, approvalPolicy == nil else {
                         return .denied("请在主聊提供有效的盯守参数。")
                     }
+                    targetWorkspace = controlWorkspace
                     resolvedOwner = owner
                 }
                 do {
                     if input.action == "start" || input.action == "background" {
                         await MainActor.run {
                             if let record = tasks.records.first(where: { $0.id == runID }),
-                               let active = controlWorkspace.activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }) {
+                               let active = targetWorkspace.activeTasks.values.first(where: { $0.initialAssistantID == record.responseID }) {
                                 active.run.handoffCallIDs.insert(tool.toolCallId)
                             }
                         }
                     }
-                    output = try await controlWorkspace.runTaskWatch(input, owner: resolvedOwner, prompt: turnUserPrompt, runID: runID)
+                    output = try await targetWorkspace.runTaskWatch(input, owner: resolvedOwner, prompt: turnUserPrompt, runID: runID)
                     if input.action == "start" || input.action == "background" {
                         await MainActor.run {
-                            let message = controlWorkspace.watchInstruction(runID: runID) ?? ""
+                            let message = targetWorkspace.watchInstruction(runID: runID) ?? ""
                             if input.action == "start", message.trimmingCharacters(in: .whitespacesAndNewlines) == input.binding?.requirement {
                                 self.watchHandoff = .silent
                             } else if backgroundExecutor == nil {

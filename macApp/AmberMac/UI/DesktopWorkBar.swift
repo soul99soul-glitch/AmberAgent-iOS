@@ -628,9 +628,68 @@ struct DesktopWorkBar: View {
 
     // MARK: - 3. Expanded Panel (Single-Line Rows, Capped Height + Internal Scroll)
 
+    /// Returns the ordered section layout for the expanded panel so formal approvals always precede decision cards.
+    static func expandedSectionOrder(items: [DesktopContinuousWorkItem]) -> [String] {
+        var sections: [String] = []
+        if items.contains(where: \.isWaitingApproval) { sections.append("formal_approval") }
+        if items.contains(where: \.isWaitingDecision) { sections.append("decision") }
+        let formalIDs = Set(items.filter(\.isWaitingApproval).map(\.id))
+        let decisionID = items.first(where: \.isWaitingDecision)?.id
+        let remaining = items.filter { !formalIDs.contains($0.id) && $0.id != decisionID }
+        if !remaining.isEmpty { sections.append("tasks") }
+        return sections
+    }
+
     private func expandedPanel(items: [DesktopContinuousWorkItem]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let decisionItem = pendingDecisionItem, let decision = decisionItem.decision {
+        let formalApprovalItems = items.filter(\.isWaitingApproval)
+        let formalIDs = Set(formalApprovalItems.map(\.id))
+        let decisionItem = pendingDecisionItem
+        let hasDecision = decisionItem?.decision != nil
+        let listItems = items.filter { !formalIDs.contains($0.id) && $0.id != decisionItem?.id }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Formal approvals ALWAYS render first with a clear originating task header (never shadowed by decision cards).
+            if !formalApprovalItems.isEmpty {
+                ForEach(formalApprovalItems) { item in
+                    if let formalTask = item.formalApprovalTask, let approval = formalTask.approval {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(DesktopTheme.danger)
+                                    .frame(width: 6.5, height: 6.5)
+                                Text("\(item.title) · 等待审批")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(DesktopTheme.inkSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if !hasDecision && item.id == formalApprovalItems.first?.id {
+                                    Button {
+                                        withAnimation(barAnimation) { isCollapsed = true }
+                                    } label: {
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(DesktopTheme.inkTertiary)
+                                            .frame(width: 22, height: 22)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("收起")
+                                }
+                            }
+                            .padding(.horizontal, 4)
+
+                            DesktopToolApprovalCard(task: formalTask, tasks: workspace.agentTasks, compact: true)
+                                .id(DesktopCloudMacBridge.canonicalApprovalId(runID: formalTask.id, toolCallId: approval.id))
+                        }
+                    }
+                }
+                if hasDecision || !listItems.isEmpty {
+                    Divider()
+                }
+            }
+
+            if let decisionItem, let decision = decisionItem.decision {
                 DesktopWorkDecisionCard(
                     reminder: decision,
                     workspace: workspace,
@@ -648,15 +707,13 @@ struct DesktopWorkBar: View {
                 .padding(.horizontal, 4)
                 .padding(.top, 2)
 
-                if items.count > 1 {
+                if !listItems.isEmpty {
                     Divider()
                 }
             }
 
-            let hasDecision = pendingDecisionItem?.decision != nil
-            let listItems = pendingDecisionItem == nil ? items : items.filter { $0.id != pendingDecisionItem?.id }
             if !listItems.isEmpty {
-                if hasDecision {
+                if hasDecision || !formalApprovalItems.isEmpty {
                     Button {
                         withAnimation(barAnimation) { showTasksUnderDecision.toggle() }
                     } label: {
@@ -677,7 +734,7 @@ struct DesktopWorkBar: View {
                     .accessibilityIdentifier("work-bar-decision-tasks-toggle")
                 }
 
-                if !hasDecision || showTasksUnderDecision {
+                if (!hasDecision && formalApprovalItems.isEmpty) || showTasksUnderDecision {
                     let rowHeight: CGFloat = 34
                     let needsScroll = listItems.count > 3
                     let listContent = VStack(spacing: 2) {
@@ -696,14 +753,6 @@ struct DesktopWorkBar: View {
                         listContent
                             .frame(maxHeight: max(rowHeight, CGFloat(listItems.count) * (rowHeight + 2)))
                     }
-                }
-            }
-
-            // Formal approvals remain strictly on DesktopToolApprovalCard (never replaced)
-            ForEach(items.filter(\.isWaitingApproval)) { item in
-                if let formalTask = item.formalApprovalTask, let approval = formalTask.approval {
-                    DesktopToolApprovalCard(task: formalTask, tasks: workspace.agentTasks, compact: true)
-                        .id(DesktopCloudMacBridge.canonicalApprovalId(runID: formalTask.id, toolCallId: approval.id))
                 }
             }
 

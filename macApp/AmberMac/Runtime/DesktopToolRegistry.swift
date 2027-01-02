@@ -648,7 +648,7 @@ enum DesktopToolRegistry {
              CrossDeviceToolNames.deviceSendFile, CrossDeviceToolNames.delegateTo: return .sideEffect
         case DesktopTaskWatchTool.name:
             let input = try? JSONDecoder().decode(DesktopTaskWatchTool.Input.self, from: Data(arguments.utf8))
-            return input?.action == "status" ? .pure : .idempotent
+            return (input?.action == "status" || input?.action == "decision") ? .pure : .idempotent
         case "app_config", "data_manage":
             let args = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
             let action = args?["action"] as? String ?? ""

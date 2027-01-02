@@ -1791,6 +1791,220 @@ final class DesktopWorkBarPass1FixTests: XCTestCase {
         workspace.pruneOrphanedWorkDecisions()
         XCTAssertEqual(workspace.workDecisions.reminders.map(\.taskID), [watch.id], "Orphaned reminder must be pruned while active watch reminder stays")
     }
+
+    // MARK: - Re-Review 914aaaed2 Fix Tests
+
+    // R-P1-1: 真实 DesktopAgentExecutor 链路：后台任务调 task_watch(decision) 不弹审批卡，而后台调写入工具仍须逐次审批
+    func testReReview_P1_01_BackgroundExecutorRunsDecisionWithoutApprovalWhileWriteStillRequiresApproval() async throws {
+        let dir = try makeTempDir()
+        let (workspace, _, scheduler, origin) = try await makeFixture(tempDir: dir)
+        let suiteName = "amber.test.r-p1-1.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let mcp = DesktopMCPManager(store: DesktopMCPStore(defaults: defaults, credentials: DesktopMemoryCredentials()))
+        let provider = DesktopAgentProvider(
+            text: DesktopKMPProvider(),
+            tasks: workspace.agentTasks,
+            files: workspace.files,
+            knowledge: workspace.knowledge,
+            mcp: mcp,
+            collaborations: workspace.collaborations,
+            searchSettings: workspace.searchSettings,
+            plugins: workspace.plugins
+        )
+        provider.scheduler = scheduler
+        provider.controlWorkspace = workspace
+
+        let bgSession = UUID()
+        let bgID = try await workspace.agentTasks.begin(
+            conversationID: bgSession,
+            title: "真实执行器后台任务",
+            source: .background,
+            independentPolicy: true,
+            cancel: {}
+        )
+        let savedBg = try await workspace.agentTasks.journal.change(bgID) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "后台分析与写入", deadline: Date().addingTimeInterval(600), maxRounds: 8, tools: true)
+        }
+        workspace.agentTasks.publish(savedBg)
+
+        // 1. task_watch(action: "decision") through real DesktopAgentExecutor MUST succeed without approval card!
+        let decisionArgs = #"{"action":"decision","question":"是否生成二级索引？","options":["生成","暂不生成"],"recommendation":"生成","rationale":"加快查询","continuingPart":"其余汇总继续"}"#
+        let decisionRes = try await provider.executeToolForTesting(
+            runID: bgID,
+            owner: bgSession,
+            name: DesktopTaskWatchTool.name,
+            argumentsJSON: decisionArgs,
+            callID: "bg-dec-1",
+            approvalPolicy: .background
+        )
+        XCTAssertTrue(decisionRes.succeeded, "Background task_watch(decision) must NOT be blocked by backgroundWrite: \(decisionRes.message)")
+        let afterDecision = try XCTUnwrap(workspace.agentTasks.records.first { $0.id == bgID })
+        XCTAssertEqual(afterDecision.status, .running)
+        XCTAssertNil(afterDecision.approval)
+        XCTAssertEqual(workspace.workDecisions.reminders.count, 1)
+
+        // 2. Write tool on the exact same background task MUST STILL require formal per-action approval!
+        let writeRes = try await provider.executeToolForTesting(
+            runID: bgID,
+            owner: bgSession,
+            name: "workspace_file_write",
+            argumentsJSON: #"{"path":"result.txt","content":"hello"}"#,
+            callID: "bg-write-1",
+            approvalPolicy: .background
+        )
+        XCTAssertFalse(writeRes.succeeded)
+        XCTAssertTrue(writeRes.message.hasPrefix("needs_approval:"), "Background write tool must still require approval, got: \(writeRes.message)")
+        let afterWrite = try XCTUnwrap(workspace.agentTasks.records.first { $0.id == bgID })
+        XCTAssertEqual(afterWrite.status, .waiting)
+        XCTAssertEqual(afterWrite.approval?.name, "workspace_file_write")
+    }
+
+    // R-P1-2: 外部盯守 .notSent 重试清 sendFailure、.unknown 保留待确认可收晚到回执、手动新补充覆盖旧待批自动退回
+    func testReReview_P1_02_ExternalWatchNotSentRetryUnknownLateAckAndSupplementOverwrite() async throws {
+        let dir = try makeTempDir()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let (workspace, watches, _, origin) = try await makeFixture(tempDir: dir, clock: { now })
+
+        let mcpBinding = DesktopWatchBinding(
+            requirement: "外部 Synara MCP 盯守恢复验证",
+            hubID: "synara-hub-r2",
+            workItemID: "work:mcp-r-p1-2",
+            threadIDs: ["t-r2"],
+            targetVersion: "v2",
+            regression: "回归",
+            observationSeconds: 30,
+            mcpServerID: UUID(),
+            projectID: "proj-r2"
+        )
+        // Simulate watch that just suffered a `.notSent` failure (`awaitingReceipt == nil`, `sendFailure != nil`)
+        let failedWatch = DesktopTaskWatch(
+            id: UUID(),
+            sessionID: UUID(),
+            originConversationID: origin,
+            ownerDeviceID: "mac-local-test",
+            binding: mcpBinding,
+            deadline: now.addingTimeInterval(3600),
+            createdAt: now,
+            phase: .working,
+            revision: 1,
+            sendFailure: "跟进未送达，请检查权限后暂停再恢复，重新确认"
+        )
+        try await restorePersistedWatch(failedWatch, in: dir, watches: watches)
+
+        guard case .created(let reminder) = workspace.workDecisions.raise(
+            taskID: failedWatch.id,
+            workItemID: mcpBinding.workItemID,
+            explicitKey: "r-p1-2-choice",
+            question: "选择哪条发布通道？",
+            options: ["灰度", "全量"],
+            recommendation: "灰度",
+            rationale: "先小流量验证"
+        ) else {
+            return XCTFail("Expected reminder")
+        }
+
+        // Case A: Retrying answer after `.notSent` MUST clear stale `sendFailure` so reconcile is not deadlocked!
+        let outcome = try await workspace.answerWorkDecision(reminder, answer: "灰度")
+        XCTAssertEqual(outcome, .queuedForApproval)
+        let refreshedWatch = try XCTUnwrap(watches.watches.first { $0.id == failedWatch.id })
+        XCTAssertNil(refreshedWatch.sendFailure, "Retrying supplement when awaitingReceipt == nil must clear old sendFailure")
+        let sup1 = try XCTUnwrap(refreshedWatch.supplementID)
+
+        // Case C: Overwriting supplement via manual `control(.supplement)` while waiting approval MUST revert old reminder to `.pending`!
+        try watches.control(.supplement, id: failedWatch.id, text: "中途手动新补充")
+        let afterOverwrite = try XCTUnwrap(watches.watches.first { $0.id == failedWatch.id })
+        XCTAssertNotEqual(afterOverwrite.supplementID, sup1)
+        XCTAssertTrue(
+            workspace.workDecisions.reminders.contains { $0.id == reminder.id && $0.isPending },
+            "Overwriting supplement while awaiting approval must revert old pendingApproval reminder to pending"
+        )
+        XCTAssertNil(workspace.workDecisions.answeredDecision(forKey: reminder.decisionKey))
+
+        // Case B: Re-submit decision -> enters `.pendingApproval`; even if unknown outcome leaves awaitingReceipt, late ACK still confirms!
+        _ = try await workspace.answerWorkDecision(reminder, answer: "灰度")
+        let sup2 = try XCTUnwrap(watches.watches.first(where: { $0.id == failedWatch.id })?.supplementID)
+        XCTAssertTrue(workspace.workDecisions.reminders.contains { $0.id == reminder.id && $0.isPendingApproval })
+        watches.onSupplementSettled?(failedWatch.id, sup2, true, nil)
+        XCTAssertEqual(workspace.workDecisions.answeredDecision(forKey: reminder.decisionKey)?.answer, "灰度")
+        XCTAssertFalse(workspace.workDecisions.reminders.contains { $0.id == reminder.id })
+    }
+
+    // R-P2-2: 展开面板正式审批卡排在拍板卡前面
+    func testReReview_P2_02_ExpandedPanelOrdersFormalApprovalBeforeDecisionCard() async throws {
+        let dir = try makeTempDir()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let (workspace, _, _, origin) = try await makeFixture(tempDir: dir, clock: { now })
+
+        let formalID = try await workspace.agentTasks.begin(conversationID: UUID(), title: "审批任务 A", source: .background, independentPolicy: true, cancel: {})
+        let formalRec = try await workspace.agentTasks.journal.change(formalID) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "清理目录", deadline: now.addingTimeInterval(600), maxRounds: 5, tools: true)
+        }
+        workspace.agentTasks.publish(formalRec)
+        try await workspace.agentTasks.requestApproval(
+            runID: formalID,
+            approval: DesktopToolApproval(id: "term-r-p2-2", name: "terminal_exec", arguments: #"{"command":"rm -rf tmp"}"#, reason: "清理目录")
+        )
+
+        let decID = try await workspace.agentTasks.begin(conversationID: UUID(), title: "拍板任务 B", source: .background, independentPolicy: true, cancel: {})
+        let decRec = try await workspace.agentTasks.journal.change(decID) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "排版", deadline: now.addingTimeInterval(600), maxRounds: 5, tools: true)
+        }
+        workspace.agentTasks.publish(decRec)
+        _ = workspace.workDecisions.raise(taskID: decID, question: "选字号？", recommendation: "紧凑", rationale: "信息密")
+
+        let bgC = try await workspace.agentTasks.begin(conversationID: UUID(), title: "运行任务 C", source: .background, independentPolicy: true, cancel: {})
+        let recC = try await workspace.agentTasks.journal.change(bgC) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "采样", deadline: now.addingTimeInterval(600), maxRounds: 5, tools: true)
+        }
+        workspace.agentTasks.publish(recC)
+
+        let items = workspace.continuousWorkItems()
+        XCTAssertEqual(
+            DesktopWorkBar.expandedSectionOrder(items: items),
+            ["formal_approval", "decision", "tasks"],
+            "Expanded panel must place formal approval cards before decision cards"
+        )
+    }
+
+    // R-P2-3: 盯守暂停时记录 pausedAt，冻结计时保持暂停时刻而不回跳 00:00
+    func testReReview_P2_03_PausedWatchFreezesAtPausedAtInsteadOfZero() async throws {
+        let dir = try makeTempDir()
+        var current = Date(timeIntervalSince1970: 1_800_000_000)
+        let source = StubWatchSource()
+        let binding = DesktopWatchBinding(
+            requirement: "暂停计时验证盯守",
+            hubID: "codex:hub-pause",
+            workItemID: "work:pause-clock",
+            threadIDs: ["codex:p1"],
+            targetVersion: "v1",
+            regression: "reg",
+            observationSeconds: 30
+        )
+        source.value = DesktopWatchReceipt(workItemID: "work:pause-clock", ownerDeviceID: "mac-local-test", revision: 1, hub: .running, threads: ["codex:p1": .running])
+        let (workspace, watches, _, origin) = try await makeFixture(tempDir: dir, watchSource: source, clock: { current })
+        let watch = try await watches.start(binding, origin: origin)
+
+        // Advance 95 seconds, then pause watch
+        current.addTimeInterval(95)
+        try watches.control(.pause, id: watch.id)
+        let pausedWatch = try XCTUnwrap(watches.watches.first { $0.id == watch.id })
+        XCTAssertEqual(pausedWatch.pausedAt, current)
+
+        // Advance another 800 seconds -> projected item clock stays frozen at 01:35 (not 00:00!)
+        current.addTimeInterval(800)
+        let projected = try XCTUnwrap(workspace.continuousWorkItems().first { $0.taskID == watch.id })
+        XCTAssertTrue(projected.isPaused)
+        XCTAssertEqual(
+            DesktopWorkElapsedClock.displayedDuration(startedAt: projected.startedAt, isPaused: projected.isPaused, pausedAt: projected.updatedAt, now: current),
+            "01:35",
+            "Paused watch clock must freeze at pausedAt (01:35), never jump back to 00:00"
+        )
+
+        // Resuming clears pausedAt
+        try watches.control(.resume, id: watch.id)
+        XCTAssertNil(watches.watches.first(where: { $0.id == watch.id })?.pausedAt)
+    }
 }
 
 #if !AMBER_MAC_PREVIEW

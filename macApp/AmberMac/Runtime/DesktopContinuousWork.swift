@@ -131,6 +131,8 @@ final class DesktopWorkDecisionStore {
         var answered: [String: DesktopAnsweredDecision] = [:]
     }
 
+    /// Internal default retention window (30 days) to prevent `decisions-v1.json` from growing unboundedly;
+    /// independent of any single task's lifecycle and intentionally not exposed as a user setting.
     static let defaultAnsweredRetentionInterval: TimeInterval = 30 * 24 * 3600
 
     private(set) var reminders: [DesktopWorkDecisionReminder] = []
@@ -624,7 +626,7 @@ enum DesktopContinuousWorkProjector {
                 collaborationRunID: nil,
                 title: DesktopWorkspace.shortTaskTitle(from: watch.binding.requirement),
                 startedAt: startedAt,
-                updatedAt: record?.updatedAt ?? watch.createdAt ?? startedAt,
+                updatedAt: watch.pausedAt ?? record?.updatedAt ?? watch.createdAt ?? startedAt,
                 stage: stage,
                 progressLabel: progressLabel,
                 latestProgress: latest,

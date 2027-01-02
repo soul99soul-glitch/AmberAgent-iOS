@@ -155,6 +155,7 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
     let deadline: Date
     var createdAt: Date? = nil
     var paused = false
+    var pausedAt: Date? = nil
     var phase = Phase.dispatching
     var revision: Int64 = -1
     var detail = ""
@@ -455,13 +456,18 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
               watch.ownerDeviceID == deviceID, !shuttingDown else {
             throw DesktopRuntimeError.message("本机没有可控制的这项盯守。")
         }
+        var supersededSupplementID: UUID?
         switch action {
-        case .pause: watch.paused = true
+        case .pause:
+            watch.paused = true
+            watch.pausedAt = clock()
         case .resume:
             watch.paused = false
+            watch.pausedAt = nil
             if watch.awaitingReceipt == nil { watch.sendFailure = nil }
         case .stop:
             watch.paused = false
+            watch.pausedAt = nil
             watch.phase = .stopped
             watch.detail = "原任务未取消"
             watch.pendingNotice = nil
@@ -470,10 +476,20 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                 throw DesktopRuntimeError.message("请补充 1–500 字。")
             }
             guard DesktopBackgroundWork.redact(note) == note else { throw DesktopRuntimeError.message("补充中含凭据，请移除后再发。") }
+            supersededSupplementID = watch.supplementID
+            if watch.awaitingReceipt == nil {
+                watch.sendFailure = nil
+            }
             watch.supplement = note
             watch.supplementID = UUID()
         }
         try save(watch)
+        if let supersededSupplementID {
+            if approvals[id]?.request.action == .supplement {
+                withdrawApproval(id)
+            }
+            onSupplementSettled?(id, supersededSupplementID, false, "补充已被新内容覆盖")
+        }
         if watch.active { due[id] = clock() }
         tick()
     }
@@ -625,10 +641,8 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                         onSupplementSettled?(current.id, supID, false, current.sendFailure)
                     }
                 case .unknown:
+                    // Keep pending confirmation state so a late receipt ACK can still confirm delivery.
                     current.sendFailure = "发送结果不明，请在 Synara 核对，未重发"
-                    if request.action == .supplement, let supID = current.supplementID {
-                        onSupplementSettled?(current.id, supID, false, current.sendFailure)
-                    }
                 }
                 if let failure = current.sendFailure {
                     current.detail = failure
@@ -654,7 +668,16 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
             await previous?.value
             guard let self else { return }
             if approvals[id]?.call == call { withdrawing[id] = nil }
-            defer { if approvals[id]?.call == call { approvals[id] = nil } }
+            var handedOffOrSettled = false
+            defer {
+                if approvals[id]?.call == call { approvals[id] = nil }
+                if !handedOffOrSettled, request.action == .supplement, let supID = watch.supplementID {
+                    let currentAwaiting = watches.first(where: { $0.id == id })?.awaitingReceipt
+                    if currentAwaiting != request.id {
+                        onSupplementSettled?(id, supID, false, "外发审批未完成")
+                    }
+                }
+            }
             do {
                 try Task.checkCancellation()
                 var args = ["action": request.action.title, "work_item": watch.binding.workItemID,
@@ -693,10 +716,12 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                       current.issued[request.id] == nil, current.awaitingReceipt == nil else { return }
                 if allowed {
                     try issue(request, watch: &current)
+                    handedOffOrSettled = true
                 } else {
                     current.denied = request.id
                     let deniedSupID = request.action == .supplement ? current.supplementID : nil
                     try save(current)
+                    handedOffOrSettled = true
                     if let deniedSupID {
                         onSupplementSettled?(current.id, deniedSupID, false, "本次外发补充未获批准")
                     }
