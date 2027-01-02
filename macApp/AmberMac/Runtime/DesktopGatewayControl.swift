@@ -283,7 +283,8 @@ import Foundation
             return response
         }
         let applied = await tasks.resolveRemoteDecision(runID: run.id, toolID: call, allow: allow,
-                                                        verifiedGatewayApp: proofFailure(request) == nil)
+                                                        verifiedGatewayApp: proofFailure(request) == nil,
+                                                        actorDeviceID: request.deviceId)
         guard applied == .applied else {
             if applied == .storageFailed { return .failure(500, "无法保存审批决定，请重试") }
             audit.record("amber-decision-result", [
@@ -414,7 +415,8 @@ import Foundation
         let canonicalId = unifiedApprovalId(runID: run.id, toolCallId: approval.id)
         let result = await tasks.resolveRemoteDecision(runID: run.id, toolID: approval.id, allow: allow,
                                                        answer: decision == "answer" ? answer : nil,
-                                                       verifiedGatewayApp: proofFailure(request, body: req) == nil)
+                                                       verifiedGatewayApp: proofFailure(request, body: req) == nil,
+                                                       actorDeviceID: req.actorDeviceId ?? request.deviceId)
         let statusText: String
         switch result {
         case .applied:

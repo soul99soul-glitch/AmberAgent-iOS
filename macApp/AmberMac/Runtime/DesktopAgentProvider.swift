@@ -1507,6 +1507,10 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 catch { return .failed("无法读取用户回答。") }
             }
             guard let question = DesktopToolApproval.Question.parse(tool.input) else { return .failed("缺少有效问题。") }
+            if let reused = await MainActor.run(body: { tasks.answeredDecisionLookup?(runID, question.decisionKey, question.question) }) {
+                do { return .filled(try Self.json(["answer": reused, "reused_decision": true])) }
+                catch { return .failed("无法读取历史决定。") }
+            }
             do {
                 try await tasks.requestApproval(runID: runID, approval: .init(id: tool.toolCallId, name: tool.toolName,
                     arguments: tool.input, reason: question.question))

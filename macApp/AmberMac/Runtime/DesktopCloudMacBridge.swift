@@ -358,7 +358,8 @@ extension DesktopCloudClient: DesktopCloudMacReportingTransport {}
             allow: allow,
             answer: normalizedStatus == "answered" ? payload.answer : nil,
             fromCloud: true,
-            verifiedIndependentRemoteActor: verifiedIndependentRemote
+            verifiedIndependentRemoteActor: verifiedIndependentRemote,
+            actorDeviceID: actorId
         )
         if outcome == .applied { approvalReports.removeValue(forKey: payload.id) }
         scheduleTasksSnapshotPush()

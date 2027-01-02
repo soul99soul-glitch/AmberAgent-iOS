@@ -31,6 +31,7 @@ extension View {
 struct DesktopComposer: View {
     @Bindable var workspace: DesktopWorkspace
     var focusRequest: Int = 0
+    var workBarInitialCollapsed: Bool = false
     var onOpenCollaborations: () -> Void = {}
     var onOpenPersona: () -> Void = {}
     var onOpenCommandPalette: () -> Void = {}
@@ -48,6 +49,11 @@ struct DesktopComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            DesktopWorkBar(
+                workspace: workspace,
+                onOpenCollaborations: onOpenCollaborations,
+                initialCollapsed: workBarInitialCollapsed
+            )
             if workspace.voiceCall.keepsCallSurfaceVisible {
                 DesktopVoiceCallTalkBar(
                     session: workspace.voiceCall,

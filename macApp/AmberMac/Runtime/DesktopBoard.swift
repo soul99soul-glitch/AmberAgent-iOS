@@ -17,7 +17,10 @@ import Foundation
     static let runsPerTask = 3
 
     static func build(tasks: [DesktopScheduledTask], live: [LiveRun], paused: Bool,
-                      sessions: [SessionRecord], now: Date) -> [AmberControl.BoardItem] {
+                      sessions: [SessionRecord], now: Date,
+                      backgroundRuns: [DesktopAgentTask] = [],
+                      watches: [DesktopTaskWatch] = [],
+                      decisions: [DesktopWorkDecisionReminder] = []) -> [AmberControl.BoardItem] {
         var items: [AmberControl.BoardItem] = []
         let liveByTask = Dictionary(live.map { ($0.taskID, $0) }, uniquingKeysWith: { first, _ in first })
 
@@ -88,6 +91,60 @@ import Foundation
                                title: rec.summary ?? Registry.subject(for: rec),
                                detail: rec.state.label(rec.waitReason, abnormal: rec.abnormal), updatedAt: rec.updatedAt,
                                conversationId: rec.conversationId, failed: rec.abnormal, approval: approval))
+        }
+
+        // Active Mac watches & independent background work so paired devices see them in board / tasks-snapshot.
+        var includedWatchIDs = Set<UUID>()
+        for watch in watches where !watch.phase.terminal {
+            includedWatchIDs.insert(watch.id)
+            let pendingDecision = decisions.first { ($0.taskID == watch.id || $0.workItemID == watch.binding.workItemID) && $0.isPending }
+            let needsUser = pendingDecision != nil || watch.phase == .permission
+            let detail: String
+            if let pendingDecision {
+                detail = "等待拍板 · " + pendingDecision.question
+            } else {
+                detail = watch.summary
+            }
+            items.append(.init(
+                id: "watch:\(watch.id.uuidString)",
+                kind: .run,
+                column: needsUser ? .needsYou : .running,
+                title: String(watch.binding.requirement.prefix(80)),
+                detail: detail,
+                updatedAt: watch.createdAt ?? now,
+                conversationId: watch.originConversationID.uuidString,
+                waitingForReply: needsUser,
+                failed: watch.phase == .failed
+            ))
+        }
+        for run in backgroundRuns where run.background != nil && !includedWatchIDs.contains(run.id) {
+            guard [.running, .waiting, .interrupted].contains(run.status) || run.background?.paused == true else { continue }
+            let pendingDecision = decisions.first { $0.taskID == run.id && $0.isPending }
+            let needsUser = run.approval != nil || pendingDecision != nil
+            let detail: String
+            if let approval = run.approval {
+                detail = approval.question.map { "等待拍板 · \($0.question)" }
+                    ?? ("等你确认 · " + DesktopHumanStatusPhrase.stepTitle(approval.name))
+            } else if let pendingDecision {
+                detail = "等待拍板 · " + pendingDecision.question
+            } else if run.background?.paused == true {
+                detail = "后台已暂停"
+            } else if run.status == .interrupted {
+                detail = "后台已中断"
+            } else {
+                detail = DesktopHumanStatusPhrase.taskLine(phase: "running", steps: DesktopTaskStep.project(run))
+            }
+            items.append(.init(
+                id: "bg:\(run.id.uuidString)",
+                kind: .run,
+                column: needsUser ? .needsYou : .running,
+                title: run.title,
+                detail: detail,
+                updatedAt: run.updatedAt,
+                conversationId: run.background?.origin.uuidString ?? run.conversationID.uuidString,
+                waitingForReply: needsUser,
+                failed: run.status == .failed
+            ))
         }
 
         return items.sorted { a, b in

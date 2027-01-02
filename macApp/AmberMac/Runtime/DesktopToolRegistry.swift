@@ -70,8 +70,8 @@ enum DesktopToolRegistry {
     }
 
     static let declarations: [DesktopToolDeclaration] = [
-        DesktopToolDeclaration(name: "ask_user", description: "需要用户做决定时提出一个问题，可附几个备选答案。",
-            parametersJSON: #"{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"],"additionalProperties":false}"#,
+        DesktopToolDeclaration(name: "ask_user", description: "仅在重大取舍或需要用户拍板时调用，授权范围内尽量自主推进。写清问题、推荐方案及理由；若可局部继续，注明暂停部分与继续部分；传入稳定 decision_key 避免重复提问。",
+            parametersJSON: #"{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"recommendation":{"type":"string"},"rationale":{"type":"string"},"decision_key":{"type":"string"},"affected_part":{"type":"string"},"continuing_part":{"type":"string"}},"required":["question"],"additionalProperties":false}"#,
             needsApproval: false),
         declaration("tools_list", "列出本次任务可发现的工具名称；使用tool_search后再调用相应工具。", properties: [:]),
         declaration("workspace_file_list", "列出当前会话工作区中的真实文件。", properties: [:]),

@@ -153,10 +153,12 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
     let ownerDeviceID: String
     let binding: DesktopWatchBinding
     let deadline: Date
+    var createdAt: Date? = nil
     var paused = false
     var phase = Phase.dispatching
     var revision: Int64 = -1
     var detail = ""
+    var activeThreadStates: [String: String]? = nil
     var evidence: DesktopWatchReceipt.Evidence?
     var supplement: String?
     var supplementID: UUID?
@@ -404,7 +406,8 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         }
         defer { starting.remove(binding.workItemID) }
         let watch = DesktopTaskWatch(id: UUID(), sessionID: UUID(), originConversationID: origin,
-                                     ownerDeviceID: deviceID, binding: binding, deadline: clock().addingTimeInterval(86400))
+                                     ownerDeviceID: deviceID, binding: binding, deadline: clock().addingTimeInterval(86400),
+                                     createdAt: clock())
         tasks.showHandoffProblem(nil)
         let checking = binding.mcpServerID != nil && checkRemotelyInBackground
         if binding.mcpServerID != nil {
@@ -546,6 +549,7 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
         watch.revision = receipt.revision
         watch.phase = receipt.phase(for: watch.binding, now: now)
         watch.detail = ""
+        watch.activeThreadStates = receipt.threads.isEmpty ? nil : receipt.threads.mapValues(\.rawValue)
         watch.evidence = receipt.evidence
         if let reason = receipt.readOnlyReason {
             watch.detail = reason

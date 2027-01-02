@@ -50,7 +50,9 @@ import Foundation
         }
         self.init(settings: settings, storage: DesktopKMPConversationStorage(directory: directory.appendingPathComponent("conversations", isDirectory: true)),
             provider: provider, insights: DesktopConversationInsights(directory: directory.appendingPathComponent("conversation-insights", isDirectory: true)),
-            files: files, agentTasks: tasks, knowledge: knowledge, agentSoul: agentSoul, specialistBots: specialistBots,
+            files: files, agentTasks: tasks,
+            workDecisions: DesktopWorkDecisionStore(directory: directory.appendingPathComponent("schedules")),
+            knowledge: knowledge, agentSoul: agentSoul, specialistBots: specialistBots,
             personalTodos: personalTodos, agentNotes: agentNotes,
             mcp: mcp, collaborations: collaborations, recipes: recipes, webDAV: webDAV,
             notifications: notifications, storageUsageSources: DesktopStorageUsage.sources(

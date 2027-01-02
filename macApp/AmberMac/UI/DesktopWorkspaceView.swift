@@ -131,19 +131,6 @@ struct DesktopWorkspaceView: View {
                         if let error = workspace.errorMessage {
                             errorBanner(error)
                         }
-                        if let run = workspace.collaborations.runs.last(where: {
-                            !$0.status.isTerminal && $0.parentConversationID == workspace.selectedID &&
-                                (!$0.isCouncil || $0.id == workspace.composerRunID)
-                        }) {
-                            DesktopCollaborationProgress(run: run, onOpen: {
-                                collaborationToOpen = run.id
-                                collaborationsPresented = true
-                            }, onStop: { workspace.collaborations.cancel(run.id) })
-                                .frame(maxWidth: DesktopTheme.contentWidth)
-                                .padding(.horizontal, 24)
-                                .padding(.bottom, 8)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
                         DesktopComposer(
                             workspace: workspace,
                             focusRequest: composerFocusRequest,
@@ -1245,6 +1232,10 @@ struct DesktopWorkspaceView: View {
             onCreateSpecialistBot: {
                 inspectorPresented = false
                 botEditorMode = .create
+            },
+            onOpenCollaborations: {
+                inspectorPresented = false
+                collaborationsPresented = true
             },
             avatarHandoffActive: isHandoff, activityRequest: activityRequest)
     }

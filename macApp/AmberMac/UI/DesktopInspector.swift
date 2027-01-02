@@ -90,8 +90,10 @@ struct DesktopInspector: View {
     var onOpenNotesWall: () -> Void = {}
     var onOpenSearchSettings: () -> Void = {}
     var onCreateSpecialistBot: () -> Void = {}
+    var onOpenCollaborations: () -> Void = {}
     var avatarHandoffActive = false
     var activityRequest = 0
+    var initialTab: DesktopInspectorTab? = nil
 
     private static let storedTabKey = "desktop.inspector.tab"
 
@@ -100,9 +102,44 @@ struct DesktopInspector: View {
         return DesktopInspectorTab(rawValue: raw) ?? .activity
     }
 
-    @State private var selectedTab: DesktopInspectorTab = DesktopInspector.loadStoredTab()
+    @State private var selectedTab: DesktopInspectorTab
     @State private var transitionForward = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        workspace: DesktopWorkspace,
+        onLocate: @escaping (UUID) -> Void,
+        onOpenFiles: @escaping () -> Void,
+        onOpenTasks: @escaping () -> Void,
+        onFocusComposer: @escaping () -> Void = {},
+        onOpenPersona: @escaping () -> Void = {},
+        onOpenKnowledge: @escaping () -> Void = {},
+        onOpenScheduleBoard: @escaping () -> Void = {},
+        onOpenNotesWall: @escaping () -> Void = {},
+        onOpenSearchSettings: @escaping () -> Void = {},
+        onCreateSpecialistBot: @escaping () -> Void = {},
+        onOpenCollaborations: @escaping () -> Void = {},
+        avatarHandoffActive: Bool = false,
+        activityRequest: Int = 0,
+        initialTab: DesktopInspectorTab? = nil
+    ) {
+        self.workspace = workspace
+        self.onLocate = onLocate
+        self.onOpenFiles = onOpenFiles
+        self.onOpenTasks = onOpenTasks
+        self.onFocusComposer = onFocusComposer
+        self.onOpenPersona = onOpenPersona
+        self.onOpenKnowledge = onOpenKnowledge
+        self.onOpenScheduleBoard = onOpenScheduleBoard
+        self.onOpenNotesWall = onOpenNotesWall
+        self.onOpenSearchSettings = onOpenSearchSettings
+        self.onCreateSpecialistBot = onCreateSpecialistBot
+        self.onOpenCollaborations = onOpenCollaborations
+        self.avatarHandoffActive = avatarHandoffActive
+        self.activityRequest = activityRequest
+        self.initialTab = initialTab
+        _selectedTab = State(initialValue: initialTab ?? Self.loadStoredTab())
+    }
 
     private func selectTab(_ next: DesktopInspectorTab) {
         guard next != selectedTab else { return }
@@ -129,7 +166,8 @@ struct DesktopInspector: View {
                 onOpenTasks: onOpenTasks,
                 onOpenScheduleBoard: onOpenScheduleBoard,
                 onOpenNotesWall: onOpenNotesWall,
-                onFocusComposer: onFocusComposer
+                onFocusComposer: onFocusComposer,
+                onOpenCollaborations: onOpenCollaborations
             )
         case .files:
             DesktopInspectorShelfFilesTab(
@@ -170,7 +208,7 @@ struct DesktopInspector: View {
 
             DesktopInspectorTabBar(
                 selected: selectedTab,
-                activityDot: workspace.notesWallUnreadCount > 0 || !pendingIDs.isEmpty,
+                activityDot: workspace.notesWallUnreadCount > 0 || !pendingIDs.isEmpty || workspace.workDecisions.reminders.contains(where: \.isPending),
                 onSelect: selectTab
             )
             .padding(.horizontal, 16)
@@ -602,6 +640,7 @@ struct DesktopInspectorActivityTab: View {
     let onOpenScheduleBoard: () -> Void
     let onOpenNotesWall: () -> Void
     let onFocusComposer: () -> Void
+    var onOpenCollaborations: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
 
     private struct TimelineEntry: Identifiable {
@@ -691,7 +730,6 @@ struct DesktopInspectorActivityTab: View {
     }
 
     var body: some View {
-        let runs = workspace.inspectorRuns
         let todos = workspace.personalTodos.list().filter { !$0.isDoneBucket && $0.kind == .todo }
         let schedules = workspace.scheduler?.tasks ?? []
         let groups = timelineGroups
@@ -703,12 +741,14 @@ struct DesktopInspectorActivityTab: View {
             schedules: schedules.map { $0.lastRun?.finishedAt ?? $0.lastRun?.startedAt ?? $0.createdAt }.max(),
             activity: groups.first?.items.first?.date)
         VStack(alignment: .leading, spacing: 14) {
-            if let error = workspace.scheduler?.taskWatches?.errorMessage ?? workspace.agentTasks.errorMessage {
+            if let error = workspace.scheduler?.taskWatches?.errorMessage ?? workspace.workDecisions.errorMessage ?? workspace.agentTasks.errorMessage {
                 Text(error).foregroundStyle(DesktopTheme.danger).font(.callout)
             }
-            ForEach(runs) { item in
-                DesktopInspectorTaskRow(item: item, workspace: workspace, focus: onFocusComposer)
-            }
+            DesktopInspectorContinuousWorkSection(
+                workspace: workspace,
+                focus: onFocusComposer,
+                onOpenCollaborations: onOpenCollaborations
+            )
             if !records.isEmpty || !letters.isEmpty {
                 DesktopInspectorCard(title: "委派与来信", glyph: .botPlane, tone: .jade, badge: nil) {
                     DisclosureGroup("执行记录 · \(records.count + letters.count)") {
@@ -812,7 +852,7 @@ struct DesktopInspectorActivityTab: View {
             .frame(maxWidth: .infinity)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: modules)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: runs.map(\.id))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: workspace.continuousWorkItems().map(\.id))
         .sheet(isPresented: $creatingSchedule) {
             if let scheduler = workspace.scheduler {
                 DesktopScheduledTasksView(workspace: workspace, scheduler: scheduler,

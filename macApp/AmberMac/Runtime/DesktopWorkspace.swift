@@ -211,6 +211,7 @@ final class DesktopWorkspace {
     let artifactShelf: DesktopArtifactShelf
     let files: DesktopWorkspaceFiles
     let agentTasks: DesktopAgentTasks
+    let workDecisions: DesktopWorkDecisionStore
     let knowledge: DesktopKnowledgeStore
     let agentSoul: DesktopAgentSoulStore
     let specialistBots: DesktopSpecialistBotStore
@@ -326,7 +327,18 @@ final class DesktopWorkspace {
                 conversationID: conversation)
         }
         let sessions = gateway?.isEnabled == true || (gateway != nil && GatewayPaths.resolve().daemonRunning) ? gatewaySessions() : []
-        return DesktopBoard.build(tasks: scheduler.tasks, live: live, paused: scheduler.isPaused, sessions: sessions, now: now)
+        let backgroundRuns = agentTasks.records.filter { $0.background != nil }
+        let watches = scheduler.taskWatches?.watches ?? []
+        return DesktopBoard.build(
+            tasks: scheduler.tasks,
+            live: live,
+            paused: scheduler.isPaused,
+            sessions: sessions,
+            now: now,
+            backgroundRuns: backgroundRuns,
+            watches: watches,
+            decisions: workDecisions.reminders
+        )
     }
     /// Active main column surface: conversation transcript, task board, or an Obsidian-style plugin workspace view.
     var activeSurface: DesktopWorkspaceSurface = .chat {
@@ -661,7 +673,9 @@ final class DesktopWorkspace {
     init(settings: DesktopSettings, storage: any DesktopConversationStorage,
          provider: any DesktopTextProvider, initialConversations: [DesktopConversation]? = nil,
          insights: DesktopConversationInsights? = nil, files: DesktopWorkspaceFiles = DesktopWorkspaceFiles(),
-         agentTasks: DesktopAgentTasks? = nil, knowledge: DesktopKnowledgeStore? = nil,
+         agentTasks: DesktopAgentTasks? = nil,
+         workDecisions: DesktopWorkDecisionStore? = nil,
+         knowledge: DesktopKnowledgeStore? = nil,
          agentSoul: DesktopAgentSoulStore? = nil,
          specialistBots: DesktopSpecialistBotStore? = nil,
          personalTodos: DesktopPersonalTodoStore? = nil,
@@ -680,6 +694,7 @@ final class DesktopWorkspace {
         self.artifactShelf = artifactShelf ?? DesktopArtifactShelf()
         self.files = files
         self.agentTasks = agentTasks ?? DesktopAgentTasks()
+        self.workDecisions = workDecisions ?? DesktopWorkDecisionStore()
         self.boost = boost ?? DesktopDeepSeekBoostStore()
         self.intelligentUIStateStore = intelligentUIStateStore ?? IOSIntelligentUIStateStore()
         self.knowledge = knowledge ?? DesktopKnowledgeStore(directory: FileManager.default.temporaryDirectory
@@ -751,6 +766,33 @@ final class DesktopWorkspace {
             files: self.files
         )
         dispatcher.workspace = self
+        self.agentTasks.onApprovalResolved = { [weak self] record, approval, allow, answer, actorDeviceID in
+            guard let self else { return }
+            let workItemID = self.dialogueWorkItemByConversation[record.conversationID]
+                ?? self.scheduler?.taskWatches?.watches.first(where: { $0.id == record.id })?.binding.workItemID
+            let resolvedActor = actorDeviceID ?? self.cloudSelf?.connection?.deviceId ?? self.localExecutionDeviceName
+            self.workDecisions.recordApprovalResolution(
+                taskID: record.id,
+                workItemID: workItemID,
+                approval: approval,
+                allow: allow,
+                answer: answer,
+                actorDeviceID: resolvedActor
+            )
+            self.cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
+        }
+        self.agentTasks.answeredDecisionLookup = { [weak self] runID, explicitKey, question in
+            guard let self else { return nil }
+            let record = self.agentTasks.records.first { $0.id == runID }
+            let workItemID = record.flatMap { self.dialogueWorkItemByConversation[$0.conversationID] }
+                ?? self.scheduler?.taskWatches?.watches.first(where: { $0.id == runID })?.binding.workItemID
+            return self.workDecisions.answeredDecision(
+                taskID: runID,
+                workItemID: workItemID,
+                explicitKey: explicitKey,
+                question: question
+            )?.answer
+        }
         #if !AMBER_MAC_PREVIEW && canImport(Shared)
         (provider as? DesktopAgentProvider)?.recipeContext = { [weak self] owner in
             guard let self else { throw CancellationError() }
