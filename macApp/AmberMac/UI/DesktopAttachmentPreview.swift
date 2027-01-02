@@ -23,21 +23,12 @@ struct DesktopAttachmentPreview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var image: NSImage?
 
-    private var displayTitle: String {
-        if document.kind == .image,
-           document.sourceURL == nil,
-           !DesktopMessageImageDisplayPolicy.isDocumentFilename(document.name) {
-            return "图片"
-        }
-        return document.name
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 12) {
                 DesktopAttachmentThumbnail(document: document)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(displayTitle).font(.system(size: 14, weight: .semibold)).lineLimit(2)
+                    Text(document.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
                     Text(document.details).font(.system(size: 12)).foregroundStyle(DesktopTheme.inkTertiary)
                 }
                 Spacer(minLength: 8)

@@ -51,8 +51,9 @@ struct DesktopMessageActionItems: View {
     var body: some View {
         Group {
             let readableText = message.plainDisplayText
-            if let onCopy, !readableText.isEmpty || !message.images.isEmpty {
-                Button(readableText.isEmpty ? "复制图片" : "复制消息", systemImage: "doc.on.doc", action: onCopy)
+            let hasReadableText = !readableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if let onCopy, hasReadableText || !message.images.isEmpty {
+                Button(hasReadableText ? "复制消息" : "复制图片", systemImage: "doc.on.doc", action: onCopy)
             }
             if let onReply, message.role == .user || message.role == .assistant {
                 Button("引用回复", systemImage: "arrowshape.turn.up.left", action: onReply)
@@ -103,15 +104,23 @@ struct DesktopMessageActionItems: View {
 struct DesktopMessageEditor: View {
     let followingCount: Int
     let canSubmit: Bool
+    let multiSegmentNotice: String?
     let onSubmit: (String) async -> String?
     @Environment(\.dismiss) private var dismiss
     @State private var text: String
     @State private var isSubmitting = false
     @State private var submissionError: String?
 
-    init(initialText: String, followingCount: Int, canSubmit: Bool, onSubmit: @escaping (String) async -> String?) {
+    init(
+        initialText: String,
+        followingCount: Int,
+        canSubmit: Bool,
+        multiSegmentNotice: String? = nil,
+        onSubmit: @escaping (String) async -> String?
+    ) {
         self.followingCount = followingCount
         self.canSubmit = canSubmit
+        self.multiSegmentNotice = multiSegmentNotice
         self.onSubmit = onSubmit
         _text = State(initialValue: initialText)
     }
@@ -125,6 +134,12 @@ struct DesktopMessageEditor: View {
                 .font(.system(size: 13))
                 .foregroundStyle(DesktopTheme.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let multiSegmentNotice, !multiSegmentNotice.isEmpty {
+                Text(multiSegmentNotice)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TextEditor(text: $text)
                 .font(.system(size: 14))
                 .desktopEditor()
