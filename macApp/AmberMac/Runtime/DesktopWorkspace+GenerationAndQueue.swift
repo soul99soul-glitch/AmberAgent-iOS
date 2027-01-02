@@ -74,20 +74,43 @@ extension DesktopWorkspace {
 
     // Show the user's input immediately without putting a pending message in saved or provider history.
     // The canonical transcript takes over the same ID when the engine consumes it.
+    // Only live or continuing supplements appear in the active followup rail; unconsumed supplements
+    // left behind by a failed/stopped run are projected at their original timeline anchor via
+    // `anchoredStalledSupplements(in:)` so they neither vanish nor float under later turns.
     func pendingFollowupBubbles(in owner: UUID) -> [DesktopMessage] {
         instructionQueue.compactMap { item in
             guard item.conversationID == owner, item.kind == .supplement else { return nil }
             if let active = activeTasks[item.runID] {
                 guard !active.ownedMessageIDs.contains(item.id) else { return nil }
             } else {
-                // Keep unconsumed pending supplement bubbles visible in the transcript even if the
-                // target run failed or stopped, so an already-sent user bubble never vanishes silently.
-                guard item.status == .pending else { return nil }
+                guard item.status == .pending, readySupplementRuns[owner]?.contains(item.runID) == true else { return nil }
             }
             let text = item.originalDraft?.text ?? item.text
             let names = item.attachments.map(\.name).joined(separator: "、")
             return DesktopMessage(id: item.id, role: .user, text: [text, names].filter { !$0.isEmpty }.joined(separator: "\n"),
                                   replyTo: item.replyTo)
+        }
+    }
+
+    /// Unconsumed pending supplements whose target run ended without consuming them (e.g. failed or
+    /// stopped), paired with the message ID where they chronologically occurred so they stay in
+    /// place without floating beneath later turns or hijacking a new run's status line.
+    func anchoredStalledSupplements(in owner: UUID) -> [(anchorMessageID: UUID?, message: DesktopMessage)] {
+        instructionQueue.compactMap { item in
+            guard item.conversationID == owner,
+                  item.kind == .supplement,
+                  item.status == .pending,
+                  activeTasks[item.runID] == nil,
+                  readySupplementRuns[owner]?.contains(item.runID) != true else { return nil }
+            let text = item.originalDraft?.text ?? item.text
+            let names = item.attachments.map(\.name).joined(separator: "、")
+            let msg = DesktopMessage(
+                id: item.id,
+                role: .user,
+                text: [text, names].filter { !$0.isEmpty }.joined(separator: "\n"),
+                replyTo: item.replyTo
+            )
+            return (item.stalledAfterMessageID, msg)
         }
     }
 
@@ -292,12 +315,17 @@ extension DesktopWorkspace {
             if let continuation {
                 intelligentUIHost.recordReceipt(continuation, userMessageID: message.id)
             }
+            let preflightRollback: (draft: DesktopQueuedInstruction.OriginalDraft?, replyTo: DesktopReplyTo?, userMessageID: UUID)? =
+                (deferCreds && composerSend)
+                    ? (DesktopQueuedInstruction.OriginalDraft(text: rawDraft, documents: currentAttachments, anchors: currentAnchors), pendingReply, message.id)
+                    : nil
             if composerSend { clearComposerAfterSend(in: id) }
             startGeneration(
                 conversationID: id,
                 configuration: resolvedConfiguration,
                 apiKey: resolvedAPIKey,
                 deferCredentialLoad: deferCreds,
+                preflightDraftRollback: preflightRollback,
                 triggerUserMessageID: message.id,
                 directComposerInput: composerSend,
                 taskTitle: taskTitle,
@@ -414,6 +442,7 @@ extension DesktopWorkspace {
     ) -> (message: DesktopMessage, task: ActiveGeneration?, fallbackPhrase: String)? {
         let foregroundTasks = activeTasks(in: owner).filter { backgroundTokens[$0.token] == nil }
         let followupRunID = hasPendingFollowups ? pendingFollowupTargetRunID(in: owner) : nil
+        let hasActiveFollowup = followupRunID != nil
         let targetActive: ActiveGeneration? = {
             if let followupRunID, let matched = foregroundTasks.first(where: { $0.token == followupRunID }) {
                 return matched
@@ -421,7 +450,7 @@ extension DesktopWorkspace {
             if let awaitingNextTurn = foregroundTasks.last(where: { $0.assistantID == nil }) {
                 return awaitingNextTurn
             }
-            return hasPendingFollowups ? foregroundTasks.last : nil
+            return nil
         }()
         if let active = targetActive {
             let stopping = stoppingTaskIDs.contains(active.token)
@@ -430,7 +459,7 @@ extension DesktopWorkspace {
                 fallback = "正在停止…"
             } else if let toolHeadline = activeToolHeadlines[active.token], !toolHeadline.isEmpty {
                 fallback = toolHeadline
-            } else if hasPendingFollowups || active.ownedMessageIDs.contains(where: { id in
+            } else if hasActiveFollowup || active.ownedMessageIDs.contains(where: { id in
                 conversations.first(where: { $0.id == owner })?.messages.first(where: { $0.id == id })?.role == .user
             }) {
                 fallback = "已收到补充，接着处理…"
@@ -733,6 +762,7 @@ extension DesktopWorkspace {
         configuration: DesktopProviderConfiguration,
         apiKey: String,
         deferCredentialLoad: Bool = false,
+        preflightDraftRollback: (draft: DesktopQueuedInstruction.OriginalDraft?, replyTo: DesktopReplyTo?, userMessageID: UUID)? = nil,
         token: UUID = UUID(),
         preparedResponseID: UUID? = nil,
         triggerUserMessageID: UUID? = nil,
@@ -1001,6 +1031,7 @@ extension DesktopWorkspace {
                     && !isPluginWake && !resolvedIsVoiceDelegation && voiceCallID == nil
                     && autoGreetContinuityId == nil && roundtripId == nil && transientUserPrompt == nil
                     && !generativeUiRepairAttempted,
+                pendingPreflightRollback: preflightDraftRollback,
                 task: nil,
                 lastCheckpoint: Date(),
                 immediateAckEnabled: immediateAckEnabled,
@@ -1261,6 +1292,49 @@ extension DesktopWorkspace {
         }
         activeTasks[resolvedToken] = active
         if let rawTerminal = terminal {
+            // If deferred Keychain preflight failed (e.g. missing API key) before any model output
+            // arrived, roll back the uncommitted send and restore the user's draft so missing credentials
+            // behave identically to synchronous validation without blocking MainActor on Keychain I/O.
+            if rawTerminal == .failed,
+               active.run.hasPreflightCredentialFailure,
+               !active.hasMainVisibleBodyArrived,
+               let rollback = active.pendingPreflightRollback {
+                let rollbackIDs = Set(active.ownedMessageIDs + [rollback.userMessageID])
+                let lastRollbackIndex = conversations[index].messages.lastIndex { rollbackIDs.contains($0.id) }
+                let nothingAppendedAfter = lastRollbackIndex == conversations[index].messages.count - 1
+                if nothingAppendedAfter {
+                    conversations[index].messages.removeAll { rollbackIDs.contains($0.id) }
+                    if let savedDraft = rollback.draft {
+                        if conversationID == selectedID {
+                            if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                draft = savedDraft.text
+                            } else if !savedDraft.text.isEmpty {
+                                draft = savedDraft.text + "\n\n" + draft
+                            }
+                            if pendingAttachments.isEmpty && !savedDraft.documents.isEmpty {
+                                pendingAttachments = savedDraft.documents
+                                attachmentDraftAnchors[conversationID] = savedDraft.anchors
+                            }
+                            if pendingReplyDrafts[conversationID] == nil {
+                                pendingReplyDrafts[conversationID] = rollback.replyTo
+                            }
+                        } else {
+                            let existing = drafts[conversationID] ?? ""
+                            drafts[conversationID] = existing.isEmpty ? savedDraft.text : (savedDraft.text + "\n\n" + existing)
+                            if (attachments[conversationID] ?? []).isEmpty && !savedDraft.documents.isEmpty {
+                                attachments[conversationID] = savedDraft.documents
+                                attachmentDraftAnchors[conversationID] = savedDraft.anchors
+                            }
+                            if pendingReplyDrafts[conversationID] == nil {
+                                pendingReplyDrafts[conversationID] = rollback.replyTo
+                            }
+                        }
+                    }
+                    persist(conversations[index])
+                    clearTask(token: resolvedToken, conversationID: conversationID)
+                    return
+                }
+            }
             var resolvedTerminal = rawTerminal
             // The engine's last error snapshot still contains input rejected by the
             // pre-request checkpoint. Leave that input in the queue, not in sent history.
@@ -1451,6 +1525,18 @@ extension DesktopWorkspace {
             }
             active.onVoiceReplyFinished?(finalAssistant)
             let continueSupplements = resolvedTerminal == .complete && pendingSupplement && !stoppingTaskIDs.contains(completedToken)
+            if !continueSupplements, pendingSupplement {
+                let anchorID = conversations[index].messages.last(where: {
+                    $0.id == active.assistantID || ownedSet.contains($0.id)
+                })?.id ?? conversations[index].messages.last?.id
+                for idx in instructionQueue.indices where instructionQueue[idx].conversationID == conversationID
+                    && instructionQueue[idx].kind == .supplement
+                    && instructionQueue[idx].runID == completedToken
+                    && instructionQueue[idx].status == .pending
+                    && instructionQueue[idx].stalledAfterMessageID == nil {
+                    instructionQueue[idx].stalledAfterMessageID = anchorID
+                }
+            }
             let notify = !active.isPluginWake && !active.usesTools && (terminal == .complete || terminal == .failed)
             clearTask(token: completedToken, conversationID: conversationID)
             if let roundtripId = active.roundtripId {
@@ -1532,9 +1618,10 @@ extension DesktopWorkspace {
                     bubbleArrivals.insert(.local(conversationID, transitionID))
                 }
             }
-            let hasQueuedWork = !readySupplementRuns.isEmpty || instructionQueue.contains {
+            let suppressAutoDequeue = resolvedTerminal == .cancelled && active.suppressAutoDequeueOnCancel
+            let hasQueuedWork = !suppressAutoDequeue && (!readySupplementRuns.isEmpty || instructionQueue.contains {
                 $0.kind == .newTask && $0.status == .pending
-            }
+            })
             if hasQueuedWork {
                 let followupToken = UUID()
                 let task = Task { [weak self] in
@@ -1776,6 +1863,9 @@ extension DesktopWorkspace {
         queuedRequestTasks[owner] = nil
         if mutatingBranchConversationIDs.contains(owner) { branchGenerationCancelled.insert(owner) }
         let tasks = activeTasks(in: owner)
+        for task in tasks {
+            activeTasks[task.token]?.suppressAutoDequeueOnCancel = true
+        }
         for task in tasks where !stoppingTaskIDs.contains(task.token) {
             stopTask(task.token)
         }

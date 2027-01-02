@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Deterministic request budget for the macOS chat path.
@@ -48,66 +49,75 @@ enum DesktopContextBudget {
     }
 
     private struct MessageTokenCacheEntry {
-        let text: String
-        let reasoning: String
-        let canonicalJSON: String?
-        let parts: [DesktopMessageContentPart]
-        let images: [DesktopMessageImage]
-        let videos: [DesktopVideoMedia]
-        let audios: [DesktopAudioMedia]
-        let tools: [DesktopToolCall]
+        /// 32-byte SHA-256 content digest only — never retains message text, canonical JSON, or media payloads.
+        let digest: SHA256.Digest
         let tokens: Int
-
-        func matches(_ message: DesktopMessage) -> Bool {
-            text == message.text
-                && reasoning == message.reasoning
-                && canonicalJSON == message.canonicalJSON
-                && parts == message.parts
-                && images == message.images
-                && videos == message.videos
-                && audios == message.audios
-                && tools == message.tools
-        }
+        var lastUsedTick: UInt64
     }
 
     private final class MessageTokenCache: @unchecked Sendable {
         static let shared = MessageTokenCache()
         private let lock = NSLock()
+        // Bounded to ~48 KB of digests/ticks (zero retained message content); evicts least-recently-used quarter when full.
         private let capacity = 1024
+        private var tick: UInt64 = 0
         private var entries: [UUID: MessageTokenCacheEntry] = [:]
-        private var order: [UUID] = []
 
-        func value(for message: DesktopMessage) -> Int? {
+        func value(for id: UUID, digest: SHA256.Digest) -> Int? {
             lock.withLock {
-                guard let entry = entries[message.id], entry.matches(message) else { return nil }
+                guard var entry = entries[id], entry.digest == digest else { return nil }
+                tick &+= 1
+                entry.lastUsedTick = tick
+                entries[id] = entry
                 return entry.tokens
             }
         }
 
-        func store(_ tokens: Int, for message: DesktopMessage) {
-            let entry = MessageTokenCacheEntry(
-                text: message.text,
-                reasoning: message.reasoning,
-                canonicalJSON: message.canonicalJSON,
-                parts: message.parts,
-                images: message.images,
-                videos: message.videos,
-                audios: message.audios,
-                tools: message.tools,
-                tokens: tokens
-            )
+        func store(_ tokens: Int, for id: UUID, digest: SHA256.Digest) {
             lock.withLock {
-                let existed = entries[message.id] != nil
-                entries[message.id] = entry
-                if !existed {
-                    order.append(message.id)
-                    if order.count > capacity {
-                        let oldest = order.removeFirst()
-                        entries.removeValue(forKey: oldest)
-                    }
+                tick &+= 1
+                if entries[id] == nil, entries.count >= capacity {
+                    let evictCount = max(1, capacity / 4)
+                    let oldestKeys = entries.sorted { $0.value.lastUsedTick < $1.value.lastUsedTick }
+                        .prefix(evictCount).map(\.key)
+                    for key in oldestKeys { entries.removeValue(forKey: key) }
                 }
+                entries[id] = MessageTokenCacheEntry(digest: digest, tokens: tokens, lastUsedTick: tick)
             }
         }
+    }
+
+    private static func contentDigest(for message: DesktopMessage) -> SHA256.Digest {
+        var hasher = SHA256()
+        func feed(_ string: String) {
+            var count = UInt64(string.utf8.count).littleEndian
+            withUnsafeBytes(of: &count) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: Data(string.utf8))
+        }
+        func feedOptionalDouble(_ value: Double?) {
+            var bits = (value ?? -1.0).bitPattern.littleEndian
+            withUnsafeBytes(of: &bits) { hasher.update(bufferPointer: $0) }
+        }
+        func feedOptionalInt64(_ value: Int64?) {
+            var raw = (value ?? -1).littleEndian
+            withUnsafeBytes(of: &raw) { hasher.update(bufferPointer: $0) }
+        }
+        feed(message.text)
+        feed(message.reasoning)
+        feed(message.canonicalJSON ?? "")
+        var counts = (UInt64(message.parts.count), UInt64(message.images.count), UInt64(message.videos.count), UInt64(message.audios.count), UInt64(message.tools.count))
+        withUnsafeBytes(of: &counts) { hasher.update(bufferPointer: $0) }
+        for part in message.parts {
+            feed(part.kind.rawValue)
+            if let t = part.text { feed(t) }
+            if let v = part.video { feedOptionalDouble(v.durationSeconds); feedOptionalInt64(v.fileSizeBytes) }
+            if let a = part.audio { feedOptionalDouble(a.durationSeconds); feedOptionalInt64(a.fileSizeBytes) }
+            if let tool = part.tool { feed(tool.name); feed(tool.input); feed(tool.output) }
+        }
+        for v in message.videos { feedOptionalDouble(v.durationSeconds); feedOptionalInt64(v.fileSizeBytes) }
+        for a in message.audios { feedOptionalDouble(a.durationSeconds); feedOptionalInt64(a.fileSizeBytes) }
+        for tool in message.tools { feed(tool.name); feed(tool.input); feed(tool.output) }
+        return hasher.finalize()
     }
 
     /// Estimates tokens for one message, accounting for `canonicalJSON` parts and media attachments when
@@ -116,11 +126,12 @@ enum DesktopContextBudget {
         if let estimated = message.estimatedTokens {
             return estimated
         }
-        if let cached = MessageTokenCache.shared.value(for: message) {
+        let digest = contentDigest(for: message)
+        if let cached = MessageTokenCache.shared.value(for: message.id, digest: digest) {
             return cached
         }
         let computed = computeMessageTokens(message)
-        MessageTokenCache.shared.store(computed, for: message)
+        MessageTokenCache.shared.store(computed, for: message.id, digest: digest)
         return computed
     }
 

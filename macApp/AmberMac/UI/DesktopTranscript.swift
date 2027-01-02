@@ -175,7 +175,7 @@ struct DesktopTranscriptScrollPositionModifier: ViewModifier {
     }
 }
 
-private struct DesktopTranscriptRows: RandomAccessCollection {
+struct DesktopTranscriptRows: RandomAccessCollection {
     typealias Element = (offset: Int, element: DesktopMessage, timestampLabel: String?, turnChanged: Bool)
     var prefix: [Element] = []
     var tail: Element?
@@ -743,38 +743,107 @@ struct DesktopTranscript: View {
     }
 
     private func isEmptyStreamingAssistantPlaceholder(_ message: DesktopMessage) -> Bool {
+        Self.isEmptyStreamingAssistantPlaceholder(message, settings: workspace.settings)
+    }
+
+    static func isEmptyStreamingAssistantPlaceholder(
+        _ message: DesktopMessage,
+        settings: DesktopSettings
+    ) -> Bool {
         guard message.role == .assistant, message.state == .streaming else { return false }
         if message.scheduledSurface != nil { return false }
         if !message.images.isEmpty || !message.videos.isEmpty || !message.audios.isEmpty { return false }
         if message.replyTo != nil || !message.reactions.isEmpty || message.unsupportedPartCount > 0 { return false }
-        if workspace.settings.thinkingDisplayMode != .hidden,
+        if settings.thinkingDisplayMode != .hidden,
            !message.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return false
         }
-        if !workspace.settings.hidesToolCalls, !message.tools.isEmpty { return false }
+        if !settings.hidesToolCalls, !message.tools.isEmpty { return false }
+        let isSegmented = settings.replyDeliveryMode == .segmentedBlocks
         if message.parts.contains(where: { part in
             switch part.kind {
             case .image, .video, .audio: return true
             case .tool: return part.genUiSurfaceJSON != nil || part.tool?.genUiSurfaceJSON != nil
-            case .text, .reasoning: return false
+            case .text: return !isSegmented && (part.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            case .reasoning: return false
             }
         }) {
             return false
         }
-        if workspace.settings.replyDeliveryMode == .segmentedBlocks {
+        if !isSegmented, message.parts.isEmpty, let canonicalJSON = message.canonicalJSON,
+           let parsed = DesktopMessage.parseCanonicalParts(from: canonicalJSON, fallbackTools: message.tools),
+           parsed.contains(where: { part in
+               switch part.kind {
+               case .image, .video, .audio: return true
+               case .text: return part.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+               case .tool: return part.genUiSurfaceJSON != nil || part.tool?.genUiSurfaceJSON != nil
+               case .reasoning: return false
+               }
+           }) {
+            return false
+        }
+        if isSegmented {
             let blocks = message.orderedDisplayBlocks(streaming: true)
             let hasVisibleSegment = blocks.enumerated().contains { index, block in
                 guard case .text(let segment) = block else { return false }
                 let open = DesktopSegmentedMarkdownCommitPolicy.isOpenTextBlock(
                     in: message, blockIndex: index, totalBlockCount: blocks.count
                 )
-                let text = workspace.settings.intelligentUIEnabled ? segment
+                let text = settings.intelligentUIEnabled ? segment
                     : GenUISegmentedFenceFilter.displayText(segment, streaming: open)
                 return !DesktopFinalBubbles.visible(text, streaming: open).isEmpty
             }
             return !hasVisibleSegment
         }
         return message.plainDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Splices unconsumed stalled supplements (left behind by a failed/stopped run) directly after
+    /// their chronological anchor message (or nearest preceding visible message if the anchor was
+    /// coalesced/filtered) so they neither disappear nor float beneath later turns.
+    static func spliceAnchoredStalledSupplements(
+        _ stalled: [(anchorMessageID: UUID?, message: DesktopMessage)],
+        into rows: inout DesktopTranscriptRows,
+        allMessages: [DesktopMessage] = [],
+        baseOffset: Int
+    ) {
+        guard !stalled.isEmpty else { return }
+        var extraInsertedCountByAnchor: [UUID: Int] = [:]
+        for (idx, item) in stalled.enumerated() {
+            let entry: DesktopTranscriptRows.Element = (baseOffset + idx, item.message, nil, true)
+            if let anchorID = item.anchorMessageID {
+                var candidateIDs: [UUID] = [anchorID]
+                if let rawIdx = allMessages.firstIndex(where: { $0.id == anchorID }), rawIdx > 0 {
+                    for back in stride(from: rawIdx - 1, through: 0, by: -1) {
+                        candidateIDs.append(allMessages[back].id)
+                    }
+                }
+                var inserted = false
+                for candidateID in candidateIDs {
+                    if let prefixIdx = rows.prefix.firstIndex(where: { $0.element.id == candidateID }) {
+                        let shift = extraInsertedCountByAnchor[candidateID, default: 0]
+                        rows.prefix.insert(entry, at: prefixIdx + 1 + shift)
+                        extraInsertedCountByAnchor[candidateID] = shift + 1
+                        inserted = true
+                        break
+                    }
+                    if let tail = rows.tail, tail.element.id == candidateID {
+                        rows.prefix.append(tail)
+                        rows.tail = nil
+                        rows.prefix.append(entry)
+                        extraInsertedCountByAnchor[candidateID] = 1
+                        inserted = true
+                        break
+                    }
+                }
+                if inserted { continue }
+            }
+            if let tail = rows.tail {
+                rows.prefix.append(tail)
+                rows.tail = nil
+            }
+            rows.prefix.append(entry)
+        }
     }
 
     /// Rows keep their index in `conversation.messages`; multi-step assistant tool rounds coalesce into one row
@@ -790,24 +859,33 @@ struct DesktopTranscript: View {
             activeOwnedGroups: workspace.activeOwnedMessageGroups(in: conversation.id),
             activeVoiceCallID: workspace.voiceCall.isActive ? workspace.voiceCall.activeCallID : nil
         )
+        let stalledSupplements = workspace.anchoredStalledSupplements(in: conversation.id)
+        Self.spliceAnchoredStalledSupplements(
+            stalledSupplements,
+            into: &rows,
+            allMessages: conversation.messages,
+            baseOffset: conversation.messages.count
+        )
         let pendingFollowups = workspace.pendingFollowupBubbles(in: conversation.id)
+        let followupBaseOffset = conversation.messages.count + stalledSupplements.count
         rows.followups = pendingFollowups.enumerated().map { index, message in
-            (conversation.messages.count + index, message, nil, index == 0)
+            (followupBaseOffset + index, message, nil, index == 0)
         }
         // If an empty streaming assistant placeholder sits right above newly appended follow-up bubbles
         // for the SAME task, relocate it below the follow-ups so there is never an orphan header above
-        // or a dead gap below. Otherwise project a distinct trailing status row owned by the supplemented task.
+        // or a dead gap below. Strictly require a matching `followupRunID` (never relocate when nil).
         let followupRunID = rows.followups.isEmpty ? nil : workspace.pendingFollowupTargetRunID(in: conversation.id)
-        if !rows.followups.isEmpty, let tail = rows.tail, isEmptyStreamingAssistantPlaceholder(tail.element),
+        if !rows.followups.isEmpty, let followupRunID,
+           let tail = rows.tail, isEmptyStreamingAssistantPlaceholder(tail.element),
            let matchedTask = workspace.activeTask(forMessageID: tail.element.id),
-           (followupRunID == nil || matchedTask.token == followupRunID) {
+           matchedTask.token == followupRunID {
             rows.tail = nil
-            rows.trailingStatus = (conversation.messages.count + rows.followups.count, tail.element, nil, true)
+            rows.trailingStatus = (followupBaseOffset + rows.followups.count, tail.element, nil, true)
             rows.trailingStatusTaskToken = matchedTask.token
             rows.trailingStatusFallbackPhrase = workspace.isTaskStopping(matchedTask.token) ? "正在停止…" : "已收到补充，接着处理…"
         } else if let liveTrailing = workspace.liveTrailingStatusInfo(
             in: conversation.id,
-            hasPendingFollowups: !rows.followups.isEmpty
+            hasPendingFollowups: followupRunID != nil
         ) {
             let alreadyAtBottom = rows.followups.isEmpty
                 && rows.tail?.element.role == .assistant
@@ -815,7 +893,7 @@ struct DesktopTranscript: View {
             let collidesWithExisting = rows.prefix.contains { $0.element.rowIdentity == liveTrailing.message.rowIdentity }
                 || rows.tail?.element.rowIdentity == liveTrailing.message.rowIdentity
             if !alreadyAtBottom, !collidesWithExisting {
-                rows.trailingStatus = (conversation.messages.count + rows.followups.count, liveTrailing.message, nil, true)
+                rows.trailingStatus = (followupBaseOffset + rows.followups.count, liveTrailing.message, nil, true)
                 rows.trailingStatusFallbackPhrase = liveTrailing.fallbackPhrase
                 rows.trailingStatusTaskToken = liveTrailing.task?.token
             }

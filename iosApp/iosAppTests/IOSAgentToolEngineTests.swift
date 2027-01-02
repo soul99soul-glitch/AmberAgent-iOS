@@ -1100,4 +1100,99 @@ final class IOSAgentToolEngineTests: IOSAgentToolEngineTestCase {
         )
     }
 
+    @MainActor
+    func testPreToolSteerDeduplicatesStripsUndispatchedToolsBeforeCheckpointAndSkipsOldTool() async throws {
+        let initialUser = userMessage("先查一下 A")
+        let freshSteer = userMessage("先别查 A 了，改成查 B")
+        let round1Reply = IOSChatForegroundFixtures.assistantMessage(parts: [
+            UIMessagePart.Text(text: "第一段已输出", metadata: nil),
+            UIMessagePart.Tool(
+                toolCallId: "old-1",
+                toolName: "old_tool",
+                input: #"{"target":"A"}"#,
+                output: [],
+                approvalState: ToolApprovalState.Auto.shared,
+                streamIndex: nil,
+                metadata: nil
+            )
+        ])
+        let provider = ParamsRecordingProvider([
+            round1Reply,
+            assistantText("收到，已改成查 B 并整理好结果。")
+        ])
+        let oldToolExec = RecordingExecutor(.filled(#"{"ok":true,"target":"A"}"#))
+        let signal = IOSLiveInterjectionSignal()
+
+        final class SteerAndCheckpointBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var queued: [UIMessage] = []
+            private var enqueuedOnce = false
+            var checkpoints: [[UIMessage]] = []
+
+            func enqueueDuringRound1(duplicate: UIMessage, fresh: UIMessage) {
+                lock.withLock {
+                    guard !enqueuedOnce else { return }
+                    enqueuedOnce = true
+                    queued = [duplicate, fresh]
+                }
+            }
+
+            func drain() -> [UIMessage] {
+                lock.withLock {
+                    let items = queued
+                    queued.removeAll()
+                    return items
+                }
+            }
+
+            func recordCheckpoint(_ messages: [UIMessage]) {
+                lock.withLock { checkpoints.append(messages) }
+            }
+        }
+        let box = SteerAndCheckpointBox()
+
+        let engine = IOSAgentToolEngine(
+            provider: provider,
+            executors: ["old_tool": oldToolExec],
+            configuration: .init(maxSteps: 6)
+        )
+        let result = await engine.run(
+            providerSetting: makeProviderSetting(),
+            messages: [initialUser],
+            params: makeParams(tools: ["old_tool"]),
+            drainSteer: { box.drain() },
+            interjections: signal,
+            onAssistantTurnStarted: {
+                box.enqueueDuringRound1(duplicate: initialUser, fresh: freshSteer)
+            },
+            onAssistantTurnCompleted: { snapshot in
+                box.recordCheckpoint(snapshot)
+                return true
+            }
+        )
+
+        XCTAssertEqual(oldToolExec.calls.count, 0,
+                       "新追问在工具派发前到达时，旧目标工具 old_tool 绝不能被执行")
+        XCTAssertGreaterThanOrEqual(box.checkpoints.count, 1,
+                                    "pre-tool steer 改道后必须写盘一次干净的 checkpoint")
+        let firstCheckpoint = try XCTUnwrap(box.checkpoints.first)
+        let checkpointAssistant = try XCTUnwrap(firstCheckpoint.first { $0.role == .assistant })
+        XCTAssertTrue(checkpointAssistant.toText().contains("第一段已输出"),
+                      "checkpoint 必须保留已输出的正文内容")
+        XCTAssertTrue(checkpointAssistant.getTools().isEmpty,
+                      "checkpoint 必须先剥离未派发的 old-1 工具调用再落盘")
+        XCTAssertEqual(
+            firstCheckpoint.filter { $0.id == initialUser.id }.count, 1,
+            "重复的邮箱/追问消息必须经 uniqueMailboxMessages 去重"
+        )
+        XCTAssertEqual(
+            firstCheckpoint.filter { $0.id == freshSteer.id }.count, 1,
+            "新追问必须去重后准确追加一次到 checkpoint 中"
+        )
+        let round2Messages = try XCTUnwrap(provider.recordedMessages.last)
+        XCTAssertEqual(round2Messages.last?.id, freshSteer.id,
+                       "第二轮模型必须收到保留正文 + 新追问，直接按新目标重规划")
+        XCTAssertEqual(result.messages.last?.toText(), "收到，已改成查 B 并整理好结果。")
+    }
+
 }

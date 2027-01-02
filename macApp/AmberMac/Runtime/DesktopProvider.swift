@@ -22,9 +22,13 @@ import Foundation
 
     nonisolated static func validateLoadedAPIKey(_ key: String, for configuration: DesktopProviderConfiguration) throws {
         if configuration.usesMagpie {
-            _ = try DesktopMagpieRoutes(configuration, key: key)
+            do {
+                _ = try DesktopMagpieRoutes(configuration, key: key)
+            } catch {
+                throw DesktopPreflightCredentialError(message: error.localizedDescription)
+            }
         } else if configuration.authMode == .apiKey, key.isEmpty, !configuration.baseURL.hasPrefix("http://") {
-            throw DesktopRuntimeError.message("请先在服务商设置中填写 API Key。本机模型可留空。")
+            throw DesktopPreflightCredentialError(message: "请先在服务商设置中填写 API Key。本机模型可留空。")
         }
     }
 
@@ -164,6 +168,9 @@ import Foundation
             } catch is CancellationError {
                 _ = accumulatorSlot.flushAndStop()
                 run.yield(.cancelled)
+            } catch let credError as DesktopPreflightCredentialError {
+                _ = accumulatorSlot.flushAndStop()
+                run.failWithPreflightCredential(credError.message)
             } catch {
                 _ = accumulatorSlot.flushAndStop()
                 let status: Int?

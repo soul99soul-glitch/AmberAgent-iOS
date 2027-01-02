@@ -32,6 +32,11 @@ enum DesktopProviderEvent: Sendable {
 }
 
 // The queue owns accepted events until the main actor claims them, including at Stop.
+struct DesktopPreflightCredentialError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
 final class DesktopGeneration: @unchecked Sendable {
     @MainActor var requiresAgentJournal = false
     @MainActor var prepareAutonomyContext: (@MainActor () async -> String?)?
@@ -75,11 +80,18 @@ final class DesktopGeneration: @unchecked Sendable {
     }
 
     private var unknownToolOutcome = false
+    private var preflightCredentialFailure = false
     var isStoppingOrFinished: Bool { lock.withLock { terminal || cancellationRequested } }
     var hasUnknownToolOutcome: Bool { lock.withLock { unknownToolOutcome } }
+    var hasPreflightCredentialFailure: Bool { lock.withLock { preflightCredentialFailure } }
 
     func failWithUnknownToolOutcome(_ reason: String) {
         lock.withLock { unknownToolOutcome = true }
+        yield(.failed(reason))
+    }
+
+    func failWithPreflightCredential(_ reason: String) {
+        lock.withLock { preflightCredentialFailure = true }
         yield(.failed(reason))
     }
 

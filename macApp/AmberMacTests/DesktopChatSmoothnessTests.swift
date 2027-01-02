@@ -1006,15 +1006,24 @@ import XCTest
         }
         XCTAssertGreaterThan(fakeStore.loadedOffMainCount, 0, "真实请求应在后台线程现场读取凭据")
 
-        // After external deletion, next send must fail explicitly instead of reusing any stale key.
+        // After external deletion, next send must fail explicitly off-main, roll back the uncommitted
+        // turn, and restore the user's draft without blocking the MainActor on Keychain I/O.
+        let messageCountAfterRound1 = workspace.selectedConversation?.messages.count ?? 0
         fakeStore.externalDelete(for: config.id)
+        let loadsBeforeMissingKeySend = fakeStore.loadCount
         workspace.draft = "删掉外部凭据后再发一次"
         workspace.send()
+        XCTAssertEqual(fakeStore.loadCount, loadsBeforeMissingKeySend,
+                       "缺失凭据路径的主线程同步发送仍不应阻塞读取钥匙串")
         for _ in 0..<150 where workspace.isGenerating {
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(workspace.selectedConversation?.messages.last?.state, .failed,
-                       "外部删除凭据后下一轮必须报错失败，不能继续使用旧缓存 Key")
+        XCTAssertEqual(workspace.draft, "删掉外部凭据后再发一次",
+                       "外部删除 API Key 后发送失败必须恢复用户草稿，不能把草稿吃掉")
+        XCTAssertEqual(workspace.selectedConversation?.messages.count, messageCountAfterRound1,
+                       "凭据预检失败不应在对话流里残留未真正发出的失败回合")
+        XCTAssertTrue((workspace.errorMessage ?? "").contains("API Key"),
+                      "外部删除凭据后必须保留明确的 API Key 报错提示，实际：\(String(describing: workspace.errorMessage))")
     }
 
     /// P2-2: A queued newTask whose request start fails must NOT spin "等待上一项完成" forever.
@@ -1156,10 +1165,13 @@ import XCTest
         }
     }
 
-    /// Pass 2 P1-4 (`stop()`): Stopping while a `.newTask` is queued must NOT leave a fake pulsing waiting row.
+    /// Pass 2 P1-4 + Post-Fix P1-2 (`stop()`): Stopping while a `.newTask` is queued under tool-mode async
+    /// cancellation must NOT auto-start task 2 when `.cancelled` arrives asynchronously and must NOT leave
+    /// a fake pulsing waiting row.
     func testPass2_QueuedNewTaskAfterStopDoesNotSpinWaitingStatus() async throws {
         let transport = ControlledTransport([
-            .init(ttftMs: 25, chunks: ["第一项任务运行中"], holdBeforeFinishMs: 3000)
+            .init(ttftMs: 25, chunks: ["第一项任务运行中"], holdBeforeFinishMs: 3000),
+            .init(ttftMs: 20, chunks: ["第二项任务绝不应自动启动"])
         ])
         let (workspace, root, suite, _, _) = try makeIsolatedWorkspace(
             messageCount: 0, memoryCount: 0, transport: transport, toolsEnabled: true
@@ -1175,6 +1187,10 @@ import XCTest
 
         workspace.draft = "先跑第一项"
         workspace.send()
+        for _ in 0..<150 where transport.requestCount == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(transport.requestCount, 1, "任务 1 应已真实进入流式请求后再触发停止")
         workspace.draft = "排队第二项"
         workspace.sendIndependentTask()
         XCTAssertEqual(workspace.instructionQueue.count, 1)
@@ -1183,6 +1199,11 @@ import XCTest
         for _ in 0..<150 where workspace.isGenerating {
             try await Task.sleep(for: .milliseconds(10))
         }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(transport.requestCount, 1,
+                       "会话级 stop() 在工具模式异步取消到达后，严禁自动拉起排队中的任务 2")
+        XCTAssertEqual(workspace.instructionQueue.count, 1,
+                       "排队中的任务 2 应保持 pending 等待用户手动恢复，而非被静默消费")
         XCTAssertNil(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: false),
                      "用户点停止且无运行中任务后，队列残留 .newTask 不得继续渲染脉冲态『等待上一项完成』")
     }
@@ -1315,10 +1336,91 @@ import XCTest
                 try await Task.sleep(for: .milliseconds(10))
             }
             XCTAssertEqual(workspace.selectedConversation?.messages.last?.state, .failed)
-            XCTAssertEqual(workspace.pendingFollowupBubbles(in: owner).map(\.text), ["已经发出的追问气泡"],
-                           "运行失败后，已展示在对话流里的追问气泡绝不能突然消失")
-            XCTAssertNil(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: true),
+            XCTAssertTrue(workspace.pendingFollowupBubbles(in: owner).isEmpty,
+                          "失败回合遗留的追问不应留在底部活跃 followups 槽位，避免后续新回合被劫持")
+            let stalledAfterFailure = workspace.anchoredStalledSupplements(in: owner)
+            XCTAssertEqual(stalledAfterFailure.map(\.message.text), ["已经发出的追问气泡"],
+                           "运行失败后，已展示在对话流里的追问气泡必须原地锚定保留，绝不能突然消失")
+            XCTAssertNil(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: false),
                          "无运行任务且未进入自动衔接时，失败后尾部不得残留假脉冲状态行")
+
+            // Start Run 2: stalled supplement S1 must stay chronologically anchored after Run 1's failed
+            // assistant message, NEVER float under Run 2, and NEVER hijack Run 2's streaming placeholder.
+            workspace.draft = "开启新一轮对话"
+            workspace.send()
+            let run2Messages = try XCTUnwrap(workspace.selectedConversation?.messages)
+            let projected = DesktopTranscriptTurnGrouping.projectRows(
+                messages: run2Messages,
+                hidesToolCalls: workspace.settings.hidesToolCalls,
+                hidesThinking: workspace.settings.thinkingDisplayMode == .hidden,
+                activeOwnedGroups: workspace.activeOwnedMessageGroups(in: owner)
+            )
+            let decorated: [DesktopTranscriptRows.Element] = projected.map { ($0.offset, $0.element, nil, false) }
+            var rows = DesktopTranscriptRows(prefix: Array(decorated.dropLast()), tail: decorated.last)
+            DesktopTranscript.spliceAnchoredStalledSupplements(
+                workspace.anchoredStalledSupplements(in: owner),
+                into: &rows,
+                allMessages: run2Messages,
+                baseOffset: run2Messages.count
+            )
+            XCTAssertEqual(
+                rows.map { "\($0.element.role.rawValue):\($0.element.text)" },
+                [
+                    "user:执行一个会失败的任务",
+                    "assistant:",
+                    "user:已经发出的追问气泡",
+                    "user:开启新一轮对话",
+                    "assistant:"
+                ],
+                "失败回合遗留的追问 S1 必须留在 Turn 1 与 Turn 2 之间，绝不能漂浮到 Turn 2 底部"
+            )
+            XCTAssertNil(workspace.pendingFollowupTargetRunID(in: owner),
+                         "无活跃追问时 followupRunID 必须为 nil")
+            XCTAssertEqual(rows.tail?.element.role, .assistant)
+            XCTAssertEqual(rows.tail?.element.state, .streaming,
+                           "新一轮流式占位必须留在 rows.tail，不得被遗留追问搬移劫持")
+            XCTAssertNil(workspace.liveTrailingStatusInfo(in: owner, hasPendingFollowups: false),
+                         "无活跃追问时不得把新一轮流式状态改写成『已收到补充』")
         }
+    }
+
+    /// Pass 2 Post-Fix P2-3: `isEmptyStreamingAssistantPlaceholder` must recognize non-empty text stored
+    /// in `parts` or `canonicalJSON` in non-segmented streaming mode.
+    func testPass2PostFix_EmptyStreamingPlaceholderRespectsPartsAndCanonicalText() throws {
+        let suite = "amber.placeholder.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let settings = DesktopSettings(defaults: defaults, credentials: DesktopMemoryCredentials())
+        settings.replyDeliveryMode = .streaming
+
+        let emptyStreaming = DesktopMessage(role: .assistant, text: "", state: .streaming)
+        XCTAssertTrue(DesktopTranscript.isEmptyStreamingAssistantPlaceholder(emptyStreaming, settings: settings))
+
+        let withTextPart = DesktopMessage(
+            role: .assistant,
+            text: "",
+            state: .streaming,
+            parts: [.text("仅在 parts 里的流式正文")]
+        )
+        XCTAssertFalse(
+            DesktopTranscript.isEmptyStreamingAssistantPlaceholder(withTextPart, settings: settings),
+            "非分段流式下 parts(.text) 非空时绝不能被误判为空占位"
+        )
+
+        let canonicalObj: [String: Any] = [
+            "role": "assistant",
+            "parts": [["type": "text", "text": "仅在 canonicalJSON 里的流式正文"]]
+        ]
+        let canonical = String(decoding: try JSONSerialization.data(withJSONObject: canonicalObj), as: UTF8.self)
+        let withCanonicalText = DesktopMessage(
+            role: .assistant,
+            text: "",
+            state: .streaming,
+            canonicalJSON: canonical
+        )
+        XCTAssertFalse(
+            DesktopTranscript.isEmptyStreamingAssistantPlaceholder(withCanonicalText, settings: settings),
+            "非分段流式下 canonicalJSON 文本 part 非空时绝不能被误判为空占位"
+        )
     }
 }

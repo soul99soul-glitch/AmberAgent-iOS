@@ -395,6 +395,9 @@ private extension DesktopRunContext {
             } catch is CancellationError {
                 if let runID { await tasks.finishProvider(runID, status: .cancelled) }
                 generation.yield(.cancelled)
+            } catch let credError as DesktopPreflightCredentialError {
+                if let runID { await tasks.finishProvider(runID, status: .failed, error: credError.message) }
+                generation.failWithPreflightCredential(credError.message)
             } catch {
                 if let runID { await tasks.finishProvider(runID, status: .failed, error: "无法启动或保存工具任务。") }
                 generation.yield(.failed("无法启动或保存工具任务，请检查配置与存储权限后重试。"))

@@ -585,6 +585,8 @@ final class DesktopWorkspace {
         var onVoiceReplyFinished: ((DesktopMessage?) -> Void)?
         let usesTools: Bool
         var acceptsComposerFollowups = false
+        var suppressAutoDequeueOnCancel = false
+        var pendingPreflightRollback: (draft: DesktopQueuedInstruction.OriginalDraft?, replyTo: DesktopReplyTo?, userMessageID: UUID)? = nil
         var failedInputCheckpoint: Set<UUID> = []
         var task: Task<Void, Never>?
         var lastCheckpoint: Date
