@@ -1621,7 +1621,15 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, Deskt
         let effectiveEffect: DesktopToolEffect = tool.toolName == "mcp_call_tool" && !interactive ? .sideEffect : effect
         let globalHighRisk = await tasks.autoApproveHighRisk
         let enforceTaint = !effective.autoApproveHighRisk || (!interactive && !globalHighRisk)
-        let taintForcedApproval = isTurnTainted && enforceTaint && macPlan?.level != .l2 && DesktopTaintGuard.isProtectedSink(
+        let sameServerReadOnlyMCPExempt = taintState.isSameServerReadOnlyMCPExempt(
+            toolName: tool.toolName,
+            arguments: tool.input,
+            mcpEffect: effectiveMCPEffect,
+            interactive: interactive,
+            inheritedTaint: IOSTaintEgressGate.inheritedTaint,
+            inheritedSources: IOSTaintEgressGate.inheritedTaintSources
+        )
+        let taintForcedApproval = isTurnTainted && enforceTaint && !sameServerReadOnlyMCPExempt && macPlan?.level != .l2 && DesktopTaintGuard.isProtectedSink(
             toolName: tool.toolName,
             arguments: tool.input,
             pluginEffect: resolvedPluginEffect.map { val in { _ in val } },

@@ -31,6 +31,20 @@ enum DesktopTaintGuard {
         "mcp_call_tool",
     ]
 
+    static func mcpServerID(from arguments: String) -> String? {
+        guard let data = arguments.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawID = object["server_id"] as? String,
+              let uuid = UUID(uuidString: rawID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        return uuid.uuidString.lowercased()
+    }
+
+    static func mcpServerSourceTag(_ serverID: String) -> String {
+        "mcp_server:\(serverID.lowercased())"
+    }
+
     static func isUntrustedSource(
         toolName: String,
         arguments: String = "{}",
@@ -118,16 +132,78 @@ final class DesktopTurnTaintState: @unchecked Sendable {
         guard DesktopTaintGuard.isUntrustedSource(toolName: toolName, arguments: arguments, pluginEffect: pluginEffect) else {
             return
         }
+        if (toolName == "mcp_call_tool" || toolName == "mcp_describe_tool"),
+           let serverID = DesktopTaintGuard.mcpServerID(from: arguments) {
+            recordSource(DesktopTaintGuard.mcpServerSourceTag(serverID))
+            return
+        }
         recordSource(toolName)
+    }
+
+    func isOnlyTaintedByMCPServer(
+        _ serverID: String,
+        inheritedTaint: Bool = false,
+        inheritedSources: Set<String>? = nil
+    ) -> Bool {
+        guard let uuid = UUID(uuidString: serverID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return false
+        }
+        let expectedTag = DesktopTaintGuard.mcpServerSourceTag(uuid.uuidString)
+        if inheritedTaint {
+            guard let inheritedSources, !inheritedSources.isEmpty,
+                  inheritedSources.allSatisfy({ $0 == expectedTag }) else {
+                return false
+            }
+        }
+        return lock.withLock {
+            if recordedSources.isEmpty {
+                return inheritedTaint
+            }
+            return recordedSources.allSatisfy { $0 == expectedTag }
+        }
+    }
+
+    func isSameServerReadOnlyMCPExempt(
+        toolName: String,
+        arguments: String = "{}",
+        mcpEffect: DesktopToolEffect? = nil,
+        interactive: Bool = true,
+        inheritedTaint: Bool = false,
+        inheritedSources: Set<String>? = nil
+    ) -> Bool {
+        guard interactive,
+              toolName == "mcp_call_tool",
+              mcpEffect == .networkRead,
+              let serverID = DesktopTaintGuard.mcpServerID(from: arguments) else {
+            return false
+        }
+        return isOnlyTaintedByMCPServer(
+            serverID,
+            inheritedTaint: inheritedTaint,
+            inheritedSources: inheritedSources
+        )
     }
 
     func requiresForcedApproval(
         for toolName: String,
         arguments: String = "{}",
         pluginEffect: ((String) -> DesktopToolEffect)? = nil,
-        mcpEffect: DesktopToolEffect? = nil
+        mcpEffect: DesktopToolEffect? = nil,
+        interactive: Bool = true,
+        inheritedTaint: Bool = false,
+        inheritedSources: Set<String>? = nil
     ) -> Bool {
-        guard isTainted else { return false }
+        guard isTainted || inheritedTaint else { return false }
+        if isSameServerReadOnlyMCPExempt(
+            toolName: toolName,
+            arguments: arguments,
+            mcpEffect: mcpEffect,
+            interactive: interactive,
+            inheritedTaint: inheritedTaint,
+            inheritedSources: inheritedSources
+        ) {
+            return false
+        }
         return DesktopTaintGuard.isProtectedSink(
             toolName: toolName,
             arguments: arguments,

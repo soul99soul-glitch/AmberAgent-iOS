@@ -294,7 +294,7 @@ final class DesktopMCPManager {
             properties: ["refresh": ["type": "boolean"]], required: []),
         declaration("mcp_describe_tool", "读取 MCP 工具的真实输入 JSON Schema；调用前先检查该 schema。",
             properties: ["server_id": ["type": "string"], "name": ["type": "string"]], required: ["server_id", "name"]),
-        declaration("mcp_call_tool", "调用已配置并启用的 MCP 工具。前台与主聊委托后台中，无污点且明确声明布尔 readOnlyHint=true 的只读工具可自动放行；写操作、缺少布尔只读标记、带污点非完全托管、重连后目录变更或无人值守任务均按审批策略处理。调用不会在失败后自动重放。",
+        declaration("mcp_call_tool", "调用已配置并启用的 MCP 工具。前台与主聊委托后台中，明确声明布尔 readOnlyHint=true 的只读工具在无污点或本轮污点仅来自同一 MCP 服务时可自动放行；写操作、缺少布尔只读标记、混入网页/其他服务/来源不明污点且非完全托管、重连后目录变更或无人值守任务均按审批策略处理。调用不会在失败后自动重放。",
             properties: ["server_id": ["type": "string"], "name": ["type": "string"],
                          "work_text": ["type": "string", "description": "主聊调用 Synara 等待或多步工作时必填，逐字摘录本轮工作，不含闲聊或附件正文。仅用于本地分流。"],
                          "arguments": ["type": "object", "additionalProperties": true]],

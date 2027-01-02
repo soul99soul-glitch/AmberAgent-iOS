@@ -2033,16 +2033,12 @@ import CryptoKit
             return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "已处理。")])).first)
         }
         f.send(prompt)
-        // After t2 tightens profile from fullAutonomy to dailyAuto on an already-tainted turn,
-        // t3 (read-only MCP) must ALSO ask because mcp_call_tool is a protected outbound sink (P1-1).
-        try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "t3" } }
-        XCTAssertEqual(f.channel.sends, ["tighten-1"], "First write auto-runs before tightening")
-        XCTAssertEqual(f.channel.reads, 1, "Tainted read-only MCP must pause for approval after tightening to dailyAuto")
-        let record = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
-        let allowRead = await f.tasks.decide(runID: record.id, toolID: "t3", allow: true)?.value
-        XCTAssertEqual(allowRead, true)
+        // After t2 tightens profile from fullAutonomy to dailyAuto on a turn tainted ONLY by the same MCP server,
+        // t3 (same-server read-only MCP) auto-runs without a prompt, while t4 (same-server write) MUST pause for approval.
         try await wait { f.tasks.records.contains { $0.background != nil && $0.approval?.id == "t4" } }
-        XCTAssertEqual(f.channel.reads, 2, "Read-only synara_read_task runs once approved")
+        XCTAssertEqual(f.channel.sends, ["tighten-1"], "First write auto-runs before tightening")
+        XCTAssertEqual(f.channel.reads, 2, "Same-server read-only synara_read_task auto-runs after tightening to dailyAuto")
+        let record = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
         let allowed = await f.tasks.decide(runID: record.id, toolID: "t4", allow: true)?.value
         XCTAssertEqual(allowed, true)
         try await wait { f.workspace.backgroundConsumers.isEmpty }
@@ -2055,12 +2051,15 @@ import CryptoKit
             f.channel.includeReadOnlyHints = true
             try await f.prepareMCP("synara_overview")
             let server = try XCTUnwrap(f.model.mcpServer)
+            let serverB = DesktopMCPServer(name: "SynaraB", transport: .stdio, command: "/test", arguments: ["mcp", "serve-b"])
+            try f.workspace.mcp.store.upsert(serverB)
+            try await f.workspace.mcp.connect(id: serverB.id)
             let provider = try XCTUnwrap(f.workspace.agentProvider)
             f.tasks.trustProfile = profile
             let runID = try await f.tasks.begin(conversationID: f.origin, title: "MCP 读写分类", cancel: {})
             let taint = DesktopTurnTaintState()
 
-            // Untainted first read auto-runs
+            // 1. Untainted first read auto-runs and records server-scoped taint
             let overviewRes = try await provider.executeToolForTesting(
                 runID: runID, owner: f.origin, name: "mcp_call_tool",
                 argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_overview","arguments":{}}"#,
@@ -2068,31 +2067,41 @@ import CryptoKit
             )
             XCTAssertTrue(overviewRes.succeeded, "\(profile) must auto-allow untainted readOnlyHint=true synara_overview: \(overviewRes.message)")
             XCTAssertTrue(taint.isTainted, "Read-only MCP output must still mark turn as tainted")
+            XCTAssertTrue(taint.isOnlyTaintedByMCPServer(server.uuidString))
 
-            // Second read on tainted turn MUST ask under cautious/dailyAuto (P1-1), with 0 server calls before approval
-            let readsBeforeTainted = f.channel.reads
-            let readRes = try await provider.executeToolForTesting(
+            // 2. Consecutive read-only call to the EXACT SAME MCP server auto-runs without prompt
+            let readsBeforeSameServer = f.channel.reads
+            let sameServerReadRes = try await provider.executeToolForTesting(
                 runID: runID, owner: f.origin, name: "mcp_call_tool",
                 argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
-                callID: "ro-read-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
+                callID: "ro-same-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
             )
-            XCTAssertFalse(readRes.succeeded)
-            XCTAssertTrue(readRes.message.hasPrefix("needs_approval:"), "\(profile) must gate tainted read-only MCP (P1-1): \(readRes.message)")
-            XCTAssertEqual(f.channel.reads, readsBeforeTainted, "Server call count must stay 0 before approval")
-            _ = await f.tasks.decide(runID: runID, toolID: "ro-read-\(profile.rawValue)", allow: false)?.value
+            XCTAssertTrue(sameServerReadRes.succeeded, "\(profile) must auto-allow same-server read-only MCP: \(sameServerReadRes.message)")
+            XCTAssertEqual(f.channel.reads, readsBeforeSameServer + 1)
 
-            // Web-tainted turn also gates read-only MCP under cautious/dailyAuto
-            let webTaint = DesktopTurnTaintState(initialSources: ["read_page"])
-            let webReadRes = try await provider.executeToolForTesting(
-                runID: runID, owner: f.origin, name: "mcp_call_tool",
+            // 3. Background task inheriting initiating session mode follows the exact same rule
+            let bgPolicy = DesktopApprovalPolicy.inheritingSession(f.origin)
+            let bgSameServerRes = try await provider.executeToolForTesting(
+                runID: runID, owner: UUID(), name: "mcp_call_tool",
                 argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
-                callID: "ro-web-\(profile.rawValue)", approvalPolicy: nil, taintState: webTaint
+                callID: "ro-bg-same-\(profile.rawValue)", approvalPolicy: bgPolicy, taintState: taint
             )
-            XCTAssertFalse(webReadRes.succeeded)
-            XCTAssertTrue(webReadRes.message.hasPrefix("needs_approval:"), "\(profile) must gate web-tainted read-only MCP: \(webReadRes.message)")
-            XCTAssertEqual(f.channel.reads, readsBeforeTainted)
-            _ = await f.tasks.decide(runID: runID, toolID: "ro-web-\(profile.rawValue)", allow: false)?.value
+            XCTAssertTrue(bgSameServerRes.succeeded, "\(profile) inheriting background must auto-allow same-server read-only MCP: \(bgSameServerRes.message)")
+            XCTAssertEqual(f.channel.reads, readsBeforeSameServer + 2)
 
+            // 4. Calling a DIFFERENT MCP server B (even readOnlyHint=true) MUST ask with 0 dispatches
+            let readsBeforeOtherServer = f.channel.reads
+            let otherServerRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(serverB.id.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
+                callID: "ro-other-\(profile.rawValue)", approvalPolicy: nil, taintState: taint
+            )
+            XCTAssertFalse(otherServerRes.succeeded)
+            XCTAssertTrue(otherServerRes.message.hasPrefix("needs_approval:"), "\(profile) must gate cross-server read-only MCP: \(otherServerRes.message)")
+            XCTAssertEqual(f.channel.reads, readsBeforeOtherServer, "Server B call count must stay 0 before approval")
+            _ = await f.tasks.decide(runID: runID, toolID: "ro-other-\(profile.rawValue)", allow: false)?.value
+
+            // 5. Same-server write & missing readOnlyHint MUST ask
             let writeRes = try await provider.executeToolForTesting(
                 runID: runID, owner: f.origin, name: "mcp_call_tool",
                 argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_send_message","arguments":{"threadId":"codex:hub","requestId":"w1","message":"hi"}}"#,
@@ -2109,6 +2118,30 @@ import CryptoKit
             )
             XCTAssertFalse(unknownRes.succeeded)
             XCTAssertTrue(unknownRes.message.hasPrefix("needs_approval:"), "\(profile) must fail closed on missing readOnlyHint: \(unknownRes.message)")
+            _ = await f.tasks.decide(runID: runID, toolID: "wr-unknown-\(profile.rawValue)", allow: false)?.value
+
+            // 6. Mixing web taint (even when same server was also read) revokes exemption
+            let mixedWebTaint = DesktopTurnTaintState(initialSources: taint.sources + ["read_page"])
+            let webReadRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
+                callID: "ro-web-\(profile.rawValue)", approvalPolicy: nil, taintState: mixedWebTaint
+            )
+            XCTAssertFalse(webReadRes.succeeded)
+            XCTAssertTrue(webReadRes.message.hasPrefix("needs_approval:"), "\(profile) must gate web-mixed read-only MCP: \(webReadRes.message)")
+            XCTAssertEqual(f.channel.reads, readsBeforeOtherServer)
+            _ = await f.tasks.decide(runID: runID, toolID: "ro-web-\(profile.rawValue)", allow: false)?.value
+
+            // 7. Mixing a second MCP server revokes same-server exemption for Server A too
+            let mixedServerTaint = DesktopTurnTaintState(initialSources: taint.sources + [DesktopTaintGuard.mcpServerSourceTag(serverB.id.uuidString)])
+            let mixedServerRes = try await provider.executeToolForTesting(
+                runID: runID, owner: f.origin, name: "mcp_call_tool",
+                argumentsJSON: #"{"server_id":"\#(server.uuidString)","name":"synara_read_task","arguments":{"threadId":"codex:hub"}}"#,
+                callID: "ro-mixed-srv-\(profile.rawValue)", approvalPolicy: bgPolicy, taintState: mixedServerTaint
+            )
+            XCTAssertFalse(mixedServerRes.succeeded)
+            XCTAssertTrue(mixedServerRes.message.hasPrefix("needs_approval:"), "\(profile) must gate read-only MCP once another MCP server entered taint: \(mixedServerRes.message)")
+            XCTAssertEqual(f.channel.reads, readsBeforeOtherServer)
             await f.tasks.finish(runID, status: .cancelled)
         }
     }
@@ -2276,6 +2309,21 @@ import CryptoKit
         XCTAssertFalse(r4.succeeded)
         XCTAssertEqual(transport.lock.withLock { transport.toolCalls }, 1)
         await tasks.finish(run4, status: .cancelled)
+
+        // 5. Same-server tainted read-only MCP after disconnect where readOnlyHint drops to false -> 0 additional dispatches and asks
+        try store.setToolEnabled(serverID: server.id, toolName: "probe", enabled: true)
+        transport.lock.withLock { transport.mode = .boolTrue }
+        try await mcp.connect(id: server.id, refresh: true)
+        mcp.disconnect(id: server.id)
+        transport.lock.withLock { transport.mode = .boolFalse }
+        let sameServerTaint = DesktopTurnTaintState(initialSources: [DesktopTaintGuard.mcpServerSourceTag(server.id.uuidString)])
+        let run5 = try await tasks.begin(conversationID: owner, title: "reconnect-same-server-tainted", cancel: {})
+        let r5 = try await provider.executeToolForTesting(runID: run5, owner: owner, name: "mcp_call_tool",
+            argumentsJSON: args, callID: "rc-5", approvalPolicy: nil, taintState: sameServerTaint)
+        XCTAssertFalse(r5.succeeded)
+        XCTAssertTrue(r5.message.hasPrefix("needs_approval:"), "Same-server exemption must still honor post-reconnect readOnlyHint verification (P1-2): \(r5.message)")
+        XCTAssertEqual(transport.lock.withLock { transport.toolCalls }, 1, "0 additional tool calls dispatched when readOnlyHint dropped on reconnect")
+        await tasks.finish(run5, status: .cancelled)
     }
 
     func testMixedChatCanSplitAfterReadOnlyMCPOverviewAndRecordsNetworkReadInLedger() async throws {
@@ -2395,6 +2443,43 @@ import CryptoKit
         // Because taint was restored from prior read_page transaction, dailyAuto MUST ask before dispatching read-only MCP
         try await wait { f.tasks.records.first { $0.id == bgID }?.approval?.id == "rec-mcp-ro" }
         _ = await f.tasks.decide(runID: bgID, toolID: "rec-mcp-ro", allow: false)?.value
+        try await wait { f.workspace.backgroundConsumers.isEmpty }
+
+        // Restart recovery after a prior mcp_call_tool loses server_id origin -> MUST also ask before read-only MCP
+        let bgID2 = UUID()
+        let bgSession2 = UUID()
+        try f.workspace.files.locations.bindExternal(directory, to: bgSession2)
+        let priorMCP = DesktopToolTransaction(
+            id: "prior-mcp-1", name: "mcp_call_tool", argsDigest: "d2",
+            effect: "networkRead", state: "finished", outcome: "succeeded"
+        )
+        let interrupted2 = try await f.tasks.journal.save(DesktopAgentTask(
+            id: bgID2, conversationID: bgSession2, title: "恢复MCP污点来源不明后台", status: .interrupted,
+            createdAt: now, updatedAt: now, transactions: [priorMCP], responseID: UUID(),
+            executionSource: .background,
+            background: DesktopBackgroundWork(origin: f.origin, request: "续跑MCP",
+                deadline: now.addingTimeInterval(600), maxRounds: 6, tools: true, checkpoint: "之前调过MCP")
+        ))
+        f.tasks.publish(interrupted2)
+        let readsBeforeRecovery2 = f.channel.reads
+        let counter2 = NSLock()
+        nonisolated(unsafe) var step2 = 0
+        f.model.customHandler = { _, _, _ in
+            let n = counter2.withLock { step2 += 1; return step2 }
+            if n == 1 {
+                return try bridge.toolInvocation(callId: "rec-ts-2", name: "tool_search",
+                    arguments: #"{"query":"mcp_call_tool","limit":3}"#)
+            }
+            if n == 2 {
+                return try bridge.toolInvocation(callId: "rec-mcp-ro-2", name: "mcp_call_tool",
+                    arguments: #"{"server_id":"\#(server)","name":"synara_overview","arguments":{}}"#)
+            }
+            return try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant, text: "已处理。")])).first)
+        }
+        await f.workspace.restoreBackgroundTasks()
+        try await wait { f.tasks.records.first { $0.id == bgID2 }?.approval?.id == "rec-mcp-ro-2" }
+        XCTAssertEqual(f.channel.reads, readsBeforeRecovery2, "Recovered MCP taint without server_id must ask before dispatching")
+        _ = await f.tasks.decide(runID: bgID2, toolID: "rec-mcp-ro-2", allow: false)?.value
         try await wait { f.workspace.backgroundConsumers.isEmpty }
     }
 

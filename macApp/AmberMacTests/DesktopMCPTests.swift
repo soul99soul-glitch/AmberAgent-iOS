@@ -689,6 +689,62 @@ import XCTest
         XCTAssertEqual(manager.effect(forCall: args("null_hint")), .sideEffect)
         XCTAssertEqual(manager.effect(forCall: args("omitted")), .sideEffect)
     }
+
+    func testSameServerMCPTaintTrackingAndExemptionRules() {
+        let serverA = UUID()
+        let serverB = UUID()
+        let callAUpper = #"{"server_id":"\#(serverA.uuidString.uppercased())","name":"synara_overview","arguments":{}}"#
+        let callALower = #"{"server_id":"\#(serverA.uuidString.lowercased())","name":"synara_read_task","arguments":{}}"#
+        let callB = #"{"server_id":"\#(serverB.uuidString)","name":"synara_read_task","arguments":{}}"#
+
+        let taint = DesktopTurnTaintState()
+        taint.recordToolCompletionIfUntrusted(toolName: "mcp_call_tool", arguments: callAUpper)
+        XCTAssertEqual(taint.sources, ["mcp_server:\(serverA.uuidString.lowercased())"])
+        XCTAssertTrue(taint.isOnlyTaintedByMCPServer(serverA.uuidString))
+        XCTAssertFalse(taint.isOnlyTaintedByMCPServer(serverB.uuidString))
+
+        // Same-server read-only MCP exempt in interactive mode
+        XCTAssertFalse(taint.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true))
+        // Same-server write, missing effect, unattended, inherited taint, non-MCP sink, and different server all still require approval
+        XCTAssertTrue(taint.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: .sideEffect, interactive: true))
+        XCTAssertTrue(taint.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: nil, interactive: true))
+        XCTAssertTrue(taint.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: false))
+        XCTAssertTrue(taint.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true, inheritedTaint: true))
+        XCTAssertTrue(taint.requiresForcedApproval(for: "send_to_device", arguments: "{}", interactive: true))
+        XCTAssertTrue(taint.requiresForcedApproval(for: "mcp_call_tool", arguments: callB, mcpEffect: .networkRead, interactive: true))
+
+        // Mixing another MCP server revokes same-server exemption for Server A
+        let mixedServers = DesktopTurnTaintState(initialSources: taint.sources)
+        mixedServers.recordToolCompletionIfUntrusted(toolName: "mcp_call_tool", arguments: callB)
+        XCTAssertTrue(mixedServers.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true))
+
+        // Mixing web taint revokes same-server exemption for Server A
+        let mixedWeb = DesktopTurnTaintState(initialSources: taint.sources)
+        mixedWeb.recordToolCompletionIfUntrusted(toolName: "read_page", arguments: #"{"url":"https://example.com"}"#)
+        XCTAssertTrue(mixedWeb.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true))
+
+        // Unknown origin (e.g. lost after background restart recovery) always requires approval
+        let unknownOrigin = DesktopTurnTaintState(initialSources: ["mcp_call_tool"])
+        XCTAssertTrue(unknownOrigin.requiresForcedApproval(for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true))
+        // Even if inheritedSources matches Server A, local unknown origin still fails closed
+        XCTAssertTrue(unknownOrigin.requiresForcedApproval(
+            for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true,
+            inheritedTaint: true, inheritedSources: [DesktopTaintGuard.mcpServerSourceTag(serverA.uuidString)]
+        ))
+        // Inherited taint with matching same-server sources stays exempt, while mixed/unknown inherited sources require approval
+        XCTAssertFalse(taint.requiresForcedApproval(
+            for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true,
+            inheritedTaint: true, inheritedSources: [DesktopTaintGuard.mcpServerSourceTag(serverA.uuidString)]
+        ))
+        XCTAssertTrue(taint.requiresForcedApproval(
+            for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true,
+            inheritedTaint: true, inheritedSources: [DesktopTaintGuard.mcpServerSourceTag(serverA.uuidString), "read_page"]
+        ))
+        XCTAssertTrue(taint.requiresForcedApproval(
+            for: "mcp_call_tool", arguments: callALower, mcpEffect: .networkRead, interactive: true,
+            inheritedTaint: true, inheritedSources: nil
+        ))
+    }
 }
 
 @MainActor private final class MCPFixtureTransport: IOSMcpHTTPTransport {

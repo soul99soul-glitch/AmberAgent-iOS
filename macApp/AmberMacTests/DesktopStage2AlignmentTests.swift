@@ -796,6 +796,7 @@ final class DesktopStage2AlignmentTests: XCTestCase {
         )
         XCTAssertFalse(deviceCallGated.succeeded)
         XCTAssertTrue(deviceCallGated.message.hasPrefix("needs_approval:"))
+        _ = await tasks.decide(runID: runID, toolID: "tainted-device-call", allow: false)?.value
 
         // 6. Inherited taint from shared batch executor (e.g., ledger-replayed untrusted read) also gates sinks.
         let freshTaint = DesktopTurnTaintState()

@@ -11,6 +11,9 @@ enum IOSTaintEgressGate {
     /// 由批执行器在单次工具执行期间设置；审批裁决入口读取。
     @TaskLocal static var requiresHumanApproval = false
     @TaskLocal static var inheritedTaint = false
+    /// 当 `inheritedTaint` 明确来自当前轮次转录或同批工具输出时记录来源标签（如 `mcp_server:<uuid>`）；
+    /// 为 `nil` 表示来源不明或来自外层嵌套上下文，按保守要求确认处理。
+    @TaskLocal static var inheritedTaintSources: Set<String>? = nil
 
     static let reasonLabel = "已读取外部内容后外发数据"
 
@@ -35,8 +38,19 @@ enum IOSTaintEgressGate {
         return false
     }
 
-    /// 本轮转录是否已含不可信外部内容。
-    static func currentTurnIsTainted(_ messages: [UIMessage]) -> Bool {
+    static func taintSourceTag(toolName: String, input: String) -> String {
+        if (toolName == "mcp_call_tool" || toolName == "mcp_describe_tool"),
+           let data = input.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rawID = object["server_id"] as? String,
+           let uuid = UUID(uuidString: rawID.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return "mcp_server:\(uuid.uuidString.lowercased())"
+        }
+        return toolName
+    }
+
+    /// 本轮转录中已产出的不可信外部来源集合。
+    static func currentTurnTaintSources(_ messages: [UIMessage]) -> Set<String> {
         let lastUser = messages.lastIndex { message in
             guard message.role == .user else { return false }
             // Applied follow-ups steer the same run, including after an approval pause.
@@ -46,12 +60,21 @@ enum IOSTaintEgressGate {
             }
         }
         let turn = lastUser.map { messages[messages.index(after: $0)...] } ?? messages[...]
-        return turn.contains { message in
-            message.role == MessageRole.assistant && message.parts.contains { part in
-                guard let tool = part as? UIMessagePart.Tool else { return false }
-                return !tool.output.isEmpty && isUntrustedSource(tool.toolName)
+        var sources = Set<String>()
+        for message in turn where message.role == MessageRole.assistant {
+            for part in message.parts {
+                guard let tool = part as? UIMessagePart.Tool,
+                      !tool.output.isEmpty,
+                      isUntrustedSource(tool.toolName) else { continue }
+                sources.insert(taintSourceTag(toolName: tool.toolName, input: tool.input))
             }
         }
+        return sources
+    }
+
+    /// 本轮转录是否已含不可信外部内容。
+    static func currentTurnIsTainted(_ messages: [UIMessage]) -> Bool {
+        !currentTurnTaintSources(messages).isEmpty
     }
 
     private static let untrustedSourceToolNames: Set<String> = [
@@ -218,8 +241,14 @@ struct IOSAgentToolBatchExecutor {
         var guardStopped = false
         var requiresReplan = false
         var lastFlushedCount = 0
+        let incomingUnknownTaint = IOSTaintEgressGate.inheritedTaint && IOSTaintEgressGate.inheritedTaintSources == nil
+        var turnTaintSources: Set<String>? = incomingUnknownTaint
+            ? nil
+            : (IOSTaintEgressGate.inheritedTaintSources ?? []).union(
+                baseMessages.map(IOSTaintEgressGate.currentTurnTaintSources) ?? []
+            )
         var turnIsTainted = IOSTaintEgressGate.inheritedTaint
-            || baseMessages.map(IOSTaintEgressGate.currentTurnIsTainted) == true
+            || (turnTaintSources?.isEmpty == false)
 
         // Blueprint §4.1: when render tools (`render_native_ui` / `render_live_widget`) arrive
         // in the same batch as business tools, hold render candidates until business tools settle
@@ -365,6 +394,7 @@ struct IOSAgentToolBatchExecutor {
                     if let replayed = Self.decodeToolOutput(resultPayload) {
                         if !replayed.isEmpty && IOSTaintEgressGate.isUntrustedSource(tool.toolName) {
                             turnIsTainted = true
+                            turnTaintSources?.insert(IOSTaintEgressGate.taintSourceTag(toolName: tool.toolName, input: tool.input))
                         }
                         outputs.append((tool, replayed))
                     } else {
@@ -436,8 +466,10 @@ struct IOSAgentToolBatchExecutor {
                     && IOSTaintEgressGate.isEgress(toolName: tool.toolName, input: tool.input)
                 result = await IOSTaintEgressGate.$requiresHumanApproval.withValue(taintEscalation) {
                     await IOSTaintEgressGate.$inheritedTaint.withValue(turnIsTainted) {
-                        await IOSLiveInterjectionSignal.$toolPlanIsStale.withValue(planIsStale) {
-                            await executor.execute(tool: tool, isUserInitiated: isUserInitiated)
+                        await IOSTaintEgressGate.$inheritedTaintSources.withValue(turnIsTainted ? turnTaintSources : nil) {
+                            await IOSLiveInterjectionSignal.$toolPlanIsStale.withValue(planIsStale) {
+                                await executor.execute(tool: tool, isUserInitiated: isUserInitiated)
+                            }
                         }
                     }
                 }
@@ -562,7 +594,10 @@ struct IOSAgentToolBatchExecutor {
                 } else if let outputReminder {
                     parts.append(UIMessagePart.Text(text: outputReminder, metadata: nil))
                 }
-                if IOSTaintEgressGate.isUntrustedSource(tool.toolName) { turnIsTainted = true }
+                if IOSTaintEgressGate.isUntrustedSource(tool.toolName) {
+                    turnIsTainted = true
+                    turnTaintSources?.insert(IOSTaintEgressGate.taintSourceTag(toolName: tool.toolName, input: tool.input))
+                }
                 outputs.append((tool, parts))
                 #if os(iOS)
                 // After a video handoff the background driver owns the rest of this batch.
