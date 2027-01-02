@@ -1212,7 +1212,8 @@ final class DesktopWorkBarPass1FixTests: XCTestCase {
         XCTAssertEqual(blockedItem.stage, "等待拍板")
         XCTAssertFalse(blockedItem.stage.contains("其余推进中"), "An ask_user-blocked run must not falsely claim remaining work is running")
 
-        // Case B: Non-blocking decision on an actually running task — independent branch completes while dependent branch waits on real gate
+        // Case B: Non-blocking decision on an actually running background task shows continuing progress only while running,
+        // and paused task does not claim continuing progress.
         let runningID = try await workspace.agentTasks.begin(conversationID: UUID(), title: "双分支任务", source: .background, independentPolicy: true, cancel: {})
         let savedRunning = try await workspace.agentTasks.journal.change(runningID) {
             $0.background = DesktopBackgroundWork(origin: origin, request: "双分支", deadline: now.addingTimeInterval(600), maxRounds: 10, tools: true)
@@ -1232,24 +1233,17 @@ final class DesktopWorkBarPass1FixTests: XCTestCase {
         }
         let runningItem = try XCTUnwrap(workspace.continuousWorkItems().first { $0.taskID == runningID })
         XCTAssertEqual(runningItem.stage, "局部等待拍板 · 其余推进中")
-        XCTAssertFalse(workspace.workDecisions.canProceedDependentPart(decisionKey: reminder.decisionKey))
 
-        var independentCompleted = false
-        var dependentAnswer: String?
-        let dependentTask = Task { @MainActor in
-            dependentAnswer = await workspace.workDecisions.waitForAnswer(decisionKey: reminder.decisionKey)
-        }
-        // Independent branch runs immediately without waiting for decision
-        independentCompleted = true
-        try await Task.sleep(for: .milliseconds(30))
-        XCTAssertTrue(independentCompleted)
-        XCTAssertNil(dependentAnswer, "Dependent branch must stay paused until decision is answered")
+        // When background task is paused, it must NOT claim 「其余推进中」
+        _ = await workspace.agentTasks.updateBackground(runningID) { $0.paused = true }
+        let pausedItem = try XCTUnwrap(workspace.continuousWorkItems().first { $0.taskID == runningID })
+        XCTAssertFalse(pausedItem.stage.contains("其余推进中"))
 
-        // Answering unblocks dependent branch with exact answer
-        _ = try await workspace.answerWorkDecision(reminder, answer: "JSON")
-        await dependentTask.value
-        XCTAssertEqual(dependentAnswer, "JSON")
-        XCTAssertTrue(workspace.workDecisions.canProceedDependentPart(decisionKey: reminder.decisionKey))
+        // Resume and answer delivers decision to running background task
+        _ = await workspace.agentTasks.updateBackground(runningID) { $0.paused = false }
+        let delivery = try await workspace.answerWorkDecision(reminder, answer: "JSON")
+        XCTAssertEqual(delivery, .delivered)
+        XCTAssertEqual(workspace.workDecisions.answeredDecision(forKey: reminder.decisionKey)?.answer, "JSON")
     }
 
     // P1-09: 已答记录带别名键达到清理阈值（249 -> 251）不得崩溃且重启后仍可查
@@ -1504,6 +1498,299 @@ final class DesktopWorkBarPass1FixTests: XCTestCase {
         }
         XCTAssertNotEqual(r1.id, r2.id)
     }
+
+    // MARK: - Pass 2 Fix Tests
+
+    // Pass 2 P1-2: decisions-v1.json 损坏或高版本时禁止写盘覆盖原文件
+    func testPass2_P1_02_CorruptOrFutureSchemaDecisionFileIsNeverOverwritten() throws {
+        // Case A: Corrupt JSON
+        let dirA = try makeTempDir()
+        let fileA = dirA.appendingPathComponent("task-watch/decisions-v1.json")
+        try FileManager.default.createDirectory(at: fileA.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let originalCorrupt = Data("{not valid json!!!".utf8)
+        try originalCorrupt.write(to: fileA)
+
+        let storeA = DesktopWorkDecisionStore(directory: dirA)
+        XCTAssertTrue(storeA.persistenceBlocked)
+        XCTAssertNotNil(storeA.errorMessage)
+        _ = storeA.raise(taskID: UUID(), question: "新问题？", recommendation: "A", rationale: "理由")
+        _ = storeA.recordAnswer(decisionKey: "explicit:k1", answer: "A", deviceID: "mac-1", question: "新问题？")
+        XCTAssertEqual(try Data(contentsOf: fileA), originalCorrupt, "Corrupt decisions-v1.json must never be overwritten")
+        XCTAssertNotNil(storeA.errorMessage)
+
+        // Case B: Unsupported future schemaVersion
+        let dirB = try makeTempDir()
+        let fileB = dirB.appendingPathComponent("task-watch/decisions-v1.json")
+        try FileManager.default.createDirectory(at: fileB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let futurePayload = Data(#"{"schemaVersion":99,"reminders":[],"answered":{}}"#.utf8)
+        try futurePayload.write(to: fileB)
+
+        let storeB = DesktopWorkDecisionStore(directory: dirB)
+        XCTAssertTrue(storeB.persistenceBlocked)
+        XCTAssertNotNil(storeB.errorMessage)
+        _ = storeB.raise(taskID: UUID(), question: "未来版本测试？", recommendation: "A", rationale: "理由")
+        XCTAssertEqual(try Data(contentsOf: fileB), futurePayload, "Unsupported schemaVersion decisions-v1.json must never be overwritten")
+    }
+
+    // Pass 2 P1-3: 正式审批优先级高于拍板提醒，折叠细条不得被拍板提醒遮盖
+    func testPass2_P1_03_CollapsedBarPrioritizesFormalApprovalOverDecisionReminder() async throws {
+        let dir = try makeTempDir()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let (workspace, _, _, origin) = try await makeFixture(tempDir: dir, clock: { now })
+
+        // Task A: waiting formal high-risk approval
+        let formalID = try await workspace.agentTasks.begin(conversationID: UUID(), title: "删除临时目录", source: .background, independentPolicy: true, cancel: {})
+        let formalRec = try await workspace.agentTasks.journal.change(formalID) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "清理构建缓存", deadline: now.addingTimeInterval(600), maxRounds: 5, tools: true)
+        }
+        workspace.agentTasks.publish(formalRec)
+        try await workspace.agentTasks.requestApproval(
+            runID: formalID,
+            approval: DesktopToolApproval(id: "term-p1-3", name: "terminal_exec", arguments: #"{"command":"rm -rf tmp"}"#, reason: "清理构建缓存")
+        )
+
+        // Task B: pending decision reminder
+        let decisionID = try await workspace.agentTasks.begin(conversationID: UUID(), title: "文档排版", source: .background, independentPolicy: true, cancel: {})
+        let decisionRec = try await workspace.agentTasks.journal.change(decisionID) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "文档排版", deadline: now.addingTimeInterval(600), maxRounds: 5, tools: true)
+        }
+        workspace.agentTasks.publish(decisionRec)
+        _ = workspace.workDecisions.raise(
+            taskID: decisionID,
+            explicitKey: "doc-style",
+            question: "采用哪种字号？",
+            options: ["大号", "紧凑"],
+            recommendation: "紧凑",
+            rationale: "信息密度高"
+        )
+
+        let items = workspace.continuousWorkItems()
+        XCTAssertEqual(items.first?.taskID, formalID)
+        XCTAssertTrue(items.first?.isWaitingApproval == true)
+        XCTAssertFalse(
+            DesktopWorkBar.collapsedShowsDecisionSlimBar(items: items),
+            "Formal approval must take precedence over decision slim bar in collapsed mode"
+        )
+    }
+
+    private func restorePersistedWatch(
+        _ watch: DesktopTaskWatch,
+        in directory: URL,
+        watches: DesktopTaskWatches
+    ) async throws {
+        struct PersistedState: Encodable {
+            let schemaVersion = 1
+            let watches: [DesktopTaskWatch]
+        }
+        let stateFile = directory.appendingPathComponent("schedules/task-watch/state-v1.json")
+        try FileManager.default.createDirectory(at: stateFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(PersistedState(watches: [watch])).write(to: stateFile, options: .atomic)
+        await watches.restore()
+    }
+
+    // Pass 2 P1-4: .dialogue 补充失败抛错不标已答；Synara 外部盯守等外发获批确认后再记已答，拒绝则回退待答
+    func testPass2_P1_04_DialogueErrorPropagatesAndExternalWatchWaitsForApprovalBeforeMarkingAnswered() async throws {
+        let dir = try makeTempDir()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let (workspace, watches, _, origin) = try await makeFixture(tempDir: dir, clock: { now })
+
+        // Part 1: .dialogue task without macDialogue coordinator -> supplement & answerWorkDecision MUST throw!
+        let dlgConv = UUID()
+        let dlgID = try await workspace.agentTasks.begin(conversationID: dlgConv, title: "跨端对话任务", source: .delegation, cancel: {})
+        workspace.dialogueWorkItemByConversation[dlgConv] = "wi-dialogue-fail"
+        guard case .created(let dlgReminder) = workspace.workDecisions.raise(
+            taskID: dlgID,
+            workItemID: "wi-dialogue-fail",
+            explicitKey: "dlg-fail-key",
+            question: "跨端选择？",
+            recommendation: "甲",
+            rationale: "理由"
+        ) else {
+            return XCTFail("Expected dialogue reminder")
+        }
+        do {
+            _ = try await workspace.answerWorkDecision(dlgReminder, answer: "甲")
+            XCTFail("Undelivered .dialogue supplement must throw instead of silently marking answered")
+        } catch {
+            // Expected failure
+        }
+        XCTAssertNil(workspace.workDecisions.answeredDecision(forKey: dlgReminder.decisionKey))
+        XCTAssertTrue(workspace.workDecisions.reminders.contains { $0.id == dlgReminder.id && $0.isPending })
+
+        // Part 2: Synara external MCP watch -> queued as .pendingApproval ("待批准发送"), NOT marked answered until receipt confirms!
+        let mcpBinding = DesktopWatchBinding(
+            requirement: "外部 Synara MCP 盯守",
+            hubID: "synara-hub-1",
+            workItemID: "work:mcp-p1-4",
+            threadIDs: ["t-1"],
+            targetVersion: "v1",
+            regression: "回归",
+            observationSeconds: 30,
+            mcpServerID: UUID(),
+            projectID: "proj-1"
+        )
+        let mcpWatch = DesktopTaskWatch(
+            id: UUID(),
+            sessionID: UUID(),
+            originConversationID: origin,
+            ownerDeviceID: "mac-local-test",
+            binding: mcpBinding,
+            deadline: now.addingTimeInterval(3600),
+            createdAt: now,
+            phase: .working,
+            revision: 1
+        )
+        try await restorePersistedWatch(mcpWatch, in: dir, watches: watches)
+        guard case .created(let mcpReminder) = workspace.workDecisions.raise(
+            taskID: mcpWatch.id,
+            workItemID: mcpBinding.workItemID,
+            explicitKey: "mcp-choice-1",
+            question: "外部流水线选用哪个通道？",
+            options: ["灰度", "全量"],
+            recommendation: "灰度",
+            rationale: "风险可控"
+        ) else {
+            return XCTFail("Expected MCP watch reminder")
+        }
+        let queuedOutcome = try await workspace.answerWorkDecision(mcpReminder, answer: "灰度")
+        XCTAssertEqual(queuedOutcome, .queuedForApproval)
+        XCTAssertNil(workspace.workDecisions.answeredDecision(forKey: mcpReminder.decisionKey), "Must NOT mark answered before external send approval & delivery")
+        let pendingItem = try XCTUnwrap(workspace.continuousWorkItems().first { $0.taskID == mcpWatch.id })
+        XCTAssertEqual(pendingItem.stage, "待批准发送")
+        XCTAssertTrue(pendingItem.decision?.isPendingApproval == true)
+        let supID = try XCTUnwrap(pendingItem.decision?.pendingSupplementID)
+
+        // If external send approval is denied -> reverts back to .pending, still unanswered!
+        watches.onSupplementSettled?(mcpWatch.id, supID, false, "未获批准")
+        XCTAssertNil(workspace.workDecisions.answeredDecision(forKey: mcpReminder.decisionKey))
+        XCTAssertTrue(workspace.workDecisions.reminders.contains { $0.id == mcpReminder.id && $0.isPending })
+
+        // User retries and external send is approved & confirmed -> now permanently recorded as answered!
+        _ = try await workspace.answerWorkDecision(mcpReminder, answer: "灰度")
+        let supID2 = try XCTUnwrap(workspace.workDecisions.reminders.first(where: { $0.id == mcpReminder.id })?.pendingSupplementID)
+        watches.onSupplementSettled?(mcpWatch.id, supID2, true, nil)
+        XCTAssertEqual(workspace.workDecisions.answeredDecision(forKey: mcpReminder.decisionKey)?.answer, "灰度")
+        XCTAssertFalse(workspace.workDecisions.reminders.contains { $0.id == mcpReminder.id })
+    }
+
+    // Pass 2 P1-5: 后台任务仅开放非阻塞 task_watch(decision) 声明，可为本任务发决策提醒且不放松审批硬边界
+    func testPass2_P1_05_BackgroundTaskDecisionSchemaIsRestrictedAndCallableForOwnTask() async throws {
+        let dir = try makeTempDir()
+        let (workspace, _, _, origin) = try await makeFixture(tempDir: dir)
+
+        // Verify backgroundDecisionDeclaration schema restricts action exclusively to ["decision"]
+        let schema = DesktopTaskWatchTool.backgroundDecisionDeclaration.parametersJSON
+        XCTAssertTrue(schema.contains(#""enum":["decision"]"#))
+        XCTAssertFalse(schema.contains(#""start""#))
+        XCTAssertFalse(schema.contains(#""stop""#))
+
+        let bgID = try await workspace.agentTasks.begin(conversationID: UUID(), title: "后台分析任务", source: .background, independentPolicy: true, cancel: {})
+        let bgRec = try await workspace.agentTasks.journal.change(bgID) {
+            $0.background = DesktopBackgroundWork(origin: origin, request: "后台分析", deadline: Date().addingTimeInterval(600), maxRounds: 8, tools: true)
+        }
+        workspace.agentTasks.publish(bgRec)
+
+        let rawJSON = try await workspace.runTaskWatch(
+            DesktopTaskWatchTool.Input(
+                action: "decision",
+                taskID: bgID,
+                text: nil,
+                binding: nil,
+                question: "是否按季度拆分图表？",
+                options: ["按季度", "按月"],
+                recommendation: "按季度",
+                rationale: "趋势更清晰",
+                decisionKey: "chart-granularity",
+                affectedPart: "图表输出",
+                continuingPart: "其余数据清洗继续"
+            ),
+            owner: origin,
+            prompt: "",
+            runID: bgID
+        )
+        let decoded = try JSONDecoder().decode([String: String].self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(decoded["status"], "pending")
+        let item = try XCTUnwrap(workspace.continuousWorkItems().first { $0.taskID == bgID })
+        XCTAssertEqual(item.stage, "局部等待拍板 · 其余推进中")
+    }
+
+    // Pass 2 P2-2: 暂停或中断时，计时冻结在 pausedAt 不随时间继续增长
+    func testPass2_P2_02_ElapsedClockFreezesWhenPaused() {
+        let started = Date(timeIntervalSince1970: 1_800_000_000)
+        let pausedAt = started.addingTimeInterval(95) // 01:35
+        let muchLater = started.addingTimeInterval(900) // 15:00
+
+        XCTAssertEqual(
+            DesktopWorkElapsedClock.displayedDuration(startedAt: started, isPaused: true, pausedAt: pausedAt, now: muchLater),
+            "01:35",
+            "Paused task clock must remain frozen at pausedAt instead of ticking"
+        )
+        XCTAssertEqual(
+            DesktopWorkElapsedClock.displayedDuration(startedAt: started, isPaused: false, pausedAt: pausedAt, now: muchLater),
+            "15:00"
+        )
+    }
+
+    // Pass 2 P2-5: 去掉 250 条硬上限改为按时间过期；本机盯守审批归入 .needsYou；重启清理孤儿提醒
+    func testPass2_P2_05_TimeBasedExpirationLocalWatchApprovalBoardColumnAndStartupOrphanCleanup() async throws {
+        // 1. Time-based expiration (no 250-entry hard cap!)
+        let dir = try makeTempDir()
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let store = DesktopWorkDecisionStore(directory: dir, clock: { now }, answeredRetentionInterval: 3600)
+        for i in 0..<280 {
+            now.addTimeInterval(1)
+            _ = store.recordAnswer(decisionKey: "explicit:many-\(i)", answer: "答-\(i)", deviceID: "mac-1", question: "问-\(i)")
+        }
+        XCTAssertEqual(store.answered.count, 280, "Must retain >250 recent entries without an arbitrary 250 count cap")
+
+        // Advance clock past retention interval -> old entries expire cleanly
+        now.addTimeInterval(4000)
+        _ = store.recordAnswer(decisionKey: "explicit:fresh", answer: "新答", deviceID: "mac-1", question: "新问")
+        XCTAssertEqual(store.answered.count, 1)
+        XCTAssertNotNil(store.answeredDecision(forKey: "explicit:fresh"))
+
+        // 2. Local watch send approval places watch row into .needsYou column on board
+        let (workspace, watches, _, origin) = try await makeFixture(tempDir: dir, clock: { now })
+        let mcpBinding = DesktopWatchBinding(
+            requirement: "盯守审批看板分栏",
+            hubID: "synara-hub-b",
+            workItemID: "work:board-approval",
+            threadIDs: ["t-b"],
+            targetVersion: "v1",
+            regression: "reg",
+            observationSeconds: 30,
+            mcpServerID: UUID(),
+            projectID: "proj-b"
+        )
+        let watch = DesktopTaskWatch(
+            id: UUID(),
+            sessionID: UUID(),
+            originConversationID: origin,
+            ownerDeviceID: "mac-local-test",
+            binding: mcpBinding,
+            deadline: now.addingTimeInterval(3600),
+            createdAt: now,
+            phase: .working,
+            revision: 1
+        )
+        try await restorePersistedWatch(watch, in: dir, watches: watches)
+        _ = try await workspace.agentTasks.begin(id: watch.id, conversationID: origin, title: "盯守发送审批", cancel: {})
+        try await workspace.agentTasks.requestApproval(
+            runID: watch.id,
+            approval: DesktopToolApproval(id: "watch-send-1", name: "task_watch_action", arguments: "{}", reason: "发送跟进")
+        )
+        let board = workspace.boardItems(now: now)
+        let watchBoardRow = try XCTUnwrap(board.first { $0.id == "watch:\(watch.id.uuidString)" })
+        XCTAssertEqual(watchBoardRow.column, .needsYou, "Watch waiting on local send approval must be placed in .needsYou")
+
+        // 3. Startup cleanup prunes orphaned reminders (e.g. dead/interrupted foreground task without background)
+        let deadForegroundID = UUID()
+        _ = workspace.workDecisions.raise(taskID: deadForegroundID, question: "死掉的前台提醒？", recommendation: "A", rationale: "理由")
+        _ = workspace.workDecisions.raise(taskID: watch.id, workItemID: mcpBinding.workItemID, question: "活跃盯守提醒？", recommendation: "B", rationale: "理由")
+        XCTAssertEqual(workspace.workDecisions.reminders.count, 2)
+        workspace.pruneOrphanedWorkDecisions()
+        XCTAssertEqual(workspace.workDecisions.reminders.map(\.taskID), [watch.id], "Orphaned reminder must be pruned while active watch reminder stays")
+    }
 }
 
 #if !AMBER_MAC_PREVIEW
@@ -1530,15 +1817,16 @@ final class DesktopContinuousWorkSnapshotTests: XCTestCase {
     private func renderToPNG<V: View>(
         _ view: V,
         size: CGSize,
-        outputURL: URL
+        outputURL: URL,
+        colorScheme: ColorScheme = .light
     ) async throws {
         let controller = NSHostingController(
             rootView: view
                 .frame(width: size.width, height: size.height)
-                .environment(\.colorScheme, .light)
+                .environment(\.colorScheme, colorScheme)
         )
         let window = NSWindow(contentViewController: controller)
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
         window.setContentSize(size)
         window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
         window.orderFront(nil)
@@ -1825,6 +2113,41 @@ final class DesktopContinuousWorkSnapshotTests: XCTestCase {
             outputURL: outDir.appendingPathComponent("02-waiting-decision.png")
         )
 
+        // Screenshot 6: 深色模式（上方默认深色细条，下方点「其他…」展开的深色拍板卡 + 「+3 个任务」）
+        try await renderToPNG(
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("深色模式 · 默认拍板细条")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .padding(.horizontal, 4)
+                    DesktopWorkBar(workspace: workspace, initialCollapsed: true)
+                }
+                .frame(maxWidth: DesktopTheme.contentWidth)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity)
+
+                Divider()
+                    .frame(maxWidth: DesktopTheme.contentWidth)
+                    .padding(.horizontal, 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("深色模式 · 展开完整选项与任务入口")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                        .frame(maxWidth: DesktopTheme.contentWidth, alignment: .leading)
+                        .padding(.horizontal, 28)
+                        .frame(maxWidth: .infinity)
+                    DesktopComposer(workspace: workspace, workBarInitialCollapsed: false)
+                }
+            }
+            .padding(.top, 18)
+            .background(DesktopTheme.paper),
+            size: CGSize(width: 820, height: 500),
+            outputURL: outDir.appendingPathComponent("06-dark-mode-work-bar.png"),
+            colorScheme: .dark
+        )
+
         // Screenshot 5: 右栏详情面板（精简每任务一块，操作收进「…」菜单，位于「委派与来信」上方）
         await tasks.finish(extraID, status: .completed)
         await tasks.finish(recipeID, status: .completed)
@@ -1841,13 +2164,14 @@ final class DesktopContinuousWorkSnapshotTests: XCTestCase {
             outputURL: outDir.appendingPathComponent("05-inspector-detail-panel.png")
         )
 
-        // Verify all 5 files exist
+        // Verify all 6 files exist
         for name in [
             "01-running-multi-expanded.png",
             "02-waiting-decision.png",
             "03-collapsed-capsule.png",
             "04-coexist-voice-call.png",
-            "05-inspector-detail-panel.png"
+            "05-inspector-detail-panel.png",
+            "06-dark-mode-work-bar.png"
         ] {
             let path = outDir.appendingPathComponent(name).path
             XCTAssertTrue(FileManager.default.fileExists(atPath: path), "Missing screenshot: \(name)")

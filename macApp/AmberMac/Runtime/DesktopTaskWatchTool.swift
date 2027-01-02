@@ -23,6 +23,19 @@ enum DesktopTaskWatchTool {
         "required":["action"],"additionalProperties":false}
         """#, needsApproval: false)
 
+    /// Restricted schema exposed only to independent background runs so they can emit non-blocking decision reminders
+    /// without relaxing any approval boundaries or touching other tasks/watches.
+    static let backgroundDecisionDeclaration = DesktopToolDeclaration(name: name, description: """
+        后台长任务遇到重大取舍且可自行继续不依赖该决定的步骤时，调用 action="decision" 发出非阻塞拍板提醒（必须填写 question、recommendation、rationale，可选 options、decisionKey、affectedPart、continuingPart）。不替代正式审批卡；同一问题已答时直接返回已有答案。
+        """, parametersJSON: #"""
+        {"type":"object","properties":{"action":{"type":"string","enum":["decision"]},
+        "taskID":{"type":"string"},
+        "question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},
+        "recommendation":{"type":"string"},"rationale":{"type":"string"},"decisionKey":{"type":"string"},
+        "affectedPart":{"type":"string"},"continuingPart":{"type":"string"}},
+        "required":["action","question","recommendation","rationale"],"additionalProperties":false}
+        """#, needsApproval: false)
+
     struct Input: Decodable {
         let action: String
         let taskID: UUID?
@@ -63,6 +76,15 @@ extension DesktopWorkspace {
         }
         watches.onWatchFinished = { [weak self] id in
             self?.workDecisions.clearReminders(for: id)
+        }
+        watches.onSupplementSettled = { [weak self] watchID, supplementID, delivered, _ in
+            guard let self else { return }
+            if delivered {
+                _ = self.workDecisions.confirmPendingApprovalDelivered(taskID: watchID, supplementID: supplementID)
+            } else {
+                self.workDecisions.revertPendingApproval(taskID: watchID, supplementID: supplementID)
+            }
+            self.cloudSelf?.macCloudBridge?.scheduleTasksSnapshotPush(delaySeconds: 0.2)
         }
     }
 

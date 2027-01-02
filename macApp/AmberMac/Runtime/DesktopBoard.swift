@@ -21,6 +21,7 @@ import Foundation
                       backgroundRuns: [DesktopAgentTask] = [],
                       watches: [DesktopTaskWatch] = [],
                       decisions: [DesktopWorkDecisionReminder] = [],
+                      waitingRunIDs: Set<UUID> = [],
                       includePrivateDetails: Bool = false) -> [AmberControl.BoardItem] {
         var items: [AmberControl.BoardItem] = []
         let liveByTask = Dictionary(live.map { ($0.taskID, $0) }, uniquingKeysWith: { first, _ in first })
@@ -101,14 +102,17 @@ import Foundation
         for watch in watches where !watch.phase.terminal {
             includedWatchIDs.insert(watch.id)
             let pendingDecision = decisions.first { ($0.taskID == watch.id || $0.workItemID == watch.binding.workItemID) && $0.isPending }
-            let needsUser = pendingDecision != nil || watch.phase == .permission
+            let hasLocalApproval = waitingRunIDs.contains(watch.id)
+            let needsUser = pendingDecision != nil || watch.phase == .permission || hasLocalApproval
             let column: AmberControl.BoardItem.Column = needsUser ? .needsYou : (watch.paused ? .scheduled : .running)
             let title: String
             let detail: String
             let conversationId: String?
             if includePrivateDetails {
                 title = String(watch.binding.requirement.prefix(80))
-                if let pendingDecision {
+                if hasLocalApproval {
+                    detail = "等待审批 · " + (watch.detail.isEmpty ? watch.summary : watch.detail)
+                } else if let pendingDecision {
                     detail = "等待拍板 · " + pendingDecision.question
                 } else if watch.paused {
                     detail = "本机盯守已暂停"
@@ -118,10 +122,10 @@ import Foundation
                 conversationId = watch.originConversationID.uuidString
             } else {
                 title = "Mac 后台盯守"
-                if pendingDecision != nil {
-                    detail = "等待拍板"
-                } else if watch.phase == .permission {
+                if hasLocalApproval || watch.phase == .permission {
                     detail = "等待确认"
+                } else if pendingDecision != nil {
+                    detail = "等待拍板"
                 } else if watch.paused {
                     detail = "已暂停"
                 } else {

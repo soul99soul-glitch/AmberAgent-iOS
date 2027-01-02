@@ -476,6 +476,9 @@ private extension DesktopRunContext {
         if context.canManageWatches, context.toolsEnabled, !context.isSpecialistBot, !context.isDeviceToolTask,
            !context.isRoundtripTurn, context.approvalPolicy == nil, scheduler?.taskWatches != nil {
             declarations.append(DesktopTaskWatchTool.declaration)
+        } else if context.approvalPolicy == .background, context.toolsEnabled, !context.isSpecialistBot,
+                  !context.isDeviceToolTask, !context.isRoundtripTurn, scheduler?.taskWatches != nil {
+            declarations.append(DesktopTaskWatchTool.backgroundDecisionDeclaration)
         }
         if context.canUseReplyTools { declarations += DesktopReplyTools.declarations }
         // §4.1: Hard-strip cross-device messaging tools during incoming roundtrip turns while preserving local tools.
@@ -1966,10 +1969,38 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                 guard let result else { throw DesktopRuntimeError.message("协作任务未返回记录。") }
                 output = try DesktopJSON.encode(result)
             case DesktopTaskWatchTool.name:
-                guard await tasks.records.first(where: { $0.id == runID })?.background == nil,
-                      let controlWorkspace, !isSpecialistBot, approvalPolicy == nil,
-                      let input = try? JSONDecoder().decode(DesktopTaskWatchTool.Input.self, from: Data(tool.input.utf8)) else {
+                guard let controlWorkspace, !isSpecialistBot,
+                      var input = try? JSONDecoder().decode(DesktopTaskWatchTool.Input.self, from: Data(tool.input.utf8)) else {
                     return .denied("请在主聊提供有效的盯守参数。")
+                }
+                let currentRecord = await tasks.records.first(where: { $0.id == runID })
+                let resolvedOwner: UUID
+                if let bg = currentRecord?.background {
+                    // Background tasks may ONLY emit non-blocking decision reminders targeting themselves,
+                    // without relaxing any approval boundaries.
+                    guard approvalPolicy == .background, input.action == "decision",
+                          input.taskID == nil || input.taskID == runID else {
+                        return .denied("后台任务仅允许调用 task_watch(decision) 为本任务发出非阻塞拍板提醒。")
+                    }
+                    input = DesktopTaskWatchTool.Input(
+                        action: "decision",
+                        taskID: runID,
+                        text: nil,
+                        binding: nil,
+                        question: input.question,
+                        options: input.options,
+                        recommendation: input.recommendation,
+                        rationale: input.rationale,
+                        decisionKey: input.decisionKey,
+                        affectedPart: input.affectedPart,
+                        continuingPart: input.continuingPart
+                    )
+                    resolvedOwner = bg.origin
+                } else {
+                    guard approvalPolicy == nil else {
+                        return .denied("请在主聊提供有效的盯守参数。")
+                    }
+                    resolvedOwner = owner
                 }
                 do {
                     if input.action == "start" || input.action == "background" {
@@ -1980,7 +2011,7 @@ final class DesktopAgentExecutor: IOSToolExecutor, DesktopToolGuardSource, @unch
                             }
                         }
                     }
-                    output = try await controlWorkspace.runTaskWatch(input, owner: owner, prompt: turnUserPrompt, runID: runID)
+                    output = try await controlWorkspace.runTaskWatch(input, owner: resolvedOwner, prompt: turnUserPrompt, runID: runID)
                     if input.action == "start" || input.action == "background" {
                         await MainActor.run {
                             let message = controlWorkspace.watchInstruction(runID: runID) ?? ""

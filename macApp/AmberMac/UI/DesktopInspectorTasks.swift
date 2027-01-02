@@ -99,6 +99,7 @@ struct DesktopInspectorContinuousWorkCard: View {
                     startedAt: item.startedAt,
                     emphasized: item.needsImmediateAttention,
                     isPaused: item.isPaused || item.isInterrupted,
+                    pausedAt: item.updatedAt,
                     fontSize: 11
                 )
 
@@ -147,13 +148,21 @@ struct DesktopInspectorContinuousWorkCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            // Decision prompt (or compact deferred reopen row)
+            // Decision prompt (or compact pending-approval / deferred row)
             if let decision = item.decision {
                 if decision.isPending {
                     Divider()
                         .padding(.vertical, 1)
                     DesktopWorkDecisionCard(reminder: decision, workspace: workspace, compact: true)
                         .id(decision.id)
+                } else if decision.isPendingApproval {
+                    HStack(spacing: 6) {
+                        Text("待批准发送：\(decision.pendingAnswer ?? decision.question)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(DesktopTheme.accentInk)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 } else if decision.isDeferred {
                     HStack(spacing: 6) {
                         Text("已暂缓：\(decision.question)")

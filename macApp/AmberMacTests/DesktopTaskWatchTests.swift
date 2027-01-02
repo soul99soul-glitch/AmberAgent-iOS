@@ -64,6 +64,7 @@ import CryptoKit
         private var sentCalls = 0
         private var didDiscover = false
         var backgroundCatalog: [String] = []
+        var backgroundTaskWatchSchema: String?
         private var requests: [[String]] = []
         var calls: [[String]] { lock.withLock { requests } }
         init(_ job: DesktopWatchBinding) throws {
@@ -117,7 +118,10 @@ import CryptoKit
                 answer = try XCTUnwrap(bridge.messages(json: DesktopJSON.encode([DesktopMessage(role: .assistant,
                     text: chat ? "周末去散步吧。" : "报告整理好了。")])).first)
             } else if write && calls.count == 2 {
-                lock.withLock { backgroundCatalog = params.tools.map(\.name) }
+                lock.withLock {
+                    backgroundCatalog = params.tools.map(\.name)
+                    backgroundTaskWatchSchema = params.tools.first(where: { $0.name == "task_watch" })?.description_
+                }
                 answer = try bridge.toolInvocation(callId: "write", name: "workspace_file_write",
                     arguments: #"{"path":"approved.txt","content":"only once"}"#)
             } else if ask && (calls.count == 2 || (first && resumingQuestion)) {
@@ -928,8 +932,13 @@ import CryptoKit
         let record = try XCTUnwrap(f.tasks.records.first { $0.background != nil })
         XCTAssertEqual(record.approval?.name, "workspace_file_write")
         XCTAssertFalse(f.tasks.canExtendApproval(record))
-        let catalog = f.model.lock.withLock { f.model.backgroundCatalog }
-        XCTAssertFalse(catalog.contains { $0.hasPrefix("mac_ui_") || ["app_config", "data_manage", "task_watch"].contains($0) })
+        let (catalog, taskWatchSchema) = f.model.lock.withLock { (f.model.backgroundCatalog, f.model.backgroundTaskWatchSchema) }
+        XCTAssertFalse(catalog.contains { $0.hasPrefix("mac_ui_") || ["app_config", "data_manage"].contains($0) })
+        if let taskWatchSchema {
+            XCTAssertTrue(taskWatchSchema.contains(#"action="decision""#), "Background task_watch must be restricted strictly to decision action")
+            XCTAssertFalse(taskWatchSchema.contains("start"))
+            XCTAssertFalse(taskWatchSchema.contains("stop"))
+        }
         let directory = try await f.workspace.files.commandDirectory(conversationID: f.origin)
         let destination = directory.appendingPathComponent("approved.txt")
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))

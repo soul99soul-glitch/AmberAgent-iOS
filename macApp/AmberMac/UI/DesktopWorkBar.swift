@@ -1,11 +1,15 @@
 import SwiftUI
 
 /// Live monospaced elapsed duration (`MM:SS`, switching to `H:MM:SS` past 1 hour).
+/// Freezes automatically when paused/interrupted or when the window is not visible.
 struct DesktopWorkElapsedClock: View {
     let startedAt: Date
     let emphasized: Bool
     var isPaused: Bool = false
+    var pausedAt: Date? = nil
     var fontSize: CGFloat = 11.5
+
+    @Environment(\.desktopWindowVisible) private var windowVisible
 
     static func formattedDuration(from startedAt: Date, to now: Date) -> String {
         let total = max(0, Int(now.timeIntervalSince(startedAt)))
@@ -18,12 +22,24 @@ struct DesktopWorkElapsedClock: View {
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
+    static func displayedDuration(startedAt: Date, isPaused: Bool, pausedAt: Date?, now: Date) -> String {
+        let reference = isPaused ? (pausedAt ?? startedAt) : now
+        return formattedDuration(from: startedAt, to: reference)
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: startedAt, by: 1)) { tick in
-            Text(Self.formattedDuration(from: startedAt, to: tick.date))
+        if isPaused || !windowVisible {
+            Text(Self.displayedDuration(startedAt: startedAt, isPaused: isPaused, pausedAt: pausedAt, now: Date()))
                 .font(.system(size: fontSize, weight: .regular).monospacedDigit())
                 .foregroundStyle(emphasized ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
                 .fixedSize()
+        } else {
+            TimelineView(.periodic(from: startedAt, by: 1)) { tick in
+                Text(Self.formattedDuration(from: startedAt, to: tick.date))
+                    .font(.system(size: fontSize, weight: .regular).monospacedDigit())
+                    .foregroundStyle(emphasized ? DesktopTheme.accentInk : DesktopTheme.inkTertiary)
+                    .fixedSize()
+            }
         }
     }
 }
@@ -83,6 +99,10 @@ struct DesktopWorkDecisionCard: View {
     let reminder: DesktopWorkDecisionReminder
     let workspace: DesktopWorkspace
     var compact: Bool = false
+    var sourceItem: DesktopContinuousWorkItem? = nil
+    var onStartSupplement: (() -> Void)? = nil
+    var onOpenCollaborations: (UUID?) -> Void = { _ in }
+    var onMenuError: (String?) -> Void = { _ in }
     var onCollapse: (() -> Void)? = nil
 
     @State private var customAnswer = ""
@@ -99,26 +119,65 @@ struct DesktopWorkDecisionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Circle()
-                    .fill(DesktopTheme.accent)
-                    .frame(width: 6.5, height: 6.5)
-                    .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + 3 }
+            if let sourceItem {
+                // Single compact top line: originating task title + 「…」 action menu + collapse
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(DesktopTheme.accent)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(sourceItem.title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    DesktopContinuousWorkActionMenu(
+                        item: sourceItem,
+                        workspace: workspace,
+                        onStartSupplement: { onStartSupplement?() },
+                        onOpenCollaborations: onOpenCollaborations,
+                        onError: onMenuError
+                    )
+                    if let onCollapse {
+                        Button(action: onCollapse) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("收起")
+                    }
+                }
+
                 Text("需要你定：\(reminder.question)")
                     .font(.system(size: compact ? 12.5 : 13, weight: .semibold))
                     .foregroundStyle(DesktopTheme.ink)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if let onCollapse {
-                    Button(action: onCollapse) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(DesktopTheme.inkTertiary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Circle()
+                        .fill(DesktopTheme.accent)
+                        .frame(width: 6.5, height: 6.5)
+                        .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + 3 }
+                    Text("需要你定：\(reminder.question)")
+                        .font(.system(size: compact ? 12.5 : 13, weight: .semibold))
+                        .foregroundStyle(DesktopTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let onCollapse {
+                        Button(action: onCollapse) {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(DesktopTheme.inkTertiary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("收起")
                     }
-                    .buttonStyle(.plain)
-                    .help("收起")
                 }
             }
 
@@ -353,12 +412,20 @@ struct DesktopWorkBar: View {
         reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84)
     }
 
+    /// Determines which collapsed slim bar mode takes precedence: formal approval ALWAYS wins over decision reminders.
+    static func collapsedShowsDecisionSlimBar(items: [DesktopContinuousWorkItem]) -> Bool {
+        guard let primary = items.first else { return false }
+        if primary.isWaitingApproval { return false }
+        return items.contains(where: \.isWaitingDecision)
+    }
+
     var body: some View {
         let currentItems = items
         if !currentItems.isEmpty, let primary = currentItems.first {
             Group {
                 if isCollapsed {
-                    if let decisionItem = pendingDecisionItem, let decision = decisionItem.decision {
+                    if Self.collapsedShowsDecisionSlimBar(items: currentItems),
+                       let decisionItem = pendingDecisionItem, let decision = decisionItem.decision {
                         decisionSlimBar(decision: decision, total: currentItems.count)
                             .transition(.opacity)
                     } else {
@@ -408,12 +475,46 @@ struct DesktopWorkBar: View {
                 .font(.system(size: 12))
                 .foregroundStyle(DesktopTheme.inkTertiary)
 
-            Text(primary.latestProgress)
-                .font(.system(size: 12))
-                .foregroundStyle(DesktopTheme.inkSecondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if primary.isWaitingApproval {
+                Text("等待审批")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DesktopTheme.danger)
+                    .fixedSize()
+                if let reason = primary.blockedReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                    Text("·")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopTheme.inkTertiary)
+                    Text(reason)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DesktopTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Spacer(minLength: 0)
+                }
+            } else if primary.decision?.isPendingApproval == true {
+                Text("待批准发送")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(DesktopTheme.accentInk)
+                    .fixedSize()
+                Text("·")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkTertiary)
+                Text(primary.latestProgress)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(primary.latestProgress)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DesktopTheme.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             if !primary.isLocalDevice {
                 Text(primary.executionDevice)
@@ -427,6 +528,7 @@ struct DesktopWorkBar: View {
                 startedAt: primary.startedAt,
                 emphasized: primary.needsImmediateAttention,
                 isPaused: primary.isPaused || primary.isInterrupted,
+                pausedAt: primary.updatedAt,
                 fontSize: 11.5
             )
 
@@ -533,6 +635,13 @@ struct DesktopWorkBar: View {
                     reminder: decision,
                     workspace: workspace,
                     compact: true,
+                    sourceItem: decisionItem,
+                    onStartSupplement: {
+                        supplementTargetID = decisionItem.id
+                        actionError = nil
+                    },
+                    onOpenCollaborations: onOpenCollaborations,
+                    onMenuError: { actionError = $0 },
                     onCollapse: { withAnimation(barAnimation) { isCollapsed = true } }
                 )
                 .id(decision.id)
@@ -679,7 +788,12 @@ struct DesktopWorkBar: View {
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if item.hasDeferredDecision, let decision = item.decision {
+            if item.decision?.isPendingApproval == true {
+                Text("待批准发送")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(DesktopTheme.accentInk)
+                    .fixedSize()
+            } else if item.hasDeferredDecision, let decision = item.decision {
                 Button("回答") {
                     workspace.reopenWorkDecision(decision)
                 }
@@ -692,6 +806,7 @@ struct DesktopWorkBar: View {
                 startedAt: item.startedAt,
                 emphasized: item.needsImmediateAttention,
                 isPaused: item.isPaused || item.isInterrupted,
+                pausedAt: item.updatedAt,
                 fontSize: 11.5
             )
 

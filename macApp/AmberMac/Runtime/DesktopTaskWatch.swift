@@ -202,6 +202,7 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
     @ObservationIgnored private var delivering = Set<UUID>()
     @ObservationIgnored var deliver: ((DesktopTaskWatch) async -> Bool)?
     @ObservationIgnored var onWatchFinished: (@MainActor (UUID) -> Void)?
+    @ObservationIgnored var onSupplementSettled: (@MainActor (_ watchID: UUID, _ supplementID: UUID, _ delivered: Bool, _ failureReason: String?) -> Void)?
     @ObservationIgnored var flushBackground: (() -> Bool)?
     @ObservationIgnored private var retryBrief: Date?
     func scheduleBrief() {
@@ -569,7 +570,10 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                 if !watch.phase.terminal { watch.detail = watch.sendFailure ?? "正在核对上次操作回执" }
                 return nil
             }
-            if let note = watch.supplementID, pending.hasSuffix(note.uuidString) { watch.supplementID = nil }
+            if let note = watch.supplementID, pending.hasSuffix(note.uuidString) {
+                watch.supplementID = nil
+                onSupplementSettled?(watch.id, note, true, nil)
+            }
             watch.awaitingReceipt = nil
             watch.acceptedMessageID = nil
             watch.sendFailure = nil
@@ -617,8 +621,14 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                     current.issued[request.id] = nil
                     current.awaitingReceipt = nil
                     current.sendFailure = "跟进未送达，请检查权限后暂停再恢复，重新确认"
+                    if request.action == .supplement, let supID = current.supplementID {
+                        onSupplementSettled?(current.id, supID, false, current.sendFailure)
+                    }
                 case .unknown:
                     current.sendFailure = "发送结果不明，请在 Synara 核对，未重发"
+                    if request.action == .supplement, let supID = current.supplementID {
+                        onSupplementSettled?(current.id, supID, false, current.sendFailure)
+                    }
                 }
                 if let failure = current.sendFailure {
                     current.detail = failure
@@ -683,7 +693,14 @@ struct DesktopTaskWatch: Codable, Identifiable, Equatable {
                       current.issued[request.id] == nil, current.awaitingReceipt == nil else { return }
                 if allowed {
                     try issue(request, watch: &current)
-                } else { current.denied = request.id; try save(current) }
+                } else {
+                    current.denied = request.id
+                    let deniedSupID = request.action == .supplement ? current.supplementID : nil
+                    try save(current)
+                    if let deniedSupID {
+                        onSupplementSettled?(current.id, deniedSupID, false, "本次外发补充未获批准")
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {

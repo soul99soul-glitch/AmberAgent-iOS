@@ -328,6 +328,7 @@ final class DesktopWorkspace {
         }
         let sessions = gateway?.isEnabled == true || (gateway != nil && GatewayPaths.resolve().daemonRunning) ? gatewaySessions() : []
         let backgroundRuns = agentTasks.records.filter { $0.background != nil }
+        let waitingRunIDs = Set(agentTasks.records.filter { $0.status == .waiting && $0.approval != nil }.map(\.id))
         let watches = scheduler.taskWatches?.watches ?? []
         return DesktopBoard.build(
             tasks: scheduler.tasks,
@@ -338,6 +339,7 @@ final class DesktopWorkspace {
             backgroundRuns: backgroundRuns,
             watches: watches,
             decisions: workDecisions.reminders,
+            waitingRunIDs: waitingRunIDs,
             includePrivateDetails: includePrivateDetails
         )
     }

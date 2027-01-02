@@ -94,6 +94,7 @@ import Foundation
             await self?.waitUntilLoaded()
             await watches.restore()
             await self?.restoreBackgroundTasks()
+            self?.pruneOrphanedWorkDecisions()
         }
         autonomy = DesktopAutonomy(workspace: self, directory: directory.appendingPathComponent("schedules"))
         scheduler.autonomy = autonomy
