@@ -81,6 +81,7 @@ import XCTest
         let initial = await f.host.panel()
         XCTAssertTrue(initial.notes.isEmpty)
         f.host.setGrant(.continuation, allowed: true)
+        f.host.setConfirmedLocalChat(true)
         let next = try XCTUnwrap(f.host.nextDate)
         f.model.enqueue(.tool("history_search", #"{"query":"山河"}"#),
                         .text(#"{"result":"later","summary":"聊聊韩微的转变"}"#))
@@ -536,9 +537,11 @@ import XCTest
     }
 
     func testCloudMainChatContinuesAccountNotesWhileBlockingLocalAndLegacyNotes() async throws {
-        let user = DesktopMessage(role: .user, text: "周六去上海看宋代绘画展")
+        let user = DesktopMessage(role: .user, text: "周六去上海看宋代绘画展", createdAt: Date(timeIntervalSince1970: 1_800_000_000))
         let f = try await AutonomyFixture([user], localChat: false)
         defer { f.cleanup() }
+        try f.pairCloudSync(acceptedMessages: [user])
+        await f.restart()
         f.provider.testTransport = f.model
         f.model.enqueue(
             .tool("history_search", #"{"query":"宋代绘画"}"#),
@@ -590,9 +593,11 @@ import XCTest
     }
 
     func testFourWaySplitAndTunableContinuationDefaults() async throws {
-        let user = DesktopMessage(role: .user, text: "记录一场音乐会")
+        let user = DesktopMessage(role: .user, text: "记录一场音乐会", createdAt: Date(timeIntervalSince1970: 1_800_000_000))
         let f = try await AutonomyFixture([user], localChat: false)
         defer { f.cleanup() }
+        try f.pairCloudSync(acceptedMessages: [user])
+        await f.restart()
         f.model.enqueue(
             .tool("history_search", #"{"query":"音乐会"}"#),
             .text(#"{"result":"later","summary":"音乐会曲目已公布"}"#)
@@ -602,7 +607,7 @@ import XCTest
         let note = try XCTUnwrap(panel.notes.first)
         XCTAssertEqual(note.share, .account)
         // 1. Cross-device share requires pairing + chat sync.
-        XCTAssertFalse(f.host.canShareWorkNoteCrossDevice(note))
+        XCTAssertTrue(f.host.canShareWorkNoteCrossDevice(note))
         // 2. Continuation requires .continuation grant, independent of .contact and .delegation.
         let model = try XCTUnwrap(f.workspace.settings.selectedProvider)
         XCTAssertNil(f.host.continuation(owner: f.owner, user: .init(role: .user, text: "聊点啥"), model: model))
@@ -617,6 +622,10 @@ import XCTest
             XCTAssertNotNil(offer, "Expected offer on turn \(i)")
         }
         XCTAssertNil(f.host.continuation(owner: f.owner, user: .init(role: .user, text: "回合6"), model: model))
+        // Disabling chat sync immediately revokes cross-device shareability and cloud continuation.
+        f.workspace.cloudSelf?.setChatSync(false)
+        XCTAssertFalse(f.host.canShareWorkNoteCrossDevice(note))
+        XCTAssertNil(f.host.continuation(owner: f.owner, user: .init(role: .user, text: "音乐会曲目"), model: model))
     }
 
     func testExistingUserTurnCannotBeReusedByAnAutomaticGeneration() async throws {

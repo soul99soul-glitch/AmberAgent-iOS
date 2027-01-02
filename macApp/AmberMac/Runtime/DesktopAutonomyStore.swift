@@ -80,9 +80,10 @@ struct AutonomousIntent: Codable, Equatable, Sendable {
     var scope = "local"
     var summary: String
     var sourceRefs: [AutonomousSource]
-    let createdAt: Int64
+    var createdAt: Int64
     var updatedAt: Int64
     var revisitAfter: Int64?
+    var scheduledRevisitAfter: Int64?
     var expiresAt: Int64
     var status: Status = .pending
     var revision: Int64 = 1
@@ -96,6 +97,7 @@ struct AutonomousIntent: Codable, Equatable, Sendable {
         summary = ""
         sourceRefs = []
         revisitAfter = nil
+        scheduledRevisitAfter = nil
         needsReview = false
         updatedAt = now
         revision += 1
@@ -365,14 +367,16 @@ struct AutonomyState: Codable {
         last = receipt
         activeRun = nil
         if result == .blocked {
-            planWindow(now: now, progress: false)
-            // Only keep the original question after interruption. Never replay
-            // a partial reply, a provider request or a downstream operation.
-            if let i = intents.firstIndex(where: { $0.intentId == receipt.run.intentId }),
-               canReview(intents[i], now: now), intents[i].revision == receipt.run.expectedRevision {
-                intents[i].revision += 1
-                intents[i].needsReview = true
-                intents[i].revisitAfter = nextWindow
+            if let i = intents.firstIndex(where: { $0.intentId == receipt.run.intentId }) {
+                // Keep free-wakeup cadence & backoff independent from an interrupted intent review.
+                if canReview(intents[i], now: now), intents[i].revision == receipt.run.expectedRevision {
+                    intents[i].revision += 1
+                    intents[i].needsReview = true
+                    intents[i].revisitAfter = now + cooldownMillis
+                }
+                if nextWindow == nil { planWindow(now: now, progress: false) }
+            } else {
+                planWindow(now: now, progress: false)
             }
         }
     }
@@ -505,21 +509,25 @@ extension Date {
         }
     }
 
-    func input(_ version: String, now: Int64, lastUserID: String, newConversation: Bool) throws {
-        guard state.enabled, state.contextVersion != version || state.lastUserID != lastUserID else { return }
+    func input(_ version: String, now: Int64, lastUserID: String, newConversation: Bool,
+               relevantIntentIDs: Set<String> = []) throws {
+        guard state.enabled, state.contextVersion != version || state.lastUserID != lastUserID || !relevantIntentIDs.isEmpty else { return }
         try update { s in
             let changed = s.contextVersion != version
             s.contextVersion = version
             if s.lastUserID != lastUserID { s.conversationWindow = nil }
             s.lastUserID = lastUserID
-            guard changed else { return }
-            if newConversation {
+            guard changed || !relevantIntentIDs.isEmpty else { return }
+            if changed, newConversation {
                 s.backoff = 0
                 if !s.hasOpenIntents {
                     s.conversationWindow = now + s.cooldownMillis
                 }
             }
-            for i in s.intents.indices where s.canReview(s.intents[i], now: now) {
+            for i in s.intents.indices where relevantIntentIDs.contains(s.intents[i].intentId) && s.canReview(s.intents[i], now: now) {
+                if s.intents[i].scheduledRevisitAfter == nil, let existing = s.intents[i].revisitAfter, existing > now {
+                    s.intents[i].scheduledRevisitAfter = existing
+                }
                 s.intents[i].revision += 1
                 s.intents[i].needsReview = true
                 s.intents[i].revisitAfter = now
@@ -573,13 +581,15 @@ extension Date {
             }
             if let i = s.intents.firstIndex(where: { $0.intentId == item?.intentId }) {
                 s.intents[i].revisitAfter = nil
+            } else {
+                // Only consume the free wakeup window when actually claiming a free wakeup.
+                s.opportunity = serial
+                s.consumed = serial
+                s.nextWindow = nil
+                s.windowReason = nil
+                s.conversationWindow = nil
+                s.windowID = nil
             }
-            s.opportunity = serial
-            s.consumed = serial
-            s.nextWindow = nil
-            s.windowReason = nil
-            s.conversationWindow = nil
-            s.windowID = nil
             s.activeRun = .init(run: run, started: now)
         }
         return run
@@ -643,7 +653,8 @@ extension Date {
     }
 
     func finish(_ run: AutonomousRun, decision: AutonomousDecision, refs: [AutonomousSource], now: Int64,
-                feedback: [AutonomousSource] = [], seenClues: [String] = [], ignoreBudgetChange: Bool = false) throws {
+                feedback: [AutonomousSource] = [], seenClues: [String] = [], ignoreBudgetChange: Bool = false,
+                activeClueDigests: Set<String>? = nil) throws {
         try update { s in
             guard s.valid(run, now: now), (decision.revisitAfter ?? .max) > now, s.activeRun?.rounds.last?.sent == true,
                   (s.activeRun?.tokens ?? 0) <= s.limit("runTokens"), s.tokens <= s.limit("dailyTokens") else { throw CancellationError() }
@@ -663,9 +674,13 @@ extension Date {
                         if let summary = decision.summary { s.intents[i].summary = summary }
                         s.intents[i].sourceRefs = refs
                         s.intents[i].revisitAfter = decision.revisitAfter
+                        s.intents[i].scheduledRevisitAfter = decision.revisitAfter
                         if progress, s.locks?["retentionDays"] == nil {
                             s.intents[i].expiresAt = now + Int64(s.budget.retentionDays) * Self.dayLength
                         }
+                    } else if decision.result == .idle, let scheduled = s.intents[i].scheduledRevisitAfter, scheduled > now {
+                        // Early review returned idle: restore original scheduled review date.
+                        s.intents[i].revisitAfter = scheduled
                     }
                     s.intents[i].revision += 1
                     s.intents[i].updatedAt = now
@@ -680,12 +695,14 @@ extension Date {
                     s.intents[i].revision += 1
                     s.intents[i].updatedAt = now
                     s.intents[i].revisitAfter = decision.revisitAfter
+                    s.intents[i].scheduledRevisitAfter = decision.revisitAfter
                 } else {
                     progress = true
                     guard s.intents.filter({ $0.identityId == run.identityId }).count < s.limit("intentCount"),
                           s.limit("retentionDays") > 0 else { throw CocoaError(.coderInvalidValue) }
                     s.intents.append(.init(identityId: run.identityId, summary: summary, sourceRefs: refs,
-                        createdAt: now, updatedAt: now, revisitAfter: decision.revisitAfter, expiresAt: now + Int64(s.budget.retentionDays) * Self.dayLength))
+                        createdAt: now, updatedAt: now, revisitAfter: decision.revisitAfter,
+                        scheduledRevisitAfter: decision.revisitAfter, expiresAt: now + Int64(s.budget.retentionDays) * Self.dayLength))
                 }
             }
             if decision.result != .contact, let key = decision.topic ?? decision.summary, s.refused?.contains(s.topicID(key)) == true {
@@ -716,18 +733,26 @@ extension Date {
                 try s.changeBudget(s.budget.changing(patch), id: run.runId, now: now, reason: decision.reason)
             }
             if decision.result != .blocked {
-                if !seenClues.isEmpty {
+                if !seenClues.isEmpty || activeClueDigests != nil {
                     var seen = s.seenClueDigests ?? []
                     for digest in seenClues where !digest.isEmpty && !seen.contains(digest) {
                         seen.append(digest)
                     }
-                    if seen.count > 256 { seen.removeFirst(seen.count - 256) }
+                    if let active = activeClueDigests {
+                        // Prune only digests no longer present in the eligible snapshot, preventing static-history wrap-around.
+                        seen.removeAll { !active.contains($0) }
+                    } else if seen.count > 4096 {
+                        seen.removeFirst(seen.count - 4096)
+                    }
                     s.seenClueDigests = seen
                 }
                 let advanced = progress || [.note, .later, .contact, .proposal, .delegate].contains(decision.result)
                     || decision.operation == "complete" || decision.operation == "abandon"
-                // Free wakeup cadence (1m–24h) is planned independently of any intent's own revisitAfter.
-                s.planWindow(now: now, progress: advanced, suggested: decision.nextOpportunityAt)
+                // Free wakeup cadence (1m–24h) is planned independently: an intent review does not overwrite
+                // an existing free wakeup window or backoff unless the model explicitly schedules nextOpportunityAt.
+                if run.intentId == nil || decision.nextOpportunityAt != nil || s.nextWindow == nil {
+                    s.planWindow(now: now, progress: advanced, suggested: decision.nextOpportunityAt)
+                }
             }
         }
     }

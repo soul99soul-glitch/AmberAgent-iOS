@@ -90,10 +90,12 @@ import Foundation
         let expiresAt: Int64
         fileprivate(set) var state: State
         fileprivate(set) var offeredTo = [UUID]()
+        var topic: String?
         var topicDigest: String?
         var share: Share = .local
         var workId: String?
         var verified: Bool?
+        var webTainted: Bool?
         var form: Form = .summary
         var sharedIdentity: String?
         var links: [String]?
@@ -105,10 +107,12 @@ import Foundation
         var acceptance: String?
         var revision: Int64 = 1
 
+        var isWebDerived: Bool { webTainted == true || links?.isEmpty == false }
+
         init(id: UUID, scope: Scope, kind: Kind, summary: String, uncertainty: Uncertainty,
              sources: [Source], createdAt: Int64, expiresAt: Int64, state: State,
-             offeredTo: [UUID] = [], topicDigest: String? = nil, share: Share = .local,
-             workId: String? = nil, verified: Bool? = nil, form: Form? = nil,
+             offeredTo: [UUID] = [], topic: String? = nil, topicDigest: String? = nil, share: Share = .local,
+             workId: String? = nil, verified: Bool? = nil, webTainted: Bool? = nil, form: Form? = nil,
              sharedIdentity: String? = nil, links: [String]? = nil,
              workFields: WorkFields? = nil, revision: Int64 = 1) {
             self.id = id
@@ -121,10 +125,12 @@ import Foundation
             self.expiresAt = expiresAt
             self.state = state
             self.offeredTo = offeredTo
+            self.topic = topic
             self.topicDigest = topicDigest
             self.share = share
             self.workId = workId
             self.verified = verified
+            self.webTainted = webTainted
             self.form = form ?? (state == .forLater ? .later : .summary)
             self.sharedIdentity = sharedIdentity
             self.links = links
@@ -139,7 +145,7 @@ import Foundation
 
         private enum CodingKeys: String, CodingKey {
             case id, scope, kind, summary, uncertainty, sources, createdAt, expiresAt
-            case state, offeredTo, topicDigest, share, workId, verified, form, sharedIdentity, links
+            case state, offeredTo, topic, topicDigest, share, workId, verified, webTainted, form, sharedIdentity, links
             case goal, progress, evidenceRefs, blocker, nextStep, acceptance, revision
         }
 
@@ -155,11 +161,13 @@ import Foundation
             expiresAt = try c.decode(Int64.self, forKey: .expiresAt)
             state = try c.decode(State.self, forKey: .state)
             offeredTo = try c.decodeIfPresent([UUID].self, forKey: .offeredTo) ?? []
+            topic = try c.decodeIfPresent(String.self, forKey: .topic)
             topicDigest = try c.decodeIfPresent(String.self, forKey: .topicDigest)
             // Legacy notes without a share field remain strictly local-only and are never migrated.
             share = try c.decodeIfPresent(Share.self, forKey: .share) ?? .local
             workId = try c.decodeIfPresent(String.self, forKey: .workId)
             verified = try c.decodeIfPresent(Bool.self, forKey: .verified)
+            webTainted = try c.decodeIfPresent(Bool.self, forKey: .webTainted)
             form = try c.decodeIfPresent(Form.self, forKey: .form) ?? (state == .forLater ? .later : .summary)
             sharedIdentity = try c.decodeIfPresent(String.self, forKey: .sharedIdentity)
             links = try c.decodeIfPresent([String].self, forKey: .links)
@@ -275,6 +283,8 @@ import Foundation
             return !context.isComplete || current(note.sources, in: context)
         }
         let result = try body(&notes)
+        let survivingIDs = Set(others.map(\.id)).union(notes.map(\.id))
+        let removedIDs = Set(existing.map(\.id)).subtracting(survivingIDs)
         others.append(contentsOf: notes)
         if others != existing {
             var folder = file.deletingLastPathComponent()
@@ -287,6 +297,7 @@ import Foundation
             encoder.outputFormatting = [.withoutEscapingSlashes]
             try encoder.encode(others).write(to: file, options: .atomic)
         }
+        if !removedIDs.isEmpty { removeOutbox(noteIDs: removedIDs) }
         return result
     }
 
@@ -306,15 +317,17 @@ import Foundation
     }
 
     func save(kind: Kind, summary: String, uncertainty: Uncertainty, sources: [Source],
-              forLater: Bool, topicDigest: String? = nil, share: Share = .local,
-              workId: String? = nil, verified: Bool? = nil, form: Form? = nil,
+              forLater: Bool, topic: String? = nil, topicDigest: String? = nil, share: Share = .local,
+              workId: String? = nil, verified: Bool? = nil, webTainted: Bool? = nil, form: Form? = nil,
               sharedIdentity: String? = nil, links: [String]? = nil,
               workFields: WorkFields? = nil, in context: Context) throws -> SaveResult {
         let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines)
         var queued: Note?
         let result: SaveResult = try update(context) { notes in
             guard context.now >= 0, Self.safe(text), current(sources, in: context),
                   Set(sources).count == sources.count else { return .invalid }
+            if let cleanTopic, !cleanTopic.isEmpty { guard Self.safe(cleanTopic) else { return .invalid } }
             if let wf = workFields {
                 let textFields = [wf.goal, wf.progress, wf.blocker, wf.nextStep, wf.acceptance].compactMap { $0 }
                 guard textFields.allSatisfy(Self.safe) else { return .invalid }
@@ -330,8 +343,11 @@ import Foundation
             guard end > context.now else { return .invalid }
             let note = Note(id: UUID(), scope: context.scope, kind: kind, summary: text, uncertainty: uncertainty,
                             sources: sources, createdAt: context.now, expiresAt: end,
-                            state: forLater ? .forLater : .privateNote, topicDigest: topicDigest,
+                            state: forLater ? .forLater : .privateNote,
+                            topic: cleanTopic?.isEmpty == false ? cleanTopic : nil,
+                            topicDigest: topicDigest,
                             share: share, workId: workId, verified: verified,
+                            webTainted: webTainted == true ? true : nil,
                             form: form ?? (forLater ? .later : .summary),
                             sharedIdentity: share == .account ? sharedIdentity : nil,
                             links: links?.isEmpty == false ? links : nil,
@@ -378,14 +394,16 @@ import Foundation
     /// Call on the transient system projection only, after transcript checkpointing.
     /// Saving an offer never creates a chat message or acknowledges delivery.
     /// Account-scoped work notes may go to any authorized main chat model; local-only notes require localInference.
-    func continuation(for turn: Turn, in context: Context, assess: (Note) -> Match) throws -> Offer? {
+    func continuation(for turn: Turn, in context: Context,
+                      allowShared: (Note) -> Bool = { _ in true },
+                      assess: (Note) -> Match) throws -> Offer? {
         guard turn.isDirectUserInput, turn.conversation == context.scope.owner else { return nil }
         return try update(context) { notes in
             var selected = [Note]()
             let repeated = notes.contains { $0.offeredTo.contains(turn.id) }
             let limits = context.limits
             for i in notes.indices where notes[i].state == .forLater || notes[i].state == .privateNote {
-                guard notes[i].share == .account || turn.localInference else { continue }
+                guard (notes[i].share == .account && allowShared(notes[i])) || turn.localInference else { continue }
                 guard current(notes[i].sources, in: context) else { continue }
                 let choice = assess(notes[i])
                 switch choice {
@@ -422,19 +440,20 @@ import Foundation
             return Offer(turn: turn.id, ids: selected.map(\.id),
                          states: Dictionary(uniqueKeysWithValues: selected.map { ($0.id, $0.state) }),
                          systemContext: header + "\n" + String(decoding: data, as: UTF8.self),
-                         hasWebLinks: selected.contains { $0.links?.isEmpty == false })
+                         hasWebLinks: selected.contains(where: \.isWebDerived))
         }
     }
 
     /// Recheck after generation and before releasing any output based on this
     /// offer. If false, discard the affected projection, including cached text.
-    func permitsOutput(_ offer: Offer, for turn: Turn, text: String, in context: Context) throws -> Bool {
+    func permitsOutput(_ offer: Offer, for turn: Turn, text: String, in context: Context,
+                       allowShared: (Note) -> Bool = { _ in true }) throws -> Bool {
         try update(context) { notes in
             turn.isDirectUserInput && turn.id == offer.turn &&
             turn.conversation == context.scope.owner && (text.isEmpty || Self.safe(text)) &&
             offer.ids.count <= (context.limits.perTurn.userLock ?? .max) && offer.ids.allSatisfy { id in
                 notes.contains {
-                    $0.id == id && ($0.share == .account || turn.localInference) &&
+                    $0.id == id && (($0.share == .account && allowShared($0)) || turn.localInference) &&
                     current($0.sources, in: context) && $0.state == offer.states[id] && $0.offeredTo.last == turn.id &&
                     $0.offeredTo.count <= (context.limits.perNote.userLock ?? .max)
                 }

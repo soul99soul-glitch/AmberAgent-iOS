@@ -276,7 +276,7 @@ enum DesktopRemoteDelivery {
         memoryCoordinator?.detach(clearCursorForGateway: connection?.gatewayId)
         guard connection != nil else { return }
         for key in ["cloudChatSyncEnabled", "chat.cursor", "chat.initialLatest", "chat.pending", "chat.backfilled",
-                    "cloudFullMemorySyncEnabled", "cloudFullMemoryCursor", "cloudFullMemoryReconciled"] {
+                    "chat.accepted", "cloudFullMemorySyncEnabled", "cloudFullMemoryCursor", "cloudFullMemoryReconciled"] {
             defaults.removeObject(forKey: syncKey(key))
         }
     }

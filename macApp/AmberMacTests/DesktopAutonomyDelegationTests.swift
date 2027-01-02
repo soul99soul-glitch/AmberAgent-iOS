@@ -512,7 +512,7 @@ import XCTest
         await f.enable()
         f.host.setGrant(.delegation, allowed: true)
         f.now.addTimeInterval(1)
-        let message = DesktopMessage(role: .user, text: "新事实")
+        let message = DesktopMessage(role: .user, text: "午饭已经送到，核对一下")
         f.workspace.conversations[0].messages.append(message)
         f.workspace.persist(f.workspace.conversations[0])
         await f.workspace.persistence?.value

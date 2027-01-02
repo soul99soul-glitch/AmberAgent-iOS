@@ -83,7 +83,7 @@ import XCTest
     func testWebTaintedInjectionGuardsAndLinksOnlyStorage() async throws {
         let pageSecretMarker = "WEBPAGE_RAW_BODY_DO_NOT_STORE"
         let hitURL = "https://example.org/exhibit"
-        let user = DesktopMessage(role: .user, text: "周末想去看看宋代绘画展")
+        let user = DesktopMessage(role: .user, text: "周末想去看看宋代绘画展", createdAt: Date(timeIntervalSince1970: 1_800_000_000))
         let f = try await AutonomyFixture([user])
         defer { f.cleanup() }
         f.webSearch = { _, _ in [self.sampleHit(url: hitURL)] }
@@ -149,6 +149,9 @@ import XCTest
         XCTAssertTrue(delivered.body.contains("来源：\(hitURL)"))
 
         // Case 5: Account work note with web links remains share=.account and marks main-chat continuation hasWebLinks=true.
+        try f.pairCloudSync(acceptedMessages: [user])
+        f.host.reconcile()
+        await f.host.flush()
         f.now = try XCTUnwrap(f.host.nextDate)
         f.model.enqueue(
             .tool("history_search", #"{"query":"宋代绘画展"}"#),

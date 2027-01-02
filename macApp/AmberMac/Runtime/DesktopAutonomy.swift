@@ -58,6 +58,10 @@ import Observation
     @ObservationIgnored private var ready = false
     @ObservationIgnored private var sleeping = false
     @ObservationIgnored private var watching = false
+    @ObservationIgnored private var lastSnapshotHistory: [String: AutonomousEvidence] = [:]
+    @ObservationIgnored private var lastSnapshotMemories: [String: AutonomousEvidence] = [:]
+    @ObservationIgnored private var lastSnapshotAnswered: Set<String> = []
+    @ObservationIgnored private var hasSnapshotBaseline = false
     private let restraint: @MainActor () -> DesktopCloudRestraintSnapshot?
     // The current sync feed does not attest withdrawals. Only a separately
     // authorized, revocation-aware snapshot may supply remote text.
@@ -171,6 +175,7 @@ import Observation
             guard !enabled, self.binding(w) == binding else { throw CancellationError() }
             try store.enable(binding, context: value.version, now: now, lastUserID: value.lastUserID,
                              sharedIdentity: sharedIdentity(w))
+            recordSnapshotBaseline(value)
             try invalidateSources(value, workspace: w)
             try reconcileHabits(value, in: w)
             ready = true
@@ -226,6 +231,8 @@ import Observation
             _ = busy(w)
             _ = w.cloudSelf?.proactiveSummary?.restraint
             _ = w.cloudSelf?.connection
+            _ = w.cloudSelf?.cloudChatSyncEnabled
+            _ = w.cloudSelf?.hasAnyMemorySyncEnabled
             _ = binding(w)
             _ = w.agentTasks.toolsEnabled
             _ = w.knowledge.memories
@@ -261,9 +268,16 @@ import Observation
         let answered: Set<String>
         var answerReplies: Set<String> = []
         var privateSources: Set<String> = []
-        var uploadableChatIDs: Set<String> = []
+        var shareableSourceIDs: [String: String] = [:]
         var latestUserID: String = ""
         var lastUserID: String { latestUserID }
+    }
+
+    private func recordSnapshotBaseline(_ value: Snapshot) {
+        lastSnapshotHistory = Dictionary(value.history.map { ($0.ref.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        lastSnapshotMemories = Dictionary(value.memories.map { ($0.ref.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        lastSnapshotAnswered = value.answered
+        hasSnapshotBaseline = true
     }
 
     private func snapshot(_ owner: UUID) async throws -> Snapshot {
@@ -313,24 +327,59 @@ import Observation
         }
         let answered = linked(replies)
         let corrected = linked(corrections)
-        history.removeAll { corrected.contains($0.ref.id) }
         let privateSources = Set(w.knowledge.memories.lazy.filter(\.localOnly).flatMap(\.sourceMessageIds).map { $0.uppercased() })
-        let uploadableChatIDs = Set(messages.ordinaryChat.compactMap { msg -> String? in
-            var candidate = msg
-            if candidate.effectiveCreatedAt == nil { candidate.createdAt = Date(timeIntervalSince1970: 1) }
-            guard DesktopChatSyncMessage.upload(candidate, botID: nil, name: DesktopCloudSelfStore.deviceName) != nil else { return nil }
-            return msg.id.uuidString
-        })
+        // P0-1: Exclude localOnly-referenced source messages from the shared authorized projection
+        // so tools, neighbor expansion, URL verification, and habit reconciliation never see them.
+        history.removeAll { row in
+            corrected.contains(row.ref.id) || (row.ref.device == nil && privateSources.contains(row.ref.id.uppercased()))
+        }
         let memory = capabilities(w).contains("memory_tool") ?
             w.knowledge.autonomousMemories(owner: owner, now: now, history: history) : []
+        // P0-2 / P2-3: Only sources with proven sync receipts under the current paired account are shareable,
+        // and each maps to its cross-device stable identifier (never local row IDs or unverified local drafts).
+        var shareableSourceIDs = [String: String]()
+        if let cloud = w.cloudSelf, let connection = cloud.connection,
+           !connection.gatewayId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !connection.deviceId.isEmpty {
+            if cloud.cloudChatSyncEnabled {
+                let accepted = cloud.chatSync.acceptedChatVersions(for: cloud)
+                let pending = cloud.defaults.dictionary(forKey: cloud.syncKey("chat.pending")) as? [String: String] ?? [:]
+                for msg in messages.ordinaryChat {
+                    let id = msg.id.uuidString
+                    let lowerID = id.lowercased()
+                    guard !corrected.contains(id), !privateSources.contains(id.uppercased()),
+                          pending[lowerID] == nil,
+                          let uploaded = DesktopChatSyncMessage.upload(msg, botID: nil, name: DesktopCloudSelfStore.deviceName),
+                          accepted[lowerID] == AutonomousSource.digest(uploaded.text) else { continue }
+                    let key = "chat.sync:\(connection.deviceId.utf8.count):\(connection.deviceId):\(lowerID)"
+                    shareableSourceIDs["history:" + id] = "chat:" + DesktopChatSyncMessage.stableID(key).uuidString.lowercased()
+                }
+            }
+            if cloud.hasAnyMemorySyncEnabled {
+                let memoryByID = Dictionary(w.knowledge.memories.map { (String($0.id), $0) }, uniquingKeysWith: { first, _ in first })
+                for mem in memory {
+                    guard let rec = memoryByID[mem.ref.id],
+                          !rec.deleted, !rec.localOnly, !rec.archived,
+                          DesktopKnowledgeStore.isSyncEligible(rec),
+                          !rec.uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          rec.syncedRev > 0, !rec.dirty else { continue }
+                    shareableSourceIDs["memory:" + mem.ref.id] = "memory:" + rec.uid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                }
+            }
+        }
         // Content is never persisted in a change token. Ordering-independent IDs
         // include cold inserts, while duplicate merges and pagination are inert.
         let remote = messages.filter { $0.remoteResultID?.hasPrefix("chat.sync:") == true }.map { $0.id.uuidString }
         let versions = history.map { $0.ref.id + $0.ref.version } + remote + answered.map { "answered:" + $0 }
+        let authorizedIDs = Set(messages.compactMap { msg -> String? in
+            let id = msg.id.uuidString
+            guard !corrected.contains(id), !privateSources.contains(id.uppercased()) else { return nil }
+            return id
+        })
         return Snapshot(version: AutonomousSource.digest(versions.sorted().joined(separator: "|")),
-            history: history, memories: memory, messageIDs: Set(messages.map { $0.id.uuidString }).subtracting(corrected),
+            history: history, memories: memory, messageIDs: authorizedIDs,
             answered: answered, answerReplies: answerReplies, privateSources: privateSources,
-            uploadableChatIDs: uploadableChatIDs)
+            shareableSourceIDs: shareableSourceIDs)
     }
 
     func didPersist(_ id: UUID) {
@@ -380,8 +429,46 @@ import Observation
                 } ?? false
                 let canRead = store.state.limit("rounds") > 1 &&
                     ["reads", "characters", "toolCalls"].allSatisfy { store.state.limit($0) > 0 }
+                // P1-6: Decouple context version invalidation from advancing unrelated future intents.
+                // Only advance intents that match newly added/changed authorized evidence or newly answered sources.
+                var relevantIntentIDs = Set<String>()
+                if store.state.contextVersion != value.version {
+                    let changedHistory: [AutonomousEvidence]
+                    let changedMemories: [AutonomousEvidence]
+                    let newlyAnswered: Set<String>
+                    if hasSnapshotBaseline {
+                        changedHistory = value.history.filter { lastSnapshotHistory[$0.ref.id]?.ref.version != $0.ref.version }
+                        changedMemories = value.memories.filter { lastSnapshotMemories[$0.ref.id]?.ref.version != $0.ref.version }
+                        newlyAnswered = value.answered.subtracting(lastSnapshotAnswered)
+                    } else {
+                        let seen = Set(store.state.seenClueDigests ?? [])
+                        changedHistory = value.history.filter { !seen.contains(DesktopAutonomySession.clueDigest($0.ref)) }
+                        changedMemories = value.memories.filter { !seen.contains(DesktopAutonomySession.clueDigest($0.ref)) }
+                        newlyAnswered = value.answered
+                    }
+                    let changedEvidence = changedHistory + changedMemories
+                    if !changedEvidence.isEmpty || !newlyAnswered.isEmpty {
+                        var currentTexts = [String: String]()
+                        for row in value.history { currentTexts["history:\(row.ref.id)"] = row.text }
+                        for row in value.memories { currentTexts["memory:\(row.ref.id)"] = row.text }
+                        for item in store.state.intents where item.pending && !item.frozen && item.identityId == bound.identityId {
+                            if item.sourceRefs.contains(where: { $0.kind == "history" && newlyAnswered.contains($0.id) }) {
+                                relevantIntentIDs.insert(item.intentId)
+                                continue
+                            }
+                            let targets = ([item.summary] + item.sourceRefs.compactMap { currentTexts["\($0.kind):\($0.id)"] })
+                                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                            guard !targets.isEmpty else { continue }
+                            if changedEvidence.contains(where: { DesktopAutonomySession.sharesTerms($0.text, with: targets) }) {
+                                relevantIntentIDs.insert(item.intentId)
+                            }
+                        }
+                    }
+                }
                 try store.input(value.version, now: now, lastUserID: value.lastUserID,
-                                newConversation: hasNewUser && canRead)
+                                newConversation: hasNewUser && canRead,
+                                relevantIntentIDs: relevantIntentIDs)
+                recordSnapshotBaseline(value)
                 let currentSharedID = sharedIdentity(w)
                 if store.state.sharedIdentity != currentSharedID {
                     try? store.update { $0.sharedIdentity = currentSharedID }
@@ -516,7 +603,7 @@ import Observation
                 if let value = try? await snapshot(owner), let context = noteContext(value) {
                     priorNotes = ((try? notes.list(in: context)) ?? []).filter {
                         ($0.state == .forLater || $0.state == .privateNote) &&
-                        ($0.share == .account || session.localReview)
+                        (session.localReview || self.isCurrentlyShareable($0, in: value, workspace: w))
                     }
                 } else { priorNotes = [] }
                 let deliveredFacts = w.cloudSelf?.storylinePage?.deliveredFacts ?? []
@@ -536,7 +623,8 @@ import Observation
                 try await route(decision, refs: refs, session: session, in: w)
                 try session.checkCurrent()
                 try store.finish(run, decision: decision, refs: refs, now: now, feedback: feedback,
-                                 seenClues: session.presentedClueDigests, ignoreBudgetChange: session.webTainted)
+                                 seenClues: session.presentedClueDigests, ignoreBudgetChange: session.webTainted,
+                                 activeClueDigests: session.activeClueDigests)
             } catch {
                 if store.state.activeRun?.run == run {
                     let reason = Task.isCancelled ? "cancelled" : current?.unknown == true ? "unknown" : "blocked"
@@ -621,7 +709,14 @@ import Observation
                 case .drafts: access[grant.rawValue] = inbox == nil ? "local_draft_only" : "submission_requires_approval"
                 case .contact: access[grant.rawValue] = "local_notice"
                 case .continuation: access[grant.rawValue] = isLocalInferenceConfirmed ? "local_and_account" : "account_only"
-                case .webRead: access[grant.rawValue] = isLocalInferenceConfirmed ? "disabled_in_local_review" : "read_only"
+                case .webRead:
+                    if isLocalInferenceConfirmed { access[grant.rawValue] = "disabled_in_local_review" }
+                    else if !reads.contains("search_web") && !reads.contains("read_page") { access[grant.rawValue] = "tool_unavailable" }
+                    else if s.limit("webReads") == 0 { access[grant.rawValue] = "granted_locked_webReads" }
+                    else if s.limit("rounds") <= 1 { access[grant.rawValue] = "granted_locked_rounds" }
+                    else if let lock = ["reads", "toolCalls", "characters"].first(where: { s.limit($0) == 0 }) {
+                        access[grant.rawValue] = "granted_locked_" + lock
+                    } else { access[grant.rawValue] = "read_only" }
                 }
             }
         }
@@ -718,8 +813,10 @@ import Observation
     private var webLinks = [String]()
     private var allowedWebURLs = Set<String>()
     private(set) var webTainted = false
+    private(set) var readNonShareableInput = false
     private(set) var webReads = 0
     private(set) var presentedClueDigests = [String]()
+    private(set) var activeClueDigests: Set<String>? = nil
     private(set) var clueTruncationReason = "none"
     private var remaining: Int
     private var recentClues = ""
@@ -844,7 +941,7 @@ import Observation
         guard !clean.isEmpty else { return true }
         let acks: Set<String> = [
             "嗯", "啊", "哦", "噢", "行", "好", "好的", "好滴", "好哒", "好呀", "收到",
-            "ok", "okay", "yes", "yep", "no", "明白", "知道了", "了解", "了解了", "已阅",
+            "ok", "okay", "yes", "yep", "明白", "知道了", "了解", "了解了", "已阅",
             "谢谢", "多谢", "嗯嗯", "哈哈", "哈哈哈", "哈", "是的", "对", "对的", "可以",
             "没问题", "不错", "挺好", "知道了谢谢", "好的收到", "收到谢谢"
         ]
@@ -869,14 +966,13 @@ import Observation
             .contains(where: text.contains)
     }
 
-    private static func extractTerms(_ text: String) -> Set<String> {
+    static func extractTerms(_ text: String) -> Set<String> {
         var terms = Set<String>()
-        let scalars = Array(text.lowercased().unicodeScalars)
-        var latin = ""
+        var word = ""
         var cjk = [Character]()
-        func flushLatin() {
-            if latin.count >= 2 { terms.insert(latin) }
-            latin = ""
+        func flushWord() {
+            if word.count >= 2 { terms.insert(word) }
+            word = ""
         }
         func flushCJK() {
             if cjk.count >= 2 {
@@ -886,24 +982,33 @@ import Observation
             }
             cjk.removeAll(keepingCapacity: true)
         }
-        for s in scalars {
-            if CharacterSet.alphanumerics.contains(s) && s.isASCII {
+        for ch in text.lowercased() {
+            let isCJK = ch.unicodeScalars.allSatisfy { scalar in
+                switch scalar.value {
+                case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF,
+                     0xAC00...0xD7AF, 0xF900...0xFAFF, 0x20000...0x2A6DF, 0x2A700...0x2EBEF:
+                    return true
+                default:
+                    return false
+                }
+            }
+            if isCJK {
+                flushWord()
+                cjk.append(ch)
+            } else if ch.isLetter || ch.isNumber {
                 flushCJK()
-                latin.append(Character(s))
-            } else if (0x4E00...0x9FFF).contains(s.value) {
-                flushLatin()
-                cjk.append(Character(s))
+                word.append(ch)
             } else {
-                flushLatin()
+                flushWord()
                 flushCJK()
             }
         }
-        flushLatin()
+        flushWord()
         flushCJK()
         return terms
     }
 
-    private static func sharesTerms(_ text: String, with targets: [String]) -> Bool {
+    static func sharesTerms(_ text: String, with targets: [String]) -> Bool {
         let a = extractTerms(text)
         guard !a.isEmpty else { return false }
         for target in targets where !target.isEmpty {
@@ -912,39 +1017,68 @@ import Observation
         return false
     }
 
-    private static func semanticTrim(_ text: String, maxChars: Int, prefixOnly: Bool) -> String {
-        guard text.count > maxChars, maxChars > 0 else { return text }
-        if prefixOnly { return DesktopSyncText.bounded(text, units: maxChars) }
-        // Keep opening + any correction/update sentence + closing when trimming under soft budgets.
-        let sentences = text.split(omittingEmptySubsequences: true) { "。！？!?\n".contains($0) }.map(String.init)
-        guard sentences.count > 1 else {
-            return String(text.prefix(maxChars))
-        }
-        var chosen = [Int]()
-        for (i, s) in sentences.enumerated() where hasCorrectionOrUpdateSignal(s) { chosen.append(i) }
-        if !chosen.contains(sentences.count - 1) { chosen.append(sentences.count - 1) }
-        if !chosen.contains(0) { chosen.insert(0, at: 0) }
-        var pieces = [String]()
-        var used = 0
-        for idx in Set(chosen).sorted() {
-            let segment = sentences[idx]
-            let sep = pieces.isEmpty ? 0 : 3
-            if used + sep + segment.count <= maxChars {
-                pieces.append(segment)
-                used += sep + segment.count
-            } else if pieces.isEmpty {
-                pieces.append(String(segment.suffix(maxChars)))
-                break
-            } else {
-                let room = maxChars - used - sep
-                if room >= 12 {
-                    let tail = hasCorrectionOrUpdateSignal(segment) ? String(segment.suffix(room)) : String(segment.prefix(room))
-                    pieces.append(tail)
+    static func extractPublicURLs(from text: String) -> Set<String> {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        var urls = Set<String>()
+        let trailingTrim = CharacterSet(charactersIn: ".,;:!?]}>\"'。，；：！？）】》」』、")
+        for match in detector.matches(in: text, options: [], range: range) {
+            guard let swiftRange = Range(match.range, in: text) else { continue }
+            var raw = String(text[swiftRange])
+            while let last = raw.unicodeScalars.last {
+                if trailingTrim.contains(last) {
+                    raw.unicodeScalars.removeLast()
+                } else if last == ")", raw.filter({ $0 == ")" }).count > raw.filter({ $0 == "(" }).count {
+                    raw.unicodeScalars.removeLast()
+                } else {
+                    break
                 }
-                break
+            }
+            if let parsed = PageReading.safeURL(raw), !PageReading.blockedPath(parsed) {
+                urls.insert(parsed.absoluteString)
             }
         }
-        return pieces.joined(separator: " … ")
+        return urls
+    }
+
+    private static func semanticTrim(_ text: String, maxChars: Int, prefixOnly: Bool) -> String {
+        guard text.count > maxChars, maxChars > 0 else { return text }
+        if prefixOnly && maxChars <= 24 { return DesktopSyncText.bounded(text, units: maxChars) }
+        let sentences = text.split(omittingEmptySubsequences: true) { "。！？!?\n".contains($0) }.map(String.init)
+        guard sentences.count > 1 else {
+            return hasCorrectionOrUpdateSignal(text) ? String(text.suffix(maxChars)) : String(text.prefix(maxChars))
+        }
+        // P1-7: Reserve space for correction/update sentences FIRST so a long opening sentence never drops a trailing correction.
+        var priorityOrder = [Int]()
+        for i in sentences.indices.reversed() where hasCorrectionOrUpdateSignal(sentences[i]) {
+            priorityOrder.append(i)
+        }
+        if !priorityOrder.contains(sentences.count - 1) { priorityOrder.append(sentences.count - 1) }
+        if !priorityOrder.contains(0) { priorityOrder.append(0) }
+        for i in sentences.indices where hasUnresolvedSignal(sentences[i]) && !priorityOrder.contains(i) {
+            priorityOrder.append(i)
+        }
+        var selected = [Int: String]()
+        var used = 0
+        for idx in priorityOrder {
+            let segment = sentences[idx]
+            let sep = selected.isEmpty ? 0 : 3 // " … "
+            let room = maxChars - used - sep
+            guard room > 0 else { break }
+            if segment.count <= room {
+                selected[idx] = segment
+                used += sep + segment.count
+            } else if selected.isEmpty {
+                let piece = hasCorrectionOrUpdateSignal(segment) ? String(segment.suffix(room)) : String(segment.prefix(room))
+                selected[idx] = piece
+                used += piece.count
+            } else if room >= 12 {
+                let piece = hasCorrectionOrUpdateSignal(segment) ? String(segment.suffix(room)) : String(segment.prefix(room))
+                selected[idx] = piece
+                used += sep + piece.count
+            }
+        }
+        return selected.keys.sorted().compactMap { selected[$0] }.joined(separator: " … ")
     }
 
     // Dynamic clue selection across free opportunities and open-intent reviews.
@@ -964,16 +1098,17 @@ import Observation
         let intentSourceIDs = Set(openIntents.flatMap { $0.sourceRefs.map(\.id) })
         let intentSummaries = openIntents.map(\.summary).filter { !$0.isEmpty }
         let hasCharLock = s.locks?["characters"] != nil
-        let lockedCharCap = hasCharLock ? max(0, remaining / 2) : Int.max
+        let reserveForTools = hasCharLock ? min(remaining / 2, 1024) : 0
+        let lockedCharCap = hasCharLock ? max(0, remaining - reserveForTools) : Int.max
         let windowCharCap: Int
         if let window = contextWindowTokens, window > 0 {
             let reserved = max(2048, budget.outputTokens * 2)
             let availTokens = max(0, window - reserved)
-            windowCharCap = max(0, Int(Double(availTokens) * 0.35 * 1.5))
+            windowCharCap = max(0, availTokens * 2)
         } else {
             windowCharCap = Int.max
         }
-        let maxItems = min(max(1, budget.clueItems), s.limit("clueItems"))
+        let maxItems = min(max(0, budget.clueItems), s.limit("clueItems"))
         let softCharBudget = min(max(0, budget.clueCharacters), s.limit("clueCharacters"))
         let charBudget = min(softCharBudget, lockedCharCap, windowCharCap)
         guard maxItems > 0, charBudget > 0 else { return }
@@ -984,6 +1119,7 @@ import Observation
             let score: Int
             let digest: String
         }
+        var eligibleDigests = Set<String>()
         var chatCandidates = [ScoredChat]()
         for (idx, row) in value.history.enumerated() {
             guard !row.stale,
@@ -998,7 +1134,9 @@ import Observation
                 continue
             }
             let digest = Self.clueDigest(row.ref)
-            if seenDigests.contains(digest) || intentSourceIDs.contains(row.ref.id) { continue }
+            if intentSourceIDs.contains(row.ref.id) { continue }
+            eligibleDigests.insert(digest)
+            if seenDigests.contains(digest) { continue }
             var score = 0
             if Self.hasCorrectionOrUpdateSignal(row.text) { score += 100 }
             if !intentSummaries.isEmpty && Self.sharesTerms(row.text, with: intentSummaries) { score += 60 }
@@ -1008,40 +1146,53 @@ import Observation
             score += recency
             chatCandidates.append(.init(index: idx, row: row, score: score, digest: digest))
         }
+        for mem in value.memories where !intentSourceIDs.contains(mem.ref.id) && DesktopAutonomyNotes.safe(mem.text) {
+            eligibleDigests.insert(Self.clueDigest(mem.ref))
+        }
+        for note in priorNotes where DesktopAutonomyNotes.safe(note.summary) {
+            eligibleDigests.insert(AutonomousSource.digest("note:\(note.id.uuidString):\(note.summary)"))
+        }
+        for fact in deliveredFacts where !fact.summary.isEmpty && DesktopAutonomyNotes.safe(fact.summary) {
+            eligibleDigests.insert(AutonomousSource.digest("storyline:\(fact.eventId):\(fact.summary)"))
+        }
+        activeClueDigests = eligibleDigests
 
         // Rank by importance, then restore chronological order for semantic coherence.
-        // When multiple clues compete, cap any single long message so one paste cannot starve other clues.
         let rankedChat = chatCandidates.sorted {
             if $0.score != $1.score { return $0.score > $1.score }
             return $0.index > $1.index
         }
-        let perItemCap = rankedChat.count > 1 ? max(600, charBudget / min(rankedChat.count, 4)) : charBudget
-        var selectedChat = [ScoredChat]()
-        var usedChars = 0
+        var selectedChat = Array(rankedChat.prefix(maxItems))
         var truncatedReason = "none"
-        for item in rankedChat {
-            if selectedChat.count >= maxItems {
-                truncatedReason = s.locks?["clueItems"] != nil ? "user_lock" : "clue_items"
-                break
-            }
-            let room = charBudget - usedChars
-            guard room > 0 else {
-                if charBudget == windowCharCap && windowCharCap < softCharBudget { truncatedReason = "context_window" }
-                else if hasCharLock || s.locks?["clueCharacters"] != nil { truncatedReason = "user_lock" }
-                else { truncatedReason = "clue_characters" }
-                break
-            }
-            let allowed = min(room, perItemCap)
-            let textLen = min(item.row.text.count, allowed)
-            if item.row.text.count > allowed {
-                if charBudget == windowCharCap && windowCharCap < softCharBudget { truncatedReason = "context_window" }
-                else if hasCharLock || s.locks?["clueCharacters"] != nil { truncatedReason = "user_lock" }
-                else { truncatedReason = "clue_characters" }
-            }
-            selectedChat.append(item)
-            usedChars += textLen
+        if rankedChat.count > maxItems {
+            truncatedReason = s.locks?["clueItems"] != nil ? "user_lock" : "clue_items"
+        }
+        if selectedChat.count > charBudget {
+            selectedChat = Array(selectedChat.prefix(charBudget))
+            if charBudget == windowCharCap && windowCharCap < softCharBudget { truncatedReason = "context_window" }
+            else if hasCharLock || s.locks?["clueCharacters"] != nil { truncatedReason = "user_lock" }
+            else { truncatedReason = "clue_characters" }
         }
         selectedChat.sort { $0.index < $1.index }
+
+        // Water-fill character allocation: short messages reclaim surplus for longer messages.
+        var allocations = Array(repeating: 0, count: selectedChat.count)
+        let byLength = selectedChat.indices.sorted { selectedChat[$0].row.text.count < selectedChat[$1].row.text.count }
+        var pool = charBudget
+        var remainingSlots = byLength.count
+        for i in byLength {
+            guard remainingSlots > 0, pool > 0 else { break }
+            let fair = max(1, pool / remainingSlots)
+            let alloc = min(selectedChat[i].row.text.count, fair)
+            allocations[i] = alloc
+            pool -= alloc
+            remainingSlots -= 1
+            if alloc < selectedChat[i].row.text.count && truncatedReason == "none" {
+                if charBudget == windowCharCap && windowCharCap < softCharBudget { truncatedReason = "context_window" }
+                else if hasCharLock || s.locks?["clueCharacters"] != nil { truncatedReason = "user_lock" }
+                else { truncatedReason = "clue_characters" }
+            }
+        }
 
         let contextTexts = selectedChat.map(\.row.text) + intentSummaries
         var excerpts = [[String: String]]()
@@ -1050,13 +1201,16 @@ import Observation
         var presented = [String]()
         var chatCharRemaining = charBudget
 
-        for item in selectedChat {
-            let room = min(chatCharRemaining, perItemCap, item.row.text.count)
+        for (i, item) in selectedChat.enumerated() {
+            let room = min(chatCharRemaining, allocations[i])
             guard room > 0 else { break }
             let trimmed = Self.semanticTrim(item.row.text, maxChars: room, prefixOnly: hasCharLock)
             let clueID = "c\(nextClueIndex)"
             nextClueIndex += 1
             clueHandles[clueID] = item.row.ref
+            if value.shareableSourceIDs["history:" + item.row.ref.id] == nil {
+                readNonShareableInput = true
+            }
             presented.append(item.digest)
             actualUsed += trimmed.count
             chatCharRemaining -= trimmed.count
@@ -1067,22 +1221,29 @@ import Observation
                 "source": item.row.ref.device.map { "同步主聊(\($0))" } ?? "本机主聊",
                 "text": trimmed
             ]
+            if trimmed.count < item.row.text.count {
+                entry["excerpt"] = "trimmed(\(trimmed.count)/\(item.row.text.count))"
+            }
             if Self.hasCorrectionOrUpdateSignal(item.row.text) { entry["signal"] = "correction_or_update" }
             excerpts.append(entry)
         }
 
         // Only attach relevant deduplicated memories and prior run outcomes when there are active clues or open intents.
         if !contextTexts.isEmpty {
-            if names.contains("memory_tool"), !value.memories.isEmpty, excerpts.count < maxItems, chatCharRemaining > 40 {
-                for mem in value.memories.reversed() where excerpts.count < maxItems && chatCharRemaining > 40 {
+            if names.contains("memory_tool"), !value.memories.isEmpty, excerpts.count < maxItems, chatCharRemaining > 0 {
+                for mem in value.memories.reversed() where excerpts.count < maxItems && chatCharRemaining > 0 {
                     let digest = Self.clueDigest(mem.ref)
                     guard !seenDigests.contains(digest), !intentSourceIDs.contains(mem.ref.id),
                           DesktopAutonomyNotes.safe(mem.text),
                           Self.sharesTerms(mem.text, with: contextTexts) else { continue }
                     let trimmed = Self.semanticTrim(mem.text, maxChars: min(chatCharRemaining, mem.text.count), prefixOnly: hasCharLock)
+                    guard !trimmed.isEmpty else { break }
                     let clueID = "c\(nextClueIndex)"
                     nextClueIndex += 1
                     clueHandles[clueID] = mem.ref
+                    if value.shareableSourceIDs["memory:" + mem.ref.id] == nil {
+                        readNonShareableInput = true
+                    }
                     presented.append(digest)
                     actualUsed += trimmed.count
                     chatCharRemaining -= trimmed.count
@@ -1095,12 +1256,15 @@ import Observation
                     ])
                 }
             }
-            for note in priorNotes where excerpts.count < maxItems && chatCharRemaining > 40 {
+            for note in priorNotes where excerpts.count < maxItems && chatCharRemaining > 0 {
                 guard note.share == .account || localReview, DesktopAutonomyNotes.safe(note.summary),
                       Self.sharesTerms(note.summary, with: contextTexts) else { continue }
                 let digest = AutonomousSource.digest("note:\(note.id.uuidString):\(note.summary)")
                 guard !seenDigests.contains(digest) else { continue }
                 let trimmed = Self.semanticTrim(note.summary, maxChars: min(chatCharRemaining, note.summary.count), prefixOnly: hasCharLock)
+                guard !trimmed.isEmpty else { break }
+                if note.isWebDerived { webTainted = true }
+                if note.share != .account { readNonShareableInput = true }
                 presented.append(digest)
                 actualUsed += trimmed.count
                 chatCharRemaining -= trimmed.count
@@ -1113,13 +1277,14 @@ import Observation
                 ])
             }
             var seenFacts = Set<String>()
-            for fact in deliveredFacts where excerpts.count < maxItems && chatCharRemaining > 40 {
+            for fact in deliveredFacts where excerpts.count < maxItems && chatCharRemaining > 0 {
                 guard !fact.summary.isEmpty, seenFacts.insert(fact.eventId).inserted,
                       DesktopAutonomyNotes.safe(fact.summary),
                       Self.sharesTerms((fact.subjectKey ?? "") + " " + fact.summary, with: contextTexts) else { continue }
                 let digest = AutonomousSource.digest("storyline:\(fact.eventId):\(fact.summary)")
                 guard !seenDigests.contains(digest) else { continue }
                 let trimmed = Self.semanticTrim(fact.summary, maxChars: min(chatCharRemaining, fact.summary.count), prefixOnly: hasCharLock)
+                guard !trimmed.isEmpty else { break }
                 presented.append(digest)
                 actualUsed += trimmed.count
                 chatCharRemaining -= trimmed.count
@@ -1177,6 +1342,14 @@ import Observation
             return selected.compactMap(handle)
         }
         return decision.result == .idle || decision.result == .blocked ? [] : handles
+    }
+
+    func explicitReferences(for decision: AutonomousDecision) throws -> [AutonomousSource] {
+        guard let selected = decision.sourceRefs else { return [] }
+        return try selected.map { id in
+            guard let ref = handle(id) else { throw CocoaError(.coderInvalidValue) }
+            return ref
+        }
     }
 
     private func handle(_ id: String) -> AutonomousSource? {
@@ -1247,7 +1420,7 @@ import Observation
                   let args = try? JSONDecoder().decode(FetchArgs.self, from: Data(call.input.utf8)),
                   let ref = handle(args.message_id) ?? clueHandles[args.message_id], ref.kind == kind else { return nil }
             let around = args.around ?? 0
-            guard (0...4).contains(around) else { return nil }
+            guard around >= 0 else { return nil }
             return .init(kind: kind, query: nil, ref: ref, around: around, url: nil, rawURL: nil, question: nil, maxResults: nil)
         case ("search_web", nil):
             struct SearchArgs: Decodable { let query: String; let max_results: Int? }
@@ -1317,26 +1490,46 @@ import Observation
                 try checkCurrent()
                 webReads += 1
                 webTainted = true
+                let envelope = 96
+                let maxPayloadBytes = max(0, replyBytes - envelope)
+                func encodeSearch(_ entries: [[String: String]]) -> Data? {
+                    try? JSONSerialization.data(withJSONObject: ["untrusted": true, "results": entries],
+                                                options: [.sortedKeys, .withoutEscapingSlashes])
+                }
                 var items = [[String: String]]()
+                var finalData = encodeSearch([]) ?? Data()
+                guard finalData.count <= maxPayloadBytes else { throw CancellationError() }
                 for hit in hits {
                     guard remaining > 0 else { break }
                     guard let parsed = PageReading.safeURL(hit.url), !PageReading.blockedPath(parsed) else { continue }
                     let canonical = parsed.absoluteString
-                    allowedWebURLs.insert(canonical)
                     let wid = registerWebURL(canonical)
                     let rawText = [hit.title, hit.snippet].filter { !$0.isEmpty }.joined(separator: " — ")
                     let safeText = PageReading.scrubLinks(DesktopHistoryTools.redactField(rawText))
-                    let room = replyBytes - 200
-                    guard room > 0 else { break }
-                    var bytes = 0
-                    let bounded = String(safeText.prefix(remaining).prefix { ch in
-                        bytes += ch.utf8.count
-                        return bytes <= room
-                    })
-                    replyBytes -= 200 + bounded.utf8.count + canonical.utf8.count
+                    let chars = Array(safeText.prefix(remaining))
+                    var low = 0
+                    var high = chars.count
+                    var bestText: String?
+                    var bestData: Data?
+                    while low <= high {
+                        let mid = (low + high) / 2
+                        let candidateText = String(chars[..<mid])
+                        let candidate = items + [["id": wid, "url": canonical, "text": candidateText]]
+                        if let encoded = encodeSearch(candidate), encoded.count <= maxPayloadBytes {
+                            bestText = candidateText
+                            bestData = encoded
+                            low = mid + 1
+                        } else {
+                            high = mid - 1
+                        }
+                    }
+                    guard let bounded = bestText, let encoded = bestData else { break }
+                    allowedWebURLs.insert(canonical)
+                    items.append(["id": wid, "url": canonical, "text": bounded])
+                    finalData = encoded
                     remaining -= bounded.count
-                    items.append(["id": wid, "title": hit.title, "url": canonical, "text": bounded])
                 }
+                replyBytes = max(0, replyBytes - (finalData.count + envelope))
                 coverage.insert("web:search:" + query.lowercased())
                 let characters = store.state.limit("characters") - remaining
                 try store.update { s in
@@ -1345,12 +1538,10 @@ import Observation
                     s.activeRun?.characters = characters
                 }
                 if replyBytes <= 200 { wrapUp = true }
-                let payload: [String: Any] = ["untrusted": true, "results": items]
-                let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
-                return .filled(String(decoding: data, as: UTF8.self))
+                return .filled(String(decoding: finalData, as: UTF8.self))
             }
-            if op.kind == "web_read", let canonical = op.url, let rawURL = op.rawURL {
-                // Hard security boundary: URL must come from this run's search results or verbatim in an authorized user message.
+            if op.kind == "web_read", let canonical = op.url {
+                // Hard security boundary: URL must come from this run's search results or exact URL in an authorized user message.
                 let fromSearch = allowedWebURLs.contains(canonical)
                 let fromUserChat: Bool
                 if fromSearch {
@@ -1359,7 +1550,7 @@ import Observation
                     let rows = try await evidence()
                     fromUserChat = rows.contains { row in
                         row.ref.kind == "history" && row.ref.role == "user" &&
-                        (row.text.contains(rawURL) || row.text.contains(canonical))
+                        Self.extractPublicURLs(from: row.text).contains(canonical)
                     }
                 }
                 guard fromSearch || fromUserChat else { throw CancellationError() }
@@ -1378,14 +1569,30 @@ import Observation
                 webTainted = true
                 let wid = registerWebURL(canonical)
                 let cleanText = DesktopHistoryTools.redactField(rawOutput)
-                let room = replyBytes - 200 - canonical.utf8.count
-                guard room > 0 else { throw CancellationError() }
-                var bytes = 0
-                let bounded = String(cleanText.prefix(remaining).prefix { ch in
-                    bytes += ch.utf8.count
-                    return bytes <= room
-                })
-                replyBytes -= 200 + canonical.utf8.count + bounded.utf8.count
+                let envelope = 96
+                let maxPayloadBytes = max(0, replyBytes - envelope)
+                func encodeRead(_ text: String) -> Data? {
+                    try? JSONSerialization.data(withJSONObject: ["untrusted": true, "id": wid, "url": canonical, "text": text],
+                                                options: [.sortedKeys, .withoutEscapingSlashes])
+                }
+                let chars = Array(cleanText.prefix(remaining))
+                var low = 0
+                var high = chars.count
+                var bestText: String?
+                var bestData: Data?
+                while low <= high {
+                    let mid = (low + high) / 2
+                    let candidateText = String(chars[..<mid])
+                    if let encoded = encodeRead(candidateText), encoded.count <= maxPayloadBytes {
+                        bestText = candidateText
+                        bestData = encoded
+                        low = mid + 1
+                    } else {
+                        high = mid - 1
+                    }
+                }
+                guard let bounded = bestText, let finalData = bestData else { throw CancellationError() }
+                replyBytes = max(0, replyBytes - (finalData.count + envelope))
                 remaining -= bounded.count
                 coverage.insert("web:" + canonical)
                 let characters = store.state.limit("characters") - remaining
@@ -1395,11 +1602,14 @@ import Observation
                     s.activeRun?.characters = characters
                 }
                 if replyBytes <= 200 { wrapUp = true }
-                let payload: [String: Any] = ["untrusted": true, "id": wid, "url": canonical, "text": bounded]
-                let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
-                return .filled(String(decoding: data, as: UTF8.self))
+                return .filled(String(decoding: finalData, as: UTF8.self))
             }
-            let rows = try await evidence()
+            guard current else { throw CancellationError() }
+            let snap = try await load()
+            let rows = snap.history + snap.memories
+            let rowRefs = Set(rows.map(\.ref))
+            guard current, snap.version == run.contextVersion, handles.allSatisfy({ rowRefs.contains($0) &&
+                names.contains($0.kind == "memory" ? "memory_tool" : "history_search") }) else { throw CancellationError() }
             var hits = [Hit]()
             var foundWorkEvidence = false
             let scopedRows = rows.filter { $0.ref.kind == op.kind }
@@ -1407,8 +1617,9 @@ import Observation
             if op.query != nil {
                 targets = Array(scopedRows.reversed())
             } else if let ref = op.ref, let center = scopedRows.firstIndex(where: { $0.ref == ref }) {
-                let low = max(0, center - op.around)
-                let high = min(scopedRows.count - 1, center + op.around)
+                let span = min(op.around, DesktopHistoryTools.maxResults)
+                let low = max(0, center - span)
+                let high = min(scopedRows.count - 1, center + span)
                 targets = Array(scopedRows[low...high])
             } else {
                 targets = []
@@ -1430,6 +1641,9 @@ import Observation
                     return bytes <= room
                 })
                 guard !text.isEmpty else { break }
+                if snap.shareableSourceIDs["\(row.ref.kind):\(row.ref.id)"] == nil {
+                    readNonShareableInput = true
+                }
                 if !handles.contains(row.ref) { handles.append(row.ref) }
                 guard let index = handles.firstIndex(of: row.ref) else { throw CancellationError() }
                 replyBytes -= 160 + text.utf8.count
@@ -1480,8 +1694,10 @@ import Observation
 
     var canConfirmLocalChat: Bool {
         guard enabled, let w = workspace, binding(w) == store.state.binding,
-              let provider = w.settings.selectedProvider else { return false }
-        return Self.localCandidate(provider)
+              let provider = w.settings.selectedProvider,
+              Self.localCandidate(provider),
+              let (_, key) = try? w.validatedRequest(provider) else { return false }
+        return key.isEmpty
     }
 
     var isLocalInferenceConfirmed: Bool {
@@ -1526,9 +1742,25 @@ import Observation
 
     /// Separate judgment #1 (cross-device shareability) independent of continuation, contact, and execution.
     func canShareWorkNoteCrossDevice(_ note: Notes.Note) -> Bool {
-        guard note.share == .account, note.sharedIdentity != nil,
-              let cloud = workspace?.cloudSelf, cloud.connection != nil, cloud.cloudChatSyncEnabled else { return false }
+        guard note.share == .account, let w = workspace,
+              let currentShared = sharedIdentity(w), note.sharedIdentity == currentShared,
+              let cloud = w.cloudSelf, cloud.connection != nil, !note.sources.isEmpty else { return false }
+        let needsChat = note.sources.contains { $0.role == .user || $0.role == .assistant }
+        let needsMemory = note.sources.contains { $0.role == .memory }
+        if needsChat && !cloud.cloudChatSyncEnabled { return false }
+        if needsMemory && !cloud.hasAnyMemorySyncEnabled { return false }
         return true
+    }
+
+    private func isCurrentlyShareable(_ note: Notes.Note, in value: Snapshot, workspace w: DesktopWorkspace) -> Bool {
+        guard note.share == .account,
+              let currentShared = sharedIdentity(w),
+              note.sharedIdentity == currentShared,
+              !note.sources.isEmpty else { return false }
+        return note.sources.allSatisfy { src in
+            let kind = src.role == .memory ? "memory" : "history"
+            return value.shareableSourceIDs["\(kind):\(src.id)"] != nil
+        }
     }
 
     func canRespondToContact(_ id: String) -> Bool {
@@ -1746,9 +1978,13 @@ import Observation
             try await session.check()
             let sources = try refs.map(source)
             let choice = try decision.contactDecision
-            // Prompt injection defense: after reading web content, contact requires >= 1 user/memory source (r handle);
+            // P1-2: After reading web content, contact requires >= 1 explicit user/memory sourceRef (not omitted, not assistant-only);
             // otherwise downgrade to later work note without contacting.
-            let downgradeWebContactToLater = session.webTainted && decision.result == .contact && refs.isEmpty
+            let explicitRefs = try session.explicitReferences(for: decision)
+            let hasExplicitUserOrMemory = explicitRefs.contains { ref in
+                (ref.kind == "history" && ref.role == "user") || ref.kind == "memory"
+            }
+            let downgradeWebContactToLater = session.webTainted && decision.result == .contact && !hasExplicitUserOrMemory
             if case .send = choice, !downgradeWebContactToLater {
                 let topic = decision.topic ?? body
                 guard Notes.safe(topic) else { throw CancellationError() }
@@ -1808,22 +2044,22 @@ import Observation
                 let later = decision.result == .later || downgradeWebContactToLater
                 let digest = try Gate.topicKey(bound.identityId, decision.topic ?? body)
                 if later, store.state.contactLedger?.feedback(for: digest) != nil { throw CancellationError() }
-                let allSourcesShareable = sources.allSatisfy { src in
-                    switch src.role {
-                    case .memory:
-                        return true
-                    case .user, .assistant:
-                        guard !latest.privateSources.contains(src.id) else { return false }
-                        return latest.uploadableChatIDs.contains(src.id)
-                    }
+                let resolvedSharedID = sharedIdentity(w)
+                let stableSourceIDs = sources.compactMap { src -> String? in
+                    let kind = src.role == .memory ? "memory" : "history"
+                    return latest.shareableSourceIDs["\(kind):\(src.id)"]
                 }
-                // Web links themselves do not force a note to local-only; shareability depends on the 5 A3 rules.
+                let allSourcesShareable = !sources.isEmpty && stableSourceIDs.count == sources.count
+                // P0-2: Only notes derived purely from currently proven-synced inputs under an active paired account
+                // (with zero non-shareable reads during this run) may be marked .account.
                 let share: Notes.Share = (!session.localReview && decision.privateNote != true &&
-                    !sources.isEmpty && allSourcesShareable && Notes.safe(body)) ? .account : .local
-                let resolvedSharedID = store.state.sharedIdentity ?? sharedIdentity(w)
-                let ownerAnchor = resolvedSharedID ?? bound.identityId
-                let sortedIDs = sources.map { "\($0.role.rawValue):\($0.id)" }.sorted().joined(separator: ",")
-                let workId = "work:" + AutonomousSource.digest([ownerAnchor, digest, sortedIDs].joined(separator: "|"))
+                    !session.readNonShareableInput && resolvedSharedID != nil &&
+                    allSourcesShareable && Notes.safe(body)) ? .account : .local
+                // P2-3: Separate cross-device shared workId from local contact topicKey.
+                let normalizedTopic = (decision.topic ?? body).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let workId: String? = (share == .account && resolvedSharedID != nil)
+                    ? "work:" + AutonomousSource.digest([resolvedSharedID!, normalizedTopic, stableSourceIDs.sorted().joined(separator: ",")].joined(separator: "|"))
+                    : nil
                 let uncertainty: Notes.Uncertainty = decision.verified == false ? .high : (decision.verified == true ? .low : .medium)
                 let evidenceRefs = sources.map { "\($0.role.rawValue):\($0.id)" } + resolvedLinks
                 let wf = decision.workFields.map {
@@ -1836,8 +2072,10 @@ import Observation
                     nextStep: later ? "找机会聊" : nil
                 ) : nil)
                 let saved = try notes.save(kind: later ? .share : .idea, summary: body,
-                    uncertainty: uncertainty, sources: sources, forLater: later, topicDigest: digest,
-                    share: share, workId: workId, verified: decision.verified, form: later ? .later : .summary,
+                    uncertainty: uncertainty, sources: sources, forLater: later,
+                    topic: decision.topic, topicDigest: digest,
+                    share: share, workId: workId, verified: decision.verified,
+                    webTainted: session.webTainted, form: later ? .later : .summary,
                     sharedIdentity: share == .account ? resolvedSharedID : nil,
                     links: resolvedLinks.isEmpty ? nil : resolvedLinks,
                     workFields: wf, in: context)
@@ -1939,16 +2177,18 @@ import Observation
         let permits: @MainActor (String) -> Bool
     }
 
-    private func liveContext(_ w: DesktopWorkspace, owner: UUID) -> Notes.Context? {
+    private func liveSnapshotAndContext(_ w: DesktopWorkspace, owner: UUID) -> (Snapshot, Notes.Context)? {
         guard let conversation = w.conversations.first(where: { $0.id == owner }),
               !w.unsavedConversationIDs.contains(owner), !w.isManagingBackup else { return nil }
-        var context = noteContext(project(conversation.messages, owner: owner, workspace: w))
-        context?.isComplete = !w.hasOlderMessages(for: owner)
-        return context
+        let snap = project(conversation.messages, owner: owner, workspace: w)
+        guard var context = noteContext(snap) else { return nil }
+        context.isComplete = !w.hasOlderMessages(for: owner)
+        return (snap, context)
     }
 
     /// Called after the direct turn checkpoint. Account work notes may be offered
-    /// to any authorized main chat model; local-only and legacy notes require confirmed local inference.
+    /// to any authorized main chat model only while still shareable under the current paired account & sync receipts;
+    /// local-only and legacy notes require confirmed local inference.
     func continuation(owner: UUID, user: DesktopMessage, model: DesktopProviderConfiguration,
                       apiKeyIsEmpty: Bool? = nil) -> Continuation? {
         guard permits(.continuation), let w = workspace, let bound = store.state.binding, owner == bound.owner,
@@ -1956,17 +2196,23 @@ import Observation
               w.settings.selectedProvider?.id == model.id,
               w.settings.selectedProvider?.selectedModel?.id == model.selectedModel?.id,
               w.settings.selectedProvider?.modelID == model.modelID, w.settings.selectedProvider?.baseURL == model.baseURL,
-              let context = liveContext(w, owner: owner) else { return nil }
-        let keyEmpty = apiKeyIsEmpty ?? (((try? w.validatedRequest(model).1) ?? "").isEmpty)
+              let (snap, context) = liveSnapshotAndContext(w, owner: owner) else { return nil }
+        let keyEmpty = apiKeyIsEmpty ?? ((try? w.validatedRequest(model).1).map(\.isEmpty) ?? false)
         let localInference = keyEmpty && Self.localCandidate(model) && store.state.confirmedLocalChat == bound
         let turn = Notes.Turn(id: user.id, conversation: owner, isDirectUserInput: true,
                               localInference: localInference)
-        guard let offer = try? notes.continuation(for: turn, in: context, assess: { note in
+        guard let offer = try? notes.continuation(for: turn, in: context, allowShared: { note in
+            self.isCurrentlyShareable(note, in: snap, workspace: w)
+        }, assess: { note in
             guard note.state == .forLater else { return .skip }
             if let key = note.topicDigest, let feedback = store.state.contactLedger?.feedback(for: key) {
                 return feedback == .declined ? .declined : .resolved
             }
-            if user.text.localizedCaseInsensitiveContains(note.summary) { return .offer }
+            let topics = [note.topic, note.summary].compactMap { $0 }
+            if user.text.localizedCaseInsensitiveContains(note.summary) ||
+                DesktopAutonomySession.sharesTerms(user.text, with: topics) {
+                return .offer
+            }
             return .followSuggestion
         }) else { return nil }
         let version = store.state.policyVersion
@@ -1976,12 +2222,14 @@ import Observation
                   let currentProvider = w.settings.selectedProvider,
                   currentProvider.id == model.id, currentProvider.modelID == model.modelID,
                   currentProvider.baseURL == model.baseURL,
-                  let current = self.liveContext(w, owner: owner) else { return false }
-            let nowKeyEmpty = apiKeyIsEmpty ?? (((try? w.validatedRequest(currentProvider).1) ?? "").isEmpty)
+                  let (currentSnap, current) = self.liveSnapshotAndContext(w, owner: owner) else { return false }
+            let nowKeyEmpty = apiKeyIsEmpty ?? ((try? w.validatedRequest(currentProvider).1).map(\.isEmpty) ?? false)
             let nowLocal = nowKeyEmpty && Self.localCandidate(currentProvider) && self.store.state.confirmedLocalChat == bound
             let currentTurn = Notes.Turn(id: user.id, conversation: owner, isDirectUserInput: true,
                                          localInference: nowLocal)
-            return (try? self.notes.permitsOutput(offer, for: currentTurn, text: text, in: current)) == true
+            return (try? self.notes.permitsOutput(offer, for: currentTurn, text: text, in: current, allowShared: { note in
+                self.isCurrentlyShareable(note, in: currentSnap, workspace: w)
+            })) == true
         }
     }
 

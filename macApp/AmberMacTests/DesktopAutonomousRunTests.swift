@@ -145,6 +145,28 @@ final class AutonomyModel: IOSAgentTextProvider, @unchecked Sendable {
         await host.flush()
     }
 
+    /// Configures a paired cloud sync store with explicit server-accepted chat receipts for P0-2 / A3 tests.
+    func pairCloudSync(gatewayId: String = "gw-fixture-1", deviceId: String = "mac-fixture-1",
+                       chatSyncEnabled: Bool = true, acceptedMessages: [DesktopMessage] = []) throws {
+        let conn = DesktopCloudConnection(gatewayId: gatewayId, name: "gw", addrs: ["example.invalid"],
+                                          port: 47821, fingerprint: "fp", deviceId: deviceId)
+        workspace.settings.defaults.set(try JSONEncoder().encode(conn), forKey: "desktop.cloudSelf.connection.v1")
+        let tokens = DesktopCloudSelfTests.MemoryTokens()
+        tokens.store(key: "cloudSelf.deviceToken", value: "tok")
+        let cloud = DesktopCloudSelfStore(settings: workspace.settings, searchSettings: workspace.searchSettings,
+                                          defaults: workspace.settings.defaults, tokens: tokens)
+        cloud.setChatSync(chatSyncEnabled)
+        let accepted = acceptedMessages.compactMap { msg -> (String, String)? in
+            guard let row = DesktopChatSyncMessage.upload(msg, botID: nil, name: DesktopCloudSelfStore.deviceName) else { return nil }
+            return (row.clientMessageId, row.text)
+        }
+        if !accepted.isEmpty { cloud.chatSync.recordAccepted(accepted, for: cloud) }
+        workspace.cloudSelf = cloud
+        var snap = restraint ?? .init()
+        snap.quietHoursEnabled = false
+        restraint = snap
+    }
+
     func enable() async {
         await host.enable()
         await host.flush()
@@ -613,12 +635,14 @@ extension DesktopAutonomousRunTests {
     }
 
     func testClueExpansionAroundAuthorizedNeighborsAndSensitiveSummaryIsolation() async throws {
-        let m1 = DesktopMessage(role: .user, text: "前文：打算下周去美术馆看展。")
-        let m2 = DesktopMessage(role: .user, text: "密码是一棵树") // sensitive, must never appear
-        let m3 = DesktopMessage(role: .user, text: "展览门票需要提前预约吗？")
-        let m4 = DesktopMessage(role: .assistant, text: "后文：官方通常提前三天放票，待核实。")
+        let m1 = DesktopMessage(role: .user, text: "前文：打算下周去美术馆看展。", createdAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let m2 = DesktopMessage(role: .user, text: "密码是一棵树", createdAt: Date(timeIntervalSince1970: 1_800_000_010)) // sensitive, must never appear
+        let m3 = DesktopMessage(role: .user, text: "展览门票需要提前预约吗？", createdAt: Date(timeIntervalSince1970: 1_800_000_020))
+        let m4 = DesktopMessage(role: .assistant, text: "后文：官方通常提前三天放票，待核实。", createdAt: Date(timeIntervalSince1970: 1_800_000_030))
         let f = try await AutonomyFixture([m1, m2, m3, m4])
         defer { f.cleanup() }
+        try f.pairCloudSync(acceptedMessages: [m1, m3, m4])
+        await f.restart()
         // Expand c2 (m3) with around=1 -> should get m1, m3, m4 and never m2.
         f.model.enqueue(
             .tool("history_fetch", #"{"message_id":"c2","around":1}"#),

@@ -162,6 +162,33 @@ private extension DesktopCloudClient {
         needsRetry = false
     }
 
+    func acceptedChatVersions(for store: DesktopCloudSelfStore) -> [String: String] {
+        guard store.connection != nil, store.cloudChatSyncEnabled else { return [:] }
+        return store.defaults.dictionary(forKey: store.syncKey("chat.accepted")) as? [String: String] ?? [:]
+    }
+
+    func recordAccepted(_ entries: [(clientMessageId: String, text: String)], for store: DesktopCloudSelfStore) {
+        guard store.connection != nil, !entries.isEmpty else { return }
+        let key = store.syncKey("chat.accepted")
+        var accepted = store.defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        for item in entries {
+            accepted[item.clientMessageId.lowercased()] = AutonomousSource.digest(item.text)
+        }
+        if accepted.count > 2000 {
+            let overflow = accepted.count - 2000
+            for k in accepted.keys.sorted().prefix(overflow) { accepted.removeValue(forKey: k) }
+        }
+        store.defaults.set(accepted, forKey: key)
+    }
+
+    func recordRejected(_ clientMessageIDs: [String], for store: DesktopCloudSelfStore) {
+        guard store.connection != nil, !clientMessageIDs.isEmpty else { return }
+        let key = store.syncKey("chat.accepted")
+        guard var accepted = store.defaults.dictionary(forKey: key) as? [String: String], !accepted.isEmpty else { return }
+        for id in clientMessageIDs { accepted.removeValue(forKey: id.lowercased()) }
+        store.defaults.set(accepted, forKey: key)
+    }
+
     func schedule(_ store: DesktopCloudSelfStore) {
         guard store.cloudChatSyncEnabled, workspace != nil, store.client != nil else { return }
         requested = true
@@ -296,6 +323,14 @@ private extension DesktopCloudClient {
                 if receipt.results.contains(where: { $0.status == "rejected" }) {
                     store.notice = .init(text: "部分消息未被云端接收，原消息仍保留在本机。", isError: true)
                 }
+                let acceptedBatch = zip(rows.prefix(count), receipt.results).compactMap { row, res -> (String, String)? in
+                    ["accepted", "deduplicated"].contains(res.status) ? (row.clientMessageId, row.text) : nil
+                }
+                let rejectedBatch = zip(rows.prefix(count), receipt.results).compactMap { row, res -> String? in
+                    res.status == "rejected" ? row.clientMessageId : nil
+                }
+                recordAccepted(acceptedBatch, for: store)
+                recordRejected(rejectedBatch, for: store)
                 store.recordDeliveryActivity("sync_export", count: receipt.results.count { $0.status == "accepted" })
                 rows = rows.dropFirst(count)
             }
